@@ -6,6 +6,14 @@ Each section lists the changes that first shipped in that version. A version wit
 
 ## Unreleased
 
+- File Resources keep their saved state small as a path grows. A structured or document Resource, and a copy on SFTP or a local folder, kept an entry of a few hundred bytes for every file it had ever read. Each file read now keeps an 11-character token. On S3 and GCS, once the tokens pass the new `limits.max_tracked_files` (50,000 by default, about 550 KB), one settled point, a time and a key, sums up the older files. It stays at least `replication.cursor.lookback_seconds` (1 hour by default, now also a setting of structured and document Resources) behind the start of a run. On SFTP and local folders the tokens of deleted files drop out, and a run warns when it holds more than `limits.max_tracked_files`.
+  - A copy on S3 or GCS no longer skips a file that appears late with an older time, such as a multipart upload, which S3 dates from its start, or a replicated object, which keeps the time of its source. Below the limit no file is skipped. Above it, such a file is not read if it is dated before the settled point, and the run warns when files appear there.
+  - Structured and document Resources now read new files oldest first instead of in key order, so older files load first. A run lists the whole path before it reads.
+  - A file that fails to read, or is over `max_file_size_bytes`, waits to be tried again and is read once it can be. A file over the size limit is no longer downloaded until the limit is raised.
+  - A GCS storage class change no longer makes a structured or document Resource read the file again.
+  - A `full_refresh` Resource saves no state per file.
+  - The first run reads state from an earlier release with its old meaning, then saves the new shape with `file_state: 2`. Earlier releases refuse that shape, so a downgrade fails the run instead of reading every file again. See [Saved state of file Resources](docs/guides/extract-from-files.md#saved-state-of-file-resources).
+
 - A project file may declare `type: data_product`. Dogsled accepts it, as it does `type: agent`, and leaves it to the host application. Dogsled loads nothing from it.
 
 - A read from an API now retries a timeout, a refused, reset or dropped connection (even mid-body), and HTTP 429, 502, 503 and 504. Each attempt gets its own `timeout_ms`, so with the defaults a read, including a lookup or live query, can take up to five attempts of it, plus the waits between them. Each retry logs an `http.request_retry` warning. `retry.max_retries` now takes 0 to 10. Actions and activation keep their earlier retry behavior. Integrations that set `retry_on` or `max_retries`, as most do, keep 4 attempts and no retry on 504. `RateLimiter.fetchWithRetry` throws `RequestRetryError` after repeated failures.

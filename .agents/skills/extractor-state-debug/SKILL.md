@@ -111,15 +111,20 @@ If `cursor_type` is omitted, it is auto-detected from the first value seen. The 
 
 If a fan-out pipeline appears to re-extract data after one destination failed, that is expected: extractor state intentionally stayed behind so the failed destination can catch up on retry.
 
-## Copy Resources
+## File Resources
 
-A file Resource with `source.kind: copy` keeps its state under `integration/resource` like any stream, and its `record_count` is always 0. It also keeps `scope`: where the copy reads from, which is the source type, endpoint, bucket, host, port, base directory and `path`. A change to any of them starts the copy over, and so does state with no `scope`, such as state that a structured Resource of the same name wrote. The other keys depend on the source:
+A file Resource (rows, documents or `source.kind: copy`) keeps its state under `integration/resource` like any stream, with `file_state: 2`. A copy's `record_count` is always 0. The other keys:
 
-- S3 and GCS, where the server sets `last_modified`:
-  - `watermark`: the time of the newest file the copy has taken. It never moves back, and never passes the present.
-  - `recent`: each file copied within `lookback_seconds` of the watermark (1 hour by default), with its version (the GCS generation or the S3 ETag). A run skips a file in `recent` while its version is the same.
-- SFTP and local folders, where a client can set any time:
-  - `files`: one entry for each file, keyed by its URI, with `last_modified`, `etag` and `size`. A run copies the file again when any of the three changes.
+- `scope`: where the files come from: the source type, endpoint, bucket, host, port and base directory, and for a copy also `path`. A change to any of them starts the state over.
+- `path`: the `source.path` the state was saved for. When a Resource that reads rows changes it, the run reads the files the new path adds.
+- `seen`: one 11-character token per file read, with no separator. A token is the first 8 bytes of the SHA-256 of `<key>\0<version>`, as base64url, where the version is the GCS generation or `<etag>|<last_modified>|<size>`. To check whether a file was read, compute its token.
+- `retry`: tokens of files that failed to read or were over `max_file_size_bytes`. Each run tries them again.
+- S3 and GCS only, once `seen` passes `limits.max_tracked_files` (50,000 by default):
+  - `settled`: `[time, key]`. Every listed file before it was read, or is in `retry`. It stays at least `replication.cursor.lookback_seconds` (1 hour by default) behind the start of a run, never passes a file a run left unread, and never moves back. `seen` then holds only files at or after it.
+  - `settled_count`: files listed before `settled` at the last run. A run warns when the count grows: files that appear dated before `settled` are not read.
+- SFTP and local folders, where a client can set any time, have no `settled`: `seen` holds every file read that is still listed.
+
+State from an earlier release (`files`, `watermark`, `recent`) is read once with its old meaning and saved in this shape. Earlier releases refuse `file_state: 2`.
 
 A copy saves state only after the loader has written and deleted every temp file, so a failed run copies the same files again. A copy cannot run in the fan-out mode above, so it saves its own state. `--limit` saves no state.
 

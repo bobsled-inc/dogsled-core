@@ -3,7 +3,12 @@ import { z } from 'zod';
 
 import { SpecNameSchema } from '../core/index.js';
 
-import { FileLimitsSchema, PathTraversalRefine, isFileStorageResource } from './file-resource.js';
+import {
+  FileLimitsSchema,
+  FileLookbackSecondsSchema,
+  PathTraversalRefine,
+  isFileStorageResource,
+} from './file-resource.js';
 
 /** A copy moves each file as it is, so it takes no setting that changes how a file is read. */
 const refusedOnCopy = (setting: string, reason: string) =>
@@ -33,9 +38,6 @@ const CopyFileSourceConfigSchema = z
     PathTraversalRefine(value.path, ctx);
   });
 
-/** Files with a `last_modified` this far behind the newest file copied are still taken. */
-export const COPY_DEFAULT_LOOKBACK_SECONDS = 3600;
-
 const CopyReplicationSchema = z
   .object({
     method: z.literal('incremental_append', {
@@ -47,11 +49,7 @@ const CopyReplicationSchema = z
           field: z.literal('last_modified', {
             error: 'replication.cursor.field must be last_modified for a copy',
           }),
-          lookback_seconds: z
-            .number()
-            .int()
-            .nonnegative('replication.cursor.lookback_seconds must be zero or more')
-            .optional(),
+          lookback_seconds: FileLookbackSecondsSchema.optional(),
         },
         { error: 'replication.cursor is required for a copy' }
       )

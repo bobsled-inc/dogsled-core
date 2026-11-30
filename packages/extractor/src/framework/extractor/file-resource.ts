@@ -228,6 +228,17 @@ export const isDocumentResourceDocument = (input: unknown): boolean =>
   isObject(input['source']) &&
   (input['source']['kind'] ?? input['source']['format']) === 'document';
 
+/** How far behind the start of a run the settled point of an S3 or GCS file Resource stays. */
+export const FILE_DEFAULT_LOOKBACK_SECONDS = 3600;
+
+/** Files a Resource remembers one by one before older files are summed up by a settled point. */
+export const FILE_DEFAULT_MAX_TRACKED_FILES = 50_000;
+
+export const FileLookbackSecondsSchema = z
+  .number()
+  .int()
+  .nonnegative('replication.cursor.lookback_seconds must be zero or more');
+
 export const FileReplicationSchema = z
   .object({
     method: z.enum(['full_refresh', 'incremental_append']),
@@ -235,6 +246,7 @@ export const FileReplicationSchema = z
       .object({
         field: z.enum(['last_modified', 'etag']),
         tie_breaker: z.enum(['path', 'size']).optional(),
+        lookback_seconds: FileLookbackSecondsSchema.optional(),
       })
       .strict()
       .optional(),
@@ -254,6 +266,12 @@ export const FileLimitsSchema = z
   .object({
     max_file_size_bytes: z.number().int().positive().default(5_368_709_120).optional(),
     max_files_per_run: z.number().int().positive().default(10_000).optional(),
+    max_tracked_files: z
+      .number()
+      .int()
+      .positive()
+      .default(FILE_DEFAULT_MAX_TRACKED_FILES)
+      .optional(),
   })
   .strict();
 

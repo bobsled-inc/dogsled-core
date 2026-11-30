@@ -31,10 +31,9 @@ import { createFileStorageClient } from './file-storage-client.js';
 import {
   getFileStorageSourceType,
   maxFilesReachedMessage,
+  rowsFileState,
   safeStagePath,
-  shouldProcessFile,
   streamKey,
-  type FileBookmark,
 } from './file-storage-extractor.js';
 import type { StateStore, StreamBookmark } from './state.js';
 
@@ -49,10 +48,6 @@ import type { StateStore, StreamBookmark } from './state.js';
  * No new envelope-level message types (per §SourceKind Dispatch Contract). All four
  * streams flow through existing SCHEMA + RECORD + STATE.
  */
-
-interface DocumentStreamState {
-  files?: Record<string, FileBookmark>;
-}
 
 const DEFAULT_CHUNK_OPTS: ChunkOptions = {
   maxTokens: 800,
@@ -74,6 +69,8 @@ export interface DocumentExtractOptions {
   fullRefresh?: boolean;
   limit?: number;
   startedAt: number;
+  /** The run's clock. On S3 and GCS the settled point stays `lookback_seconds` behind it. */
+  nowMs?: () => number;
 }
 
 export interface DocumentExtractResult {
@@ -81,18 +78,6 @@ export interface DocumentExtractResult {
   chunksEmitted: number;
   parseErrorsEmitted: number;
   bookmark: StreamBookmark;
-}
-
-function getDocumentState(
-  state: ExtractorState,
-  integrationName: string,
-  resourceName: string
-): DocumentStreamState {
-  const value = state.streams[streamKey(integrationName, resourceName)];
-  if (value && typeof value === 'object' && 'files' in value) {
-    return value as DocumentStreamState;
-  }
-  return {};
 }
 
 function chunkOptionsFromResource(source: DocumentFileSourceConfig): ChunkOptions {
@@ -183,9 +168,16 @@ export async function extractDocumentResource(
   const client = await createFileStorageClient(integration);
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'dogsled-document-'));
   // See extractFileStorageResource: full_refresh rereads every file.
-  const readAllFiles = opts.fullRefresh === true || resource.replication.method === 'full_refresh';
-  const existingState = readAllFiles ? {} : getDocumentState(state, integrationName, resource.name);
-  const nextFiles: Record<string, FileBookmark> = { ...(existingState.files ?? {}) };
+  const alwaysStartsOver = resource.replication.method === 'full_refresh';
+  const readAllFiles = opts.fullRefresh === true || alwaysStartsOver;
+  const tracker = rowsFileState({
+    integration,
+    resource,
+    integrationName,
+    state,
+    readAll: readAllFiles,
+    nowMs: opts.nowMs ?? Date.now,
+  });
   const maxFiles = resource.limits?.max_files_per_run ?? 10_000;
   const onError = source.parse?.on_error ?? 'record';
 
@@ -195,7 +187,6 @@ export async function extractDocumentResource(
   const aclStream = `${resource.name}__acl`;
   const capturePermissions = source.permissions?.capture ?? true;
 
-  let filesAttempted = 0;
   let filesProcessed = 0;
   let documentsEmitted = 0;
   let chunksEmitted = 0;
@@ -237,10 +228,14 @@ export async function extractDocumentResource(
     // The listing has no cap. max_files_per_run counts the files this run reads, so a
     // capped listing would stop among files already read and never reach newer ones.
     for await (const file of client.list({ path: source.path })) {
+      const listed = tracker.classify(file);
       // Strip query string + fragment so pre-signed URLs don't leak credentials into
       // the __parse_errors data stream or any thrown error message in this loop.
       const safeUri = sanitizeUriForError(file.uri);
       if (file.size !== undefined && file.size > maxBytes) {
+        // Reported on every run. Unread, it waits until the limit is raised, and does not
+        // count toward the cap.
+        if (listed !== undefined) tracker.tooBig(listed);
         // The file was not read, so its last good rows stay; only the error is current.
         // This also emits the schemas before the first RECORD.
         await replaceFileRows(documentId(file.uri), [parseErrorsStream]);
@@ -260,23 +255,18 @@ export async function extractDocumentResource(
         }
         continue;
       }
-      if (!readAllFiles && !shouldProcessFile(file, existingState.files?.[file.uri])) {
-        continue;
-      }
-      // Failed reads count too, so a path full of unreadable files cannot make one
-      // run download without bound.
-      if (filesAttempted >= maxFiles) {
-        await logger.warn(
-          maxFilesReachedMessage(
-            resource.name,
-            maxFiles,
-            resource.replication.method === 'full_refresh'
-          )
-        );
-        break;
-      }
-      filesAttempted += 1;
+      if (listed !== undefined) tracker.offer(listed);
+    }
+    // Oldest first, so a capped run leaves only newer files for the next. Failed reads count
+    // too, so a path full of unreadable files cannot make one run download without bound.
+    const selected = tracker.select();
+    if (tracker.leftUnread > 0) {
+      await logger.warn(maxFilesReachedMessage(resource.name, maxFiles, alwaysStartsOver));
+    }
 
+    for (const entry of selected) {
+      const { file } = entry;
+      const safeUri = sanitizeUriForError(file.uri);
       const stagedPath = safeStagePath(tempDir, file);
       let bytes: Uint8Array;
       try {
@@ -286,6 +276,7 @@ export async function extractDocumentResource(
         // Connection-level failures (lost connection, timeout, cancel) fail the run;
         // only per-file problems become parse-error rows.
         if (err instanceof DogsledRuntimeError) throw err;
+        tracker.failed(entry);
         // The new version was not read, so its last good rows stay; only the error is current.
         await replaceFileRows(documentId(file.uri), [parseErrorsStream]);
         const rawMessage = err instanceof Error ? err.message : String(err);
@@ -365,7 +356,8 @@ export async function extractDocumentResource(
           throw new ExtractorDataError(`Parse error: ${result.errorCode} — ${result.message}`);
         }
         if (onError === 'skip') {
-          // Skip without bookmarking the file so a re-run retries.
+          // Not marked as read: it waits in `retry`, so a later run tries it again.
+          tracker.failed(entry);
           continue;
         }
       } else {
@@ -416,9 +408,9 @@ export async function extractDocumentResource(
           chunksEmitted += 1;
         }
         if (limitTruncated) {
-          // Don't advance the bookmark for files whose chunk emission was cut short by
-          // --limit; otherwise a subsequent run would skip the file even though some
-          // chunks were never emitted. Mirror the file-storage extractor's behavior.
+          // Don't mark a file as read when --limit cut its chunks short; otherwise a later
+          // run would skip the file even though some chunks were never emitted. Mirror the
+          // file-storage extractor's behavior.
           break;
         }
       }
@@ -443,15 +435,7 @@ export async function extractDocumentResource(
         }
       }
 
-      nextFiles[file.uri] = {
-        last_modified:
-          file.last_modified instanceof Date
-            ? file.last_modified.toISOString()
-            : file.last_modified,
-        etag: file.etag,
-        size: file.size,
-        document_version_id: docVerId,
-      };
+      tracker.read(entry);
       filesProcessed += 1;
       if (opts.limit !== undefined && chunksEmitted >= opts.limit) break;
     }
@@ -471,14 +455,19 @@ export async function extractDocumentResource(
     const bookmark: StreamBookmark = {
       last_run_at: new Date().toISOString(),
       record_count: documentsEmitted + chunksEmitted + parseErrorsEmitted,
-      files: nextFiles,
     };
+    // A full_refresh Resource reads every file on each run, so it keeps no state per file.
+    if (!alwaysStartsOver) {
+      const next = tracker.next();
+      for (const warning of next.warnings) await logger.warn(warning);
+      Object.assign(bookmark, next.state);
+    }
     if (opts.advanceState && opts.limit == null) {
       state.streams[streamKey(integrationName, resource.name)] = bookmark;
       await stateStore.save(state);
     }
-    // The STATE message leaves out the per-file map. The loader ignores it, and it grows with
-    // the path until the message passes the loader's line limit. The state file keeps it.
+    // The STATE message leaves out which files were read. The loader ignores it, and the state
+    // file keeps it.
     await emitter.emitState(resource.name, {
       last_run_at: bookmark.last_run_at,
       record_count: bookmark.record_count,
