@@ -81,6 +81,7 @@ export interface ExtractResourcesWithMatricesParams {
   logger: ControlLogger;
   state: ExtractorState;
   stateStore: StateStore;
+  stagesState?: boolean;
   batchDir: string;
   cliInputs: Record<string, string>;
   resourceInputsMap: ResourceInputsMap | undefined;
@@ -108,6 +109,7 @@ export async function extractResourcesWithMatrices(
     logger,
     state,
     stateStore,
+    stagesState,
     batchDir,
     cliInputs,
     resourceInputsMap,
@@ -536,7 +538,9 @@ export async function extractResourcesWithMatrices(
         logger,
         state,
         stateStore,
-        advanceState: shouldAdvanceDurableState(opts),
+        // Staged state reaches the backend only through the pipeline, so a file source stages
+        // it under --no-state-write too: STATE messages leave out the files it read.
+        advanceState: stagesState ? opts.limit == null : shouldAdvanceDurableState(opts),
         stateWriteDisabled: opts.noStateWrite === true || opts.stateWrite === false,
         fullRefresh: opts.fullRefresh,
         limit: opts.limit,

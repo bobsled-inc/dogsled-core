@@ -98,6 +98,10 @@ Always use `process.exitCode = N; return;` — never `process.exit()`.
 - With an embed stage and one destination, the extractor keeps a file source's state in the run's
   private embed folder, and `commitStagedState()` saves it after every stage exited 0. Do not return
   success from `runSingleDestPipeline()` around it
+- With several destinations, the extractor keeps a file source's state in the capture folder, and
+  `capturedStateSource()` has the state commit read it from there instead of the capture. Keep
+  `--no-state-write` beside `--staged-state`: it holds API and warehouse cursors back until every
+  load succeeds and keeps copy Resources refused
 - Of a pipeline's children, only the embed child of a `provider: host` run gets
   `DOGSLED_HOST_EMBEDDING_URL` and `DOGSLED_HOST_EMBEDDING_TOKEN`. `getRuntimeEnv()` drops them for
   every other child and for placeholder resolution; keep new pipeline spawns on it. Code that

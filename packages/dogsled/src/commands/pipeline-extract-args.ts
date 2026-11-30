@@ -19,16 +19,25 @@ export function extractorDeclaredEnvNames(
   );
 }
 
-/** Where the extractor keeps the state of a file source until embed and load have ended well. */
-export function stagedStatePath(embedTmpDir: string): string {
-  return path.join(embedTmpDir, 'extractor-state.json');
+/** Where the extractor keeps the state of a file source until the later stages have ended well. */
+export function stagedStatePath(folder: string): string {
+  return path.join(folder, 'extractor-state.json');
 }
+
+/**
+ * How a run saves the state of its sources. `stagedIn` is a private folder where a file source
+ * keeps its state until the pipeline saves it. When the pipeline saves state after every load
+ * (`deferred`), as it does with several destinations, a file source needs that folder: its STATE
+ * messages leave out the files it read.
+ */
+export type PipelineStateSaving =
+  { deferred: false; stagedIn?: string } | { deferred: true; stagedIn: string };
 
 export function buildPipelineExtractArgs(
   resourceNames: string[],
   options: PipelineOptions,
-  embed: { configPath: string; tmpDir: string } | undefined,
-  deferStateWrite: boolean,
+  embed: { configPath: string } | undefined,
+  stateSaving: PipelineStateSaving,
   extractorEnv: NodeJS.ProcessEnv
 ): string[] {
   // Resource names come from Project configuration and land in argv as
@@ -57,8 +66,8 @@ export function buildPipelineExtractArgs(
     args.push('--emit-model-spec-source');
     if (embed) args.push('--embed-config-file', embed.configPath);
   }
-  args.push(deferStateWrite ? '--no-state-write' : '--advance-state');
-  if (embed && !deferStateWrite) args.push('--staged-state', stagedStatePath(embed.tmpDir));
+  args.push(stateSaving.deferred ? '--no-state-write' : '--advance-state');
+  if (stateSaving.stagedIn) args.push('--staged-state', stagedStatePath(stateSaving.stagedIn));
   if (options.batchSize) args.push('--batch-size', String(options.batchSize));
   if (options.limit) args.push('--limit', String(options.limit));
   if (options.stateBackend) args.push('--state-backend', options.stateBackend);

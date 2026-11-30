@@ -445,7 +445,7 @@ dogsled extract commit-state \
   --capture-file ./.extractor/captured-state.jsonl
 ```
 
-This is the same durability step used by multi-destination fan-out runs after every loader succeeds.
+This is the same durability step used by multi-destination fan-out runs after every loader succeeds. It cannot save the state of a file source, whose `STATE` messages leave out the files it read; a fan-out run saves that state from a private file that the extractor writes instead.
 
 ### Pluggable state backends
 

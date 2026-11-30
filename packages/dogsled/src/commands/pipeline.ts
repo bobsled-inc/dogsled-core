@@ -60,7 +60,12 @@ import {
   type StartedPipelineChild,
 } from './pipeline-control.js';
 import { buildPipelineExtractArgs } from './pipeline-extract-args.js';
-import { buildExtractEnv, commitStagedState, commitState } from './pipeline-state.js';
+import {
+  buildExtractEnv,
+  capturedStateSource,
+  commitStagedState,
+  commitState,
+} from './pipeline-state.js';
 import { addDatabaseDestinationOptions } from './pipeline-destination-options.js';
 
 import type { ProcessResult, RunCommandDependencies } from '../runtime/process.js';
@@ -379,7 +384,13 @@ async function runSingleDestPipeline(
   const extractInvocation = resolveCliInvocation(
     'extract',
     metaUrl,
-    buildPipelineExtractArgs(resourceNames, options, preparedEmbed, false, childEnv)
+    buildPipelineExtractArgs(
+      resourceNames,
+      options,
+      preparedEmbed,
+      { deferred: false, stagedIn: preparedEmbed?.tmpDir },
+      childEnv
+    )
   );
   const loadInvocation = resolveCliInvocation('load', metaUrl, buildLoadArgs(options));
   const extractEnv = await buildExtractEnv(childEnv);
@@ -636,7 +647,13 @@ async function runMultiDestPipeline(
   const extractInvocation = resolveCliInvocation(
     'extract',
     metaUrl,
-    buildPipelineExtractArgs(resourceNames, options, preparedEmbed, true, childEnv)
+    buildPipelineExtractArgs(
+      resourceNames,
+      options,
+      preparedEmbed,
+      { deferred: true, stagedIn: captureDir },
+      childEnv
+    )
   );
   const embedInvocation = preparedEmbed
     ? resolveCliInvocation('embed', metaUrl, buildEmbedArgs(preparedEmbed.configPath, options))
@@ -976,7 +993,7 @@ async function runMultiDestPipeline(
     try {
       commitAttempted = true;
       commitExitCode = await commitState(
-        ['--capture-file', capturePath],
+        capturedStateSource(captureDir, capturePath),
         options,
         dependencies,
         logStream,

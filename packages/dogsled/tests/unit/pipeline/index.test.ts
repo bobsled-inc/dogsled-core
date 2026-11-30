@@ -146,7 +146,10 @@ import {
   type PipelineRunEvent,
   type PipelineRunProjectResolver,
 } from '../../../src/pipeline/index.js';
-import { buildPipelineExtractArgs } from '../../../src/commands/pipeline-extract-args.js';
+import {
+  buildPipelineExtractArgs,
+  type PipelineStateSaving,
+} from '../../../src/commands/pipeline-extract-args.js';
 
 import type { ChildProcess } from 'node:child_process';
 import type { Mock } from 'vitest';
@@ -217,7 +220,7 @@ describe('runProjectPipeline', () => {
         ['items'],
         { integration: 'custom', ...(declaredEnvNames ? { declaredEnvNames } : {}) },
         undefined,
-        false,
+        { deferred: false },
         {}
       );
 
@@ -231,35 +234,39 @@ describe('runProjectPipeline', () => {
     'refuses to pass %s as a resource name',
     (name) => {
       expect(() =>
-        buildPipelineExtractArgs([name], { integration: 'custom' }, undefined, false, {})
+        buildPipelineExtractArgs(
+          [name],
+          { integration: 'custom' },
+          undefined,
+          { deferred: false },
+          {}
+        )
       ).toThrow(`Invalid resource name "${name}"`);
     }
   );
 
-  it('keeps state back only with an embed stage and one destination', () => {
-    const embed = { configPath: '/tmp/example/embed-config.json', tmpDir: '/tmp/example' };
-    const args = (embedStage: typeof embed | undefined, manyDestinations: boolean) =>
-      buildPipelineExtractArgs(
-        ['items'],
-        { integration: 'custom' },
-        embedStage,
-        manyDestinations,
-        {}
-      );
+  it('keeps the state of a file source back in the folder that the run names', () => {
+    const args = (stateSaving: PipelineStateSaving) =>
+      buildPipelineExtractArgs(['items'], { integration: 'custom' }, undefined, stateSaving, {});
 
-    expect(args(embed, false)).toEqual(
+    expect(args({ deferred: false })).toContain('--advance-state');
+    expect(args({ deferred: false })).not.toContain('--staged-state');
+    expect(args({ deferred: false, stagedIn: '/tmp/example' })).toEqual(
       expect.arrayContaining([
         '--advance-state',
         '--staged-state',
         '/tmp/example/extractor-state.json',
       ])
     );
-    expect(args(undefined, false)).toContain('--advance-state');
-    expect(args(undefined, false)).not.toContain('--staged-state');
-    for (const embedStage of [embed, undefined]) {
-      expect(args(embedStage, true)).toContain('--no-state-write');
-      expect(args(embedStage, true)).not.toContain('--staged-state');
-    }
+    const deferred = args({ deferred: true, stagedIn: '/tmp/capture' });
+    expect(deferred).toEqual(
+      expect.arrayContaining([
+        '--no-state-write',
+        '--staged-state',
+        '/tmp/capture/extractor-state.json',
+      ])
+    );
+    expect(deferred).not.toContain('--advance-state');
   });
 
   it('serializes deterministic per-resource input matrices for the extractor', () => {
@@ -276,7 +283,7 @@ describe('runProjectPipeline', () => {
         resourceInputMatrixConcurrency: { historical_outrights: 2 },
       },
       undefined,
-      false,
+      { deferred: false },
       {}
     );
 

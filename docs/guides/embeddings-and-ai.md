@@ -136,18 +136,18 @@ loaded as they are.
 `dogsled embed run` and `--embed-config-json` do not read project files, so their keys are
 exact stream names: `handbook__chunks`.
 
-With one destination, a pipeline that embeds saves which files it has read only after
-embedding and loading have succeeded. When either fails, or the run is cancelled, the next run
-reads and embeds the same files again. The rows of a document are replaced; a resource that
-appends rows from files can load some of them twice. One resource that always fails keeps the
-others of the run from saving, so fix it or run it separately. A token of an HTTPS state
-backend must stay valid until then. With several destinations, an incremental document
-resource keeps no such record, so each run reads and embeds every file.
+A pipeline that embeds saves which files it has read only after embedding and loading have
+succeeded, and with several destinations only after every destination has loaded. When either
+fails, or the run is cancelled, the next run reads and embeds the same files again. The rows of
+a document are replaced; a resource that appends rows from files can load some of them twice.
+One resource that always fails keeps the others of the run from saving, so fix it or run it
+separately. A token of an HTTPS state backend must stay valid until then.
 
 Versions before this one saved the record when extraction ended, so after a failure the next run
-skipped those files and their rows were lost without a message. Other runs save their state at
-the same point as before: those without an embed stage, from an API or a warehouse, or with
-several destinations.
+skipped those files and their rows were lost without a message. With several destinations they
+saved no record, so each run read and embedded every file again. Other runs save their state at
+the same point as before: those that read files with one destination and no embed stage, and
+those from an API or a warehouse.
 
 So with one destination, a pipeline that embeds records from an API or a warehouse still saves
 the cursor of each resource once it has been read, and a failure to embed or load after that can

@@ -6,6 +6,8 @@ Each section lists the changes that first shipped in that version. A version wit
 
 ## Unreleased
 
+- A pipeline with several destinations now saves the state of a file source once every destination has loaded. It never saved it before, so each run read every file again: an `incremental_append` Resource loaded the same rows again on every run, and a document Resource read and embedded every file. When a destination fails, the state stays as it was, so the next run reads the same files again, and a destination that loaded them in the failed run can get some rows twice. API and warehouse cursors are saved as before, once every destination has loaded.
+
 - A project file may declare `type: data_product`. Dogsled accepts it, as it does `type: agent`, and leaves it to the host application. Dogsled loads nothing from it.
 
 - A read from an API now retries a timeout, a refused, reset or dropped connection (even mid-body), and HTTP 429, 502, 503 and 504. Each attempt gets its own `timeout_ms`, so with the defaults a read, including a lookup or live query, can take up to five attempts of it, plus the waits between them. Each retry logs an `http.request_retry` warning. `retry.max_retries` now takes 0 to 10. Actions and activation keep their earlier retry behavior. Integrations that set `retry_on` or `max_retries`, as most do, keep 4 attempts and no retry on 504. `RateLimiter.fetchWithRetry` throws `RequestRetryError` after repeated failures.
