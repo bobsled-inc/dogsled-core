@@ -14,13 +14,17 @@ Resolve customers, deals, and documents into one entity graph. Link unstructured
 
 The script validates the entity graph specs, runs real mention extraction through the credential-free `compromise` fallback, writes document-derived relationship evidence, compacts it, generates the SDK, and verifies a typed SDK query against the seeded DuckDB data.
 
-Manual commands:
+To run the steps by hand, work in this folder and start from a fresh database, because each run of `mentions extract` stores its mentions again:
 
 ```bash
-# 1. Validate core entity specs. The local runner seeds profile tables for the demo.
-dogsled entity-graph resolve validate customer deal document --json
+rm -rf .tmp
+mkdir -p review
 
-# 2. Extract document mentions, then export ambiguous rows for review.
+# 1. Validate core entity specs. The local runner seeds profile tables for the demo.
+#    Entity names are case-sensitive.
+dogsled entity-graph resolve validate Customer Deal Document --json
+
+# 2. Extract document mentions, then export the rows that need review.
 dogsled entity-graph mentions extract Customer \
   --runner ./runner.js \
   --schema entity_graph \
@@ -41,9 +45,12 @@ dogsled entity-graph relationships extract Customer \
 dogsled entity-graph relationships review export \
   --runner ./runner.js \
   --schema entity_graph \
+  --all \
+  --limit 3 \
   --yaml \
   > ./review/relationship_decisions.yml
-# Edit ./review/relationship_decisions.yml with confirm/reject/supersede/conflicted decisions.
+# Set each decision to confirm, reject, supersede, or conflicted, by hand or with:
+sed -i.bak 's/decision: "auto_merge"/decision: "confirm"/' ./review/relationship_decisions.yml
 dogsled entity-graph relationships review apply ./review/relationship_decisions.yml \
   --runner ./runner.js \
   --json
@@ -58,6 +65,15 @@ dogsled sdk generate --lang ts --out ./generated/dogsled-sdk --json
 # 5. Verify generated SDK calls against the seeded local graph.
 pnpm exec tsx src/verify.ts
 ```
+
+What the manual commands return:
+
+- `mentions extract` stores 21 mentions. Twenty are `exact_match` rows that link each customer name to its profile, one per chunk. One is a `compromise_ner` row for a span that matches no profile, `Project Atlas data-`.
+- `mentions review export` writes that one unresolved mention.
+- `relationships extract` writes 20 `document_mentions_customer` evidence rows, one for each resolved mention.
+- Without `--all`, `relationships review export` returns no rows: fallback evidence comes from exact name matches, so each row has confidence 1 and starts as `auto_merge`, which the default export skips. `--limit 3` keeps the file short.
+- `relationships review apply` exits with code 2 if a row still says `auto_merge`. After the edit, it reports `"applied": 3`.
+- `relationships compact` writes 10 relationships to `__entity_relationship`, one for each document and the customer it mentions.
 
 ## App Code
 
