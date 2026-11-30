@@ -1,0 +1,345 @@
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { runProjectPipeline } from '../../../src/pipeline/index.js';
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const LANDING = `  landing:
+    type: s3
+    bucket: example-bucket
+    prefix: landing/
+    format: parquet
+`;
+const ARCHIVE = `  archive:
+    type: gcs
+    bucket: example-archive
+    prefix: archive/
+    format: parquet
+`;
+const KENNEL = `  kennel:
+    type: duckdb
+    db_path: kennel.duckdb
+`;
+
+function makeProject(destinations: string, names: string[]): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dogsled-staged-run-'));
+  tempDirs.push(root);
+  fs.mkdirSync(path.join(root, 'integrations'));
+  fs.mkdirSync(path.join(root, 'resources'));
+  fs.writeFileSync(
+    path.join(root, 'integrations/custom.yml'),
+    `spec_version: '1'
+type: integration
+name: custom
+transport:
+  type: http
+  base_url: https://api.example.com
+  auth:
+    type: bearer
+    token: \${{ env.HOST_SOURCE_TOKEN }}
+`
+  );
+  fs.writeFileSync(
+    path.join(root, 'resources/items.yml'),
+    `spec_version: '1'
+type: resource
+name: items
+integration: custom
+description: Items
+api:
+  endpoint: /items
+  method: GET
+input: {}
+output:
+  id: { type: integer, path: $.id }
+extract:
+  record_path: $
+  table:
+    primary_key: [id]
+`
+  );
+  const destination =
+    names.length === 1 ? `destination: ${names[0]}` : `destinations: [${names.join(', ')}]`;
+  fs.writeFileSync(
+    path.join(root, 'dogsled.yml'),
+    `destinations:
+${destinations}
+pipelines:
+  items:
+    schedule: manual
+    source: custom
+    ${destination}
+    resources: [items]
+`
+  );
+  return root;
+}
+
+interface Spawned {
+  kind: 'extract' | 'commit' | 'run' | 'publish' | 'discard';
+  args: string[];
+  stdinLines: string[];
+}
+
+/** A publish child: waits for its first lease, publishes one unit per lease line until STOP. */
+function publishChild(spawned: Spawned, units: string[]): ChildProcess {
+  const child = new EventEmitter() as ChildProcess;
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  child.stdin = stdin;
+  child.stdout = stdout;
+  child.stderr = new PassThrough();
+  child.kill = () => true;
+  const fenced = spawned.args.includes('--fence');
+  const write = (event: Record<string, unknown>) => stdout.write(`${JSON.stringify(event)}\n`);
+  let left = [...units];
+  let done = 0;
+  const end = (status: string) => {
+    write({ type: 'END', status, done, failed: 0, left: left.length });
+    stdout.end();
+    (child.stderr as PassThrough).end();
+    setImmediate(() => child.emit('close', status === 'complete' ? 0 : 1, null));
+  };
+  const publishNext = () => {
+    const unit = left.shift();
+    if (!unit) return;
+    write({ type: 'START', unit, stream: 'items' });
+    write({
+      type: 'DONE',
+      unit,
+      stream: 'items',
+      target: `s3://example-bucket/${unit}`,
+      bytes: 3,
+      ms: 1,
+    });
+    done += 1;
+  };
+  if (!fenced) {
+    setImmediate(() => {
+      while (left.length > 0) publishNext();
+      end('complete');
+    });
+    return child;
+  }
+  let ended = false;
+  createInterface({ input: stdin }).on('line', (line) => {
+    spawned.stdinLines.push(line);
+    if (ended) return;
+    const event = JSON.parse(line) as { type: string };
+    if (event.type === 'STOP') {
+      ended = true;
+      end(left.length === 0 ? 'complete' : 'stopped');
+      return;
+    }
+    publishNext();
+    if (left.length === 0) {
+      ended = true;
+      end('complete');
+    }
+  });
+  stdin.on('end', () => {
+    if (!ended) {
+      ended = true;
+      left = left.length === 0 ? left : left;
+      end(left.length === 0 ? 'complete' : 'stopped');
+    }
+  });
+  return child;
+}
+
+function simpleChild(exitCode: number, consumesInput: boolean): ChildProcess {
+  const child = new EventEmitter() as ChildProcess;
+  const stdin = new PassThrough();
+  child.stdin = stdin;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => true;
+  stdin.resume();
+  const finish = () => {
+    (child.stdout as PassThrough).end();
+    (child.stderr as PassThrough).end();
+    setImmediate(() => child.emit('close', exitCode, null));
+  };
+  if (consumesInput) stdin.on('end', finish);
+  else setImmediate(finish);
+  return child;
+}
+
+function harness(
+  options: { extractExitCode?: number; units?: string[]; failLoadFor?: string } = {}
+) {
+  const spawned: Spawned[] = [];
+  const spawn = (_command: string, args: readonly string[]) => {
+    const kind: Spawned['kind'] = args.includes('commit-state')
+      ? 'commit'
+      : args.includes('--dest')
+        ? args.includes('publish')
+          ? 'publish'
+          : args.includes('discard')
+            ? 'discard'
+            : 'run'
+        : 'extract';
+    const entry: Spawned = { kind, args: [...args], stdinLines: [] };
+    spawned.push(entry);
+    if (kind === 'publish') return publishChild(entry, options.units ?? ['file:a', 'file:b']);
+    if (kind === 'extract') return simpleChild(options.extractExitCode ?? 0, false);
+    const failed =
+      kind === 'run' && options.failLoadFor !== undefined && args.includes(options.failLoadFor);
+    return simpleChild(failed ? 1 : 0, kind === 'run');
+  };
+  return { spawned, spawn };
+}
+
+const run = (
+  projectRoot: string,
+  spawn: ReturnType<typeof harness>['spawn'],
+  extra: Record<string, unknown> = {}
+) =>
+  runProjectPipeline(
+    {
+      projectRoot,
+      pipelineName: 'items',
+      quiet: true,
+      env: { HOST_SOURCE_TOKEN: 'synthetic-token' },
+      declaredEnvNames: ['HOST_SOURCE_TOKEN'],
+      staged: { attempt: 'attempt-1', deadlineAt: '2026-12-01T22:00:00.000Z' },
+      ...extra,
+    },
+    { spawn }
+  );
+
+const flag = (args: readonly string[], name: string) => args[args.indexOf(name) + 1];
+
+describe('staged runs through runProjectPipeline', () => {
+  it('stages every loader and holds the extractor state, on both argv paths', async () => {
+    const single = harness();
+    const result = await run(makeProject(LANDING, ['landing']), single.spawn);
+    expect(result.status).toBe('success');
+    const extract = single.spawned.find((entry) => entry.kind === 'extract')!;
+    const load = single.spawned.find((entry) => entry.kind === 'run')!;
+    const root = path.dirname(flag(load.args, '--staged-dir')!);
+    expect(flag(extract.args, '--staged-state')).toBe(path.join(root, 'extractor-state.json'));
+    expect(extract.args).toContain('--advance-state');
+    expect(flag(load.args, '--staged-attempt')).toBe('attempt-1');
+    expect(flag(load.args, '--staged-deadline')).toBe('2026-12-01T22:00:00.000Z');
+    expect((fs.statSync(root).mode & 0o777).toString(8)).toBe('700');
+    await result.staged!.discard();
+
+    const fanOut = harness();
+    const fanned = await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      fanOut.spawn
+    );
+    const loads = fanOut.spawned.filter((entry) => entry.kind === 'run');
+    expect(loads).toHaveLength(2);
+    const dirs = loads.map((entry) => flag(entry.args, '--staged-dir'));
+    expect(new Set(dirs).size).toBe(2);
+    expect(fanOut.spawned.find((entry) => entry.kind === 'extract')!.args).toContain(
+      '--no-state-write'
+    );
+    expect(fanned.staged?.destinations.map((destination) => destination.name).sort()).toEqual([
+      'archive',
+      'landing',
+    ]);
+    await fanned.staged!.discard();
+  });
+
+  it('publishes only under a lease, then saves the state and returns it', async () => {
+    const { spawned, spawn } = harness();
+    const state = {
+      streams: { 'custom/items': { last_run_at: '2026-11-30T00:00:00.000Z', record_count: 1 } },
+    };
+    const result = await run(makeProject(LANDING, ['landing']), spawn, { state });
+    expect(result.status).toBe('success');
+    expect(result.state).toBeUndefined();
+    expect(spawned.some((entry) => entry.kind === 'commit')).toBe(false);
+
+    const events: string[] = [];
+    const control = result.staged!.publish({
+      fenced: true,
+      onEvent: (event) => events.push(`${event.type} ${event.unit}`),
+    });
+    const root = path.dirname(
+      flag(spawned.find((entry) => entry.kind === 'run')!.args, '--staged-dir')!
+    );
+    // What the extractor held back for the commit after publish.
+    fs.writeFileSync(path.join(root, 'extractor-state.json'), '{"streams":{}}', { mode: 0o600 });
+    control.grant(30_000);
+    control.grant(30_000);
+    const published = await control.done;
+    expect(published.status).toBe('published');
+    expect(published.published.map((unit) => unit.unit)).toEqual(['file:a', 'file:b']);
+    expect(events).toEqual(['START file:a', 'DONE file:a', 'START file:b', 'DONE file:b']);
+    expect(published.state).toEqual(state);
+    const publish = spawned.find((entry) => entry.kind === 'publish')!;
+    expect(publish.args).toEqual(expect.arrayContaining(['--fence', 'stdin']));
+    expect(JSON.parse(publish.stdinLines[0]!)).toMatchObject({ type: 'LEASE' });
+    const kinds = spawned.map((entry) => entry.kind);
+    expect(kinds.indexOf('commit')).toBeGreaterThan(kinds.indexOf('publish'));
+    expect(spawned.find((entry) => entry.kind === 'commit')!.args).toEqual(
+      expect.arrayContaining(['--staged-state', path.join(root, 'extractor-state.json')])
+    );
+    expect(fs.existsSync(root)).toBe(false);
+  });
+
+  it('starts nothing after stop, keeps what was published, and discards the rest', async () => {
+    const { spawned, spawn } = harness({ units: ['file:a', 'file:b', 'file:c'] });
+    const result = await run(makeProject(LANDING, ['landing']), spawn);
+    const control = result.staged!.publish({ fenced: true });
+    control.grant(30_000);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    control.stop('the server refused the attempt');
+    const outcome = await control.done;
+    expect(outcome.status).toBe('failed');
+    expect(outcome.published.map((unit) => unit.unit)).toEqual(['file:a']);
+    expect(outcome.errors.join(' ')).toMatch(/stopped before every file/);
+    const publish = spawned.find((entry) => entry.kind === 'publish')!;
+    expect(publish.stdinLines.map((line) => JSON.parse(line).type)).toEqual(['LEASE', 'STOP']);
+    expect(spawned.some((entry) => entry.kind === 'discard')).toBe(true);
+    expect(spawned.some((entry) => entry.kind === 'commit')).toBe(false);
+  });
+
+  it('discards a run that failed before it returns, and hands back no handle', async () => {
+    const { spawned, spawn } = harness({ extractExitCode: 1 });
+    const result = await run(makeProject(LANDING, ['landing']), spawn);
+    expect(result.status).toBe('failure');
+    expect(result.staged).toBeUndefined();
+    const discard = spawned.find((entry) => entry.kind === 'discard')!;
+    const load = spawned.find((entry) => entry.kind === 'run')!;
+    expect(flag(discard.args, '--staged-dir')).toBe(flag(load.args, '--staged-dir'));
+    expect(fs.existsSync(path.dirname(flag(load.args, '--staged-dir')!))).toBe(false);
+  });
+
+  it('leaves every destination of a fan-out unpublished when one of them fails', async () => {
+    const { spawned, spawn } = harness({ failLoadFor: 'example-archive' });
+    const result = await run(makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']), spawn);
+    expect(result.status).toBe('failure');
+    expect(result.staged).toBeUndefined();
+    expect(spawned.some((entry) => entry.kind === 'publish')).toBe(false);
+    const loads = spawned.filter((entry) => entry.kind === 'run');
+    const discards = spawned.filter((entry) => entry.kind === 'discard');
+    expect(discards.map((entry) => flag(entry.args, '--staged-dir')).sort()).toEqual(
+      loads.map((entry) => flag(entry.args, '--staged-dir')).sort()
+    );
+    expect(fs.existsSync(path.dirname(flag(loads[0]!.args, '--staged-dir')!))).toBe(false);
+  });
+
+  it('refuses a destination staged mode does not support', async () => {
+    const { spawn } = harness();
+    const result = await run(makeProject(KENNEL, ['kennel']), spawn);
+    expect(result.status).toBe('failure');
+    expect(result.errors[0]?.message).toMatch(/Staged mode does not support duckdb/);
+  });
+});

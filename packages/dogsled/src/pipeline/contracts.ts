@@ -8,6 +8,7 @@ import type { PipelineExecutionStage } from '../commands/pipeline.js';
 import type { ResolvedPipeline } from '../runner/config/loader.js';
 import type { DogsledConfig } from '../runner/config/schema.js';
 import type { SpawnFunction } from '../runtime/process.js';
+import type { RunProjectPipelineStagedOptions, StagedPipelineRun } from './staged-run.js';
 
 export const PipelineExecutionStateSchema = ExtractorStateSchema;
 
@@ -119,6 +120,13 @@ export interface RunProjectPipelineOptions {
   state?: PipelineExecutionState;
   /** Receives immutable, ordered lifecycle and metric snapshots. */
   onEvent?: (event: PipelineRunEvent) => void;
+  /**
+   * Write only to staging. Files wait on local disk and appended or fully refreshed rows wait in
+   * staging tables, so nothing reaches a reader during the run. A run that succeeds returns
+   * `staged`, which the host publishes once its own checks pass, or discards; a run that fails
+   * discards its staging before it returns. Supported destinations: `STAGED_DESTINATION_TYPES`.
+   */
+  staged?: RunProjectPipelineStagedOptions;
 }
 
 export interface RunProjectPipelineDependencies {
@@ -156,7 +164,10 @@ export interface RunProjectPipelineResult {
   metrics: PipelineRunMetrics;
   errors: PipelineRunError[];
   warnings: string[];
+  /** The resulting state. A staged run returns it from `staged.publish()` instead. */
   state?: PipelineExecutionState;
+  /** What a staged run that succeeded left in staging. Publish or discard it exactly once. */
+  staged?: StagedPipelineRun;
 }
 
 export function emptyPipelineRunMetrics(): PipelineRunMetrics {

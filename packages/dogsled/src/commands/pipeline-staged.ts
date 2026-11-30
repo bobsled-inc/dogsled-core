@@ -1,0 +1,102 @@
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
+import { once } from 'node:events';
+import * as path from 'node:path';
+import * as readline from 'node:readline';
+
+import { isStagedDestination, STAGED_DESTINATIONS } from '@bobsled-inc/loader';
+import { CommandError } from '@bobsled-inc/protocol';
+
+import type { NamedDestination } from '../runner/config/schema.js';
+
+/**
+ * Staged mode for a pipeline run: every loader writes only to staging under one private folder,
+ * and the extractor's state waits there too. The run's host publishes or discards it later.
+ */
+export interface PipelineStagedOptions {
+  /** Private folder for every destination's staging and the state the run holds back. */
+  root: string;
+  /** The attempt this run belongs to; staging table names carry a hash of it. */
+  attempt: string;
+  /** ISO 8601 time publish must finish by. */
+  deadlineAt?: string;
+}
+
+/** One loader of a staged run. Publish and discard run it again with their own subcommand. */
+export interface StagedLoadInvocation {
+  /** The destination's name, or `default` for a run with one destination. */
+  key: string;
+  /** The destination type, such as s3 or postgres. */
+  dest: string;
+  /** The arguments the loader ran with; the first is `run`. */
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+/** The key of the one destination of a run without named destinations. */
+export const SINGLE_DESTINATION_KEY = 'default';
+
+export function stagedLoadDir(staged: PipelineStagedOptions, key: string): string {
+  const name = createHash('sha256').update(key).digest('hex').slice(0, 16);
+  return path.join(staged.root, `load-${name}`);
+}
+
+/** The loader flags that make one destination's load write only to staging. */
+export function stagedLoadArgs(staged: PipelineStagedOptions, key: string): string[] {
+  return [
+    '--staged-dir',
+    stagedLoadDir(staged, key),
+    '--staged-attempt',
+    staged.attempt,
+    ...(staged.deadlineAt ? ['--staged-deadline', staged.deadlineAt] : []),
+  ];
+}
+
+/** Where a run with one destination keeps the extractor's state until publish. */
+export function stagedExtractorStatePath(staged: PipelineStagedOptions): string {
+  return path.join(staged.root, 'extractor-state.json');
+}
+
+/** Where a run with several destinations keeps its captured STATE lines until publish. */
+export function stagedStateCapturePath(staged: PipelineStagedOptions): string {
+  return path.join(staged.root, 'state-capture.jsonl');
+}
+
+/**
+ * Keep the STATE lines of a fan-out capture, which the run deletes, for the state commit after
+ * publish. The capture holds every row; the STATE lines are a small part of it.
+ */
+export async function keepCapturedState(
+  capturePath: string,
+  staged: PipelineStagedOptions
+): Promise<void> {
+  const output = fs.createWriteStream(stagedStateCapturePath(staged), { flags: 'wx', mode: 0o600 });
+  const lines = readline.createInterface({
+    input: fs.createReadStream(capturePath),
+    crlfDelay: Infinity,
+  });
+  for await (const line of lines) {
+    if (!line.startsWith('{') || !line.includes('"STATE"')) continue;
+    if (!output.write(`${line}\n`)) await once(output, 'drain');
+  }
+  await new Promise<void>((resolve, reject) => {
+    output.once('error', reject);
+    output.end(() => resolve());
+  });
+}
+
+/** Staged mode supports only some destinations; refuse a run that loads into another. */
+export function assertStagedPipelineDestinations(
+  dest: string,
+  destinations: readonly NamedDestination[] | undefined
+): void {
+  const types = destinations?.length ? destinations.map((destination) => destination.type) : [dest];
+  const unsupported = types.filter((type) => !isStagedDestination(type));
+  if (unsupported.length > 0) {
+    throw new CommandError(
+      `Staged mode does not support ${[...new Set(unsupported)].join(', ')}. It supports ` +
+        `${STAGED_DESTINATIONS.join(', ')}.`,
+      2
+    );
+  }
+}

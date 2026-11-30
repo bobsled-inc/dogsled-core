@@ -15,8 +15,7 @@ import {
   type FileDestConfig,
   type BigQueryDestConfig,
 } from '../schemas/config.js';
-import { CommandError, parsePositiveInt } from '@bobsled-inc/protocol';
-import { parseSnowflakeWorkloadIdentityToken } from './run-cli.js';
+import { CommandError } from '@bobsled-inc/protocol';
 import {
   createDefaultDatabaseDestination,
   isDatabaseDestConfig,
@@ -24,12 +23,8 @@ import {
 } from './run-database-destination.js';
 import { createLogger } from '../runtime/logger.js';
 import { handleRunError } from './run-errors.js';
+import { addLoadOptions, addStagedRunOptions, resolveStagedRunOptions } from './run-options.js';
 import {
-  createStreamLoadStrategyOption,
-  createStreamSchemaBehaviorOption,
-  createStreamTableOwnershipMarkerOption,
-  createStreamTableOption,
-  collectReconcileSchema,
   resolveStreamDestinationOverrides,
   validateDistinctStreamTables,
 } from './stream-overrides.js';
@@ -47,8 +42,20 @@ import {
 } from './run-reconciliation.js';
 
 import type { FileDestination } from '../runtime/destinations/types.js';
-import { sanitizeSchemaName, sanitizeTableName } from '../runtime/destinations/database.js';
+import {
+  isStagingDestination,
+  sanitizeSchemaName,
+  sanitizeTableName,
+} from '../runtime/destinations/database.js';
 import type { DatabaseDestination, LoadResult } from '../runtime/destinations/database.js';
+import { DiskBufferPool } from '../runtime/staged/disk-buffer.js';
+import { isStagingLimitError, type FreeDiskBytes } from '../runtime/staged/limits.js';
+import {
+  assertStagedDestination,
+  openStagedFolder,
+  type StagedRunOptions,
+} from '../runtime/staged/manifest.js';
+import { StagedTables } from './run-staged-database.js';
 import type {
   BatchEncoding,
   SchemaMessage,
@@ -81,6 +88,10 @@ export interface RunLoaderDependencies {
   tempRootDir?: string;
   /** Trusted per-run Snowflake query metadata supplied by a programmatic host. */
   queryTag?: string;
+  /** Write only to staging, for a later `load publish` (`--staged-dir`). */
+  staged?: StagedRunOptions;
+  /** Free disk in a folder; tests replace it. */
+  freeDiskBytes?: FreeDiskBytes;
 }
 
 export interface PublishedFile {
@@ -140,6 +151,8 @@ export async function runDatabaseLoader(
   const stdout = dependencies.stdout ?? process.stdout;
   const stderr = dependencies.stderr ?? process.stderr;
   const logger = createLogger(stderr, rawConfig.logFormat);
+  const staged = dependencies.staged;
+  if (staged) assertStagedDestination(rawConfig.dest);
 
   const providedTempRoot = dependencies.tempRootDir ? path.resolve(dependencies.tempRootDir) : null;
 
@@ -163,6 +176,17 @@ export async function runDatabaseLoader(
   const normalizedBatchRootDir = path.join(ownedTempDir, 'normalized-batch');
   await fs.mkdir(bufferRootDir, { recursive: true });
   await fs.mkdir(normalizedBatchRootDir, { recursive: true });
+
+  let stagedTables: StagedTables | undefined;
+  if (staged) {
+    if (!isStagingDestination(destination)) {
+      throw new CommandError(`Staged mode does not support ${rawConfig.dest}.`, 2);
+    }
+    const dir = await openStagedFolder(staged.dir);
+    stagedTables = new StagedTables({ ...staged, dir }, destination, rawConfig.dest, logger);
+  }
+  // Staged streams buffer on disk and load in large flushes: nothing reads staging before publish.
+  const stagedBuffers = new DiskBufferPool(path.join(ownedTempDir, 'staged-buffer'));
 
   const schemas = new Map<string, SchemaMessage['schema']>();
   const keyProperties = new Map<string, string[]>();
@@ -286,6 +310,18 @@ export async function runDatabaseLoader(
     streamStrategies.get(stream) ??
     'append';
 
+  /** The strategy a load uses: merge without key properties appends. */
+  const resolveLoadStrategy = (stream: string): LoadStrategy => {
+    const strategy = resolveEffectiveStrategy(stream);
+    return strategy === 'merge' && (keyProperties.get(stream) ?? []).length === 0
+      ? 'append'
+      : strategy;
+  };
+
+  /** Whether a stream's rows wait in a staging table until publish. */
+  const isStagedStream = (stream: string): boolean =>
+    stagedTables?.stages(stream, resolveLoadStrategy(stream)) ?? false;
+
   const getOrCreateBuffer = (stream: string): RecordBuffer => {
     let buffer = buffers.get(stream);
     if (!buffer) {
@@ -344,25 +380,29 @@ export async function runDatabaseLoader(
     }
 
     const loadStart = performance.now();
+    const stagedLoad = stagedTables !== undefined && isStagedStream(stream);
     let result: LoadResult;
     try {
-      result = await destination.loadAndFinalize(
-        targetSchema,
-        stream,
-        loadPath,
-        schema.columns,
-        effectiveStrategy,
-        keys,
-        loadEncoding
-      );
+      result = stagedLoad
+        ? await stagedTables!.load(stream, loadPath, schema.columns, loadEncoding)
+        : await destination.loadAndFinalize(
+            targetSchema,
+            stream,
+            loadPath,
+            schema.columns,
+            effectiveStrategy,
+            keys,
+            loadEncoding
+          );
     } catch (error) {
+      if (isStagingLimitError(error)) throw error;
       const destType = rawConfig.dest;
       throw formatDatabaseError(error, destType, stream, schema.columns);
     }
 
     // Persist truncated tables immediately after full_refresh load to prevent
     // data loss if the process crashes before the next STATE message.
-    if (effectiveStrategy === 'full_refresh' && checkpointManager) {
+    if (!stagedLoad && effectiveStrategy === 'full_refresh' && checkpointManager) {
       const truncated = destination.getTruncatedTables();
       if (truncated.size > 0) {
         await checkpointManager.saveTruncatedTables(truncated);
@@ -472,11 +512,13 @@ export async function runDatabaseLoader(
     }
 
     const effectiveStrategy = resolveEffectiveStrategy(stream);
-    // A REPLACE delete must finish before this load and after the previous one.
+    // A REPLACE delete must finish before this load and after the previous one. A staged
+    // stream's loads share its staging table, so they run one at a time as well.
     const needsSerialPerStream =
       effectiveStrategy === 'full_refresh' ||
       effectiveStrategy === 'merge' ||
-      replacements.replaces(stream);
+      replacements.replaces(stream) ||
+      isStagedStream(stream);
     const replacement = replacements.take(stream);
     const run = async (): Promise<void> => {
       if (replacement) {
@@ -538,8 +580,17 @@ export async function runDatabaseLoader(
     }
   };
 
+  /** Flush a staged stream's disk buffer and schedule the load. */
+  const flushStagedBuffer = async (stream: string): Promise<boolean> => {
+    const flushed = await stagedBuffers.get(stream)?.flush();
+    if (!flushed) return false;
+    scheduleLoad(flushed.path, stream, true, flushed.batchId, DEFAULT_JSONL_ENCODING);
+    return true;
+  };
+
   try {
     await destination.initialize();
+    await stagedTables?.sweep([targetSchema]);
 
     // Restore truncated tables from checkpoint for full_refresh idempotency on restart
     if (checkpointManager) {
@@ -617,6 +668,9 @@ export async function runDatabaseLoader(
               await drainStreamLoads(safeStream);
             }
           }
+          if (await flushStagedBuffer(safeStream)) {
+            await drainStreamLoads(safeStream);
+          }
           schemas.set(safeStream, message.schema);
           keyProperties.set(safeStream, message.key_properties);
           streamStrategies.set(safeStream, message.load_strategy);
@@ -635,10 +689,21 @@ export async function runDatabaseLoader(
                 streamTableOwnershipMarkerOverrides.get(safeStream)
               )
             );
+            await stagedTables?.prepare(
+              targetSchema,
+              safeStream,
+              message.stream,
+              resolveLoadStrategy(safeStream),
+              message.schema.columns,
+              streamTableOwnershipMarkerOverrides.get(safeStream)
+            );
           } catch (error) {
             throw formatDatabaseError(error, rawConfig.dest, safeStream, message.schema.columns);
           }
-          logger.info(`${safeStream}: strategy=${resolveEffectiveStrategy(safeStream)}`);
+          logger.info(
+            `${safeStream}: strategy=${resolveEffectiveStrategy(safeStream)}` +
+              (isStagedStream(safeStream) ? ' (staged until publish)' : '')
+          );
           break;
         }
         case 'BATCH': {
@@ -661,6 +726,18 @@ export async function runDatabaseLoader(
             ...message.record,
             _time_extracted: message.time_extracted,
           };
+          if (isStagedStream(safeStream)) {
+            for (const flushed of await stagedBuffers.add(safeStream, record)) {
+              scheduleLoad(
+                flushed.path,
+                flushed.stream,
+                true,
+                flushed.batchId,
+                DEFAULT_JSONL_ENCODING
+              );
+            }
+            break;
+          }
           const buffer = getOrCreateBuffer(safeStream);
           const flushedPath = await buffer.addRecord(record);
           if (flushedPath) {
@@ -676,10 +753,17 @@ export async function runDatabaseLoader(
           );
         case 'REPLACE': {
           const safeStream = prefixedTableName(message.stream);
-          replacements.add(safeStream, message, schemas.get(safeStream)?.columns);
+          // A staged stream deletes the old rows of its slices at publish, with the insert.
+          if (isStagedStream(safeStream)) {
+            stagedTables!.replace(safeStream, message, schemas.get(safeStream)?.columns);
+          } else {
+            replacements.add(safeStream, message, schemas.get(safeStream)?.columns);
+          }
           break;
         }
         case 'STATE': {
+          // A STATE does not flush a staged stream: nothing in staging is visible before
+          // publish, and the run's state is saved only after publish.
           const safeStream = prefixedTableName(message.stream);
           const buffer = buffers.get(safeStream);
           const flushedPath = (await buffer?.flush()) ?? null;
@@ -719,6 +803,9 @@ export async function runDatabaseLoader(
         scheduleLoad(flushedPath, stream, true, buffer.lastBatchId, DEFAULT_JSONL_ENCODING);
       }
     }
+    for (const [stream] of stagedBuffers.entries()) {
+      await flushStagedBuffer(stream);
+    }
     // Slices replaced by an empty set of rows still need their old rows deleted.
     for (const stream of replacements.streamsWithPending()) {
       scheduleLoad(null, stream, false);
@@ -729,6 +816,7 @@ export async function runDatabaseLoader(
     }
 
     assertReconcileSchemaStreamsFound(reconcileSchemaStreams, seenReconcileSchemaStreams);
+    await stagedTables?.finish();
 
     if (metricsFile && metricsData.length > 0) {
       const resolvedMetricsPath = path.resolve(metricsFile);
@@ -740,10 +828,15 @@ export async function runDatabaseLoader(
       streamsLoaded,
       statesForwarded,
     };
+  } catch (error) {
+    // A failed staged load publishes nothing, so its staging tables go now.
+    await stagedTables?.dropAll();
+    throw error;
   } finally {
     for (const buffer of buffers.values()) {
       await buffer.cleanup();
     }
+    await stagedBuffers.cleanup();
 
     try {
       await destination.close();
@@ -772,181 +865,14 @@ export async function runLoader(
 }
 
 export function registerRunCommand(program: Command, runHandler: RunHandler = runLoader): void {
-  program
-    .command('run')
-    .description('Read protocol messages from stdin and load them into a destination')
-    .option('--format <format>', 'Output format: jsonl, csv, parquet, or arrow')
-    .option(
-      '--dest <dest>',
-      'Destination: local, gcs, s3, duckdb, ducklake, sqlite, bigquery, snowflake, postgres, mysql, mssql, databricks, clickhouse, turbopuffer, elasticsearch, chroma, or pgvector',
-      'local'
+  addStagedRunOptions(
+    addLoadOptions(
+      program
+        .command('run')
+        .description('Read protocol messages from stdin and load them into a destination')
     )
-    .option('--output-dir <dir>', 'Local output directory', './output')
-    .option('--gcs-bucket <bucket>', 'GCS bucket name')
-    .option('--gcs-prefix <prefix>', 'GCS object prefix')
-    .option('--s3-bucket <bucket>', 'S3 bucket name')
-    .option('--s3-prefix <prefix>', 'S3 object prefix')
-    .option('--s3-region <region>', 'AWS region')
-    .option('--s3-role-arn <arn>', 'AWS IAM role ARN for assume-role credentials')
-    .option('--s3-external-id <id>', 'AWS external ID for assume-role credentials')
-    .option(
-      '--stream-subfolder <path>',
-      'Folder added inside each stream folder for local, gcs and s3 destinations (for example data/run-1)'
-    )
-    .option(
-      '--object-metadata <json>',
-      'JSON object of text values stored as metadata on each file a copy writes to gcs and s3 destinations (for example \'{"team":"data"}\'); no $NAME in a value is expanded'
-    )
-    .option('--db-path <path>', 'DuckDB database file path')
-    .option('--ducklake-catalog-url <url>', 'DuckLake catalog URL')
-    .option('--ducklake-data-path <path>', 'DuckLake data path')
-    .option('--ducklake-alias <alias>', 'DuckLake attach alias', 'lake')
-    .option('--target-schema <schema>', 'Schema for DuckDB, DuckLake, SQLite, Snowflake', 'main')
-    .option('--project-id <id>', 'BigQuery project ID')
-    .option('--dataset-id <id>', 'BigQuery dataset ID')
-    .option('--location <location>', 'BigQuery location')
-    .option('--key-filename <path>', 'BigQuery service account key file')
-    .option(
-      '--bq-access-token <token>',
-      'BigQuery pre-minted OAuth access token (mirrors dbt-bigquery oauth-secrets); takes precedence over --key-filename'
-    )
-    .option(
-      '--bq-token-command <command>',
-      'Shell command printing JSON {"access_token","expires_at"} for a refreshable BigQuery/GCS token; refreshes mid-run. Takes precedence over --bq-access-token'
-    )
-    .option(
-      '--load-strategy <strategy>',
-      'Database load strategy: append, merge, or full_refresh (overrides per-stream)'
-    )
-    .addOption(createStreamLoadStrategyOption())
-    .addOption(createStreamSchemaBehaviorOption())
-    .addOption(createStreamTableOption())
-    .addOption(createStreamTableOwnershipMarkerOption())
-    .option(
-      '--schema-behavior <mode>',
-      'Schema contract behavior: evolve, strict, or freeze (overrides per-stream)'
-    )
-    .option(
-      '--reconcile-schema <stream...>',
-      'One-shot Snowflake schema reconciliation for a stream (repeatable; requires full_refresh)',
-      collectReconcileSchema,
-      []
-    )
-    .option('--log-format <format>', 'Log output format: text or json', 'text')
-    .option('--memory-limit <size>', 'DuckDB memory limit (e.g., 2GB, 512MB)')
+  )
     .option('--dry-run', 'Read protocol and print strategy table without loading')
-    .option(
-      '--buffer-size <count>',
-      'Number of records to buffer before flushing in streaming mode',
-      parsePositiveInt,
-      10_000
-    )
-    .option(
-      '--target-file-size <mb>',
-      'Target file size in MB for BigQuery load jobs',
-      parsePositiveInt
-    )
-    .option('--staging-format <format>', 'BigQuery staging format: parquet or jsonl')
-    .option('--gcs-staging-bucket <bucket>', 'GCS bucket for BigQuery staging files')
-    .option('--gcs-staging-prefix <prefix>', 'GCS object prefix for BigQuery staging files')
-    .option('--max-concurrent-loads <count>', 'Max concurrent load jobs', parsePositiveInt)
-    .option('--checkpoint-dir <path>', 'Directory for saving checkpoint state')
-    .option('--max-buffer-memory <size>', 'Max memory for record buffers (e.g., 512MB, 2GB)')
-    .option('--metrics-file <path>', 'Write JSON metrics summary to this file')
-    .option(
-      '--max-load-jobs <count>',
-      'Max BigQuery load jobs before backpressure (default 9000)',
-      parsePositiveInt
-    )
-    .option('--table-prefix <prefix>', 'Prefix prepended to all table names (e.g. "vantage__")')
-    .option('--sf-account <account>', 'Snowflake account identifier')
-    .option('--sf-username <user>', 'Snowflake username')
-    .option('--sf-password <pass>', 'Snowflake password')
-    .option('--sf-access-token <token>', 'Snowflake pre-minted OIDC token; forces OAUTH')
-    .option('--sf-token-command <command>', 'Command returning Snowflake OIDC token JSON')
-    .option(
-      '--sf-workload-identity-token <env>',
-      'Snowflake workload identity token environment variable reference',
-      parseSnowflakeWorkloadIdentityToken
-    )
-    .option('--sf-private-key-path <path>', 'Path to Snowflake private key file')
-    .option('--sf-private-key-passphrase <pass>', 'Passphrase for Snowflake private key')
-    .option('--sf-warehouse <wh>', 'Snowflake warehouse')
-    .option('--sf-database <db>', 'Snowflake database')
-    .option('--sf-role <role>', 'Snowflake role')
-    .option('--query-tag <tag>', 'Trusted Snowflake query tag for this run')
-    .option('--postgres-host <host>', 'Postgres host')
-    .option('--postgres-port <port>', 'Postgres port', parsePositiveInt)
-    .option('--postgres-database <db>', 'Postgres database')
-    .option('--postgres-schema <schema>', 'Postgres schema', 'public')
-    .option('--postgres-user <user>', 'Postgres username')
-    .option('--postgres-password <pass>', 'Postgres password')
-    .option('--postgres-ssl', 'Postgres SSL', false)
-    .option('--mysql-host <host>', 'MySQL host')
-    .option('--mysql-port <port>', 'MySQL port', parsePositiveInt)
-    .option('--mysql-database <database>', 'MySQL database name')
-    .option('--mysql-user <user>', 'MySQL user')
-    .option('--mysql-password <password>', 'MySQL password')
-    .option('--mysql-ssl', 'Use SSL for MySQL connection')
-    .option('--databricks-host <host>', 'Databricks server hostname')
-    .option('--databricks-http-path <path>', 'Databricks HTTP path')
-    .option('--databricks-token <token>', 'Databricks access token')
-    .option('--databricks-oauth-client-id <id>', 'Databricks OAuth M2M client ID')
-    .option('--databricks-oauth-client-secret <secret>', 'Databricks OAuth M2M client secret')
-    .option('--databricks-catalog <catalog>', 'Databricks catalog')
-    .option('--databricks-schema <schema>', 'Databricks schema')
-    .option('--clickhouse-host <host>', 'ClickHouse host')
-    .option('--clickhouse-port <port>', 'ClickHouse port', parsePositiveInt)
-    .option('--clickhouse-database <db>', 'ClickHouse database')
-    .option('--clickhouse-username <user>', 'ClickHouse username')
-    .option('--clickhouse-password <pass>', 'ClickHouse password')
-    .option('--clickhouse-ssl', 'Use HTTPS for the ClickHouse connection', false)
-    .option(
-      '--clickhouse-vector-index',
-      'Create a vector_similarity index for vector columns (ClickHouse 25.8+)',
-      false
-    )
-    .option('--elasticsearch-host <host>', 'Elasticsearch host')
-    .option('--elasticsearch-port <port>', 'Elasticsearch port', parsePositiveInt)
-    .option('--elasticsearch-index <index>', 'Elasticsearch index name')
-    .option('--elasticsearch-api-key <key>', 'Elasticsearch API key')
-    .option('--elasticsearch-username <username>', 'Elasticsearch username')
-    .option('--elasticsearch-password <password>', 'Elasticsearch password')
-    .option('--elasticsearch-ssl', 'Use HTTPS for Elasticsearch connection', false)
-    .option(
-      '--elasticsearch-vector-dimension <dims>',
-      'Elasticsearch vector dimension',
-      parsePositiveInt
-    )
-    .option('--chroma-host <host>', 'Chroma server hostname')
-    .option('--chroma-port <port>', 'Chroma port', parsePositiveInt)
-    .option('--chroma-tenant <tenant>', 'Chroma tenant')
-    .option('--chroma-database <database>', 'Chroma database')
-    .option('--pgvector-host <host>', 'PgVector host')
-    .option('--pgvector-port <port>', 'PgVector port', parsePositiveInt)
-    .option('--pgvector-database <db>', 'PgVector database')
-    .option('--pgvector-schema <schema>', 'PgVector schema', 'public')
-    .option('--pgvector-user <user>', 'PgVector username')
-    .option('--pgvector-password <pass>', 'PgVector password')
-    .option('--pgvector-ssl', 'PgVector SSL', false)
-    .option('--vector-dimension <dim>', 'Vector embedding dimension', parsePositiveInt)
-    .option('--vector-columns <cols>', 'Comma-separated list of vector columns')
-    .option('--turbopuffer-api-key <key>', 'Turbopuffer API key (use $ENV_VAR)')
-    .option('--turbopuffer-region <region>', 'Turbopuffer region (default gcp-us-central1)')
-    .option('--turbopuffer-namespace-prefix <prefix>', 'Prefix prepended to namespace names')
-    .option('--turbopuffer-distance-metric <metric>', 'cosine_distance or euclidean_squared')
-    .option(
-      '--turbopuffer-full-text-columns <cols>',
-      'Comma-separated string columns to index for BM25'
-    )
-    .option(
-      '--load-file <path>',
-      'Path to a target YAML file: an integration reference with optional overrides and defaults.'
-    )
-    .option(
-      '--load-integration <name>',
-      'Destination integration name. Resolves integrations/<name>.yml. Lighter alternative to --load-file when only the integration is needed.'
-    )
     .action(async (options, command: Command) => {
       try {
         const namedTarget = options.loadFile || options.loadIntegration;
@@ -963,7 +889,8 @@ export function registerRunCommand(program: Command, runHandler: RunHandler = ru
         }
 
         const config = targetConfig ?? (await resolveRunConfig(runOptions));
-        await runHandler(config, { queryTag: options.queryTag });
+        const staged = resolveStagedRunOptions(options);
+        await runHandler(config, { queryTag: options.queryTag, ...(staged ? { staged } : {}) });
       } catch (error) {
         handleRunError(error, options.logFormat === 'json' ? 'json' : 'text');
       }

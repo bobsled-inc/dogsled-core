@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 
 import { CommandError } from '@bobsled-inc/protocol';
+import { stagedExtractorStatePath } from './pipeline-staged.js';
 import type { PipelineOptions } from './pipeline.js';
 
 /**
@@ -58,7 +59,14 @@ export function buildPipelineExtractArgs(
     if (embed) args.push('--embed-config-file', embed.configPath);
   }
   args.push(deferStateWrite ? '--no-state-write' : '--advance-state');
-  if (embed && !deferStateWrite) args.push('--staged-state', stagedStatePath(embed.tmpDir));
+  // A staged run holds the state of every source until publish; an embed stage holds it
+  // until the load has ended well.
+  const heldState = deferStateWrite
+    ? undefined
+    : options.staged
+      ? stagedExtractorStatePath(options.staged)
+      : embed && stagedStatePath(embed.tmpDir);
+  if (heldState) args.push('--staged-state', heldState);
   if (options.batchSize) args.push('--batch-size', String(options.batchSize));
   if (options.limit) args.push('--limit', String(options.limit));
   if (options.stateBackend) args.push('--state-backend', options.stateBackend);

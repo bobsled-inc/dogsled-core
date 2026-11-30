@@ -449,7 +449,7 @@ output:
     ).rejects.toThrow('--staged-state needs --integration.');
   });
 
-  it('leaves other sources as they are', async () => {
+  it('holds back the state of an API source as well', async () => {
     write(
       'integrations/files.yml',
       `spec_version: '2'
@@ -479,12 +479,14 @@ output:
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       Response.json({ docs: [{ id: 1, updated_at: '2026-01-01T00:00:00Z' }] })
     );
-    await extract('--advance-state', '--staged-state', path.join(root, 'missing', 'state.json'));
+    await extract('--advance-state', '--staged-state', stagedPath);
+    expect(fs.existsSync(statePath())).toBe(false);
+    await commit('--staged-state', stagedPath);
     const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
     expect(streams['files/docs']).toMatchObject({ cursor_value: '2026-01-01T00:00:00Z' });
   });
 
-  it('leaves a warehouse as it is', async () => {
+  it('holds back the state of a warehouse as well', async () => {
     write(
       'integrations/files.yml',
       `spec_version: '1'
@@ -513,9 +515,69 @@ output:
     vi.stubEnv('EXAMPLE_DB_USER', 'example');
     vi.stubEnv('EXAMPLE_DB_PASSWORD', 'synthetic-password');
     vi.mocked(createWarehouseClient).mockResolvedValue(warehouseClient());
-    await extract('--advance-state', '--staged-state', path.join(root, 'missing', 'state.json'));
+    await extract('--advance-state', '--staged-state', stagedPath);
+    expect(fs.existsSync(statePath())).toBe(false);
+    await commit('--staged-state', stagedPath);
     const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
     expect(streams['files/docs']).toMatchObject({ cursor_value: '2026-01-01T00:00:00.000Z' });
+  });
+
+  it('moves a change-tracking slot only after commit-state saved the state', async () => {
+    write(
+      'integrations/files.yml',
+      `spec_version: '1'
+type: integration
+name: files
+source_type: postgres
+auth_env_vars: [EXAMPLE_DB_HOST, EXAMPLE_DB_USER, EXAMPLE_DB_PASSWORD]
+connection: { host_env: EXAMPLE_DB_HOST, port: 5432, database: kennel, schema: public }
+auth: { type: password, username_env: EXAMPLE_DB_USER, password_env: EXAMPLE_DB_PASSWORD }
+`
+    );
+    write(
+      'resources/files/docs.yml',
+      `spec_version: '1'
+type: resource
+name: docs
+integration: files
+source: { table: docs, schema: public }
+replication:
+  method: change_tracking
+  primary_key: [id]
+  change_tracking: { plugin: pgoutput, slot_name: kennel_slot, publication_name: kennel_pub }
+output:
+  id: { type: integer }
+  _change_type: { type: string }
+  _commit_lsn: { type: string }
+extract: { table: { load_strategy: append } }
+`
+    );
+    vi.stubEnv('EXAMPLE_DB_HOST', 'db.example.com');
+    vi.stubEnv('EXAMPLE_DB_USER', 'example');
+    vi.stubEnv('EXAMPLE_DB_PASSWORD', 'synthetic-password');
+    const lsn = {
+      cursor_field: '_commit_lsn',
+      cursor_type: 'lsn',
+      cursor_value: '16/B374D848',
+      last_run_at: '2026-01-01T00:00:00.000Z',
+      record_count: 1,
+    };
+    fs.writeFileSync(stagedPath, JSON.stringify({ streams: { 'files/docs': lsn } }), {
+      mode: 0o600,
+    });
+    const advanceReplicationSlot = vi.fn(async () => {
+      // The slot moves after the state that matches it is saved.
+      expect(JSON.parse(fs.readFileSync(statePath(), 'utf8'))).toMatchObject({
+        streams: { 'files/docs': { cursor_value: '16/B374D848' } },
+      });
+      return '16/B374D848';
+    });
+    vi.mocked(createWarehouseClient).mockResolvedValue({
+      ...warehouseClient(),
+      advanceReplicationSlot,
+    } as unknown as WarehouseClient);
+    await commit('--staged-state', stagedPath);
+    expect(advanceReplicationSlot).toHaveBeenCalledWith('kennel_slot', '16/B374D848');
   });
 
   it('refuses a folder that is open to others before it reads a file', async () => {

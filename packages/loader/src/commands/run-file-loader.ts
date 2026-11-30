@@ -23,7 +23,10 @@ import {
 import { createLogger } from '../runtime/logger.js';
 
 import type { BatchEncoding, FileMessage, SchemaMessage } from '@bobsled-inc/protocol';
+import { formatBytes } from '../runtime/staged/limits.js';
+import { assertStagedDestination, openStagedFolder } from '../runtime/staged/manifest.js';
 import { buildTempFileName, nextOutputIndex } from './run-helpers.js';
+import { StagedFiles } from './run-staged-files.js';
 import type { PublishedFile, RunLoaderDependencies, RunLoaderResult } from './run.js';
 
 export async function writeLine(stream: Writable, line: string): Promise<void> {
@@ -149,6 +152,19 @@ export async function runFileLoader(
   await fs.mkdir(bufferRootDir, { recursive: true });
   await fs.mkdir(outputRootDir, { recursive: true });
 
+  // Staged mode keeps each converted file in a private folder until `load publish`. A copy (FILE)
+  // still writes at once: its key is fixed, so a run that fails rewrites the same object.
+  let staged: StagedFiles | undefined;
+  if (dependencies.staged) {
+    assertStagedDestination(rawConfig.dest);
+    const dir = await openStagedFolder(dependencies.staged.dir);
+    staged = new StagedFiles(
+      { ...dependencies.staged, dir },
+      rawConfig.dest,
+      dependencies.freeDiskBytes
+    );
+  }
+
   const schemas = new Map<string, SchemaMessage['schema']>();
   const buffers = new Map<string, RecordBuffer>();
   const outputIndexes = new Map<string, number>();
@@ -179,10 +195,12 @@ export async function runFileLoader(
     const safeStream = sanitizeStreamName(stream);
     const outputIndex = nextOutputIndex(outputIndexes, safeStream);
     const destinationPath = `${safeStream}/${streamSubfolder}${safeStream}-${outputIndex}${formatDef.extension}`;
-    const tempOutputPath = path.join(
-      outputRootDir,
-      buildTempFileName(safeStream, outputIndex, formatDef.extension)
-    );
+    const stagedFile = staged
+      ? await staged.reserve((await fs.stat(sourcePath)).size, formatDef.extension)
+      : undefined;
+    const tempOutputPath =
+      stagedFile?.path ??
+      path.join(outputRootDir, buildTempFileName(safeStream, outputIndex, formatDef.extension));
     let publishSourcePath = sourcePath;
     let removeTempOutput = false;
     let convertMs = 0;
@@ -212,6 +230,18 @@ export async function runFileLoader(
         convertMs = performance.now() - convertStart;
         publishSourcePath = tempOutputPath;
         removeTempOutput = true;
+      }
+
+      if (staged && stagedFile) {
+        // The file waits in the staged folder; `load publish` writes it to the same key later.
+        removeTempOutput = false;
+        const bytes = (await fs.stat(stagedFile.path)).size;
+        staged.add(stream, stagedFile.file, destinationPath, bytes);
+        flushCounts.set(stream, (flushCounts.get(stream) ?? 0) + 1);
+        totalFlushBytes += bytes;
+        logger.metric('flush_bytes', bytes, { stream });
+        logger.metric('conversion_ms', Math.round(convertMs), { stream });
+        return;
       }
 
       const publishStart = performance.now();
@@ -456,6 +486,15 @@ export async function runFileLoader(
     }
     if (totalFlushBytes > 0) {
       logger.metric('total_flush_bytes', totalFlushBytes, {});
+    }
+    if (staged) {
+      await staged.finish();
+      logger.metric('staged_bytes', staged.stagedBytes, {});
+      logger.info(
+        `Staged ${staged.count} files (${formatBytes(staged.stagedBytes)}); nothing is visible ` +
+          'until publish.',
+        { stagedFiles: staged.count, stagedBytes: staged.stagedBytes }
+      );
     }
 
     return {

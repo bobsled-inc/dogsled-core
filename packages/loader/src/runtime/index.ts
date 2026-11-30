@@ -17,3 +17,6 @@ export type {
   CreateDatabaseDestinationOptions,
   DatabaseDestConfig,
 } from '../commands/run-database-destination.js';
+export { isStagedDestination, readStagedManifest, STAGED_DESTINATIONS } from './staged/manifest.js';
+export type { StagedDestination, StagedManifest } from './staged/manifest.js';
+export { STAGING_DEADLINE, STAGING_DISK_FULL } from './staged/limits.js';

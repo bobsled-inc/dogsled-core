@@ -1,0 +1,354 @@
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { Readable } from 'node:stream';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { runDatabaseLoader, runFileLoader } from '../../../src/commands/run.js';
+import { discardStagedLoad, publishStagedLoad } from '../../../src/commands/staged-commands.js';
+import { DEFAULT_STAGED_DISK_RESERVE_BYTES } from '../../../src/runtime/staged/manifest.js';
+import { STAGING_DISK_FULL } from '../../../src/runtime/staged/limits.js';
+import { StagingWarehouse } from '../../helpers/staging-warehouse.js';
+import { BufferingWritable } from '../../helpers/stream.js';
+
+import type { FileDestination } from '../../../src/runtime/destinations/types.js';
+import type { DatabaseDestConfig } from '../../../src/commands/run-database-destination.js';
+import type { FileDestConfig } from '../../../src/schemas/config.js';
+
+const at = '2026-11-30T00:00:00.000Z';
+const line = (message: Record<string, unknown>) => `${JSON.stringify({ _v: 1, ...message })}\n`;
+const schema = (stream: string, load_strategy = 'append', keys: string[] = []) =>
+  line({
+    type: 'SCHEMA',
+    stream,
+    schema: {
+      columns: [
+        { name: 'id', type: 'integer' },
+        { name: 'doc', type: 'string' },
+      ],
+    },
+    key_properties: keys,
+    load_strategy,
+  });
+const record = (stream: string, id: number, doc = 'a') =>
+  line({ type: 'RECORD', stream, record: { id, doc }, time_extracted: at });
+const records = (stream: string, count: number, doc = 'a', first = 0) =>
+  Array.from({ length: count }, (_, index) => record(stream, first + index, doc));
+const state = (stream: string) => line({ type: 'STATE', stream, value: { record_count: 1 } });
+
+let tempDir: string;
+let stagedDir: string;
+
+beforeEach(async () => {
+  tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loader-staged-run-'));
+  stagedDir = path.join(tempDir, 'staged');
+  await fs.mkdir(stagedDir, { mode: 0o700 });
+});
+afterEach(async () => {
+  await fs.rm(tempDir, { recursive: true, force: true });
+});
+
+const staged = (overrides: { attempt?: string; diskReserveBytes?: number } = {}) => ({
+  dir: stagedDir,
+  attempt: overrides.attempt ?? 'attempt-1',
+  diskReserveBytes: overrides.diskReserveBytes ?? DEFAULT_STAGED_DISK_RESERVE_BYTES,
+});
+
+async function tree(root: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const entry of await fs.readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    out[path.relative(root, file)] = createHash('sha256')
+      .update(await fs.readFile(file))
+      .digest('hex');
+  }
+  return out;
+}
+
+describe('staged file loads', () => {
+  const localConfig = (outputDir: string, format: 'parquet' | 'jsonl' | 'csv') =>
+    ({
+      dest: 'local',
+      format,
+      outputDir,
+      bufferSize: 3,
+      logFormat: 'text',
+    }) as const satisfies FileDestConfig;
+  const input = () =>
+    Readable.from([
+      schema('orders'),
+      ...records('orders', 7),
+      state('orders'),
+      schema('items'),
+      ...records('items', 4, 'b'),
+      state('items'),
+    ]);
+
+  for (const format of ['parquet', 'jsonl', 'csv'] as const) {
+    it(`publishes the same files and bytes as a load without staged mode (${format})`, async () => {
+      const direct = path.join(tempDir, 'direct');
+      const later = path.join(tempDir, 'later');
+      await runFileLoader(localConfig(direct, format), {
+        input: input(),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+      });
+      await runFileLoader(localConfig(later, format), {
+        input: input(),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        staged: staged(),
+      });
+      await expect(fs.readdir(later)).rejects.toThrow();
+      expect(
+        await publishStagedLoad(
+          localConfig(later, format),
+          { dir: stagedDir },
+          {
+            stdout: new BufferingWritable(),
+            stderr: new BufferingWritable(),
+          }
+        )
+      ).toBe(0);
+      const published = await tree(later);
+      // orders: 3 + 3 + 1 rows, items: 3 + 1 rows.
+      expect(Object.keys(published).length).toBe(5);
+      expect(published).toEqual(await tree(direct));
+    });
+  }
+
+  it('uploads nothing before publish, and nothing after a failed run', async () => {
+    const uploads: string[] = [];
+    const destination: FileDestination = {
+      publish: async (_local, destinationPath) => {
+        uploads.push(destinationPath);
+        return `s3://example-bucket/${destinationPath}`;
+      },
+    };
+    const config = {
+      dest: 's3',
+      format: 'jsonl',
+      outputDir: tempDir,
+      s3Bucket: 'example-bucket',
+      bufferSize: 2,
+      logFormat: 'text',
+    } as const satisfies FileDestConfig;
+    await runFileLoader(config, {
+      createDestination: () => destination,
+      input: Readable.from([schema('orders'), ...records('orders', 5), state('orders')]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      staged: staged(),
+    });
+    expect(uploads).toEqual([]);
+
+    const stdout = new BufferingWritable();
+    expect(
+      await publishStagedLoad(
+        config,
+        { dir: stagedDir },
+        {
+          createDestination: () => destination,
+          stdout,
+          stderr: new BufferingWritable(),
+        }
+      )
+    ).toBe(0);
+    expect(uploads.sort()).toEqual([
+      'orders/orders-0.jsonl',
+      'orders/orders-1.jsonl',
+      'orders/orders-2.jsonl',
+    ]);
+    const events = stdout
+      .toString()
+      .trim()
+      .split('\n')
+      .map((text) => JSON.parse(text) as { type: string });
+    expect(events.filter((event) => event.type === 'START')).toHaveLength(3);
+    expect(events.filter((event) => event.type === 'DONE')).toHaveLength(3);
+    expect(events.at(-1)).toMatchObject({ type: 'END', status: 'complete', done: 3, left: 0 });
+
+    // A second publish finds every file gone from the folder and uploads none again.
+    await publishStagedLoad(
+      config,
+      { dir: stagedDir },
+      {
+        createDestination: () => destination,
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+      }
+    );
+    expect(uploads).toHaveLength(3);
+
+    const failedDir = path.join(tempDir, 'failed');
+    await fs.mkdir(failedDir, { mode: 0o700 });
+    await expect(
+      runFileLoader(config, {
+        createDestination: () => destination,
+        input: Readable.from([schema('orders'), ...records('orders', 5), record('missing', 1)]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        staged: { ...staged(), dir: failedDir },
+      })
+    ).rejects.toThrow(/before SCHEMA/);
+    expect(uploads).toHaveLength(3);
+    await expect(
+      publishStagedLoad(config, { dir: failedDir }, { createDestination: () => destination })
+    ).rejects.toThrow(/did not finish/);
+  });
+
+  it('stops with staging_disk_full before the disk fills', async () => {
+    let free = 1_000_000;
+    const error = await runFileLoader(
+      { dest: 'local', format: 'jsonl', outputDir: tempDir, bufferSize: 1, logFormat: 'text' },
+      {
+        input: Readable.from([schema('orders'), ...records('orders', 50)]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        staged: staged({ diskReserveBytes: 999_000 }),
+        freeDiskBytes: async () => {
+          free -= 200;
+          return free;
+        },
+      }
+    ).catch((caught: unknown) => caught);
+    expect((error as { payload?: unknown }).payload).toEqual({ code: STAGING_DISK_FULL });
+    expect((error as Error).message).toMatch(/Nothing was published/);
+  });
+});
+
+describe('staged database loads', () => {
+  const config = {
+    dest: 'postgres',
+    host: 'localhost',
+    database: 'warehouse',
+    schema: 'public',
+    username: 'loader',
+    password: 'not-a-secret',
+    bufferSize: 10,
+    logFormat: 'text',
+  } as unknown as DatabaseDestConfig;
+
+  async function load(
+    warehouse: StagingWarehouse,
+    lines: string[],
+    attempt = 'attempt-1'
+  ): Promise<BufferingWritable> {
+    const stderr = new BufferingWritable();
+    await runDatabaseLoader(config, {
+      createDatabaseDestination: () => warehouse,
+      input: Readable.from(lines),
+      stdout: new BufferingWritable(),
+      stderr,
+      staged: staged({ attempt }),
+    });
+    return stderr;
+  }
+  const publish = (warehouse: StagingWarehouse) =>
+    publishStagedLoad(
+      config,
+      { dir: stagedDir },
+      {
+        createDatabaseDestination: () => warehouse,
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+      }
+    );
+  const discard = (warehouse: StagingWarehouse) =>
+    discardStagedLoad(config, stagedDir, {
+      createDatabaseDestination: () => warehouse,
+      stderr: new BufferingWritable(),
+    });
+
+  it('keeps a failed attempt out of the target, and a rerun publishes each row once', async () => {
+    const warehouse = new StagingWarehouse();
+    warehouse.targets.set('public.orders', [{ id: -1 }, { id: -2 }]);
+    const attempt = [schema('orders'), ...records('orders', 25_000), state('orders')];
+
+    // The extractor sent 25,000 rows and exited 1: its host discards what the loader staged.
+    await load(warehouse, attempt);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(2);
+    expect(warehouse.staging.size).toBe(1);
+    expect(await discard(warehouse)).toBe(0);
+    expect(warehouse.staging.size).toBe(0);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(2);
+
+    await load(warehouse, attempt, 'attempt-2');
+    expect(await publish(warehouse)).toBe(0);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(25_002);
+    expect(await publish(warehouse)).toBe(0);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(25_002);
+    expect(warehouse.staging.size).toBe(0);
+    // Staged streams load in large flushes, not every 10 rows: one load per attempt here.
+    expect(warehouse.calls.filter((call) => call.startsWith('stage '))).toEqual([
+      expect.stringMatching(/ 25000$/),
+      expect.stringMatching(/ 25000$/),
+    ]);
+    expect(warehouse.calls.some((call) => call.startsWith('load '))).toBe(false);
+  });
+
+  it('never empties a fully refreshed target before publish', async () => {
+    const warehouse = new StagingWarehouse();
+    warehouse.targets.set('public.orders', [{ id: -1 }, { id: -2 }]);
+    await load(warehouse, [schema('orders', 'full_refresh'), ...records('orders', 3)]);
+    expect(warehouse.rows('public', 'orders')).toEqual([{ id: -1 }, { id: -2 }]);
+    expect(warehouse.calls.some((call) => call.startsWith('truncate'))).toBe(false);
+    await discard(warehouse);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(2);
+
+    await load(warehouse, [schema('orders', 'full_refresh'), ...records('orders', 3)], 'attempt-2');
+    await publish(warehouse);
+    expect(warehouse.rows('public', 'orders').map((row) => row['id'])).toEqual([0, 1, 2]);
+  });
+
+  it('deletes REPLACE slices at publish, with the insert', async () => {
+    const warehouse = new StagingWarehouse();
+    warehouse.targets.set('public.orders', [
+      { id: 1, doc: 'a' },
+      { id: 2, doc: 'b' },
+    ]);
+    const replace = line({ type: 'REPLACE', stream: 'orders', key: 'doc', values: ['a'] });
+    await load(warehouse, [schema('orders'), replace, ...records('orders', 2, 'a', 10)]);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(2);
+    expect(warehouse.calls.some((call) => call.startsWith('delete'))).toBe(false);
+    await publish(warehouse);
+    expect(warehouse.rows('public', 'orders').map((row) => row['id'])).toEqual([2, 10, 11]);
+  });
+
+  it('loads merge streams as before', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders', 'merge', ['id']), ...records('orders', 3)]);
+    expect(warehouse.calls).toContain('load merge public.orders 3');
+    expect(warehouse.staging.size).toBe(0);
+  });
+
+  it('loads straight into the target, with a warning, when the role cannot create a table', async () => {
+    const warehouse = new StagingWarehouse();
+    warehouse.denyStaging = true;
+    const stderr = await load(warehouse, [schema('orders'), ...records('orders', 3)]);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(3);
+    expect(stderr.toString()).toMatch(/loading straight into orders, without staging/);
+  });
+
+  it('drops its staging tables when the load fails', async () => {
+    const warehouse = new StagingWarehouse();
+    await expect(
+      load(warehouse, [schema('orders'), ...records('orders', 3), record('missing', 1)])
+    ).rejects.toThrow(/before SCHEMA/);
+    expect(warehouse.staging.size).toBe(0);
+    expect(warehouse.calls.some((call) => call.startsWith('drop public._dogsled_stg_'))).toBe(true);
+  });
+
+  it('drops only staged-mode tables over three days old', async () => {
+    const warehouse = new StagingWarehouse();
+    const old = '_dogsled_stg_20200101_0123456789ab_orders';
+    const merge = '_dogsled_stg_orders';
+    const today = `_dogsled_stg_${new Date().toISOString().slice(0, 10).replaceAll('-', '')}_0123456789ab_orders`;
+    warehouse.listed.set('public', [old, merge, today]);
+    await load(warehouse, [schema('orders'), ...records('orders', 1)]);
+    expect(warehouse.listed.get('public')).toEqual([merge, today]);
+  });
+});

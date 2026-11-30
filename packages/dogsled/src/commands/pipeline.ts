@@ -60,7 +60,21 @@ import {
   type StartedPipelineChild,
 } from './pipeline-control.js';
 import { buildPipelineExtractArgs } from './pipeline-extract-args.js';
-import { buildExtractEnv, commitStagedState, commitState } from './pipeline-state.js';
+import {
+  buildExtractEnv,
+  commitStagedState,
+  commitState,
+  stagedStateCommit,
+} from './pipeline-state.js';
+import {
+  assertStagedPipelineDestinations,
+  keepCapturedState,
+  SINGLE_DESTINATION_KEY,
+  stagedExtractorStatePath,
+  stagedStateCapturePath,
+  type PipelineStagedOptions,
+  type StagedLoadInvocation,
+} from './pipeline-staged.js';
 import { addDatabaseDestinationOptions } from './pipeline-destination-options.js';
 
 import type { ProcessResult, RunCommandDependencies } from '../runtime/process.js';
@@ -208,12 +222,18 @@ export interface PipelineOptions {
   warehouse?: string;
   /** Trusted execution-only Snowflake query tag forwarded to source and destination sessions. */
   queryTag?: string;
+  /** Write only to staging; the host publishes or discards it after the run. */
+  staged?: PipelineStagedOptions;
 }
 
 export interface PipelineDependencies extends RunCommandDependencies, PipelineExecutionControl {
   metaUrl?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /** A staged run reports each loader it starts, so its host can publish or discard it. */
+  onStagedLoad?: (load: StagedLoadInvocation) => void;
+  /** A staged run that succeeded hands over the state commit that must follow publish. */
+  onStagedCommit?: (commit: () => Promise<number>) => void;
 }
 
 export type { PipelineExecutionStage } from './pipeline-control.js';
@@ -337,6 +357,9 @@ export async function runPipeline(
       options.resourceTable,
       options.reconcileSchema
     );
+    if (options.staged) {
+      assertStagedPipelineDestinations(options.dest ?? 'local', configuredDestinations);
+    }
     if (configuredDestinations?.length) {
       return await runMultiDestPipeline(
         resourceNames,
@@ -381,7 +404,9 @@ async function runSingleDestPipeline(
     metaUrl,
     buildPipelineExtractArgs(resourceNames, options, preparedEmbed, false, childEnv)
   );
-  const loadInvocation = resolveCliInvocation('load', metaUrl, buildLoadArgs(options));
+  const loadArgs = buildLoadArgs(options);
+  const loadInvocation = resolveCliInvocation('load', metaUrl, loadArgs);
+  const loadEnv = buildLoadEnv(childEnv, options, runtimeEnv);
   const extractEnv = await buildExtractEnv(childEnv);
   const embedInvocation = preparedEmbed
     ? resolveCliInvocation('embed', metaUrl, buildEmbedArgs(preparedEmbed.configPath, options))
@@ -427,13 +452,14 @@ async function runSingleDestPipeline(
     throwIfPipelineAborted(dependencies.signal);
     loadChild = spawnCommand(
       loadInvocation,
-      {
-        cwd: runtimeCwd,
-        stdio: ['pipe', 'inherit', 'pipe'],
-        env: buildLoadEnv(childEnv, options, runtimeEnv),
-      },
+      { cwd: runtimeCwd, stdio: ['pipe', 'inherit', 'pipe'], env: loadEnv },
       dependencies
     );
+    if (options.staged) {
+      const dest = options.dest ?? 'local';
+      const load = { key: SINGLE_DESTINATION_KEY, dest, args: loadArgs, env: loadEnv };
+      dependencies.onStagedLoad?.(load);
+    }
     loadDone = waitForProcess(loadChild, 'load CLI');
     startedChildren.push({ name: 'load', child: loadChild, done: loadDone });
 
@@ -559,6 +585,19 @@ async function runSingleDestPipeline(
     if (loadResult.exitCode !== 0) {
       return loadResult.exitCode;
     }
+    if (options.staged) {
+      const file = stagedExtractorStatePath(options.staged);
+      const commit = stagedStateCommit(
+        '--staged-state',
+        file,
+        options,
+        dependencies,
+        redact,
+        childEnv
+      );
+      dependencies.onStagedCommit?.(commit);
+      return 0;
+    }
     return await commitStagedState(embedTmpDir, options, dependencies, logStream, redact, childEnv);
   } finally {
     removeSignalHandlers();
@@ -592,7 +631,7 @@ async function runMultiDestPipeline(
     const effectiveLoadStrategy = options.fullRefresh
       ? 'full_refresh'
       : (options.loadStrategy ?? destination.load_strategy);
-    if (effectiveLoadStrategy === 'append') {
+    if (effectiveLoadStrategy === 'append' && !options.staged) {
       writeLogLine(
         JSON.stringify(
           buildLogMessage(
@@ -798,20 +837,18 @@ async function runMultiDestPipeline(
       loaderResults = await Promise.all(
         destinations.map(async (destination) => {
           throwIfPipelineAborted(dependencies.signal);
-          const loadInvocation = resolveCliInvocation(
-            'load',
-            metaUrl,
-            buildLoadArgsForDestination(destination, options, runtimeEnv)
-          );
+          const loadArgs = buildLoadArgsForDestination(destination, options, runtimeEnv);
+          const loadEnv = buildDestinationLoadEnv(childEnv, destination, runtimeEnv);
+          const loadInvocation = resolveCliInvocation('load', metaUrl, loadArgs);
           const loadChild = spawnCommand(
             loadInvocation,
-            {
-              cwd: runtimeCwd,
-              stdio: ['pipe', 'ignore', 'pipe'],
-              env: buildDestinationLoadEnv(childEnv, destination, runtimeEnv),
-            },
+            { cwd: runtimeCwd, stdio: ['pipe', 'ignore', 'pipe'], env: loadEnv },
             dependencies
           );
+          if (options.staged) {
+            const load = { key: destination.name, dest: destination.type, args: loadArgs };
+            dependencies.onStagedLoad?.({ ...load, env: loadEnv });
+          }
           loadChildren.push(loadChild);
           const loaderSummary = createPipelineSummary();
           let lastLogLine: string | undefined;
@@ -971,6 +1008,18 @@ async function runMultiDestPipeline(
     }
 
     throwIfPipelineAborted(dependencies.signal);
+    if (options.staged) {
+      // The state commit waits for publish; keep the capture's STATE lines for it.
+      await keepCapturedState(capturePath, options.staged);
+      const file = stagedStateCapturePath(options.staged);
+      dependencies.onStagedCommit?.(
+        stagedStateCommit('--capture-file', file, options, dependencies, redact, childEnv)
+      );
+      manifest.commit_state = { status: 'skipped' };
+      preserveCapture = false;
+      maybeRemoveDir(embedTmpDir);
+      return 0;
+    }
     dependencies.onStage?.('state', 'started');
     let commitExitCode: number;
     try {

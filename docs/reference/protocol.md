@@ -163,6 +163,35 @@ emitted and API calls:
 
 `--log-format pretty` prints the same information for people.
 
+## Publishing a staged load
+
+`dogsled load publish --staged-dir <dir> --fence stdin` lets the program that runs it
+decide when files and tables may start. It is a command that program runs, not a stage
+of a pipeline. Its standard input takes one JSON line per message:
+
+- `{"type":"LEASE","ttl_ms":30000}`: files and tables may start for that many
+  milliseconds, at most 60,000, from when the line arrives. A lease only moves forward.
+- `{"type":"STOP","reason":"..."}`: nothing starts again.
+
+End of input, a line it cannot read, a lapsed lease, `SIGTERM` and `SIGINT` stop new
+work too. Work already started runs to its end: a table's transaction commits or rolls
+back, so it is never cut off by a stop. Without `--fence`, publish starts everything at
+once.
+
+Standard output gets one JSON line per event:
+
+- `{"type":"START","unit":"table:public.orders","stream":"orders"}` before a file or
+  table starts. File units are named `file:<key>`.
+- `{"type":"DONE","unit":"...","target":"...","bytes":0,"rows":0,"ms":0}` once it is
+  visible; files have no `rows`.
+- `{"type":"FAIL","unit":"...","error":"..."}` when it failed. Nothing starts after a
+  failure.
+- `{"type":"END","status":"complete","done":0,"failed":0,"left":0}` last. `status` is
+  `complete`, `stopped` or `failed`, and a stopped publish adds `reason`.
+
+It exits `0` only when everything was published. Standard error carries `LOG` and
+`METRIC` messages as usual.
+
 ## Column types
 
 `string`, `integer`, `number`, `boolean`, `timestamp`, `array`, `object` and

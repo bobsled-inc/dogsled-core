@@ -6,11 +6,22 @@ import { CommandError } from '@bobsled-inc/protocol';
 import {
   sanitizeSchemaName,
   sanitizeTableName,
+  StagingNotPermittedError,
   SYSTEM_COLUMNS,
   enforceSchemaContract,
   reverseMapDbType,
 } from './database.js';
 import { serializeVectorValue } from './pgvector.js';
+import {
+  createStagingTableSql,
+  dropStagingTableSql,
+  insertStagingFile,
+  isInsufficientPrivilege,
+  listStagingTableNames,
+  POSTGRES_MAX_IDENTIFIER_LENGTH,
+  publishStagingTable,
+  stagingColumnChanges,
+} from './postgres-staging.js';
 import { withRetry } from '../retry.js';
 
 import type { BatchEncoding, SchemaColumn, ColumnType } from '@bobsled-inc/protocol';
@@ -19,6 +30,9 @@ import type {
   EnsureTableOptions,
   LoadResult,
   SchemaComparisonResult,
+  StagedTablePublish,
+  StagingDestination,
+  StagingTableRef,
 } from './database.js';
 import type { LoaderLogger } from '../logger.js';
 
@@ -128,7 +142,7 @@ function normalizePostgresType(type: string): string {
   }
 }
 
-export class PostgresDestination implements DatabaseDestination {
+export class PostgresDestination implements DatabaseDestination, StagingDestination {
   private readonly host: string;
   private readonly port: number;
   private readonly database: string;
@@ -144,6 +158,8 @@ export class PostgresDestination implements DatabaseDestination {
   private truncatedTables = new Set<string>();
   private columnCache = new Map<string, Map<string, string>>();
   private tableOwnershipMarkers = new Map<string, string>();
+  /** Columns of each staging table this run created, as the target had them then. */
+  private readonly stagingColumns = new Map<string, Map<string, string>>();
   private vectorExtensionEnsured = false;
 
   constructor(options: PostgresDestinationOptions) {
@@ -790,6 +806,90 @@ export class PostgresDestination implements DatabaseDestination {
       }
     } finally {
       this.releaseClient(client);
+    }
+  }
+
+  readonly maxTableNameLength = POSTGRES_MAX_IDENTIFIER_LENGTH;
+
+  async prepareStagingTable(ref: StagingTableRef, _columns: SchemaColumn[]): Promise<void> {
+    const key = `${sanitizeSchemaName(ref.stagingSchema)}.${ref.staging}`;
+    const target = this.columnCache.get(
+      `${sanitizeSchemaName(ref.schema)}.${sanitizeTableName(ref.table)}`
+    );
+    if (!target) {
+      throw new Error(`ensureTable must prepare ${ref.schema}.${ref.table} before its staging`);
+    }
+    const known = this.stagingColumns.get(key);
+    const client = await this.connectClient();
+    try {
+      if (known === undefined) {
+        try {
+          await withRetry(() => client.query(createStagingTableSql(ref)));
+        } catch (error) {
+          if (!isInsufficientPrivilege(error)) throw error;
+          throw new StagingNotPermittedError(
+            `The Postgres role cannot create a table in schema "${ref.stagingSchema}".`,
+            { cause: error }
+          );
+        }
+      } else {
+        for (const change of stagingColumnChanges(ref, target, known)) {
+          await withRetry(() => client.query(change));
+        }
+      }
+      this.stagingColumns.set(key, new Map(target));
+    } finally {
+      this.releaseClient(client);
+    }
+  }
+
+  async loadStagingFile(
+    ref: StagingTableRef,
+    filePath: string,
+    columns: SchemaColumn[],
+    _sourceEncoding?: BatchEncoding
+  ): Promise<LoadResult> {
+    return withRetry(() =>
+      this.withClient((client) => insertStagingFile(client, ref, filePath, columns, serializeValue))
+    );
+  }
+
+  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+    const safeSchema = sanitizeSchemaName(unit.schema);
+    const safeTable = sanitizeTableName(unit.table);
+    if (unit.ownershipMarker !== undefined) {
+      this.tableOwnershipMarkers.set(`${safeSchema}.${safeTable}`, unit.ownershipMarker);
+    }
+    return withRetry(() =>
+      this.withClient((client) =>
+        publishStagingTable(client, unit, (active) =>
+          this.assertOwnedTable(safeSchema, safeTable, active)
+        )
+      )
+    );
+  }
+
+  async dropStagingTable(ref: Pick<StagingTableRef, 'stagingSchema' | 'staging'>): Promise<void> {
+    await withRetry(() => this.withClient((client) => client.query(dropStagingTableSql(ref))));
+  }
+
+  async listStagingTables(schema: string): Promise<string[]> {
+    return withRetry(() =>
+      this.withClient((client) => listStagingTableNames(client, sanitizeSchemaName(schema)))
+    );
+  }
+
+  /** Run on one client; a client that failed is destroyed rather than returned to the pool. */
+  private async withClient<T>(run: (client: PostgresPoolClientLike) => Promise<T>): Promise<T> {
+    const client = await this.connectClient();
+    let failed = false;
+    try {
+      return await run(client);
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      this.releaseClient(client, failed);
     }
   }
 

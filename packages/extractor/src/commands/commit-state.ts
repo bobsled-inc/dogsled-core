@@ -30,7 +30,6 @@ import type { StateMessage } from '@bobsled-inc/protocol';
 import type { StateStore, StreamBookmark } from '../runtime/state.js';
 import type { IntegrationSpec, ResourceSpec } from '../types/index.js';
 import type { WarehouseResourceSpec } from '../framework/extractor/index.js';
-import type { WarehouseClient } from '../runtime/warehouse-client.js';
 
 interface CommitOptions {
   integration: string;
@@ -146,11 +145,69 @@ async function commitState({
   if (stagedState !== undefined) {
     const ctx = buildCommitContext(options);
     const stagedPath = resolveStagedStatePath(ctx.cwd, stagedState);
-    await commitStagedState(openStateStore(ctx, options), stagedPath);
+    const committed = await commitStagedState(openStateStore(ctx, options), stagedPath);
+    await advanceStagedSlots(ctx, options.integration, committed);
     return 0;
   }
   if (captureFile === undefined) throw new CommandError('Missing --capture-file <path>.', 2);
   return commitCapturedState({ ...options, captureFile });
+}
+
+/**
+ * A run with staged state leaves the replication slots of Postgres change tracking where they
+ * were, because a slot that moves cannot move back. Once the state is saved, they move to it.
+ */
+async function advanceStagedSlots(
+  ctx: CommandContext,
+  integrationName: string,
+  committed: Readonly<Record<string, unknown>>
+): Promise<void> {
+  if (Object.keys(committed).length === 0) return;
+  const integration = loadIntegrationSpecWithWarnings(
+    findIntegrationFile(ctx.project, integrationName, ctx.bundledIntegrationsDir)
+  ).spec;
+  if (!isWarehouseSource(integration)) return;
+  const advances: PendingSlotAdvance[] = [];
+  for (const filePath of findResourceFiles(ctx, integrationName)) {
+    const resource = loadResourceSpecWithWarnings(filePath).spec;
+    const bookmark = committed[`${integrationName}/${resource.name}`] as
+      Partial<StreamBookmark> | undefined;
+    if (
+      bookmark?.cursor_value &&
+      isWarehouseResource(resource) &&
+      isPostgresChangeTrackingResource(integration, resource)
+    ) {
+      advances.push({
+        cursorValue: String(bookmark.cursor_value),
+        slotName: resource.replication.change_tracking.slot_name,
+      });
+    }
+  }
+  await advanceReplicationSlots(integrationName, integration, advances);
+}
+
+async function advanceReplicationSlots(
+  integrationName: string,
+  integration: IntegrationSpec,
+  advances: readonly PendingSlotAdvance[]
+): Promise<void> {
+  if (advances.length === 0 || !isWarehouseSource(integration)) return;
+  const warehouseClient = await createWarehouseClient(
+    'postgres',
+    resolveConnectionConfig(integration)
+  );
+  try {
+    if (!warehouseClient.advanceReplicationSlot) {
+      throw new CommandError(
+        `Warehouse client for integration "${integrationName}" cannot advance replication slots.`
+      );
+    }
+    for (const advance of advances) {
+      await warehouseClient.advanceReplicationSlot(advance.slotName, advance.cursorValue);
+    }
+  } finally {
+    await warehouseClient.close();
+  }
 }
 
 export async function commitCapturedState(options: CommitStateOptions): Promise<number> {
@@ -187,79 +244,57 @@ export async function commitCapturedState(options: CommitStateOptions): Promise<
     .map((filePath) => loadResourceSpecWithWarnings(filePath).spec)
     .filter((resource) => captured.has(resource.name));
 
-  let warehouseClient: WarehouseClient | undefined;
   const pendingSlotAdvances: PendingSlotAdvance[] = [];
 
-  try {
-    for (const resource of resources) {
-      if (!isIncrementalResource(resource)) {
-        continue;
-      }
-
-      const bookmark = captured.get(resource.name);
-      if (!bookmark) {
-        continue;
-      }
-
-      const streamKey = `${options.integration}/${resource.name}`;
-      const runAt = bookmark.last_run_at ?? state.streams[streamKey]?.last_run_at;
-      if (!runAt) {
-        throw new CommandError(`Captured STATE for "${resource.name}" is missing last_run_at.`, 2);
-      }
-
-      const candidateBookmark: StreamBookmark = {
-        ...bookmark,
-        last_run_at: runAt,
-      };
-      const durableBookmark = mergeDurableBookmark(
-        state.streams[streamKey],
-        candidateBookmark,
-        candidateBookmark.cursor_type,
-        runAt
-      );
-
-      if (!durableBookmark) {
-        continue;
-      }
-
-      state.streams[streamKey] = durableBookmark;
-
-      if (
-        isWarehouseSource(integration) &&
-        isWarehouseResource(resource) &&
-        isPostgresChangeTrackingResource(integration, resource) &&
-        durableBookmark.cursor_value
-      ) {
-        pendingSlotAdvances.push({
-          cursorValue: durableBookmark.cursor_value,
-          slotName: resource.replication.change_tracking.slot_name,
-        });
-      }
+  for (const resource of resources) {
+    if (!isIncrementalResource(resource)) {
+      continue;
     }
 
-    await stateStore.save(state);
-
-    if (pendingSlotAdvances.length > 0) {
-      warehouseClient ??= await createWarehouseClient(
-        'postgres',
-        resolveConnectionConfig(integration)
-      );
-
-      if (!warehouseClient.advanceReplicationSlot) {
-        throw new CommandError(
-          `Warehouse client for integration "${options.integration}" cannot advance replication slots.`
-        );
-      }
-
-      for (const advance of pendingSlotAdvances) {
-        await warehouseClient.advanceReplicationSlot(advance.slotName, advance.cursorValue);
-      }
+    const bookmark = captured.get(resource.name);
+    if (!bookmark) {
+      continue;
     }
 
-    return 0;
-  } finally {
-    await warehouseClient?.close();
+    const streamKey = `${options.integration}/${resource.name}`;
+    const runAt = bookmark.last_run_at ?? state.streams[streamKey]?.last_run_at;
+    if (!runAt) {
+      throw new CommandError(`Captured STATE for "${resource.name}" is missing last_run_at.`, 2);
+    }
+
+    const candidateBookmark: StreamBookmark = {
+      ...bookmark,
+      last_run_at: runAt,
+    };
+    const durableBookmark = mergeDurableBookmark(
+      state.streams[streamKey],
+      candidateBookmark,
+      candidateBookmark.cursor_type,
+      runAt
+    );
+
+    if (!durableBookmark) {
+      continue;
+    }
+
+    state.streams[streamKey] = durableBookmark;
+
+    if (
+      isWarehouseSource(integration) &&
+      isWarehouseResource(resource) &&
+      isPostgresChangeTrackingResource(integration, resource) &&
+      durableBookmark.cursor_value
+    ) {
+      pendingSlotAdvances.push({
+        cursorValue: durableBookmark.cursor_value,
+        slotName: resource.replication.change_tracking.slot_name,
+      });
+    }
   }
+
+  await stateStore.save(state);
+  await advanceReplicationSlots(options.integration, integration, pendingSlotAdvances);
+  return 0;
 }
 
 export function registerCommitStateCommand(program: Command): void {

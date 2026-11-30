@@ -1,6 +1,6 @@
 # @bobsled-inc/loader — Agent Guide
 
-<!-- last-reviewed: 2026-11-12 -->
+<!-- last-reviewed: 2026-11-30 -->
 
 Reads Dogsled protocol messages from stdin and loads data into destinations (files or databases).
 
@@ -88,6 +88,17 @@ These destinations should fail fast with user-facing validation errors when `vec
 - **FILE copy**: `runFileLoader` writes each FILE's temp file as it is with `publish(..., { copy: true })`, which sets no content type, then deletes it, because the extractor counts a deleted file as written. A failed write ends the run and the loader stops reading. Database destinations and `--dry-run` fail on FILE. The rules for keys and temp files are in `docs/reference/protocol.md`. On S3 and GCS a copy stores `object_metadata` as object metadata, each value percent-encoded (`encodeObjectMetadata` in `destinations/types.ts`), and with none set it stores no tags at all. `copyMetadata` in `run-file-loader.ts` adds `dogsled-source` and `dogsled-source-modified` only when `object_metadata` is set, and only if they fit in 2,048 bytes, so a long source key leaves its entry off with a warning instead of failing the write. `--object-metadata` values are literal text: `run-cli.ts` expands no `$NAME` in them, because dogsled sends them as written and never resolves them
 - **Stream subfolder**: Opt-in `streamSubfolder` (`--stream-subfolder`, `stream_subfolder`) places files at `<stream>/<subfolder>/<stream>-<n>.<ext>`. Its rule is `isValidStreamSubfolder` in `@bobsled-inc/protocol`, shared with the `dogsled.yml` schema. Unset, the path is exactly `<stream>/<stream>-<n>.<ext>`
 
+## Staged Mode
+
+- `run --staged-dir` writes only to staging; `publish` and `discard` take the same destination flags and finish it later. The folder must be private: its manifest names tables and keys.
+- Staged destinations are listed in `runtime/staged/manifest.ts`; every other destination is refused. A database destination joins by implementing `StagingDestination` (`destinations/database.ts`).
+- Only `append` and `full_refresh` streams stage. `merge` streams load as before, and FILE copies still write at once: their keys are fixed, so a failed run rewrites the same object.
+- Nothing that changes rows may reach a target before publish: no first-flush TRUNCATE, `WRITE_TRUNCATE`, `DELETE FROM` or table replacement. REPLACE deletes run in the table's publish transaction.
+- Publish moves one table per transaction and drops or empties the staging table in that transaction, so a second publish changes nothing. Postgres uses `DELETE`, not `TRUNCATE`, for a full refresh, so readers never wait.
+- Staging tables are `_dogsled_stg_<yyyymmdd>_<12 hex of the attempt>_<table>`. The digit after the prefix keeps them apart from merge staging tables, and the date lets a later staged load drop leftovers more than three days old.
+- Staged warehouse streams buffer on disk (`runtime/staged/disk-buffer.ts`) and do not flush on STATE: nothing in staging is visible, and the host saves state after publish.
+- `publish --fence stdin` follows the lease contract in `docs/reference/protocol.md`; a lane checks the lease each time it takes a unit.
+
 ## Format Notes
 
 - `jsonl`, `csv`, `parquet` written with DuckDB `COPY`
@@ -96,11 +107,13 @@ These destinations should fail fast with user-facing validation errors when `vec
 
 ## Commands
 
-| Command | Purpose                                                                                              |
-| ------- | ---------------------------------------------------------------------------------------------------- |
-| `run`   | Main loader — reads protocol, routes to file or database loader. `--dry-run` previews strategy table |
-| `check` | Validates destination connectivity (DuckDB writable, BigQuery dataset exists, GCS bucket exists)     |
-| `query` | Runs SQL against DuckDB or BigQuery (`--dest duckdb\|bigquery`), outputs TSV                         |
+| Command   | Purpose                                                                                              |
+| --------- | ---------------------------------------------------------------------------------------------------- |
+| `run`     | Main loader — reads protocol, routes to file or database loader. `--dry-run` previews strategy table |
+| `publish` | Makes a staged load visible: uploads its files, moves its staged rows one table per transaction      |
+| `discard` | Drops a staged load's staging tables and files                                                       |
+| `check`   | Validates destination connectivity (DuckDB writable, BigQuery dataset exists, GCS bucket exists)     |
+| `query`   | Runs SQL against DuckDB or BigQuery (`--dest duckdb\|bigquery`), outputs TSV                         |
 
 ## Development
 

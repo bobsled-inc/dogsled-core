@@ -118,3 +118,42 @@ export async function commitStagedState(
   }
   return exitCode;
 }
+
+/**
+ * The state commit a staged run leaves for after publish: the state the extractor held back
+ * (`--staged-state`) or the STATE lines a fan-out run kept (`--capture-file`). It writes to the
+ * run's log file again, which the run itself closed.
+ */
+export function stagedStateCommit(
+  flag: '--staged-state' | '--capture-file',
+  file: string,
+  options: PipelineOptions,
+  dependencies: PipelineDependencies,
+  redact: (value: string) => string,
+  childEnv: NodeJS.ProcessEnv
+): () => Promise<number> {
+  return async () => {
+    if (!fs.existsSync(file)) return 0;
+    const logStream = options.logFile
+      ? fs.createWriteStream(options.logFile, { flags: 'a' })
+      : undefined;
+    try {
+      const exitCode = await commitState(
+        [flag, file],
+        options,
+        dependencies,
+        logStream,
+        redact,
+        childEnv
+      );
+      if (exitCode !== 0) {
+        const message =
+          'Failed to save extractor state after publish. The next run reads it again.';
+        writeLogLine(JSON.stringify(buildLogMessage('error', message)), logStream);
+      }
+      return exitCode;
+    } finally {
+      logStream?.end();
+    }
+  };
+}

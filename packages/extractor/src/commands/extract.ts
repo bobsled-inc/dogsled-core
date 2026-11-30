@@ -13,7 +13,6 @@ import { runExtractIntentPlan } from './extract-plan.js';
 import { ControlLogger } from '../runtime/control.js';
 import { Emitter } from '../runtime/emitter.js';
 import { billablePlanUsage, isBillableResource } from '../runtime/extract-intents.js';
-import { isFileStorageSource } from '../runtime/file-storage-extractor.js';
 import { hasExplicitForEachInputs, normalizeForEachConfig } from '../runtime/for-each.js';
 import { orderResourcesForExtraction } from '../runtime/resource-order.js';
 import { resolveStateStore } from '../runtime/state-backend.js';
@@ -302,9 +301,10 @@ export function registerExtractCommand(program: Command): void {
             await logger.warn(warning);
           }
           const integration = applyDefaultViaOverride(integrationResult.spec, opts.defaultVia);
-          // Other sources keep their own order: a CDC slot moves with the saved state.
+          // Staged state holds every source's state until the pipeline commits it, after the
+          // load or publish. A Postgres change-tracking slot waits for that commit too.
           const runStateStore =
-            opts.stagedState !== undefined && isFileStorageSource(integration)
+            opts.stagedState !== undefined
               ? openStagedState(ctx.cwd, stateStore, state, opts)
               : stateStore;
           let hostEnvNames: string[] | undefined;

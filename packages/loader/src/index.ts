@@ -9,6 +9,7 @@ import { registerAssertCommand } from './commands/assert.js';
 import { registerCheckCommand } from './commands/check.js';
 import { registerQueryCommand } from './commands/query.js';
 import { handleRunError, registerRunCommand } from './commands/run.js';
+import { registerStagedCommands } from './commands/staged-commands.js';
 
 export function buildProgram(): Command {
   const program = new Command();
@@ -20,6 +21,7 @@ export function buildProgram(): Command {
     .showHelpAfterError();
 
   registerRunCommand(program);
+  registerStagedCommands(program);
   registerAssertCommand(program);
   registerCheckCommand(program);
   registerQueryCommand(program);
@@ -28,7 +30,15 @@ export function buildProgram(): Command {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
-  const KNOWN_SUBCOMMANDS = new Set(['run', 'assert', 'check', 'query', 'help']);
+  const KNOWN_SUBCOMMANDS = new Set([
+    'run',
+    'publish',
+    'discard',
+    'assert',
+    'check',
+    'query',
+    'help',
+  ]);
 
   const argv = process.argv.slice(2);
   const firstArg = argv[0];

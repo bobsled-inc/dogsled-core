@@ -5,7 +5,6 @@ import {
   withoutHostEmbeddingEnv,
 } from '@bobsled-inc/protocol';
 import * as fs from 'node:fs';
-import * as path from 'node:path';
 
 import { validateQueryTag } from '@bobsled-inc/connections';
 import { CommandError } from '@bobsled-inc/protocol';
@@ -17,7 +16,6 @@ import {
   type PipelineOptions,
 } from '../commands/pipeline.js';
 import { type ResolvedPipeline, type ResolvedResource } from '../runner/config/loader.js';
-import { resolveProjectPipelines } from '../runner/config/project-resolver.js';
 import { getWorkloadIdentitySourceEnvNames } from '../commands/pipeline-load-args.js';
 import { resolveEnvPlaceholder } from '../runner/commands/env-placeholders.js';
 import {
@@ -27,8 +25,6 @@ import {
 import {
   emptyPipelineRunMetrics,
   pipelineRunMetricsFromSummary,
-  PipelineExecutionStateSchema,
-  type PipelineExecutionState,
   type PipelineRunError,
   type PipelineRunEvent,
   type PipelineRunEventInput,
@@ -40,6 +36,9 @@ import {
 } from './contracts.js';
 import { resolvePipelineEmbed } from './embed.js';
 import { createPipelineRedactor } from './redaction.js';
+import { prepareInvocationState, readInvocationState } from './invocation-state.js';
+import { resolveDefaultPipelineRunProject } from './resolve-project.js';
+import { prepareStagedRun, type StagedPipelineRun } from './staged-run.js';
 import { expandInputMatrix } from '../runner/config/input-matrix.js';
 
 import type { ProjectIndex } from '@bobsled-inc/project-index';
@@ -51,6 +50,22 @@ import type {
   DogsledConfig,
 } from '../runner/config/schema.js';
 export { HOST_EMBEDDING_TOKEN_ENV, HOST_EMBEDDING_URL_ENV } from '@bobsled-inc/protocol';
+export {
+  STAGED_DESTINATIONS as STAGED_DESTINATION_TYPES,
+  STAGING_DEADLINE,
+  STAGING_DISK_FULL,
+} from '@bobsled-inc/loader';
+export type {
+  RunProjectPipelineStagedOptions,
+  StagedDestinationSummary,
+  StagedPipelineRun,
+  StagedPublishControl,
+  StagedPublishedUnit,
+  StagedPublishEvent,
+  StagedPublishOptions,
+  StagedPublishResult,
+  StagedUnitRef,
+} from './staged-run.js';
 export {
   PipelineExecutionStateSchema,
   type PipelineExecutionState,
@@ -66,55 +81,6 @@ export {
   type ResolvePipelineRunOptions,
   type ResolvedPipelineRunProject,
 } from './contracts.js';
-
-async function resolveDefaultPipelineRunProject(
-  options: ResolvePipelineRunOptions,
-  declaredEnvNames: readonly string[] = [],
-  hostManagedModelAuth = false
-): Promise<{ project: ResolvedPipelineRunProject; index: ProjectIndex }> {
-  const project = await resolveProjectPipelines({
-    projectRoot: options.projectRoot,
-    configPath: options.configPath,
-    declaredEnvNames,
-    hostManagedModelAuth,
-  });
-  const pipeline = project.extractPipelines.find((entry) => entry.name === options.pipelineName);
-  if (!pipeline) {
-    const modelPipeline = project.modelPipelines.find(
-      (entry) => entry.name === options.pipelineName
-    );
-    if (modelPipeline) {
-      const models = Array.isArray(modelPipeline.models)
-        ? ` ${modelPipeline.models.join(' ')}`
-        : '';
-      throw new CommandError(
-        `Pipeline "${options.pipelineName}" is a models pipeline, which runs under an orchestrator. ` +
-          `Run its models locally with: dogsled model run${models} --integration ${modelPipeline.connection}`,
-        2
-      );
-    }
-    const entityGraphPipeline = project.entityGraphPipelines.find(
-      (entry) => entry.name === options.pipelineName
-    );
-    if (entityGraphPipeline) {
-      const entities = Array.isArray(entityGraphPipeline.entities)
-        ? ` ${entityGraphPipeline.entities.join(' ')}`
-        : '';
-      throw new CommandError(
-        `Pipeline "${options.pipelineName}" is an entity-graph pipeline, which runs under an orchestrator. ` +
-          `Run it locally with: dogsled entity-graph build${entities} (see --help for runner options)`,
-        2
-      );
-    }
-    const available = project.extractPipelines.map((entry) => entry.name).join(', ');
-    throw new CommandError(
-      `Pipeline "${options.pipelineName}" not found. Available: ${available}`,
-      2
-    );
-  }
-  const { config, projectRoot, warnings, index } = project;
-  return { project: { config, pipeline, projectRoot, warnings }, index };
-}
 
 function deepFreeze<T>(value: T): T {
   if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
@@ -141,54 +107,6 @@ function assertReconcileSchemaDestinations(
       2
     );
   }
-}
-
-function prepareInvocationState(
-  projectRoot: string,
-  state: PipelineExecutionState | undefined
-): { directory?: string; state?: PipelineExecutionState } {
-  if (state === undefined) {
-    return {};
-  }
-  const parsed = PipelineExecutionStateSchema.safeParse(state);
-  if (!parsed.success) {
-    throw new CommandError(
-      `Invalid pipeline state: ${parsed.error.issues.map((issue) => issue.message).join(', ')}`,
-      2
-    );
-  }
-  const directory = fs.mkdtempSync(path.join(projectRoot, '.dogsled-runtime-state-'));
-  try {
-    fs.chmodSync(directory, 0o700);
-    fs.writeFileSync(
-      path.join(directory, 'state.json'),
-      `${JSON.stringify(parsed.data, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 }
-    );
-  } catch (error) {
-    fs.rmSync(directory, { force: true, recursive: true });
-    throw error;
-  }
-  return { directory, state: parsed.data };
-}
-
-function readInvocationState(
-  directory: string,
-  fallback: PipelineExecutionState
-): PipelineExecutionState {
-  const statePath = path.join(directory, 'state.json');
-  if (!fs.existsSync(statePath)) {
-    return fallback;
-  }
-  const parsed = PipelineExecutionStateSchema.safeParse(
-    JSON.parse(fs.readFileSync(statePath, 'utf8')) as unknown
-  );
-  if (!parsed.success) {
-    throw new Error(
-      `Extractor returned invalid state: ${parsed.error.issues.map((issue) => issue.message).join(', ')}`
-    );
-  }
-  return parsed.data;
 }
 
 export async function runProjectPipeline(
@@ -272,6 +190,8 @@ export async function runProjectPipeline(
   if (invocationState.directory) {
     pipelineOptions.stateBackend = invocationState.directory;
   }
+  const stagedSetup = prepareStagedRun(options.staged);
+  if (stagedSetup) pipelineOptions.staged = stagedSetup.staged;
 
   let sequence = 0;
   let metrics = emptyPipelineRunMetrics();
@@ -297,8 +217,10 @@ export async function runProjectPipeline(
   ]);
   const warnings: string[] = project.warnings.map(redact);
   let invocationStateCleaned = false;
-  const cleanupInvocationState = (): void => {
-    if (!invocationState.directory || invocationStateCleaned) return;
+  // A staged run that succeeded owns the state folder until it publishes or discards.
+  let stagedRun: StagedPipelineRun | undefined;
+  const cleanupInvocationState = (force = false): void => {
+    if (!invocationState.directory || invocationStateCleaned || (stagedRun && !force)) return;
     try {
       fs.rmSync(invocationState.directory, { force: true, recursive: true });
       invocationStateCleaned = true;
@@ -337,6 +259,7 @@ export async function runProjectPipeline(
     let activeStage: PipelineExecutionStage | undefined;
     try {
       exitCode = await runPipeline(resourceNames, pipelineOptions, {
+        ...stagedSetup?.hooks,
         ...(dependencies.spawn ? { spawn: dependencies.spawn } : {}),
         ...(dependencies.metaUrl ? { metaUrl: dependencies.metaUrl } : {}),
         cwd: project.projectRoot,
@@ -390,6 +313,22 @@ export async function runProjectPipeline(
         });
       }
     }
+    if (stagedSetup) {
+      const settled = await stagedSetup.settle(status === 'success' && errors.length === 0, {
+        metaUrl: dependencies.metaUrl ?? import.meta.url,
+        cwd: project.projectRoot,
+        processes: dependencies.spawn ? { spawn: dependencies.spawn } : {},
+        ...(options.logFile ? { logFile: options.logFile } : {}),
+        redact,
+        readState: () =>
+          invocationState.directory && invocationState.state
+            ? readInvocationState(invocationState.directory, invocationState.state)
+            : undefined,
+        cleanup: () => cleanupInvocationState(true),
+      });
+      stagedRun = settled.run;
+      for (const error of settled.errors) warnings.push(redact(error));
+    }
     if (status === 'success' && errors.length > 0) {
       status = 'failure';
     }
@@ -422,10 +361,14 @@ export async function runProjectPipeline(
       metrics,
       errors,
       warnings,
-      ...(resultingState ? { state: resultingState } : {}),
+      // A staged run's state moves only when it publishes; its handle returns that state.
+      ...(stagedRun ? { staged: stagedRun } : resultingState ? { state: resultingState } : {}),
     };
   } finally {
     cleanupInvocationState();
+    if (stagedSetup && !stagedRun) {
+      fs.rmSync(stagedSetup.staged.root, { force: true, recursive: true });
+    }
   }
 }
 

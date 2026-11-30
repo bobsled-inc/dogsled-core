@@ -179,6 +179,39 @@ Other useful flags: `--table-prefix` (for example `stripe__`), `--stream-table
 stream:table` to rename one table, and `--dry-run` to print the strategy for each
 stream without writing.
 
+## Staged loads
+
+A load writes as it goes, so a run that fails partway leaves files and rows behind,
+and a full refresh that fails leaves a half-empty table. With `--staged-dir`, a load
+writes only to staging, and nothing reaches a reader until you publish it:
+
+```bash
+dogsled load run --staged-dir /tmp/orders-staged --dest postgres ... < orders.jsonl
+dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
+```
+
+- Files wait in the private folder and upload at publish, to the same keys and with
+  the same bytes as a load without staging.
+- Appended and fully refreshed rows wait in a staging table per stream and run, named
+  `_dogsled_stg_<date>_<hash>_<table>`, beside the target. Publish moves each table's
+  rows into the target in one transaction, so a full refresh switches at once and its
+  readers see the old rows until then. Running publish again changes nothing.
+- `merge` streams and file copies load as they always have.
+- `dogsled load discard` drops the staging instead.
+
+`publish` and `discard` take the destination flags of the run. Staged loads support
+`local`, `gcs`, `s3` and `postgres`, and refuse other destinations. A staged load
+stops, with nothing published, before its files would leave less than 8 GB of free
+disk (`--staged-disk-reserve`), or once publishing could not finish before
+`--staged-deadline`. A role that may not create tables loads straight into the target,
+with a warning. A later staged load into the same schema drops staging tables more
+than three days old.
+
+Applications that run whole pipelines can stage them with the `staged` option of
+`runProjectPipeline`, which returns a handle to publish or discard. The extractor's
+state, a PostgreSQL `change_tracking` slot included, then moves only when publish
+saves it.
+
 ## Check loaded data
 
 `dogsled load assert` runs SQL checks against a DuckDB or BigQuery destination and
