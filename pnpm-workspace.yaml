@@ -148,7 +148,7 @@ catalogs:
     better-sqlite3: 12.11.1
   testing:
     '@vitest/coverage-v8': 4.1.12
-    fast-check: 4.10.2
+    fast-check: 4.11.0
     vitest: 4.1.12
 
 # pnpm expresses the release-age gate in minutes. Apply the full one-week
