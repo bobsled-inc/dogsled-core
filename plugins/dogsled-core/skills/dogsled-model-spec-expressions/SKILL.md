@@ -536,7 +536,7 @@ The amount must be a whole number, because BigQuery, MySQL, DuckDB and Databrick
 reject a fractional one; use a smaller unit, `12 HOUR` rather than `0.5 DAY`. A
 unit outside the portable set, `QUARTER` for example, is not recognised and the
 expression falls back to `raw_sql` like any other unparsed text, so it is passed
-through unmapped. Compile with `--strict` to turn that fallback into an error.
+through unmapped. `dogsled model validate` rejects that fallback unless you pass `--no-strict`.
 
 #### Named windows
 
@@ -735,5 +735,5 @@ expr: 'STATUS = "active"'
 2. **No prohibited SQL operations** — command prefixes such as `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `INSERT`, `UPDATE`, `DELETE`, `GRANT`, and `REVOKE`, and unquoted `UNION`/`EXCEPT`/`INTERSECT SELECT` operations are rejected. Comments cannot hide those operations; quoted text such as `'UNION SELECT'` is literal data.
 3. **Identifiers** — must match `/^[a-zA-Z_]\w*$/`
 4. **Quoting and comments** — unterminated strings, quoted identifiers, and comments are rejected. Nested block comments and executable comments are conservatively rejected. `expr` and explicit `raw_sql()` use the same safety boundary, checked against the actual compiler dialect during code generation.
-5. **Auto-fallback** — outside strict mode, SQL that the DSL parser cannot represent may fall back to native SQL. Safety and target SQL validation still apply, so malformed quoting/comments and invalid native SQL can fail compilation. `--strict` rejects implicit fallback; explicit `raw_sql()` still requires valid, permitted SQL.
+5. **Auto-fallback** — outside strict mode, SQL that the DSL parser cannot represent may fall back to native SQL. Safety and target SQL validation still apply, so malformed quoting/comments and invalid native SQL can fail compilation. `dogsled model validate` rejects implicit fallback unless you pass `--no-strict`; explicit `raw_sql()` still requires valid, permitted SQL.
 6. **Functions not in catalog** — pass through verbatim (forward-compatible with new SQL functions)
