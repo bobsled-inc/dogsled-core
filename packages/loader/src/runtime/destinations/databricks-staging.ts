@@ -1,0 +1,256 @@
+/**
+ * Staged mode for Databricks. Rows wait in a Delta table made LIKE the target. A full refresh
+ * publishes with one INSERT OVERWRITE, which a retry repeats with the same result. An append has
+ * no multi-statement transaction to make a retry safe, and a SQL warehouse refuses the session
+ * setting that would tag the commit. So publish stamps every row with one publish time, kept in a
+ * staging table property, and inserts with INSERT INTO ... REPLACE WHERE `_dogsled_loaded_at` is
+ * that time: a retry replaces the rows an earlier try inserted. REPLACE slices join the same
+ * predicate, so their delete commits with the insert.
+ */
+
+import { randomInt } from 'node:crypto';
+
+import {
+  sanitizeSchemaName,
+  sanitizeTableName,
+  StagingNotPermittedError,
+  SYSTEM_COLUMNS,
+} from './database.js';
+import {
+  DatabricksDestination,
+  formatDatabricksLiteral,
+  quoteDatabricksIdentifier,
+  quoteDatabricksStringLiteral,
+} from './databricks.js';
+import { readJsonlRecords } from '../jsonl.js';
+
+import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
+import type {
+  LoadResult,
+  StagedTablePublish,
+  StagingDestination,
+  StagingTableRef,
+} from './database.js';
+
+/** Unity Catalog accepts table names of up to 255 characters. */
+export const DATABRICKS_MAX_TABLE_NAME_LENGTH = 255;
+const STAGED_INSERT_ROWS = 10_000;
+/** Bytes of VALUES per INSERT, well under the size of one SQL statement. */
+const STAGED_INSERT_BYTES = 8 * 1024 * 1024;
+const PUBLISH_AT_PROPERTY = 'dogsled_publish_at';
+const PUBLISH_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+export function isDatabricksPermissionDenied(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /INSUFFICIENT_PERMISSIONS|PERMISSION_DENIED|does not have (?:the )?(?:permission|privilege)/i.test(
+    message
+  );
+}
+
+/** Now, with random microseconds, so two attempts never share a publish time. */
+export function databricksPublishTime(now = new Date()): string {
+  const micros = String(randomInt(1_000)).padStart(3, '0');
+  return `${now.toISOString().slice(0, 23)}${micros}Z`;
+}
+
+/**
+ * The statement that moves staged rows into the target. Without a column list, the SELECT gives
+ * every target column in order: the staged value, the publish time, or NULL.
+ */
+export function buildDatabricksPublishSql(input: {
+  target: string;
+  staging: string;
+  targetColumns: string[];
+  stagingColumns: ReadonlySet<string>;
+  publishAt: string;
+  fullRefresh: boolean;
+  replace?: { key: string; values: string[] };
+}): string {
+  const stamp = `TIMESTAMP '${input.publishAt}'`;
+  const select = input.targetColumns
+    .map((name) =>
+      name === SYSTEM_COLUMNS.LOADED_AT
+        ? stamp
+        : input.stagingColumns.has(name)
+          ? quoteDatabricksIdentifier(name)
+          : 'NULL'
+    )
+    .join(', ');
+  const source = `SELECT ${select} FROM ${input.staging}`;
+  if (input.fullRefresh) return `INSERT OVERWRITE ${input.target} ${source}`;
+  const predicate = [
+    `${quoteDatabricksIdentifier(SYSTEM_COLUMNS.LOADED_AT)} = ${stamp}`,
+    ...(input.replace && input.replace.values.length > 0
+      ? [
+          `${quoteDatabricksIdentifier(input.replace.key)} IN (${input.replace.values.map(quoteDatabricksStringLiteral).join(', ')})`,
+        ]
+      : []),
+  ].join(' OR ');
+  return `INSERT INTO ${input.target} REPLACE WHERE ${predicate} ${source}`;
+}
+
+/** A Databricks destination that can also stage rows for a later publish. */
+export class DatabricksStagingDestination
+  extends DatabricksDestination
+  implements StagingDestination
+{
+  readonly maxTableNameLength = DATABRICKS_MAX_TABLE_NAME_LENGTH;
+
+  async prepareStagingTable(ref: StagingTableRef, _columns: SchemaColumn[]): Promise<void> {
+    const schema = sanitizeSchemaName(ref.schema);
+    const table = sanitizeTableName(ref.table);
+    const staging = this.qualified(schema, ref.staging);
+    const known = await this.columns(schema, ref.staging);
+    if (known.length === 0) {
+      try {
+        await this.query(
+          `CREATE TABLE IF NOT EXISTS ${staging} LIKE ${this.qualified(schema, table)}`
+        );
+      } catch (error) {
+        if (!isDatabricksPermissionDenied(error)) throw error;
+        throw new StagingNotPermittedError(
+          `The Databricks principal cannot create a table in schema "${schema}".`,
+          { cause: error }
+        );
+      }
+      return;
+    }
+    const have = new Set(known.map(([name]) => name));
+    const missing = (await this.columns(schema, table)).filter(([name]) => !have.has(name));
+    if (missing.length > 0) {
+      await this.query(
+        `ALTER TABLE ${staging} ADD COLUMNS (${missing
+          .map(([name, type]) => `${quoteDatabricksIdentifier(name)} ${type}`)
+          .join(', ')})`
+      );
+    }
+  }
+
+  /** Insert a flushed file into staging as it reads it, in statements of bounded size. */
+  async loadStagingFile(
+    ref: StagingTableRef,
+    filePath: string,
+    columns: SchemaColumn[],
+    _sourceEncoding?: BatchEncoding
+  ): Promise<LoadResult> {
+    const staging = this.qualified(sanitizeSchemaName(ref.stagingSchema), ref.staging);
+    const names = [
+      ...columns.map((column) => column.name),
+      SYSTEM_COLUMNS.TIME_EXTRACTED,
+      SYSTEM_COLUMNS.LOADED_AT,
+    ]
+      .map(quoteDatabricksIdentifier)
+      .join(', ');
+    let tuples: string[] = [];
+    let bytes = 0;
+    let rowsAffected = 0;
+    const send = async (): Promise<void> => {
+      if (tuples.length === 0) return;
+      const sending = tuples;
+      tuples = [];
+      bytes = 0;
+      await this.query(`INSERT INTO ${staging} (${names}) VALUES ${sending.join(', ')}`);
+      rowsAffected += sending.length;
+    };
+    for await (const record of readJsonlRecords(filePath)) {
+      const values = columns.map((column) =>
+        formatDatabricksLiteral(record[column.name], column.type)
+      );
+      values.push(
+        formatDatabricksLiteral(record[SYSTEM_COLUMNS.TIME_EXTRACTED], 'timestamp'),
+        'CURRENT_TIMESTAMP'
+      );
+      const tuple = `(${values.join(', ')})`;
+      if (tuples.length >= STAGED_INSERT_ROWS || bytes + tuple.length > STAGED_INSERT_BYTES) {
+        await send();
+      }
+      tuples.push(tuple);
+      bytes += tuple.length + 2;
+    }
+    await send();
+    return { rowsAffected };
+  }
+
+  /**
+   * Publish one staging table in one Delta commit and drop it. A missing staging table means an
+   * earlier publish finished. The publish time stays in a staging table property, so a retry
+   * replaces the same rows.
+   */
+  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+    const schema = sanitizeSchemaName(unit.schema);
+    const table = sanitizeTableName(unit.table);
+    if (unit.ownershipMarker !== undefined) {
+      this.tableOwnershipMarkers.set(`${schema}.${table}`, unit.ownershipMarker);
+    }
+    if (!unit.created) {
+      if (unit.replace && unit.replace.values.length > 0) {
+        await this.deleteRows(schema, table, unit.replace.key, unit.replace.values);
+      }
+      return { rowsAffected: 0 };
+    }
+    const stagingColumns = await this.columns(schema, unit.staging);
+    if (stagingColumns.length === 0) return { rowsAffected: 0 };
+    const staging = this.qualified(schema, unit.staging);
+    const publishAt = await this.publishTime(staging);
+    const [counted] = await this.query(`SELECT COUNT(*) AS staged FROM ${staging}`);
+    const staged = Number(counted?.['staged'] ?? counted?.['STAGED'] ?? 0);
+    const targetColumns = (await this.columns(schema, table)).map(([name]) => name);
+    await this.assertOwnershipBeforeMutation(schema, table);
+    await this.query(
+      buildDatabricksPublishSql({
+        target: this.qualified(schema, table),
+        staging,
+        targetColumns,
+        stagingColumns: new Set(stagingColumns.map(([name]) => name)),
+        publishAt,
+        fullRefresh: unit.strategy === 'full_refresh',
+        ...(unit.replace ? { replace: unit.replace } : {}),
+      })
+    );
+    await this.query(`DROP TABLE IF EXISTS ${staging}`);
+    return { rowsAffected: staged };
+  }
+
+  async dropStagingTable(ref: Pick<StagingTableRef, 'stagingSchema' | 'staging'>): Promise<void> {
+    await this.query(
+      `DROP TABLE IF EXISTS ${this.qualified(sanitizeSchemaName(ref.stagingSchema), ref.staging)}`
+    );
+  }
+
+  async listStagingTables(schema: string): Promise<string[]> {
+    const rows = await this.query(
+      'SELECT table_name FROM system.information_schema.tables ' +
+        `WHERE table_catalog = ${quoteDatabricksStringLiteral(this.catalog.toLowerCase())} ` +
+        `AND table_schema = ${quoteDatabricksStringLiteral(sanitizeSchemaName(schema).toLowerCase())} ` +
+        "AND startswith(table_name, '_dogsled_stg_')"
+    );
+    return rows.map((row) => String(row['table_name'] ?? row['TABLE_NAME']));
+  }
+
+  private qualified(schema: string, table: string): string {
+    return `${quoteDatabricksIdentifier(schema)}.${quoteDatabricksIdentifier(table)}`;
+  }
+
+  /** A table's columns in order, with types fit for DDL; none when it does not exist. */
+  private async columns(schema: string, table: string): Promise<Array<[string, string]>> {
+    const rows = await this.query(
+      'SELECT column_name, full_data_type FROM system.information_schema.columns ' +
+        `WHERE table_catalog = ${quoteDatabricksStringLiteral(this.catalog.toLowerCase())} ` +
+        `AND table_schema = ${quoteDatabricksStringLiteral(schema.toLowerCase())} ` +
+        `AND table_name = ${quoteDatabricksStringLiteral(table.toLowerCase())} ORDER BY ordinal_position`
+    );
+    return rows.map((row) => [String(row['column_name']), String(row['full_data_type'])]);
+  }
+
+  /** The staging table's publish time: the one an earlier try kept, or a new one. */
+  private async publishTime(staging: string): Promise<string> {
+    const [row] = await this.query(`SHOW TBLPROPERTIES ${staging} ('${PUBLISH_AT_PROPERTY}')`);
+    const kept = row?.['value'] ?? row?.['VALUE'];
+    if (typeof kept === 'string' && PUBLISH_AT.test(kept)) return kept;
+    const publishAt = databricksPublishTime();
+    await this.query(
+      `ALTER TABLE ${staging} SET TBLPROPERTIES ('${PUBLISH_AT_PROPERTY}' = '${publishAt}')`
+    );
+    return publishAt;
+  }
+}

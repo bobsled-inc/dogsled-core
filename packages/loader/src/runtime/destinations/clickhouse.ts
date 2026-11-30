@@ -140,13 +140,13 @@ function normalizeClickHouseType(type: string): string {
   return upper;
 }
 
-function quoteIdentifier(identifier: string): string {
+export function quoteIdentifier(identifier: string): string {
   assertBacktickIdentifier(identifier, 'ClickHouse identifier');
   const escaped = identifier.replace(/`/g, '``');
   return `\`${escaped}\``;
 }
 
-function escapeStringLiteral(value: string): string {
+export function escapeStringLiteral(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\0/g, '');
 }
 
@@ -247,7 +247,7 @@ export class ClickHouseDestination implements DatabaseDestination {
     }
   }
 
-  private getClient(): ClickHouseClientLike {
+  protected getClient(): ClickHouseClientLike {
     if (!this.client) {
       throw new Error('ClickHouseDestination not initialized — call initialize() first');
     }
@@ -755,7 +755,7 @@ const CLICKHOUSE_INSERT_SETTINGS = {
   date_time_input_format: 'best_effort',
 };
 
-async function insertBatchNoRetry(
+export async function insertBatchNoRetry(
   client: ClickHouseClientLike,
   table: string,
   batch: Array<Record<string, unknown>>
@@ -768,7 +768,7 @@ async function insertBatchNoRetry(
   });
 }
 
-function buildClickHouseRow(
+export function buildClickHouseRow(
   record: Record<string, unknown>,
   columns: SchemaColumn[],
   loadedAt: string

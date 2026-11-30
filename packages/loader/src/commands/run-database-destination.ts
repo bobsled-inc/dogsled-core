@@ -197,8 +197,9 @@ export async function createDefaultDatabaseDestination(
   }
 
   if (config.dest === 'databricks') {
-    const { DatabricksDestination } = await import('../runtime/destinations/databricks.js');
-    return new DatabricksDestination({
+    const { DatabricksStagingDestination } =
+      await import('../runtime/destinations/databricks-staging.js');
+    return new DatabricksStagingDestination({
       serverHostname: config.serverHostname,
       httpPath: config.httpPath,
       accessToken: config.accessToken,
@@ -231,8 +232,9 @@ export async function createDefaultDatabaseDestination(
   }
 
   if (config.dest === 'clickhouse') {
-    const { ClickHouseDestination } = await import('../runtime/destinations/clickhouse.js');
-    return new ClickHouseDestination({
+    const { ClickHouseStagingDestination } =
+      await import('../runtime/destinations/clickhouse-staging.js');
+    return new ClickHouseStagingDestination({
       host: config.host,
       port: config.port,
       database: config.database,

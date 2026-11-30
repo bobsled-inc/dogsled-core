@@ -98,7 +98,7 @@ function mapDatabricksType(type: ColumnType): string {
   }
 }
 
-function quoteDatabricksIdentifier(identifier: string): string {
+export function quoteDatabricksIdentifier(identifier: string): string {
   if (identifier.includes('`')) {
     throw new Error(`Invalid Databricks identifier "${identifier}": backticks are not allowed`);
   }
@@ -106,11 +106,11 @@ function quoteDatabricksIdentifier(identifier: string): string {
   return `\`${identifier}\``;
 }
 
-function quoteDatabricksStringLiteral(value: string): string {
+export function quoteDatabricksStringLiteral(value: string): string {
   return quoteWarehouseLiteral(value);
 }
 
-function formatDatabricksLiteral(value: unknown, type: ColumnType | 'timestamp'): string {
+export function formatDatabricksLiteral(value: unknown, type: ColumnType | 'timestamp'): string {
   if (value === null || value === undefined) {
     return 'NULL';
   }
@@ -168,7 +168,7 @@ export class DatabricksDestination implements DatabaseDestination {
   private readonly oauthClientId?: string;
   private readonly oauthClientSecret?: string;
   private readonly oauthTokenFetcher?: DatabricksDestinationOptions['oauthTokenFetcher'];
-  private readonly catalog: string;
+  protected readonly catalog: string;
   private readonly schema: string;
   private readonly logger?: LoaderLogger;
   private readonly clientFactory: (
@@ -182,7 +182,7 @@ export class DatabricksDestination implements DatabaseDestination {
   private cancelRequested = false;
   private truncatedTables = new Set<string>();
   private columnCache = new Map<string, Map<string, string>>();
-  private tableOwnershipMarkers = new Map<string, string>();
+  protected tableOwnershipMarkers = new Map<string, string>();
   /** Cache of applied cluster columns per table to avoid redundant ALTER CLUSTER BY. */
   private clusterCache = new Map<string, string[]>();
 
@@ -271,7 +271,7 @@ export class DatabricksDestination implements DatabaseDestination {
     await this.query(`USE SCHEMA ${quoteDatabricksIdentifier(this.schema)}`);
   }
 
-  private async query(
+  protected async query(
     sql: string,
     ordinalParameters?: string[]
   ): Promise<Record<string, unknown>[]> {
@@ -356,7 +356,7 @@ export class DatabricksDestination implements DatabaseDestination {
     }
   }
 
-  private async assertOwnershipBeforeMutation(
+  protected async assertOwnershipBeforeMutation(
     schemaName: string,
     tableName: string
   ): Promise<void> {

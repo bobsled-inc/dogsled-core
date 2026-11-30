@@ -200,8 +200,8 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
 - `dogsled load discard` drops the staging instead.
 
 `publish` and `discard` take the destination flags of the run. Staged loads support
-`local`, `gcs`, `s3`, `postgres`, `bigquery` and `snowflake`, and refuse other
-destinations. A staged load
+`local`, `gcs`, `s3`, `postgres`, `bigquery`, `snowflake`, `databricks` and
+`clickhouse`, and refuse other destinations. A staged load
 stops, with nothing published, before its files would leave less than 8 GB of free
 disk (`--staged-disk-reserve`), or once publishing could not finish before
 `--staged-deadline`. A role that may not create tables loads straight into the target,
@@ -222,6 +222,18 @@ Each warehouse publishes its own way:
   replaces the target at publish with `CREATE OR REPLACE ... COPY GRANTS`, not when the
   run starts. A staged load refuses `--reconcile-schema`, which changes the target
   before publish.
+- **Databricks.** The staging table is made `LIKE` the target. A full refresh
+  publishes with one `INSERT OVERWRITE`. An append stamps its rows with one publish
+  time and inserts with `INSERT INTO ... REPLACE WHERE` that time, so a retry replaces
+  the rows an earlier try inserted. REPLACE slices are deleted in the same commit. On a
+  table wider than Delta's 32 indexed columns, that check reads `_dogsled_loaded_at`
+  from every file.
+- **ClickHouse.** The staging table is made `AS` the target. An append moves each
+  staged partition into the target with `MOVE PARTITION`; a full refresh swaps the
+  tables with `EXCHANGE TABLES` on Atomic and Shared databases, and elsewhere replaces
+  each partition. Moved rows keep the staging load time in `_dogsled_loaded_at`. These
+  moves fire no materialized view, so a target that feeds one, or a replicated target,
+  loads directly with a warning.
 
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's
