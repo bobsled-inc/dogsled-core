@@ -200,17 +200,35 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
 - `dogsled load discard` drops the staging instead.
 
 `publish` and `discard` take the destination flags of the run. Staged loads support
-`local`, `gcs`, `s3` and `postgres`, and refuse other destinations. A staged load
+`local`, `gcs`, `s3`, `postgres`, `bigquery` and `snowflake`, and refuse other
+destinations. A staged load
 stops, with nothing published, before its files would leave less than 8 GB of free
 disk (`--staged-disk-reserve`), or once publishing could not finish before
 `--staged-deadline`. A role that may not create tables loads straight into the target,
 with a warning. A later staged load into the same schema drops staging tables more
 than three days old.
 
+Each warehouse publishes its own way:
+
+- **BigQuery.** The staging table takes the stream's columns but no partitions, so a
+  staging load never meets the limit of 4,000 changed partitions per job, and it
+  expires after three days. Publish runs one transaction that truncates the target for
+  a full refresh, inserts the staged rows and empties staging. A backfill that spans
+  more than 3,999 days is inserted in date slices inside that transaction. A
+  transaction that a concurrent update cancelled is tried again after a minute.
+- **Snowflake.** The staging table is `TRANSIENT`. Each table publishes on a connection
+  of its own, in one transaction. A full refresh uses `INSERT OVERWRITE`, which keeps
+  the target's grants and table type. When the target's schema changed, a full refresh
+  replaces the target at publish with `CREATE OR REPLACE ... COPY GRANTS`, not when the
+  run starts. A staged load refuses `--reconcile-schema`, which changes the target
+  before publish.
+
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's
 state, a PostgreSQL `change_tracking` slot included, then moves only when publish
-saves it.
+saves it. Short-lived tokens can expire before publish: pass `env` to `publish` or
+`discard` with renewed credentials, and Dogsled plans each loader's environment from
+it as it planned the run's.
 
 ## Check loaded data
 

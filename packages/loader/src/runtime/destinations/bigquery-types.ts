@@ -21,7 +21,7 @@ export interface BigQueryTableLike {
       {
         schema?: { fields?: Array<{ name: string; type: string; mode?: string }> };
         clustering?: { fields?: string[] };
-        timePartitioning?: { field?: string };
+        timePartitioning?: { field?: string; type?: string };
         labels?: Record<string, string>;
         type?: string;
         externalDataConfiguration?: unknown;

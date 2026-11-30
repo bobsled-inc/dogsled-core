@@ -58,6 +58,17 @@ export interface StagedPublishOptions {
   onEvent?: (event: StagedPublishEvent) => void;
   /** Ends the publish processes at once. `stop` is the gentle way. */
   signal?: AbortSignal;
+  /**
+   * The host's environment with credentials renewed since the run. Core plans each destination's
+   * loader environment from it the way it planned the run's. Without it, publish uses the run's
+   * credentials, which may have expired.
+   */
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface StagedDiscardOptions {
+  /** As for publish: renewed credentials for dropping the staging tables. */
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface StagedPublishControl {
@@ -94,7 +105,7 @@ export interface StagedPipelineRun {
   readonly attempt: string;
   readonly destinations: readonly StagedDestinationSummary[];
   publish(options?: StagedPublishOptions): StagedPublishControl;
-  discard(): Promise<{ errors: string[] }>;
+  discard(options?: StagedDiscardOptions): Promise<{ errors: string[] }>;
 }
 
 export interface StagedRunParts {
@@ -110,6 +121,8 @@ export interface StagedRunParts {
   readState?: () => PipelineExecutionState | undefined;
   /** Removes the run's state folder. */
   cleanup: () => void;
+  /** Each destination's loader environment planned again from a renewed host environment. */
+  loadEnvs?: (env: NodeJS.ProcessEnv) => ReadonlyMap<string, NodeJS.ProcessEnv>;
 }
 
 const MAX_LEASE_MS = 60_000;
@@ -160,11 +173,20 @@ export function createStagedPipelineRun(
     log?.write(`${parts.redact(line)}\n`);
   };
 
-  const start = (load: StagedLoadInvocation, command: 'publish' | 'discard', fenced: boolean) => {
+  const start = (
+    load: StagedLoadInvocation,
+    command: 'publish' | 'discard',
+    fenced: boolean,
+    envs: ReadonlyMap<string, NodeJS.ProcessEnv> | undefined
+  ) => {
     const args = [command, ...load.args.slice(1), ...(fenced ? ['--fence', 'stdin'] : [])];
     const child = spawnCommand(
       resolveCliInvocation('load', parts.metaUrl, args),
-      { cwd: parts.cwd, stdio: [fenced ? 'pipe' : 'ignore', 'pipe', 'pipe'], env: load.env },
+      {
+        cwd: parts.cwd,
+        stdio: [fenced ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        env: envs?.get(load.key) ?? load.env,
+      },
       parts.processes
     );
     onLines(child.stderr, writeLog);
@@ -173,11 +195,15 @@ export function createStagedPipelineRun(
     return { child, done: waitForProcess(child, `load ${command} (${load.key})`) };
   };
 
-  const discardAll = async (): Promise<string[]> => {
+  /** The renewed loader environments, or none when the host gave no environment. */
+  const plannedEnvs = (env: NodeJS.ProcessEnv | undefined) =>
+    env && parts.loadEnvs ? parts.loadEnvs(env) : undefined;
+
+  const discardAll = async (envs?: ReadonlyMap<string, NodeJS.ProcessEnv>): Promise<string[]> => {
     const errors: string[] = [];
     for (const load of parts.loads) {
       try {
-        const { exitCode } = await start(load, 'discard', false).done;
+        const { exitCode } = await start(load, 'discard', false, envs).done;
         if (exitCode !== 0) errors.push(`Discarding the staging of ${load.key} failed.`);
       } catch (error) {
         errors.push(parts.redact(message(error)));
@@ -231,9 +257,16 @@ export function createStagedPipelineRun(
       };
 
       const run = async (): Promise<StagedPublishResult> => {
+        let envs: ReadonlyMap<string, NodeJS.ProcessEnv> | undefined;
+        try {
+          envs = plannedEnvs(options.env);
+        } catch (error) {
+          errors.push(parts.redact(message(error)), ...(await discardAll()));
+          return { status: 'failed', published, failed, unknown: [], errors };
+        }
         const results = await Promise.allSettled(
           parts.loads.map(async (load) => {
-            const { child, done } = start(load, 'publish', fenced);
+            const { child, done } = start(load, 'publish', fenced, envs);
             children.push(child);
             const ends: Array<{ status?: unknown }> = [];
             onLines(child.stdout, (line) => {
@@ -301,7 +334,7 @@ export function createStagedPipelineRun(
               ? 'Publish stopped before every file and table was published.'
               : 'Publish did not finish for every destination.'
           );
-          errors.push(...(await discardAll()));
+          errors.push(...(await discardAll(envs)));
           return { status: 'failed', published, failed, unknown, errors };
         }
         const commitExitCode = parts.commit ? await parts.commit() : 0;
@@ -331,10 +364,16 @@ export function createStagedPipelineRun(
       return { grant, stop, done };
     },
 
-    async discard(): Promise<{ errors: string[] }> {
+    async discard(options: StagedDiscardOptions = {}): Promise<{ errors: string[] }> {
       claim();
       try {
-        return { errors: await discardAll() };
+        let envs: ReadonlyMap<string, NodeJS.ProcessEnv> | undefined;
+        try {
+          envs = plannedEnvs(options.env);
+        } catch (error) {
+          return { errors: [parts.redact(message(error)), ...(await discardAll())] };
+        }
+        return { errors: await discardAll(envs) };
       } finally {
         await finish();
       }

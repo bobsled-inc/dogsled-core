@@ -51,6 +51,7 @@ import type {
   BigQueryDestinationOptions,
   BigQueryJobLike,
   BigQueryLoadJobResponse,
+  BigQueryTableLike,
 } from './bigquery-types.js';
 
 const DELETE_BATCH_SIZE = 500;
@@ -75,7 +76,7 @@ function throwOnLoadErrors(job: BigQueryLoadJobResponse, context: string): void 
 export class BigQueryDestination implements DatabaseDestination {
   private readonly projectId?: string;
   private readonly datasetId: string;
-  private readonly location?: string;
+  protected readonly location?: string;
   private readonly keyFilename?: string;
   private readonly credentials?: Record<string, unknown>;
   private readonly accessToken?: string;
@@ -86,12 +87,12 @@ export class BigQueryDestination implements DatabaseDestination {
   private readonly tempDir?: string;
   private readonly gcsStagingBucket?: string;
   private readonly gcsStagingPrefix?: string;
-  private readonly logger?: LoaderLogger;
+  protected readonly logger?: LoaderLogger;
   private cachedClient?: BigQueryClientLike;
   private truncatedTables = new Set<string>();
   private columnCache = new Map<string, Map<string, string>>();
   private partitionColumnCache = new Map<string, string>();
-  private tableOwnershipMarkers = new Map<string, string>();
+  protected tableOwnershipMarkers = new Map<string, string>();
   private duckDbWriter?: DuckDbWriter;
   private gcsStagingManager?: GcsStagingManager;
   private readonly activeJobs = new Set<BigQueryJobLike>();
@@ -118,7 +119,7 @@ export class BigQueryDestination implements DatabaseDestination {
     }
   }
 
-  private async getClient(): Promise<BigQueryClientLike> {
+  protected async getClient(): Promise<BigQueryClientLike> {
     if (this.cachedClient) {
       return this.cachedClient;
     }
@@ -226,7 +227,7 @@ export class BigQueryDestination implements DatabaseDestination {
    * Compose the existing transient-error retry (`withRetry`) over the reactive
    * auth backstop. All BigQuery/GCS operations route through here.
    */
-  private bqRetry<T>(fn: () => Promise<T>, opts?: RetryOptions): Promise<T> {
+  protected bqRetry<T>(fn: () => Promise<T>, opts?: RetryOptions): Promise<T> {
     return withRetry(() => {
       this.throwIfCancelled();
       return this.authRetry(fn);
@@ -239,7 +240,7 @@ export class BigQueryDestination implements DatabaseDestination {
    * token can expire between submission and the polling request — so the poll
    * must also force-refresh on a 401, not just the submission.
    */
-  private async waitForJob(job: BigQueryJobLike): Promise<Record<string, unknown>[]> {
+  protected async waitForJob(job: BigQueryJobLike): Promise<Record<string, unknown>[]> {
     this.activeJobs.add(job);
     try {
       await this.cancelLateJob(job, async () => {
@@ -413,7 +414,7 @@ export class BigQueryDestination implements DatabaseDestination {
     }
   }
 
-  private async assertOwnedTable(schemaName: string, tableName: string): Promise<void> {
+  protected async assertOwnedTable(schemaName: string, tableName: string): Promise<void> {
     const marker = this.tableOwnershipMarkers.get(`${schemaName}.${tableName}`);
     if (marker === undefined) return;
     const table = (await this.getClient()).dataset(schemaName).table(tableName);
@@ -428,7 +429,7 @@ export class BigQueryDestination implements DatabaseDestination {
    * about five metadata updates per table every ten seconds, so one statement per
    * column can fail a load with "too many table update operations".
    */
-  private async alterTableOnce(
+  protected async alterTableOnce(
     client: BigQueryClientLike,
     qualifiedTable: string,
     addColumnDefs: string[],
@@ -767,97 +768,26 @@ export class BigQueryDestination implements DatabaseDestination {
         }
       }
 
-      const { loadSource, sourceFormat, tempParquetPath } = await this.prepareForLoad(
+      const rowsAffected = await this.loadFileInto(
+        table,
+        safeTable,
         filePath,
+        columns,
         sourceEncoding,
-        columns
+        writeDisposition,
+        () => this.assertOwnedTable(safeSchema, safeTable)
       );
 
-      try {
-        const loadStart = performance.now();
-        await this.assertOwnedTable(safeSchema, safeTable);
-        const metadata = {
-          sourceFormat,
-          writeDisposition,
-          ...(writeDisposition === 'WRITE_APPEND'
-            ? { schemaUpdateOptions: ['ALLOW_FIELD_ADDITION'] }
-            : {}),
-          ...(sourceFormat === 'PARQUET' ? { parquetOptions: { enableListInference: true } } : {}),
-          schema: {
-            fields: [
-              ...columns.map((column) => buildBigQuerySchemaField(column)),
-              { name: SYSTEM_COLUMNS.TIME_EXTRACTED, type: 'TIMESTAMP' },
-              { name: SYSTEM_COLUMNS.LOADED_AT, type: 'TIMESTAMP' },
-            ],
-          },
-        };
-        let job: BigQueryLoadJobResponse;
-        if (table.createLoadJob) {
-          const [loadJob] = await this.bqRetry(() => table.createLoadJob!(loadSource, metadata), {
-            onRetry: (attempt, delay, error) => {
-              this.logger?.warn('load_job_retry', {
-                attempt,
-                delay,
-                error: error.message,
-                stream: safeTable,
-              });
-            },
-          });
-          await this.waitForLoadJob(loadJob);
-          const [loadMetadata] = loadJob.getMetadata
-            ? await this.bqRetry(() => loadJob.getMetadata!())
-            : [loadJob.metadata];
-          job = {
-            status: loadMetadata?.status ?? {},
-            statistics: loadMetadata?.statistics,
-          };
-        } else {
-          [job] = await this.bqRetry(() => table.load(loadSource, metadata), {
-            onRetry: (attempt, delay, error) => {
-              this.logger?.warn('load_job_retry', {
-                attempt,
-                delay,
-                error: error.message,
-                stream: safeTable,
-              });
-            },
-          });
-        }
-        this.logger?.metric('load_job_ms', performance.now() - loadStart, { stream: safeTable });
-
-        throwOnLoadErrors(job, 'load job errors');
-
-        // BigQuery column DEFAULT CURRENT_TIMESTAMP() is NOT applied by load jobs,
-        // only by DML. Backfill NULL values after successful load.
-        const [updateJob] = await this.bqRetry(() =>
-          dataset.createQueryJob({
-            query: `UPDATE ${qualifiedTarget} SET ${quoteBqIdentifier(SYSTEM_COLUMNS.LOADED_AT)} = CURRENT_TIMESTAMP() WHERE ${quoteBqIdentifier(SYSTEM_COLUMNS.LOADED_AT)} IS NULL`,
-            location: this.location,
-          })
-        );
-        await this.waitForJob(updateJob);
-
-        const rowsAffected = parseInt(job.statistics?.load?.outputRows ?? '0', 10);
-        return { rowsAffected };
-      } finally {
-        if (tempParquetPath) {
-          await fs.rm(tempParquetPath, { force: true });
-        }
-        // Clean up GCS staging file immediately after load completes
-        if (this.gcsStagingBucket && loadSource.startsWith('gs://')) {
-          try {
-            const manager = await this.getGcsStagingManager();
-            const remoteName = path.basename(loadSource);
-            await manager.cleanup(remoteName);
-          } catch (cleanupErr) {
-            // Best-effort cleanup — cleanupAll in close() is the safety net
-            this.logger?.warn('gcs_staging_cleanup_failed', {
-              file: path.basename(loadSource),
-              error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
-            });
-          }
-        }
-      }
+      // BigQuery column DEFAULT CURRENT_TIMESTAMP() is NOT applied by load jobs,
+      // only by DML. Backfill NULL values after successful load.
+      const [updateJob] = await this.bqRetry(() =>
+        dataset.createQueryJob({
+          query: `UPDATE ${qualifiedTarget} SET ${quoteBqIdentifier(SYSTEM_COLUMNS.LOADED_AT)} = CURRENT_TIMESTAMP() WHERE ${quoteBqIdentifier(SYSTEM_COLUMNS.LOADED_AT)} IS NULL`,
+          location: this.location,
+        })
+      );
+      await this.waitForJob(updateJob);
+      return { rowsAffected };
     }
 
     // Merge mode — keyColumns must be non-empty
@@ -1052,6 +982,83 @@ export class BigQueryDestination implements DatabaseDestination {
           table: stagingName,
           error: dropErr instanceof Error ? dropErr.message : String(dropErr),
         });
+      }
+    }
+  }
+
+  /** Load a flushed file with one load job and remove its Parquet and GCS copies; returns rows. */
+  protected async loadFileInto(
+    table: BigQueryTableLike,
+    stream: string,
+    filePath: string,
+    columns: SchemaColumn[],
+    sourceEncoding: BatchEncoding,
+    writeDisposition: 'WRITE_APPEND' | 'WRITE_TRUNCATE',
+    beforeLoad: () => Promise<void> = async () => undefined
+  ): Promise<number> {
+    const { loadSource, sourceFormat, tempParquetPath } = await this.prepareForLoad(
+      filePath,
+      sourceEncoding,
+      columns
+    );
+
+    try {
+      const loadStart = performance.now();
+      await beforeLoad();
+      const metadata = {
+        sourceFormat,
+        writeDisposition,
+        ...(writeDisposition === 'WRITE_APPEND'
+          ? { schemaUpdateOptions: ['ALLOW_FIELD_ADDITION'] }
+          : {}),
+        ...(sourceFormat === 'PARQUET' ? { parquetOptions: { enableListInference: true } } : {}),
+        schema: {
+          fields: [
+            ...columns.map((column) => buildBigQuerySchemaField(column)),
+            { name: SYSTEM_COLUMNS.TIME_EXTRACTED, type: 'TIMESTAMP' },
+            { name: SYSTEM_COLUMNS.LOADED_AT, type: 'TIMESTAMP' },
+          ],
+        },
+      };
+      const onRetry = (attempt: number, delay: number, error: Error) =>
+        this.logger?.warn('load_job_retry', { attempt, delay, error: error.message, stream });
+      let job: BigQueryLoadJobResponse;
+      if (table.createLoadJob) {
+        const [loadJob] = await this.bqRetry(() => table.createLoadJob!(loadSource, metadata), {
+          onRetry,
+        });
+        await this.waitForLoadJob(loadJob);
+        const [loadMetadata] = loadJob.getMetadata
+          ? await this.bqRetry(() => loadJob.getMetadata!())
+          : [loadJob.metadata];
+        job = {
+          status: loadMetadata?.status ?? {},
+          statistics: loadMetadata?.statistics,
+        };
+      } else {
+        [job] = await this.bqRetry(() => table.load(loadSource, metadata), { onRetry });
+      }
+      this.logger?.metric('load_job_ms', performance.now() - loadStart, { stream });
+
+      throwOnLoadErrors(job, 'load job errors');
+      return parseInt(job.statistics?.load?.outputRows ?? '0', 10);
+    } finally {
+      if (tempParquetPath) {
+        await fs.rm(tempParquetPath, { force: true });
+      }
+      // Clean up GCS staging file immediately after load completes
+      if (this.gcsStagingBucket && loadSource.startsWith('gs://')) {
+        try {
+          const manager = await this.getGcsStagingManager();
+          const remoteName = path.basename(loadSource);
+          await manager.cleanup(remoteName);
+        } catch (cleanupErr) {
+          // Best-effort cleanup — cleanupAll in close() is the safety net
+          this.logger?.warn('gcs_staging_cleanup_failed', {
+            file: path.basename(loadSource),
+            error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+          });
+        }
       }
     }
   }

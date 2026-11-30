@@ -53,6 +53,11 @@ export interface EnsureTableOptions {
    * ownership contract.
    */
   tableOwnershipMarker?: string;
+  /**
+   * The stream's rows wait in staging until publish. A destination must then leave the target's
+   * rows alone: a Snowflake full refresh replaces a drifted target at publish, not here.
+   */
+  staged?: boolean;
 }
 
 export type PartitionSource =
@@ -130,6 +135,21 @@ export interface StagedTablePublish extends StagingTableRef {
   /** False when no staging table exists and publish only deletes REPLACE slices. */
   created: boolean;
   replace?: { key: string; values: string[] };
+  replaceTarget?: StagedTargetReplacement;
+}
+
+/**
+ * Publish replaces the target with the staged rows instead of inserting into it: a Snowflake full
+ * refresh whose target schema drifted, which a load without staged mode replaces at once.
+ */
+export interface StagedTargetReplacement {
+  /** Columns the new target clusters by. */
+  clusterBy: string[];
+}
+
+/** What preparing a staging table tells publish. */
+export interface StagingPrepared {
+  replaceTarget?: StagedTargetReplacement;
 }
 
 /** A role that cannot create the staging table; the loader then loads straight into the target. */
@@ -150,9 +170,13 @@ export interface StagingDestination {
   readonly maxTableNameLength: number;
   /**
    * Create the staging table of a target that ensureTable prepared, or give an existing one the
-   * target's new columns. Throws StagingNotPermittedError when the role cannot create tables.
+   * target's new columns. Throws StagingNotPermittedError when the role cannot create tables;
+   * the target must then be ready for a direct load.
    */
-  prepareStagingTable(ref: StagingTableRef, columns: SchemaColumn[]): Promise<void>;
+  prepareStagingTable(
+    ref: StagingTableRef,
+    columns: SchemaColumn[]
+  ): Promise<StagingPrepared | void>;
   /** Append a flushed file to the staging table. */
   loadStagingFile(
     ref: StagingTableRef,

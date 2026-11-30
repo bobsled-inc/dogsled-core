@@ -8,7 +8,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { runDatabaseLoader, runFileLoader } from '../../../src/commands/run.js';
 import { discardStagedLoad, publishStagedLoad } from '../../../src/commands/staged-commands.js';
-import { DEFAULT_STAGED_DISK_RESERVE_BYTES } from '../../../src/runtime/staged/manifest.js';
+import {
+  DEFAULT_STAGED_DISK_RESERVE_BYTES,
+  readStagedManifest,
+} from '../../../src/runtime/staged/manifest.js';
 import { STAGING_DISK_FULL } from '../../../src/runtime/staged/limits.js';
 import { StagingWarehouse } from '../../helpers/staging-warehouse.js';
 import { BufferingWritable } from '../../helpers/stream.js';
@@ -316,6 +319,41 @@ describe('staged database loads', () => {
     expect(warehouse.calls.some((call) => call.startsWith('delete'))).toBe(false);
     await publish(warehouse);
     expect(warehouse.rows('public', 'orders').map((row) => row['id'])).toEqual([2, 10, 11]);
+  });
+
+  it('drops a staging table that loaded nothing, and keeps its REPLACE deletes for publish', async () => {
+    const warehouse = new StagingWarehouse();
+    warehouse.targets.set('public.orders', [
+      { id: 1, doc: 'a' },
+      { id: 2, doc: 'b' },
+    ]);
+    const replace = line({ type: 'REPLACE', stream: 'orders', key: 'doc', values: ['a'] });
+    await load(warehouse, [schema('orders'), replace]);
+    expect(warehouse.staging.size).toBe(0);
+    expect((await readStagedManifest(stagedDir))?.tables).toEqual([
+      expect.objectContaining({ created: false, replace: { key: 'doc', values: ['a'] } }),
+    ]);
+    await publish(warehouse);
+    expect(warehouse.rows('public', 'orders').map((row) => row['id'])).toEqual([2]);
+  });
+
+  it('refuses --reconcile-schema, which changes the target before publish', async () => {
+    await expect(
+      runDatabaseLoader(
+        {
+          ...config,
+          dest: 'snowflake',
+          reconcileSchema: ['orders'],
+        } as unknown as DatabaseDestConfig,
+        {
+          createDatabaseDestination: () => new StagingWarehouse(),
+          input: Readable.from([]),
+          stdout: new BufferingWritable(),
+          stderr: new BufferingWritable(),
+          staged: staged(),
+        }
+      )
+    ).rejects.toThrow(/--reconcile-schema changes the target before publish/);
   });
 
   it('loads merge streams as before', async () => {

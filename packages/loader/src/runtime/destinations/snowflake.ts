@@ -23,6 +23,7 @@ import {
 } from './snowflake-table-maintenance.js';
 import {
   assertUniqueSnowflakeColumnNames,
+  extractMergeAffectedRows,
   loadSnowflakeAndFinalize,
   loadSnowflakeFromUri,
   type SnowflakeLoadContext,
@@ -53,6 +54,7 @@ import {
 } from './snowflake-type-mapping.js';
 
 export { mapSnowflakeType, normalizeSnowflakeType } from './snowflake-type-mapping.js';
+export { extractMergeAffectedRows } from './snowflake-loading.js';
 
 const DELETE_BATCH_SIZE = 500;
 
@@ -74,34 +76,6 @@ export interface SnowflakeConnectionLike {
   uploadFile(options: { srcPath: string; destLoc: string }): Promise<SnowflakeUploadResult>;
   isClosed(): boolean;
   destroy(): Promise<void>;
-}
-
-/**
- * A Snowflake MERGE returns a one-row result set summarizing the operation,
- * e.g. `{ "number of rows inserted": 97, "number of rows updated": 0 }`. The
- * generic `getAffectedRows()` relies on the driver's `getNumUpdatedRows()`,
- * which reports UPDATED rows only — so an insert-only merge into a fresh/empty
- * table reports `rowsAffected: 0` even though every staged row was inserted.
- * That silent zero is indistinguishable from "nothing to merge", which is
- * exactly how a working first run can look like dropped data. Sum the insert +
- * update counts from the summary so the reported count reflects what landed.
- */
-export function extractMergeAffectedRows(rows: Record<string, unknown>[]): number | undefined {
-  const summary = rows[0];
-  if (!summary) return undefined;
-  let total = 0;
-  let matched = false;
-  for (const [key, value] of Object.entries(summary)) {
-    const normalized = key.toLowerCase();
-    if (normalized.includes('rows inserted') || normalized.includes('rows updated')) {
-      const count = typeof value === 'number' ? value : Number(value);
-      if (Number.isFinite(count)) {
-        total += count;
-        matched = true;
-      }
-    }
-  }
-  return matched ? total : undefined;
 }
 
 export interface SnowflakeConnectionConfig {
@@ -175,7 +149,7 @@ export function quoteSnowflakeIdentifier(identifier: string): string {
  * of quoted identifiers, so reserved tables whose names contain opaque mixed
  * or lower-case tokens must use this form for every reference to the table.
  */
-function quoteSnowflakeIdentifierPreservingCase(identifier: string): string {
+export function quoteSnowflakeIdentifierPreservingCase(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
@@ -220,7 +194,7 @@ function getSnowflakeMetadataValue(row: Record<string, unknown>, key: string): u
 }
 
 /** Escape a field name for use in Snowflake `$1:"field"` JSON path expressions. */
-function escapeJsonFieldName(name: string): string {
+export function escapeJsonFieldName(name: string): string {
   return name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
@@ -256,20 +230,20 @@ export class SnowflakeDestination implements DatabaseDestination {
   private readonly password?: string;
   private readonly privateKeyPath?: string;
   private readonly privateKeyPassphrase?: string;
-  private readonly accessToken?: string;
-  private readonly workloadIdentityToken?: string;
-  private readonly now: () => number;
-  private workloadIdentityExpiresAt?: number;
+  protected readonly accessToken?: string;
+  protected readonly workloadIdentityToken?: string;
+  protected readonly now: () => number;
+  protected workloadIdentityExpiresAt?: number;
   private readonly configuredTokenProvider: boolean;
   private readonly configuredAuthenticator?: 'OAUTH' | 'SNOWFLAKE_JWT';
-  private readonly tokenSource?: RefreshableTokenSource;
+  protected readonly tokenSource?: RefreshableTokenSource;
   private readonly authenticator?: 'OAUTH' | 'SNOWFLAKE_JWT' | 'WORKLOAD_IDENTITY';
   private readonly oauthClientId?: string;
   private readonly oauthClientSecret?: string;
   private readonly oauthTokenUrl?: string;
   private readonly oauthTokenFetcher?: SnowflakeDestinationOptions['oauthTokenFetcher'];
   private readonly warehouse: string;
-  private readonly database: string;
+  protected readonly database: string;
   private readonly schema: string;
   private readonly role?: string;
   private readonly queryTag?: string;
@@ -280,13 +254,13 @@ export class SnowflakeDestination implements DatabaseDestination {
   private conn: SnowflakeConnectionLike | null = null;
   private cancelRequested = false;
   /** Active short-lived access token for the reconnecting OAUTH path. */
-  private currentAccessToken?: BigQueryAccessToken;
+  protected currentAccessToken?: BigQueryAccessToken;
   private truncatedTables = new Set<string>();
   private columnCache = new Map<string, Map<string, string>>();
   /** Cache of applied cluster columns per table to avoid redundant ALTER CLUSTER BY. */
   private clusterCache = new Map<string, string[]>();
   /** Ownership markers learned from SCHEMA handling for the current run. */
-  private tableOwnershipMarkers = new Map<string, string>();
+  protected tableOwnershipMarkers = new Map<string, string>();
 
   constructor(options: SnowflakeDestinationOptions) {
     this.account = options.account;
@@ -350,7 +324,7 @@ export class SnowflakeDestination implements DatabaseDestination {
     return sanitized;
   }
 
-  private sanitizeError(error: unknown): Error {
+  protected sanitizeError(error: unknown): Error {
     if (!(error instanceof Error)) {
       return new Error(this.sanitizeErrorMessage(String(error)));
     }
@@ -360,7 +334,7 @@ export class SnowflakeDestination implements DatabaseDestination {
     );
   }
 
-  private createConnection(config: SnowflakeConnectionConfig): SnowflakeConnectionLike {
+  protected createConnection(config: SnowflakeConnectionConfig): SnowflakeConnectionLike {
     try {
       return sanitizeSnowflakeConnection(this.connectionFactory(config), (error) =>
         this.sanitizeError(error)
@@ -391,7 +365,7 @@ export class SnowflakeDestination implements DatabaseDestination {
     });
   }
 
-  private buildConnectionConfig(token: string | undefined): SnowflakeConnectionConfig {
+  protected buildConnectionConfig(token: string | undefined): SnowflakeConnectionConfig {
     return {
       account: this.account,
       username: this.username,
@@ -472,13 +446,13 @@ export class SnowflakeDestination implements DatabaseDestination {
     }
   }
 
-  private throwIfCancelled(): void {
+  protected throwIfCancelled(): void {
     if (this.cancelRequested) {
       throw new Error('Snowflake destination operation cancelled.');
     }
   }
 
-  private async refreshConnectionIfNeeded(): Promise<void> {
+  protected async refreshConnectionIfNeeded(): Promise<void> {
     if (this.workloadIdentityToken) {
       assertSnowflakeWorkloadIdentityUsable({
         expiresAt: this.workloadIdentityExpiresAt,
@@ -528,7 +502,7 @@ export class SnowflakeDestination implements DatabaseDestination {
     }
   }
 
-  private getConn(): SnowflakeConnectionLike {
+  protected getConn(): SnowflakeConnectionLike {
     this.throwIfCancelled();
     if (!this.conn) {
       throw new Error('SnowflakeDestination not initialized — call initialize() first');
@@ -632,7 +606,7 @@ export class SnowflakeDestination implements DatabaseDestination {
     }
   }
 
-  private async assertTableOwnership(
+  protected async assertTableOwnership(
     conn: SnowflakeConnectionLike,
     qualifiedTable: string,
     metadataSchema: string,
@@ -655,7 +629,12 @@ export class SnowflakeDestination implements DatabaseDestination {
     }
   }
 
-  private retryOpts(context: string) {
+  /** In a staged load, leave a drifted target for publish to replace. This class replaces now. */
+  protected deferReplace(_key: string, _cols: SchemaColumn[], _opts?: EnsureTableOptions) {
+    return false;
+  }
+
+  protected retryOpts(context: string) {
     return {
       maxAttempts: 5,
       retryable: (error: unknown) => !this.workloadIdentityToken && isSnowflakeRetryable(error),
@@ -988,6 +967,7 @@ export class SnowflakeDestination implements DatabaseDestination {
         );
         this.tableOwnershipMarkers.set(cacheKey, ownershipMarker);
       }
+      if (options?.staged && this.deferReplace(cacheKey, columns, replacementOptions)) return;
       await replaceSnowflakeTable(
         this.tableMaintenanceContext(assertOwnershipBeforeMutation),
         conn,

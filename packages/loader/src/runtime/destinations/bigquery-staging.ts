@@ -1,0 +1,353 @@
+/**
+ * Staged mode for BigQuery. Rows wait in a staging table built from the stream's columns, without
+ * partitions, so a staging load never meets the 4,000-partition limit of one job. It expires after
+ * three days if nothing drops it. Publish runs one multi-statement transaction per table: a full
+ * refresh truncates the target, REPLACE slices are deleted, the staged rows are inserted with
+ * `_dogsled_loaded_at` set at publish, and the staging table is truncated. Staging only holds rows
+ * a run loaded, so an empty staging table means an earlier publish committed.
+ */
+
+import {
+  reverseMapDbType,
+  sanitizeSchemaName,
+  sanitizeTableName,
+  StagingNotPermittedError,
+  SYSTEM_COLUMNS,
+} from './database.js';
+import { BigQueryDestination } from './bigquery.js';
+import { quoteBqIdentifier } from './bigquery-identifiers.js';
+import { mapBigQueryType, normalizeBqType } from './bigquery-type-mapping.js';
+import { withRetry } from '../retry.js';
+
+import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
+import type {
+  LoadResult,
+  SchemaComparisonResult,
+  StagedTablePublish,
+  StagingDestination,
+  StagingTableRef,
+} from './database.js';
+
+/** BigQuery accepts table names of up to 1,024 characters. */
+export const BIGQUERY_MAX_TABLE_NAME_LENGTH = 1_024;
+
+const STAGING_EXPIRY_DAYS = 3;
+const DAY_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * Days of the partition column one INSERT may cover. One job may change at most 4,000 partitions;
+ * the first slice also takes the NULL partition, so each window leaves room for it.
+ */
+const PUBLISH_WINDOW_DAYS: Readonly<Record<string, number>> = {
+  HOUR: Math.floor(3_999 / 24),
+  DAY: 3_999,
+  MONTH: 3_998 * 28,
+  YEAR: 3_998 * 365,
+};
+
+export function qualifiedBigQueryTable(schema: string, table: string): string {
+  return `${quoteBqIdentifier(schema)}.${quoteBqIdentifier(table)}`;
+}
+
+/** The staging table's columns: the stream's, plus the two system columns. */
+export function bigQueryStagingColumns(columns: SchemaColumn[]): Map<string, string> {
+  return new Map([
+    ...columns.map((column): [string, string] => [column.name, mapBigQueryType(column)]),
+    [SYSTEM_COLUMNS.TIME_EXTRACTED, 'TIMESTAMP'],
+    [SYSTEM_COLUMNS.LOADED_AT, 'TIMESTAMP'],
+  ]);
+}
+
+export function createBigQueryStagingTableSql(
+  qualifiedStaging: string,
+  columns: ReadonlyMap<string, string>
+): string {
+  const definitions = [...columns].map(([name, type]) => `${quoteBqIdentifier(name)} ${type}`);
+  return (
+    `CREATE TABLE IF NOT EXISTS ${qualifiedStaging} (${definitions.join(', ')}) ` +
+    `OPTIONS(expiration_timestamp = TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL ${STAGING_EXPIRY_DAYS} DAY))`
+  );
+}
+
+/** Whether BigQuery refused an operation for lack of permission. */
+export function isBigQueryPermissionDenied(error: unknown): boolean {
+  const candidate = error as {
+    code?: unknown;
+    errors?: Array<{ reason?: unknown }>;
+    message?: unknown;
+  } | null;
+  if (candidate?.code === 403) return true;
+  if (candidate?.errors?.some((detail) => detail?.reason === 'accessDenied')) return true;
+  return typeof candidate?.message === 'string' && /access denied/i.test(candidate.message);
+}
+
+/** A transaction BigQuery cancelled because another one changed the same table. */
+export function isConcurrentUpdateAbort(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /aborted due to concurrent update/i.test(text);
+}
+
+function isoDay(time: number): string {
+  return new Date(time).toISOString().slice(0, 10);
+}
+
+/**
+ * WHERE conditions that split an INSERT by the target's time partitions, so no statement changes
+ * more than 4,000 partitions. None when every staged row fits one statement.
+ */
+export function bigQueryPublishSlices(
+  partition: { column: string; type?: string } | undefined,
+  minDate: string | undefined,
+  maxDate: string | undefined
+): string[] {
+  if (!partition || !minDate || !maxDate) return [];
+  const window = PUBLISH_WINDOW_DAYS[partition.type ?? 'DAY'] ?? PUBLISH_WINDOW_DAYS['DAY']!;
+  const first = Date.parse(`${minDate}T00:00:00Z`);
+  const last = Date.parse(`${maxDate}T00:00:00Z`);
+  if (!Number.isFinite(first) || !Number.isFinite(last) || (last - first) / DAY_MS < window) {
+    return [];
+  }
+  const day = `DATE(${quoteBqIdentifier(partition.column)})`;
+  const slices: string[] = [];
+  for (let start = first; start <= last; start += window * DAY_MS) {
+    const range = `${day} >= DATE '${isoDay(start)}' AND ${day} < DATE '${isoDay(start + window * DAY_MS)}'`;
+    slices.push(
+      slices.length === 0 ? `(${range}) OR ${quoteBqIdentifier(partition.column)} IS NULL` : range
+    );
+  }
+  return slices;
+}
+
+/** One transaction that moves a staging table's rows into its target and empties staging. */
+export function buildBigQueryPublishScript(input: {
+  target: string;
+  staging: string;
+  columns: string[];
+  fullRefresh: boolean;
+  replaceKey?: string;
+  slices: string[];
+}): string {
+  const list = input.columns.map(quoteBqIdentifier).join(', ');
+  const loadedAt = quoteBqIdentifier(SYSTEM_COLUMNS.LOADED_AT);
+  const insert = (where?: string) =>
+    `INSERT INTO ${input.target} (${list}, ${loadedAt}) SELECT ${list}, CURRENT_TIMESTAMP() ` +
+    `FROM ${input.staging}${where === undefined ? '' : ` WHERE ${where}`};`;
+  return [
+    'BEGIN TRANSACTION;',
+    ...(input.fullRefresh ? [`TRUNCATE TABLE ${input.target};`] : []),
+    ...(!input.fullRefresh && input.replaceKey !== undefined
+      ? [
+          `DELETE FROM ${input.target} WHERE ${quoteBqIdentifier(input.replaceKey)} IN UNNEST(@replace_values);`,
+        ]
+      : []),
+    ...(input.slices.length > 0 ? input.slices.map((slice) => insert(slice)) : [insert()]),
+    `TRUNCATE TABLE ${input.staging};`,
+    'COMMIT TRANSACTION;',
+  ].join('\n');
+}
+
+/** A BigQuery destination that can also stage rows for a later publish. */
+export class BigQueryStagingDestination extends BigQueryDestination implements StagingDestination {
+  /** Columns of each staging table this run created. */
+  private readonly stagingColumns = new Map<string, Map<string, string>>();
+
+  readonly maxTableNameLength = BIGQUERY_MAX_TABLE_NAME_LENGTH;
+
+  async prepareStagingTable(ref: StagingTableRef, columns: SchemaColumn[]): Promise<void> {
+    const client = await this.getClient();
+    const key = `${ref.stagingSchema}.${ref.staging}`;
+    const qualifiedStaging = qualifiedBigQueryTable(ref.stagingSchema, ref.staging);
+    const wanted = bigQueryStagingColumns(columns);
+    const known = this.stagingColumns.get(key);
+    if (known === undefined) {
+      try {
+        const [job] = await this.bqRetry(() =>
+          client.createQueryJob({
+            query: createBigQueryStagingTableSql(qualifiedStaging, wanted),
+            location: this.location,
+          })
+        );
+        await this.waitForJob(job);
+      } catch (error) {
+        if (!isBigQueryPermissionDenied(error)) throw error;
+        throw new StagingNotPermittedError(
+          `The BigQuery role cannot create a table in dataset "${ref.stagingSchema}".`,
+          { cause: error }
+        );
+      }
+      this.stagingColumns.set(key, wanted);
+      return;
+    }
+    const added: string[] = [];
+    const widened: SchemaComparisonResult['typeConflicts'] = [];
+    for (const column of columns) {
+      const type = mapBigQueryType(column);
+      const current = known.get(column.name);
+      if (current === undefined) {
+        added.push(`${quoteBqIdentifier(column.name)} ${type}`);
+      } else if (normalizeBqType(current) !== normalizeBqType(type)) {
+        widened.push({
+          column: column.name,
+          existingType: current,
+          expectedType: type,
+          existingColumnType: reverseMapDbType(current),
+          expectedColumnType: column.type,
+        });
+      }
+    }
+    await this.alterTableOnce(client, qualifiedStaging, added, widened);
+    for (const [name, type] of wanted) known.set(name, type);
+  }
+
+  async loadStagingFile(
+    ref: StagingTableRef,
+    filePath: string,
+    columns: SchemaColumn[],
+    sourceEncoding: BatchEncoding = { format: 'jsonl' }
+  ): Promise<LoadResult> {
+    const client = await this.getClient();
+    const table = client.dataset(ref.stagingSchema).table(ref.staging);
+    const rowsAffected = await this.loadFileInto(
+      table,
+      ref.table,
+      filePath,
+      columns,
+      sourceEncoding,
+      'WRITE_APPEND'
+    );
+    return { rowsAffected };
+  }
+
+  /**
+   * Move one staging table into its target in one transaction. Staging holds only rows a run
+   * loaded, so a missing or empty staging table means an earlier publish committed. The check runs
+   * again before each try: a transaction BigQuery cancelled for a concurrent update rolled back
+   * and is retried, but one that committed without word must not run twice.
+   */
+  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+    const safeSchema = sanitizeSchemaName(unit.schema);
+    const safeTable = sanitizeTableName(unit.table);
+    if (unit.ownershipMarker !== undefined) {
+      this.tableOwnershipMarkers.set(`${safeSchema}.${safeTable}`, unit.ownershipMarker);
+    }
+    if (!unit.created) {
+      if (unit.replace && unit.replace.values.length > 0) {
+        await this.deleteRows(safeSchema, safeTable, unit.replace.key, unit.replace.values);
+      }
+      return { rowsAffected: 0 };
+    }
+    const client = await this.getClient();
+    const target = client.dataset(safeSchema).table(safeTable);
+    const staging = client.dataset(unit.stagingSchema).table(unit.staging);
+    const qualifiedTarget = qualifiedBigQueryTable(safeSchema, safeTable);
+    const qualifiedStaging = qualifiedBigQueryTable(unit.stagingSchema, unit.staging);
+    return withRetry(
+      async () => {
+        const [exists] = await this.bqRetry(() => staging.exists());
+        if (!exists) return { rowsAffected: 0 };
+        await this.assertOwnedTable(safeSchema, safeTable);
+        const [targetMetadata] = await this.bqRetry(() => target.getMetadata());
+        const [stagingMetadata] = await this.bqRetry(() => staging.getMetadata());
+        const targetColumns = new Set((targetMetadata.schema?.fields ?? []).map((f) => f.name));
+        const stagingColumns = (stagingMetadata.schema?.fields ?? []).map((f) => f.name);
+        const partitionColumn = targetMetadata.timePartitioning?.field;
+        const partition =
+          partitionColumn !== undefined && stagingColumns.includes(partitionColumn)
+            ? {
+                column: partitionColumn,
+                ...(targetMetadata.timePartitioning?.type
+                  ? { type: targetMetadata.timePartitioning.type }
+                  : {}),
+              }
+            : undefined;
+        const day = partition ? `DATE(${quoteBqIdentifier(partition.column)})` : undefined;
+        const [countJob] = await this.bqRetry(() =>
+          client.createQueryJob({
+            query:
+              'SELECT COUNT(*) AS staged' +
+              (day
+                ? `, FORMAT_DATE('%Y-%m-%d', MIN(${day})) AS min_date, FORMAT_DATE('%Y-%m-%d', MAX(${day})) AS max_date`
+                : '') +
+              ` FROM ${qualifiedStaging}`,
+            location: this.location,
+          })
+        );
+        const [counted] = await this.waitForJob(countJob);
+        const staged = Number(counted?.['staged'] ?? 0);
+        if (staged === 0) {
+          await this.dropStagingTable(unit);
+          return { rowsAffected: 0 };
+        }
+        const text = (value: unknown) => (typeof value === 'string' ? value : undefined);
+        const replace = unit.replace && unit.replace.values.length > 0 ? unit.replace : undefined;
+        const script = buildBigQueryPublishScript({
+          target: qualifiedTarget,
+          staging: qualifiedStaging,
+          columns: stagingColumns.filter(
+            (name) => name !== SYSTEM_COLUMNS.LOADED_AT && targetColumns.has(name)
+          ),
+          fullRefresh: unit.strategy === 'full_refresh',
+          ...(replace ? { replaceKey: replace.key } : {}),
+          slices: bigQueryPublishSlices(
+            partition,
+            text(counted?.['min_date']),
+            text(counted?.['max_date'])
+          ),
+        });
+        await this.assertOwnedTable(safeSchema, safeTable);
+        const [job] = await this.bqRetry(() =>
+          client.createQueryJob({
+            query: script,
+            location: this.location,
+            labels: { dogsled_stream: safeTable, dogsled_strategy: unit.strategy },
+            ...(replace && unit.strategy !== 'full_refresh'
+              ? { params: { replace_values: replace.values } }
+              : {}),
+          })
+        );
+        await this.waitForJob(job);
+        await this.dropStagingTable(unit);
+        return { rowsAffected: staged };
+      },
+      {
+        maxAttempts: 3,
+        initialDelayMs: 60_000,
+        retryable: isConcurrentUpdateAbort,
+        onRetry: (attempt, delay, error) => {
+          this.logger?.warn('publish_retry', {
+            attempt,
+            delay,
+            error: error.message,
+            stream: safeTable,
+          });
+        },
+      }
+    );
+  }
+
+  async dropStagingTable(ref: Pick<StagingTableRef, 'stagingSchema' | 'staging'>): Promise<void> {
+    const client = await this.getClient();
+    const [job] = await this.bqRetry(() =>
+      client.createQueryJob({
+        query: `DROP TABLE IF EXISTS ${qualifiedBigQueryTable(ref.stagingSchema, ref.staging)}`,
+        location: this.location,
+      })
+    );
+    await this.waitForJob(job);
+    this.stagingColumns.delete(`${ref.stagingSchema}.${ref.staging}`);
+  }
+
+  async listStagingTables(schema: string): Promise<string[]> {
+    const client = await this.getClient();
+    const [job] = await this.bqRetry(() =>
+      client.createQueryJob({
+        query:
+          `SELECT table_name FROM ${quoteBqIdentifier(sanitizeSchemaName(schema))}.INFORMATION_SCHEMA.TABLES ` +
+          "WHERE STARTS_WITH(table_name, '_dogsled_stg_')",
+        location: this.location,
+      })
+    );
+    const rows = await this.waitForJob(job);
+    return rows.map((row) => String(row['table_name']));
+  }
+}

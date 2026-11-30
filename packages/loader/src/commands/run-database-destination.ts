@@ -140,13 +140,14 @@ export async function createDefaultDatabaseDestination(
   if (config.dest === 'snowflake') {
     const queryTag = validateQueryTag(options?.queryTag);
     validateSnowflakeWorkloadIdentityConflicts(config, options?.tokenProvider !== undefined);
-    const { SnowflakeDestination } = await import('../runtime/destinations/snowflake.js');
+    const { SnowflakeStagingDestination } =
+      await import('../runtime/destinations/snowflake-staging.js');
     const configTokenProvider = config.tokenCommand
       ? (await import('../runtime/bigquery-auth.js')).createTokenCommandProvider(
           config.tokenCommand
         )
       : undefined;
-    return new SnowflakeDestination({
+    return new SnowflakeStagingDestination({
       account: config.account,
       username: config.username,
       password: config.password,
@@ -306,7 +307,8 @@ export async function createDefaultDatabaseDestination(
   }
 
   if (config.dest === 'bigquery') {
-    const { BigQueryDestination } = await import('../runtime/destinations/bigquery.js');
+    const { BigQueryStagingDestination } =
+      await import('../runtime/destinations/bigquery-staging.js');
     // `credentials_token_command` (tokenCommand) takes precedence over the
     // static `credentials_access_token` (accessToken): wrap it into a token
     // provider the destination calls per fetch for proactive/reactive refresh.
@@ -315,7 +317,7 @@ export async function createDefaultDatabaseDestination(
           config.tokenCommand
         )
       : undefined;
-    return new BigQueryDestination({
+    return new BigQueryStagingDestination({
       projectId: config.projectId,
       datasetId: config.datasetId,
       location: config.location,
