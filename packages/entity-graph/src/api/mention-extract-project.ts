@@ -10,7 +10,7 @@ import {
   type SupportedDialect,
 } from '@bobsled-inc/model-spec';
 import { CommandError } from '@bobsled-inc/protocol';
-import type { CustomRunnerRegistry } from '@bobsled-inc/connections';
+import type { CustomRunnerRegistry, SqlParams } from '@bobsled-inc/connections';
 
 import {
   discoverTypedSpecs,
@@ -31,7 +31,7 @@ import {
   createCompromiseFallback,
   type CompromiseFallback,
 } from '../runtime/mention/compromise-fallback.js';
-import { extractChunk } from '../runtime/mention/extract-chunk.js';
+import { extractChunk, recordLookupFailure } from '../runtime/mention/extract-chunk.js';
 import type { MentionExtractionDiagnostics } from '../runtime/mention/extract-chunk.js';
 import type { EntitySemanticContext, LlmCall, MentionRow } from '../runtime/mention/extract.js';
 import type { ProfileAliasCandidate } from '../runtime/mention/profile-alias.js';
@@ -203,6 +203,8 @@ function createMentionDiagnostics(): MentionExtractionDiagnostics & {
     dropped_generic_spans: 0,
     dropped_surface_spans: {},
     profile_alias_matches: 0,
+    lookup_failures: {},
+    lookup_errors: {},
     missing_entity_semantics: [],
   };
 }
@@ -249,6 +251,7 @@ async function readProfileAliasCandidates(options: {
   profileTable: string;
   dialect: SupportedDialect;
   entityTypes: readonly string[];
+  diagnostics: MentionExtractionDiagnostics;
 }): Promise<ProfileAliasCandidate[]> {
   if (!options.runner.query) return [];
   const entityType = quoteIdentifier('entity_type', options.dialect);
@@ -282,7 +285,8 @@ async function readProfileAliasCandidates(options: {
           candidate.entity_type.length > 0 &&
           candidate.canonical_name.length > 0
       );
-  } catch {
+  } catch (error) {
+    recordLookupFailure(options.diagnostics, 'profile_aliases', error);
     return [];
   }
 }
@@ -468,13 +472,19 @@ export async function extractMentionsProject(
         ),
         dialect,
         entityTypes: spec.entity_types,
+        diagnostics,
       });
       const strategy = withCandidateCache(
         createCandidateRetrieval({
           dialect: toRetrievalDialect(dialect),
           profileTable,
           runner: {
-            query: async (sql) => (await runner.query!(sql)) as unknown as CandidateRetrievalRow[],
+            // The candidate SQL binds the mention text, min_sim and k as parameters.
+            query: async (sql, params) =>
+              (await runnerHandle.runner.query!(
+                sql,
+                params as SqlParams
+              )) as unknown as CandidateRetrievalRow[],
           },
         })
       );

@@ -119,6 +119,18 @@ export function loadOneYamlSpec<T>(filePath: string, schema: z.ZodType<T>, label
   return parsed.data;
 }
 
+function failedLookupCount(diagnostics: unknown): number {
+  const failures =
+    diagnostics && typeof diagnostics === 'object'
+      ? (diagnostics as { lookup_failures?: unknown }).lookup_failures
+      : undefined;
+  if (!failures || typeof failures !== 'object') return 0;
+  return Object.values(failures).reduce<number>(
+    (sum, count) => sum + (typeof count === 'number' ? count : 0),
+    0
+  );
+}
+
 export function renderExtractHuman(result: ExtractCommandResult): string {
   if (result.dry_run) {
     return [
@@ -127,5 +139,8 @@ export function renderExtractHuman(result: ExtractCommandResult): string {
       `specs: ${result.specs.map((spec) => spec.name).join(', ') || '(none)'}`,
     ].join('\n');
   }
-  return `${result.command}: extracted ${result.count} row(s) for ${result.entity}.`;
+  const summary = `${result.command}: extracted ${result.count} row(s) for ${result.entity}.`;
+  const failedLookups = failedLookupCount(result.diagnostics);
+  if (failedLookups === 0) return summary;
+  return `${summary}\nWarning: ${failedLookups} profile lookup(s) failed. Run with --json to see diagnostics.lookup_errors.`;
 }
