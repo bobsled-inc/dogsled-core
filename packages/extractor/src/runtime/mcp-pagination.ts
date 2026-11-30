@@ -1,9 +1,8 @@
 import { extractCursorValue, extractNumberValue, extractRecords } from './response-mapper.js';
-import type { PageResult, WarnFn } from './pagination.js';
+import { createPageReporter, createProgressGuard, type WarnFn } from './page-progress.js';
+import type { PageResult } from './pagination.js';
 
 import type { ApiResourceSpec as ResourceSpec } from '../types/index.js';
-
-const MAX_PAGES = 10_000;
 
 export type McpPageFetcher = (argumentOverrides?: Record<string, unknown>) => Promise<unknown>;
 
@@ -59,8 +58,14 @@ async function* paginateMcpCursor(
   prefetch: boolean
 ): AsyncGenerator<PageResult> {
   let prefetchPromise: Promise<unknown | null> | null = null;
+  // Records, not the cursor, decide progress: some tools keep one cursor (a
+  // session handle) for every page.
+  const checkProgress = createProgressGuard();
+  const report = createPageReporter(warn, 'tool');
 
   let data = await fetcher();
+  let records = extractRecords(data, resource);
+  checkProgress(records);
   let cursor = extractCursorValue(data, pagination.cursor_path);
 
   if (cursor && prefetch) {
@@ -69,26 +74,29 @@ async function* paginateMcpCursor(
     prefetchPromise = fetcher({ [pagination.cursor_argument]: cursor }).catch(() => null);
   }
 
-  yield { data, headers: new Headers(), status: 200 };
+  yield { data, headers: new Headers(), status: 200, records };
 
-  let pageCount = 1;
   while (cursor) {
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
-      break;
-    }
-
     // If prefetch succeeded, use it; if it failed (null), fall back to a fresh fetch
     const prefetched = prefetchPromise ? await prefetchPromise : null;
     data = prefetched ?? (await fetcher({ [pagination.cursor_argument]: cursor }));
     prefetchPromise = null;
+
+    records = extractRecords(data, resource);
+    // Decided before the next prefetch starts, so stopping costs no extra call.
+    const verdict = checkProgress(records);
+    if (await report(verdict, `${pagination.cursor_argument}=${cursor}`)) {
+      break;
+    }
 
     cursor = extractCursorValue(data, pagination.cursor_path);
     if (cursor && prefetch) {
       prefetchPromise = fetcher({ [pagination.cursor_argument]: cursor }).catch(() => null);
     }
 
-    yield { data, headers: new Headers(), status: 200 };
+    if (verdict === 'yield') {
+      yield { data, headers: new Headers(), status: 200, records };
+    }
   }
 }
 
@@ -103,19 +111,18 @@ async function* paginateMcpOffset(
   const limit = pagination.limit_value;
   let offset = 0;
 
+  const checkProgress = createProgressGuard();
+  const report = createPageReporter(warn, 'tool', offsetArg);
   const data = await fetcher({ [offsetArg]: offset, [limitArg]: limit });
-  yield { data, headers: new Headers(), status: 200 };
+  const firstRecords = extractRecords(data, resource);
+  checkProgress(firstRecords);
+  yield { data, headers: new Headers(), status: 200, records: firstRecords };
 
   const total = pagination.total_path ? extractNumberValue(data, pagination.total_path) : undefined;
 
   offset += limit;
-  let pageCount = 1;
   while (true) {
     if (total !== undefined && offset >= total) {
-      break;
-    }
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
       break;
     }
 
@@ -124,8 +131,14 @@ async function* paginateMcpOffset(
     if (records.length === 0) {
       break;
     }
+    const verdict = checkProgress(records);
+    if (await report(verdict, `${offsetArg}=${offset}`)) {
+      break;
+    }
 
-    yield { data: nextData, headers: new Headers(), status: 200, records };
+    if (verdict === 'yield') {
+      yield { data: nextData, headers: new Headers(), status: 200, records };
+    }
     offset += limit;
 
     if (records.length < limit) {
@@ -145,21 +158,20 @@ async function* paginateMcpPageNumber(
   const perPage = pagination.per_page_value;
   let currentPage = pagination.start_page;
 
+  const checkProgress = createProgressGuard();
+  const report = createPageReporter(warn, 'tool', pageArg);
   const data = await fetcher({ [pageArg]: currentPage, [perPageArg]: perPage });
-  yield { data, headers: new Headers(), status: 200 };
+  const firstRecords = extractRecords(data, resource);
+  checkProgress(firstRecords);
+  yield { data, headers: new Headers(), status: 200, records: firstRecords };
 
   const totalPages = pagination.total_pages_path
     ? extractNumberValue(data, pagination.total_pages_path)
     : undefined;
 
   currentPage += 1;
-  let pageCount = 1;
   while (true) {
     if (totalPages !== undefined && currentPage > totalPages) {
-      break;
-    }
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
       break;
     }
 
@@ -168,8 +180,14 @@ async function* paginateMcpPageNumber(
     if (records.length === 0) {
       break;
     }
+    const verdict = checkProgress(records);
+    if (await report(verdict, `${pageArg}=${currentPage}`)) {
+      break;
+    }
 
-    yield { data: nextData, headers: new Headers(), status: 200, records };
+    if (verdict === 'yield') {
+      yield { data: nextData, headers: new Headers(), status: 200, records };
+    }
     currentPage += 1;
 
     if (records.length < perPage) {

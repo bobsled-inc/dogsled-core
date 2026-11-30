@@ -59,6 +59,7 @@ Condensed steps:
 - **`.strict()` by default**: Zod object schemas for YAML specs use `.strict()` to catch typos
 - **Env var indirection**: Secrets never in YAML. Auth fields use `${{ env.VAR }}` references resolved at call time
 - **Async generators**: Pagination strategies yield pages one at a time for bounded memory
+- **No page cap**: Pagination reads every page. A loop ends on the provider's own signal (no cursor or next link; for offset and page-number paging also an empty or short page, or the total reached) or on the checks in `runtime/page-progress.ts`: a page with the same records as the one before is dropped and the third in a row stops; an HTTP cursor or next URL unchanged three times in a row stops; 10,000 empty pages in a row stop a cursor or next-URL listing. MCP cursors are judged by records alone, because some tools reuse one cursor. Don't add a fixed page count: it silently drops records from large Resources. Only an abort signal bounds a run's time; the CLI checks `--timeout` between Resources
 - **Atomic state writes**: `state.ts` uses write-tmp-then-rename for crash safety
 - **Staged state**: `--staged-state` (a pipeline's own option) keeps what a run saves in a private file until `commit-state` saves it through the backend. File sources only: a CDC slot moves with the saved state
 - **Message protocol**: stdout = data (such as SCHEMA/RECORD/STATE), stderr = control (such as LOG/METRIC). Version field `_v: 1` on every message
