@@ -114,8 +114,9 @@ DuckDB, DuckLake, Snowflake or BigQuery. `dogsled init` writes this file and use
 ## Run a verified query
 
 A verified query pairs a question with SQL that answers it and declares typed
-parameters. Refer to an API-backed source as `{<integration>.<source>}` and to a
-parameter as `{<name>}`. Dogsled checks each value against its type and escapes it.
+parameters. Refer to an API-backed source as `{<connection>.<source>}`, where
+`<connection>` is the source's `connection` field, and to a parameter as `{<name>}`.
+Dogsled checks each value against its type and escapes it.
 
 Create `vqs/users_in_city.yml`:
 
@@ -124,7 +125,7 @@ spec_version: '0.2'
 type: vq
 name: users_in_city
 nlq: Which users live in a given city?
-sql: SELECT id, name FROM {jsonplaceholder.users} WHERE city = {city} ORDER BY id
+sql: SELECT id, name FROM {warehouse.users} WHERE city = {city} ORDER BY id
 parameters:
   - name: city
     type: string
