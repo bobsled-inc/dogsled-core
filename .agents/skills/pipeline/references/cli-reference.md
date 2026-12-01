@@ -77,7 +77,7 @@ Multi-destination fan-out works differently:
 
 1. Extractor stdout is captured to a temp JSONL file.
 2. Dogsled replays that file into one loader subprocess per named destination.
-3. If every loader exits successfully, Dogsled runs `dogsled extract commit-state` against the captured `STATE` messages.
+3. If every loader exits successfully, Dogsled runs `dogsled extract commit-state`. It saves the cursors of the captured `STATE` messages, or the state that a file source kept in the capture folder, because the `STATE` messages of a file source leave out the files it read.
 4. If any loader fails, Dogsled exits non-zero and leaves extractor state unadvanced so the next run can retry safely.
 
 ## Options

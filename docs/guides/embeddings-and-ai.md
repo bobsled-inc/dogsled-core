@@ -189,15 +189,14 @@ are exact stream names, such as `handbook__chunks`.
 
 ### State in pipelines that embed
 
-With one destination, a pipeline that embeds records from files saves the list of
-files that it read only after embedding and loading succeed. When either step fails,
-or you cancel the run, the next run reads and embeds the same files again. Dogsled
-replaces the rows of a document, but a resource that appends rows from files can load
-some of them twice. One resource that always fails keeps the other resources of the
-run from saving their state, so fix it or run it separately. If the state backend is
-an HTTPS service, its token must stay valid until the pipeline saves the state. With
-several destinations, an incremental document resource keeps no list of the files that
-it read, so each run reads and embeds every file.
+A pipeline that embeds records from files saves the list of files that it read only
+after embedding and loading succeed, and with several destinations only after every
+destination loads. When either step fails, or you cancel the run, the next run reads and
+embeds the same files again. Dogsled replaces the rows of a document, but a resource that
+appends rows from files can load some of them twice. One resource that always fails keeps
+the other resources of the run from saving their state, so fix it or run it separately.
+If the state backend is an HTTPS service, its token must stay valid until the pipeline
+saves the state.
 
 With one destination, a pipeline that embeds records from an API or a warehouse saves
 the cursor of each resource after it reads the resource. If embedding or loading fails

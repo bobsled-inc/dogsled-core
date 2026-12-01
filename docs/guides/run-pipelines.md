@@ -78,9 +78,8 @@ orders-0.jsonl
 
 Dogsled names each table after the pipeline and the stream, such as
 `shop_files__orders`, unless you set `table_prefix`. With several destinations, Dogsled
-extracts once to a capture file, loads every destination from that file, and saves API
-and warehouse cursors only after all of them succeed. It doesn't save the list of files
-that a file resource reads, so the next run reads those files again.
+extracts once to a capture file, loads every destination from that file, and saves the
+state of every resource only after all of them succeed.
 
 `runner run` also takes `--full-refresh` to ignore saved cursors, `--resource` to run
 some of the pipeline's resources, and `--json` for machine-readable logs.
