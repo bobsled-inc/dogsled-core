@@ -1,26 +1,27 @@
 # Warehouse checkpoint benchmark
 
-This opt-in benchmark measures agentic checkpoint work with the real executor,
-scheduler, checkpoint commands, receipts and warehouse checkpoint store. Only the SQL
-transport is a deterministic double. Two changes are measured: batching payload
-INSERTs (transport) and reducing repeated snapshot processing (CPU and payload reads).
+This page describes an opt-in benchmark of agentic checkpoint work and reports its
+results. It's for maintainers who change the checkpoint stores. The first two
+measurements use the real executor, scheduler, checkpoint commands, receipts, and
+warehouse checkpoint store. Only the SQL transport is a deterministic double. They
+measure batching of payload `INSERT` statements (transport) and reduced repeated
+snapshot processing (CPU and payload reads). The later measurements run on real
+engines and cover the row layout, header tables, and runs of up to 10,000 assignments.
 
 ## Transport batching
 
-Warehouse checkpoint saves retain the existing version 2 snapshot and 64 KiB
-base64 chunks. Each INSERT carries at most seven chunks (448 KiB of encoded
-payload) and 21 bound values. SQL contains only quoted names and placeholders
-and is normally a few KiB. The separate 64 KiB SQL guard is a defensive ceiling
-for unexpectedly large namespace text; chunk count controls normal request size.
-Snapshot IDs and ordinals add less than 1 KiB per batch. Base64 and IDs need no
-JSON escaping; the remaining space below 1 MB accommodates driver parameter
-metadata and transport framing.
+Warehouse checkpoint saves keep the version 2 snapshot and 64 KiB base64 chunks.
+Each `INSERT` statement carries at most seven chunks (448 KiB of encoded payload) and
+21 bound values. SQL contains only quoted names and placeholders and is normally a few
+KiB. The separate 64 KiB SQL guard is a defensive ceiling for unexpectedly large
+namespace text; chunk count controls normal request size. Snapshot IDs and ordinals add
+less than 1 KiB per batch. Base64 and IDs need no JSON escaping; the remaining space
+under 1 MB accommodates driver parameter metadata and transport framing.
 
-The same parameterized multi-row `VALUES` syntax works through the existing
-PostgreSQL, Snowflake, BigQuery, and Databricks runners. PostgreSQL placeholders
-restart at `$1` in each request; the other runners use positional `?` markers.
-The final batch contains only its remaining chunks. A single-chunk snapshot still
-uses one INSERT.
+The same parameterized multi-row `VALUES` syntax works through the PostgreSQL,
+Snowflake, BigQuery, and Databricks runners. PostgreSQL placeholders restart at `$1` in
+each request; the other runners use positional `?` markers. The final batch contains
+only its remaining chunks. A single-chunk snapshot uses one `INSERT` statement.
 
 These are intentionally conservative application bounds, rather than attempts to
 maximize a provider's request limit:
@@ -28,22 +29,23 @@ maximize a provider's request limit:
 - [Snowflake recommends at most 1 MB including bound values](https://docs.snowflake.com/en/user-guide/query-size-limits), measured uncompressed for safety.
 - [BigQuery permits a 10 MB request, 10,000 parameters, and 1 MB unresolved GoogleSQL](https://docs.cloud.google.com/bigquery/quotas).
 - [PostgreSQL permits 65,535 query parameters](https://www.postgresql.org/docs/17/limits.html).
-- [Databricks documents 16 MiB query text for Statement Execution](https://docs.databricks.com/api/statement-execution/v1/statement-execution). The built-in runner uses its SQL driver; this benchmark does not establish a driver request ceiling.
+- [Databricks documents 16 MiB query text for Statement Execution](https://docs.databricks.com/api/statement-execution/v1/statement-execution).
+  The built-in runner uses its SQL driver; this benchmark doesn't establish a driver request
+  ceiling.
 
-The authoritative snapshot pointer and cleanup remain in the existing fenced
-transaction after every batch succeeds. The store checks cancellation before each
-batch and before committing the pointer, and retains lease renewal opportunities
-between batches and before the final pointer transaction when renewal is due.
-The renewal window includes retained-size reads and response delays. A single
-request that outlasts the lease still fails under the existing ownership fence;
-short leases need enough margin for individual warehouse requests. It does not
-retry ambiguous writes. Table layout, chunk ordinals, digests, public APIs, and
-stored snapshots are unchanged.
+The authoritative snapshot pointer and cleanup stay in the fenced transaction that
+runs after every batch succeeds. The store checks cancellation before each batch and
+before committing the pointer, and it can renew the lease between batches and before
+the final pointer transaction when renewal is due. The renewal window includes
+retained-size reads and response delays. A single request that outlasts the lease fails
+under the ownership fence; short leases need enough margin for individual warehouse
+requests. The store doesn't retry ambiguous writes. Batching doesn't change the table
+layout, chunk ordinals, digests, public APIs, or stored snapshots.
 
 ## Checkpoint processing
 
-The second benchmark measures state processing rather than transport batching.
-Every transition used to validate the whole snapshot about seven times: the store
+The second measurement covers state processing rather than transport batching. Before
+the change, every transition validated the whole snapshot about seven times: the store
 read and parsed the prior snapshot, `applyAgenticCheckpoint` parsed its input and
 result, the store parsed the result again before saving, and the coordinator parsed
 the response and applied the command again with two more parses. Each validation
@@ -52,7 +54,7 @@ the 100-assignment transport benchmark at 0 ms latency attributed 48% of samples
 row-schema construction and 84% to schema validation overall. Canonical hashing was
 11%.
 
-This change keeps the stored format and validation rules and removes repeated work:
+The change keeps the stored format and validation rules and removes repeated work:
 
 - Scalar and metadata row field schemas are built once; array and object columns
   keep their own recursive schemas, so exported JSON Schemas are unchanged.
@@ -69,15 +71,14 @@ This change keeps the stored format and validation rules and removes repeated wo
   it. The store transitions a private copy and validates the result once.
   `read()` always fetches and verifies the payload; bytes identical to the
   session's own commit skip only the second parse and hash.
-- The coordinator does not validate a response twice over. A later change replaced
-  this step: see [Checkpoint cost](agentic-state.md#checkpoint-cost). A command applied
-  to verified state is compared with the response, and any difference takes the
-  complete check, which reports the original error.
-- The store renews before the retained-size query, each staging batch and the
+- The coordinator doesn't validate a response twice over. Instead, it applies the
+  command to verified state and compares the result with the response, and any
+  difference takes the complete check, which reports the original error. For more
+  information, see [Checkpoint cost](agentic-state.md#checkpoint-cost).
+- The store renews before the retained-size query, each staging batch, and the
   pointer transaction only when a third of the lease has elapsed since the last
-  successful extension started.
-  Acquisition and every fenced pointer commit extend the lease, so back-to-back
-  saves no longer renew first; the commit remains fenced.
+  successful extension started. Acquisition and every fenced pointer commit extend
+  the lease, so back-to-back saves don't renew first; the commit remains fenced.
 - Rebuilding a reduce step hashes upstream output keys once instead of once per
   marker.
 
@@ -85,9 +86,9 @@ This change keeps the stored format and validation rules and removes repeated wo
 
 `map` is one map step. `plan` maps four fifths of the rows and then reduces groups
 of four in a second step, for the same assignment count. Every assignment returns
-accepted rows with evidence, a confidence and a reason. Instructions and input
+accepted rows with evidence, a confidence, and a reason. Instructions and input
 padding scale with the square root of plan size as in the transport benchmark, so
-larger plans cross INSERT batch boundaries. Dates are frozen, limits are unlimited,
+larger plans cross `INSERT` batch boundaries. Dates are frozen, limits are unlimited,
 and both versions write byte-identical payloads.
 
 The benchmark reports median executor and checkpoint time over repeated samples,
@@ -99,23 +100,24 @@ category.
 
 ## Reproduce
 
-Build the workspace first with `pnpm build`. From the repository root:
+Build the workspace first with `pnpm build`. From the repository root, run the following
+command:
 
-```sh
+```bash
 CHECKPOINT_BENCHMARK=1 pnpm --filter @bobsled-inc/model-spec exec vitest run \
   tests/unit/agentic/warehouse-checkpoint.bench.test.ts
 ```
 
-Settings: `CHECKPOINT_BENCHMARK_SIZES` (default `0,5,100,300`),
+The benchmark reads these settings: `CHECKPOINT_BENCHMARK_SIZES` (default `0,5,100,300`),
 `CHECKPOINT_BENCHMARK_SHAPES` (`map,plan`), `CHECKPOINT_BENCHMARK_LATENCY_MS`
 (simulated latency per runner request, default `0`), `CHECKPOINT_BENCHMARK_SAMPLES`
-(default `3`) and `CHECKPOINT_BENCHMARK_PROFILE` (a directory for CPU profiles). Allow
+(default `3`), and `CHECKPOINT_BENCHMARK_PROFILE` (a directory for CPU profiles). Allow
 up to an hour for the largest baseline cases.
 
 To compare with an earlier commit, run the same benchmark files there:
 
-```sh
-git worktree add /tmp/dogsled-baseline <baseline-commit>
+```bash
+git worktree add /tmp/dogsled-baseline BASELINE_COMMIT
 cp packages/model-spec/tests/unit/agentic/warehouse-checkpoint.bench.test.ts \
   /tmp/dogsled-baseline/packages/model-spec/tests/unit/agentic/
 cp packages/model-spec/tests/support/{agentic-benchmark,checkpoint-transport,snapshot-validations}.ts \
@@ -125,33 +127,34 @@ cp packages/model-spec/tests/support/{agentic-benchmark,checkpoint-transport,sna
   npx vitest run tests/unit/agentic/warehouse-checkpoint.bench.test.ts)
 ```
 
+Replace `BASELINE_COMMIT` with the commit to compare against.
+
 The benchmark is skipped in normal unit runs and never requires warehouse
 credentials or an inference service.
 
 ## Method
 
-The SQL transport stores chunk rows and models pointer visibility; it does not
-implement a provider SQL engine. Counts describe runner calls; a real driver may
+The SQL transport stores chunk rows and models pointer visibility; it doesn't
+implement a provider SQL engine. Counts describe runner calls; a real driver might
 submit, poll, or fetch through several network requests. Times use the real
 monotonic clock. Checkpoint time sums awaited `create` and `checkpoint` calls;
 executor time includes the full run. Payload bytes count base64 data, excluding
-SQL, IDs and driver framing. Snowflake transaction scripts include cleanup in the
+SQL, IDs, and driver framing. Snowflake transaction scripts include cleanup in the
 pointer request. Real heartbeat timers remain active, so long cases can include an
 extra renewal. Snapshot validations count complete `AgenticRunSnapshotSchema`
 parses; canonical digests count `json-canonicalize` calls. Elapsed times include
-CPU processing, transport-double work and simulated waits; the optional profile
+CPU processing, transport-double work, and simulated waits; the optional profile
 attributes CPU time.
 
-## Results: checkpoint processing
+## Checkpoint processing results
 
-Before is `main` at `8592f76`, which includes the batching, spend-cap and
-recovery changes. After is this change at `7c89138`; its later commits produce identical counts for
-every workload up to 100 assignments. Both ran the same benchmark
-files in separate worktrees. Timings are medians of the listed samples; the
-300-assignment baselines are single samples because each takes several minutes.
-Measured on one Apple M3 Max laptop with Node.js 25.9.0 while other jobs ran, so
-timings are indicative. Counts are deterministic, except that long runs can
-include an extra heartbeat renewal.
+Before is `main` at `8592f76`, which includes the batching, spend-cap, and recovery
+changes. After is this change at `7c89138`; its later commits produce identical counts
+for every workload up to 100 assignments. Both ran the same benchmark files in separate
+worktrees. Timings are medians of the listed samples; the 300-assignment baselines are
+single samples because each takes several minutes. Measured on one Apple M3 Max laptop
+with Node.js 25.9.0 while other jobs ran, so timings are indicative. Counts are
+deterministic, except that long runs can include an extra heartbeat renewal.
 
 **0 ms simulated request latency** (before → after):
 
@@ -188,7 +191,8 @@ Payload bytes and heap at 0 ms (before → after). Written bytes are identical:
 | plan  |         100 |              815,951 |           140,771,516 |    139,683,580 → 0 | 302.9 → 299.2 |         0.9 → 0.7 |
 | plan  |         300 |            2,096,976 |           966,945,744 |    964,149,776 → 0 | 318.8 → 348.5 |         1.9 → 1.5 |
 
-CPU attribution for one profiled 100-assignment run at 0 ms, inclusive seconds (before → after). Categories overlap:
+CPU attribution for one profiled 100-assignment run at 0 ms, inclusive seconds (before → after).
+Categories overlap:
 
 | Category                   |        map |       plan |
 | -------------------------- | ---------: | ---------: |
@@ -202,23 +206,23 @@ CPU attribution for one profiled 100-assignment run at 0 ms, inclusive seconds (
 | Bounded JSON scans         |  4.8 → 1.3 |  7.1 → 1.9 |
 | Garbage collection         |  3.8 → 0.3 |  5.9 → 0.6 |
 
-Payload bytes written do not change: every save still writes the whole snapshot.
+Payload bytes written don't change: every save still writes the whole snapshot.
 Peak heap is sampled after state calls and includes uncollected garbage. A session
-now retains the JSON text of its last committed snapshot, and the coordinator the
+retains the JSON text of its last committed snapshot, and the coordinator retains the
 last validated state and its JSON, for the session's lifetime.
 
-## Results: transport batching
+## Transport batching results
 
 Measured for the batching change with the earlier version of this benchmark: an
-executor that returned no output rows, 1, 5, 100 and 300 assignments, 1 ms
-simulated latency and single samples. These rows are not comparable with the
-processing results above.
+executor that returned no output rows, 1, 5, 100, and 300 assignments, 1 ms
+simulated latency, and single samples. These rows aren't comparable with the
+processing results in the preceding section.
 
-Results are single local observations with the simulated latency above, not
-production throughput predictions. Deterministic query-count assertions in
+Results are single local observations with the simulated latency stated in this
+section, not production throughput predictions. Deterministic query-count assertions in
 `warehouse-batching.test.ts` protect the request reduction without wall-time gates.
 
-Before → after; times are seconds. Both versions use 1 ms simulated request latency.
+Before → after; times are seconds. Both versions use 1 ms simulated request latency:
 
 | Assignments | Payload INSERTs | Total runner requests | Payload bytes (both) | Checkpoint elapsed | Executor elapsed  |
 | ----------- | --------------- | --------------------- | -------------------- | ------------------ | ----------------- |
@@ -236,42 +240,53 @@ Operation counts for the same runs (before → after):
 | 100         | 3 → 3 | 206 → 206 | 204 → 204     | 202 → 202     | 203 → 203           | 203 → 203       |
 | 300         | 3 → 3 | 615 → 615 | 604 → 604     | 602 → 602     | 603 → 603           | 603 → 603       |
 
-A separate matched five-assignment run with **50 ms simulated request latency** used 29 → 13 payload INSERTs and 99 → 83 total runner requests. Checkpoint elapsed time was 5.102 → 4.279 seconds (16.1% lower); executor elapsed was 5.721 → 4.894 seconds. Payload bytes remained 1,599,452.
+A separate matched five-assignment run with **50 ms simulated request latency** used
+29 → 13 payload `INSERT` statements and 99 → 83 total runner requests. Checkpoint
+elapsed time was 5.102 → 4.279 seconds (16.1% lower); executor elapsed was
+5.721 → 4.894 seconds. Payload bytes remained 1,599,452.
 
-At 1 ms simulated latency, CPU and transport-double work dominate the larger plans; elapsed-time differences are small relative to total execution time and run-to-run variability. The higher-latency case shows the benefit of fewer serialized requests under simulated transport latency. Neither measurement establishes a real-provider or production speedup. Compare versions within a row: padding differs across plan sizes.
+At 1 ms simulated latency, CPU and transport-double work dominate the larger plans;
+elapsed-time differences are small relative to total execution time and run-to-run
+variability. The higher-latency case shows the benefit of fewer serialized requests
+under simulated transport latency. Neither measurement establishes a real-provider or
+production speedup. Compare versions within a row: padding differs across plan sizes.
 
-Measured on Node.js 25.9.0 with pnpm 10.30.2 on macOS arm64. These are single observations without statistical significance claims. The initial 300-assignment run exceeded the old five-minute benchmark harness timeout; the completed result used the documented fifteen-minute harness limit with unchanged workload and production settings.
+Measured on Node.js 25.9.0 with pnpm 10.30.2 on macOS arm64. These are single
+observations without statistical significance claims. The initial 300-assignment run
+exceeded the old 5-minute benchmark harness timeout; the completed result used the
+documented 15-minute harness limit with unchanged workload and production settings.
 
 After tightening renewal around slow warehouse requests, a five-assignment
-50 ms simulated-latency rerun retained 13 payload INSERTs, 83 total runner
+50 ms simulated-latency rerun retained 13 payload `INSERT` statements, 83 total runner
 requests, and 1,599,452 payload bytes (4.139 s checkpoint elapsed; 4.672 s executor
-elapsed). The tables above capture the initial batching measurements. The
+elapsed). The preceding tables capture the initial batching measurements. The
 follow-up changes when renewals become due; the frozen-date benchmark keeps
 its fast-path request counts unchanged.
 
 ## Row layout
 
-The [row layout](agentic-state.md#row-layout) writes only what changed, so what a checkpoint writes
-no longer grows with the run. This benchmark measures it on real engines: DuckDB in process
-and PostgreSQL over a local socket. It uses the workloads above and counts every statement at the
-runner boundary. Each run is the real executor, scheduler, receipts and store. Only the model call
-is synthetic, and it returns at once, so these numbers are store overhead and not run length.
+The [row layout](agentic-state.md#row-layout) writes only what changed, so what a checkpoint
+writes doesn't grow with the run. This benchmark measures it on real engines: DuckDB in process
+and PostgreSQL over a local socket. It uses the workloads described earlier and counts every
+statement at the runner boundary. Each run is the real executor, scheduler, receipts, and store.
+Only the model call is synthetic, and it returns immediately, so these numbers are store overhead
+and not run length. To run the benchmark, use the following command:
 
-```sh
+```bash
 CHECKPOINT_BENCHMARK=1 pnpm --filter @bobsled-inc/model-spec exec vitest run \
   tests/integration/agentic-row-state.bench.test.ts
 ```
 
-Settings: `CHECKPOINT_BENCHMARK_STORES` (`file`, `duckdb-run-file`, `duckdb-shared`,
-`postgres-warehouse`, `postgres-rows`), `CHECKPOINT_BENCHMARK_SIZES`,
-`CHECKPOINT_BENCHMARK_SHAPES`, `CHECKPOINT_BENCHMARK_SAMPLES` and
+The benchmark reads these settings: `CHECKPOINT_BENCHMARK_STORES` (`file`, `duckdb-run-file`,
+`duckdb-shared`, `postgres-warehouse`, `postgres-rows`), `CHECKPOINT_BENCHMARK_SIZES`,
+`CHECKPOINT_BENCHMARK_SHAPES`, `CHECKPOINT_BENCHMARK_SAMPLES`, and
 `CHECKPOINT_BENCHMARK_LATENCY_MS`. The PostgreSQL stores use the settings in
 `tests/integration/warehouse/README.md`. `postgres-rows` is `createWarehouseRowStore`.
 
 Measured on one Apple M3 Max laptop with Node.js 25.9.0, and PostgreSQL 17 in Docker on the same
 machine, while other jobs ran. Before and after ran in the same session on the same code, so compare
 within a row; timings are indicative. Timings are medians of the listed samples. The 1,000-assignment
-row-layout PostgreSQL figure is the median of three runs of 492, 567 and 1,858 ms per assignment; the
+row-layout PostgreSQL figure is the median of three runs of 492, 567, and 1,858 ms per assignment; the
 slowest ran during a load spike that slowed the coordinator by the same factor. Statement and byte
 counts are deterministic.
 
@@ -295,9 +310,9 @@ a delay per statement, as the transport benchmark does:
 | map   |         100 |              18.43 → 4.14 |       1,143.6 → 296.2 |
 | plan  |         100 |              19.02 → 4.18 |       1,181.4 → 323.6 |
 
-**DuckDB project** (file store → one DuckDB file per run). DuckDB could not hold checkpoints
-before, so the file store is the baseline. It issues no statements. Each rewrite is a full snapshot
-with an fsync:
+**DuckDB project** (file store → one DuckDB file per run). Without the row layout, DuckDB can't
+hold checkpoints, so the file store is the baseline. It issues no statements. Each rewrite is a
+full snapshot with an fsync:
 
 | Shape | Assignments | Samples | Before: file rewrites per assignment | After: statements per assignment | Checkpoint ms per assignment | Run ms per assignment |
 | ----- | ----------: | :-----: | -----------------------------------: | -------------------------------: | ---------------------------: | --------------------: |
@@ -309,7 +324,8 @@ with an fsync:
 | plan  |         100 |  3 / 3  |                                 4.10 |                             4.17 |                 263.8 → 44.3 |          305.3 → 87.3 |
 | plan  |         300 |  3 / 3  |                                 4.03 |                             4.06 |                675.8 → 121.6 |         797.9 → 241.4 |
 
-**Data each run sends or rewrites.** The old stores grow with the square of the run:
+**Data each run sends or rewrites.** The file and warehouse stores grow with the square of the
+run:
 
 | Assignments | File store rewrites (MB) | PostgreSQL warehouse store sends (MB) | Row store sends (MB) |
 | ----------: | -----------------------: | ------------------------------------: | -------------------: |
@@ -329,52 +345,53 @@ with an fsync:
 | plan  |         100 |                      4.19 |        209 |                         61.1 |                 102.1 |
 | plan  |         300 |                      4.07 |        610 |                        131.6 |                 243.5 |
 
-These counts predate two later checks. Setup now confirms what the tables are, which adds up to
-three statements per run, and a DuckDB `checkpoint_store` repeats that on every operation, which
-adds about 11 ms to each. A load that rebuilds a run from its rows checks the total first, which
-adds one statement, and it names the writes it reads, which adds one for each 1,024 past the first.
+These counts were measured before two checks were added. Setup confirms what the tables are,
+which adds up to three statements per run, and a DuckDB `checkpoint_store` repeats that on every
+operation, which adds about 11 ms to each. A load that rebuilds a run from its rows checks the
+total first, which adds one statement, and it names the writes it reads, which adds one for each
+1,024 past the first.
 
 Statements per assignment settle at four: two per model call, plus a fixed cost per run. In these
-figures time per assignment still grows with the run, but no longer because of storage. The
-coordinator and the store each validated the whole snapshot on every checkpoint: a CPU profile put
-80% of a 1,000-assignment run on a run file inside schema validation, and 77% at 300. A later change
-removed that cost. See [checkpoint cost](agentic-state.md#checkpoint-cost) for the figures since.
+figures, time per assignment grows with the run, but not because of storage. When this was measured,
+the coordinator and the store each validated the whole snapshot on every checkpoint: a CPU profile
+put 80% of a 1,000-assignment run on a run file inside schema validation, and 77% at 300. Verified
+checkpoints removed that cost. For the resulting figures, see
+[Checkpoint cost](agentic-state.md#checkpoint-cost).
 
 **What the limits looked like at 2,000 rows.** To see whether the store could hold more, this was
-measured with the row limits temporarily raised. At 2,000 assignments on a run file, statements stayed at
-4.01 per assignment, the run sent 12.3 MB, and peak heap was 623 MiB with 863 MiB resident, so storage
-and memory hold up. Time does not. Overhead reached 1,003 ms per assignment, double the
+measured with the row limits temporarily raised. At 2,000 assignments on a run file, statements
+stayed at 4.01 per assignment, the run sent 12.3 MB, and peak heap was 623 MiB with 863 MiB
+resident, so storage and memory hold up. Time doesn't. Overhead reached 1,003 ms per assignment, double the
 1,000-assignment figure, so a run's total overhead grows with the square of its size: 33 minutes at
 2,000, and on the same curve about 3.5 hours at 5,000 and 14 hours at 10,000, before any model time.
-Checkpoint validation no longer reads the whole snapshot, so that curve is gone, and the same run
-now takes seconds. See [row store limits](agentic-state.md#row-store-limits) for the limits that
-followed, and [the row store at 10,000 assignments](#row-store-at-10000-assignments) for their
-measurement.
+Checkpoint validation doesn't read the whole snapshot, so that curve is gone, and the same run takes
+seconds. For the limits, see [Row store limits](agentic-state.md#row-store-limits). For their
+measurement, see [Row store at 10,000 assignments](#row-store-at-10000-assignments).
 
 ## Row store header tables
 
 The row store keeps one header row per run, and every checkpoint ends with one fenced update of that
 row. So the question for a warehouse is what those updates do as runs are added, and how many tables
-they need. This benchmark starts that many real runs at once, each in its own process so that they
-contend at the database rather than for one event loop. Every statement is timed at the runner
-boundary. The model call is synthetic and returns at once, which is the worst case for the table:
-nothing spaces the updates out.
+they need. This benchmark starts that many real runs at the same time, each in its own process so
+that they contend at the database rather than for one event loop. Every statement is timed at the
+runner boundary. The model call is synthetic and returns immediately, which is the worst case for
+the table: nothing spaces the updates out. To run the benchmark, use the following command:
 
-```sh
+```bash
 CHECKPOINT_BENCHMARK=1 pnpm --filter @bobsled-inc/model-spec exec vitest run \
   tests/integration/warehouse/row-store-contention.bench.test.ts
 ```
 
 It runs on PostgreSQL with `DOGSLED_MODEL_SPEC_INTEGRATION_WAREHOUSE=postgres` and the settings in
 `tests/integration/warehouse/README.md`, and on Snowflake with
-`DOGSLED_MODEL_SPEC_CHECKPOINT_INTEGRATION` and `DOGSLED_MODEL_SPEC_CHECKPOINT_SCHEMA`. Settings:
-`CHECKPOINT_BENCHMARK_RUNS` (default `1,4,8,16`), `CHECKPOINT_BENCHMARK_ASSIGNMENTS` (per run,
-default `100`), `CHECKPOINT_BENCHMARK_SAMPLES` (default `3`), `CHECKPOINT_BENCHMARK_MODEL_MS`
-(default `0`), `CHECKPOINT_BENCHMARK_HEADER_TABLES` (the size of the Snowflake header set to measure,
-where `1` is one table, default the size that ships),
-`CHECKPOINT_BENCHMARK_STORE` (`warehouse` for the store this replaces) and
-`CHECKPOINT_BENCHMARK_OUTPUT` (a file for one JSON line per sample). On Snowflake, 30 assignments and
-one sample are enough: 16 runs on one table take about ten minutes.
+`DOGSLED_MODEL_SPEC_CHECKPOINT_INTEGRATION` and `DOGSLED_MODEL_SPEC_CHECKPOINT_SCHEMA`. The
+benchmark reads these settings: `CHECKPOINT_BENCHMARK_RUNS` (default `1,4,8,16`),
+`CHECKPOINT_BENCHMARK_ASSIGNMENTS` (per run, default `100`), `CHECKPOINT_BENCHMARK_SAMPLES`
+(default `3`), `CHECKPOINT_BENCHMARK_MODEL_MS` (default `0`), `CHECKPOINT_BENCHMARK_HEADER_TABLES`
+(the size of the Snowflake header set to measure, where `1` is one table, default the size that
+Dogsled uses), `CHECKPOINT_BENCHMARK_STORE` (`warehouse` for the warehouse store, which the row
+store replaces), and `CHECKPOINT_BENCHMARK_OUTPUT` (a file for one JSON line per sample). On
+Snowflake, 30 assignments and one sample are enough: 16 runs on one table take about ten minutes.
 
 **PostgreSQL 17, real engine.** 100 assignments per run, the median of 3 samples of each measure, on
 one Apple M3 Max laptop with Node.js 25.9 and PostgreSQL in Docker, while other jobs ran:
@@ -402,12 +419,12 @@ run, gives each group its own header table and its own rows table, with no chang
 |           16 |                      52.1 |     3.3 |        6,219 / 8,034 ms |                     243.6 |    15.2 |          657 / 2,567 ms |
 
 No run failed in any configuration. Statements per assignment were 4.57 to 4.93 on one table and 4.57
-to 4.59 across eight schemas. They are above four because a 30-assignment run has a larger fixed share, and on one
-table a run that waits renews its lease more often.
+to 4.59 across eight schemas. They are more than four because a 30-assignment run has a larger
+fixed share, and on one table a run that waits renews its lease more often.
 
 Latency per statement with one run: a header update 550 ms, a row insert 532 ms, a read about 290 ms,
-a table setup statement 234 ms and the first-row script 1,631 ms. Row inserts stay at 500 to 590 ms
-here, but that does not show that appends are free. On one table the header queue holds inserts to
+a table setup statement 234 ms, and the first-row script 1,631 ms. Row inserts stay at 500 to 590 ms
+here, but that doesn't show that appends are free. On one table the header queue holds inserts to
 about two a second, and the runs across 8 schemas split the rows table as well as the headers. The
 first-row script queues on its guard, up to 13 seconds with 16 runs starting together, but it runs
 once per run.
@@ -438,11 +455,11 @@ No run failed. Each row is one sample, and passes with the same number of runs d
 19%, 67.5 against 80.2 calls a minute at 4 runs, so only large gaps mean anything. With 16 runs a
 header update's median stayed at its single-run value on both sizes: 602 ms against 599 on 8
 tables, and 549 ms against 589 on 16. So 8 was enough in this sample, and 16 improved only the p95,
-because 16 runs cannot all get a table of their own from a hash of 8. Four tables were not
-measured, but they would put about four runs on each, and four runs on one table took 1,133 ms.
+because 16 runs can't all get a table of their own from a hash of 8. Four tables weren't
+measured, but a hash puts about four of 16 runs on each, and four runs on one table took 1,133 ms.
 
 The limit then moved, probably to the rows table. Row inserts stayed under 700 ms up to 8 runs and
-reached 2.2 seconds at 16. Counting each pass's row inserts over its elapsed time, they levelled off
+reached 2.2 seconds at 16. Counting each pass's row inserts over its elapsed time, they leveled off
 at 4.3 and 4.6 a second with 16 runs on the two sizes, and the total stopped near 130 calls a
 minute. The spread across schemas went further, to 243.6, which is consistent with its having eight
 rows tables. At 16 runs in this sample, a set of 8 tables gave 2.4 times the total of one table,
@@ -455,9 +472,9 @@ Its transaction scripts took 2,033 ms each at the median. It writes the whole ru
 checkpoint, so its writes get larger as a run grows, but neither store was measured at 1,000 rows
 here.
 
-**What ships: one header table on PostgreSQL, and a fixed set of 8 on Snowflake.**
+**What Dogsled uses: one header table on PostgreSQL, and a fixed set of 8 on Snowflake.**
 
-- **PostgreSQL:** measured above, runs do not contend. A fixed set would add nothing.
+- **PostgreSQL:** measured in the preceding table, runs don't contend. A fixed set adds nothing.
 - **Snowflake:** 8 header tables, chosen by a hash of the run. In this sample it was the smaller of
   the two sizes measured that kept a header update near its single-run median at 16 runs. Eight
   tables also divide the queue of waiting statements, which
@@ -471,38 +488,42 @@ its cursor lives there.
 ## Row store at 10,000 assignments
 
 The [row store limits](agentic-state.md#row-store-limits) come from this measurement. It runs the
-real executor, scheduler, receipts and store with the synthetic workload above, at a payload that
-keeps each assignment the same size at every run size, about 4.2 KB and 134 JSON values, and a
-model call that returns at once. Each run goes through three processes, so that the peak memory of
-each is its own: the first starts the run and stops it once 90% of its assignments are done, the
-second resumes it as after a crash and finishes it, and the third opens the finished run again.
+real executor, scheduler, receipts, and store with the synthetic workload described earlier, at a
+payload that keeps each assignment the same size at every run size, about 4.2 KB and 134 JSON
+values, and a model call that returns immediately. Each run goes through three processes, so that
+the peak memory of each is its own: the first starts the run and stops it after 90% of its
+assignments are done, the second resumes it as after a crash and finishes it, and the third opens
+the finished run again. To run the benchmark, use the following command:
 
-```sh
+```bash
 CHECKPOINT_BENCHMARK=1 pnpm --filter @bobsled-inc/model-spec exec vitest run \
   tests/integration/agentic-row-limits.bench.test.ts
 ```
 
-Settings: `CHECKPOINT_BENCHMARK_STORES` (`duckdb-run-file`, `duckdb-shared`, `postgres-rows` and
-`snowflake-rows`, and `file` and `postgres-warehouse` for the stores they replace),
-`CHECKPOINT_BENCHMARK_SIZES` (default `1000,2000,5000,10000`), `CHECKPOINT_BENCHMARK_SHAPES`,
-`CHECKPOINT_BENCHMARK_STOP_SHARE` (default `0.9`), `CHECKPOINT_BENCHMARK_PUBLISH=1` for a publisher
-that writes nothing, `CHECKPOINT_BENCHMARK_PAYLOAD` (smaller makes each assignment larger),
-`CHECKPOINT_BENCHMARK_NODE_OPTIONS`, for example a heap limit, and `CHECKPOINT_BENCHMARK_OUTPUT`.
-`CHECKPOINT_BENCHMARK_BULK` is the number of assignments a run on a warehouse row store leaves to
-its resume when the rest is written in bulk, 40 by default on `snowflake-rows` and none elsewhere.
-In bulk mode, `CHECKPOINT_BENCHMARK_PUBLICATION=1` also publishes the finished run, and
-`CHECKPOINT_BENCHMARK_PHASES` chooses the phases. PostgreSQL uses the settings in
-`tests/integration/warehouse/README.md`, and Snowflake the two checkpoint variables there.
+The benchmark reads these settings: `CHECKPOINT_BENCHMARK_STORES` (`duckdb-run-file`,
+`duckdb-shared`, `postgres-rows`, and `snowflake-rows`, and `file` and `postgres-warehouse` for
+the stores they replace), `CHECKPOINT_BENCHMARK_SIZES` (default `1000,2000,5000,10000`),
+`CHECKPOINT_BENCHMARK_SHAPES`, `CHECKPOINT_BENCHMARK_STOP_SHARE` (default `0.9`),
+`CHECKPOINT_BENCHMARK_PUBLISH=1` for a publisher that writes nothing,
+`CHECKPOINT_BENCHMARK_PAYLOAD` (smaller makes each assignment larger),
+`CHECKPOINT_BENCHMARK_NODE_OPTIONS` (for example, a heap limit), and
+`CHECKPOINT_BENCHMARK_OUTPUT`. `CHECKPOINT_BENCHMARK_BULK` is the number of assignments a run on a
+warehouse row store leaves to its resume when the rest is written in bulk, 40 by default on
+`snowflake-rows` and none elsewhere. In bulk mode, `CHECKPOINT_BENCHMARK_PUBLICATION=1` also
+publishes the finished run, and `CHECKPOINT_BENCHMARK_PHASES` chooses the phases. PostgreSQL uses
+the settings in `tests/integration/warehouse/README.md`, and Snowflake the two checkpoint variables
+there.
 
 Measured on one Apple M3 Max laptop with Node.js 25.9.0, and PostgreSQL 17 in Docker on the same
 machine, one sample of each row with nothing else running. Per assignment is the time between model
 calls over the last quarter of the first process, which covers both checkpoints of a call and the
 coordinator's work. Set up runs from the start of a run to its first model call, and complete is the
 `complete` checkpoint. Resume runs from the start of the second process to its first model call:
-opening the run, validating it and starting a new execution window. Reopen is opening the finished
-run in the third process. Peak memory is the largest resident set of the three processes, about 270 MiB of which is
-the process itself, and open run is the heap that the second process still held for the run after
-a collection. Statements stayed at 4.0 per model call on PostgreSQL at every size.
+opening the run, validating it, and starting a new execution window. Reopen is opening the finished
+run in the third process. Peak memory is the largest resident set of the three processes, about
+270 MiB of which is the process itself, and open run is the heap that the second process still
+held for the run after a collection. Statements stayed at 4.0 per model call on PostgreSQL at
+every size.
 
 | Store                     | Assignments | Per assignment | Set up | Complete | Resume | Reopen | Peak memory | Open run |
 | ------------------------- | ----------: | -------------: | -----: | -------: | -----: | -----: | ----------: | -------: |
@@ -521,10 +542,10 @@ a collection. Statements stayed at 4.0 per model call on PostgreSQL at every siz
 
 **Before and after.** Before is v0.1.10, measured with the row limits temporarily raised, on the
 same machine and harness. At 1,000 that is v0.1.10 as released. Opening a run, starting a new
-execution window and completing a run each validate the whole run fewer times now, so resuming
-takes 34 to 43% less time and completing a run 37 to 42% less. Reopening a finished run takes up to
-13% more, because the opened run is now kept as verified state, which is what makes the next
-command cheap:
+execution window, and completing a run each validate the whole run fewer times than in v0.1.10,
+so resuming takes 34 to 43% less time and completing a run 37 to 42% less. Reopening a finished
+run takes up to 13% more, because the opened run is kept as verified state, which is what makes
+the next command cheap:
 
 | Store                     | Assignments | Per assignment |            Resume |         Complete |           Reopen |         Peak memory |
 | ------------------------- | ----------: | -------------: | ----------------: | ---------------: | ---------------: | ------------------: |
@@ -541,8 +562,8 @@ reduces groups of four holds 199 JSON values per assignment, so at 10,000 it is 
 a pause, 4.7 seconds, builds and appends the 8,000 assignments of its first step. Published uses a
 publisher that writes nothing, so its complete column is everything from the last model call to the
 end. Publication proves ownership by reading the whole run again, two times before the first model
-call and five after the last, and each read of 10,000 assignments takes about 2.5 seconds. Larger assignments use a
-payload that brings 10,000 of them to 131 MB, just inside the 128 MiB limit:
+call and five after the last, and each read of 10,000 assignments takes about 2.5 seconds. Larger
+assignments use a payload that brings 10,000 of them to 131 MB, close to the 128 MiB limit:
 
 | Workload                | Assignments |                Snapshot | Per assignment | Set up | Complete | Resume | Reopen | Peak memory | Open run |
 | ----------------------- | ----------: | ----------------------: | -------------: | -----: | -------: | -----: | -----: | ----------: | -------: |
@@ -554,8 +575,9 @@ payload that brings 10,000 of them to 131 MB, just inside the 128 MiB limit:
 | Map, larger assignments |      10,000 | 130.8 MB, 1.34 M values |         3.0 ms |  5.1 s |    2.2 s |  8.1 s |  5.5 s |    3.78 GiB |  163 MiB |
 
 **Memory under a heap limit.** V8 collects lazily on a machine with plenty of memory, so the peak
-resident sets above say little about what a run needs. These ran 10,000 assignments, the resume and
-the reopen, with `--max-old-space-size` set through `CHECKPOINT_BENCHMARK_NODE_OPTIONS`, starting at
+resident sets in the preceding tables say little about what a run needs. These ran 10,000
+assignments, the resume and the reopen, with `--max-old-space-size` set through
+`CHECKPOINT_BENCHMARK_NODE_OPTIONS`, starting at
 256 MiB and stopping at the first heap that passed. Each smaller heap failed with V8 out of memory.
 A run takes longer under a tight heap: resuming the map workload took 9.2 seconds in 384 MiB, against
 6.9 without a limit.
@@ -569,15 +591,15 @@ A run takes longer under a tight heap: resuming the map workload took 9.2 second
 ### On Snowflake
 
 A checkpoint on Snowflake took about a second here, so running every assignment of a
-10,000-assignment run would take hours. In bulk mode, the default for `snowflake-rows`, the first process instead
-starts another run of the same size and stops it at its first model call, which times setting up and
-sealing the whole run. The second writes the measured run with all but its last 40 assignments done,
-through the store's own backend and batched inserts. The third resumes it and finishes it, the fourth
-reopens it, and with `CHECKPOINT_BENCHMARK_PUBLICATION=1`, as here, a fifth publishes it through a
-publisher that writes nothing. Opening the run
-through the store verifies every write and validates the whole run, so a mistake in the bulk writer
-reads as a damaged run, never as a fast one. Each run has a schema of its own, which the benchmark
-drops afterwards. One sample per size, on a real account, from the same laptop:
+10,000-assignment run takes hours. In bulk mode, the default for `snowflake-rows`, the first
+process instead starts another run of the same size and stops it at its first model call, which
+times setting up and sealing the whole run. The second writes the measured run with all but its
+last 40 assignments done, through the store's own backend and batched inserts. The third resumes
+it and finishes it, the fourth reopens it, and with `CHECKPOINT_BENCHMARK_PUBLICATION=1`, as here,
+a fifth publishes it through a publisher that writes nothing. Opening the run through the store
+verifies every write and validates the whole run, so a mistake in the bulk writer reads as a
+damaged run, never as a fast one. Each run has a schema of its own, which the benchmark drops
+afterwards. One sample per size, on a real account, from the same laptop:
 
 | Store     | Assignments | Per assignment | Set up | Complete | Resume | Reopen | Peak memory | Open run |
 | --------- | ----------: | -------------: | -----: | -------: | -----: | -----: | ----------: | -------: |
@@ -589,11 +611,11 @@ drops afterwards. One sample per size, on a real account, from the same laptop:
 Per assignment is the time between model calls over the last ten of the 40 that the resume runs:
 four statements per model call at every size, at about 0.6 seconds each. Set up includes about ten
 seconds of creating the store's tables in a new schema, which a schema pays once. Peak memory leaves
-out the bulk writer, which is not part of a run.
+out the bulk writer, which isn't part of a run.
 
 Every step that reads or writes the whole run is many statements there, and the session renews its
 lease between them, so what the lease has to outlast is one statement or one stretch of local work.
-Under the default lease of two minutes, a statement may take 60 seconds and a stretch starts with 108. Load is opening the finished run, and publication's reads are the opening read and the seven
+Under the default lease of two minutes, a statement can take 60 seconds and a stretch starts with 108. Load is opening the finished run, and publication's reads are the opening read and the seven
 that prove ownership:
 
 | Assignments |                  Seal |                  Load | Publication's reads | Longest statement | Longest stretch |
@@ -610,17 +632,16 @@ most 1,024 writes, and one of them also holds every sealed assignment. With the 
 statement 3.2 seconds and the longest stretch 7.1, and resuming took 42 seconds at 2.83 GiB peak.
 
 The shortest lease, 10 seconds, leaves five seconds per statement, and a statement in a run of 1,000
-took 3.2, so it does not suit Snowflake at any size. The measurement took about 71 minutes of
+took 3.2, so it doesn't suit Snowflake at any size. The measurement took about 71 minutes of
 warehouse time: 34 for `cloud-row-store.test.ts`, with its case at the limit, 26 for the four sizes
 with publication, and 11 for the largest checkpoint.
 
-## Remaining work
+## Limitations
 
-The warehouse store still validates the whole new state on every transition, so its
-total work grows with the square of plan size. It also writes the
-whole snapshot on each save, and issues a pointer read, a retained-size scan, its
-payload INSERTs and the fenced pointer commit; the row layout removes that for a host
-that opts in. Batching and reuse do not change billable dispatch
-reservations, result acceptance, usage accounting, cursor or publication semantics.
-Measure representative applications on real providers before drawing conclusions
-about end-to-end production speedups.
+The warehouse store validates the whole new state on every transition, so its total work grows
+with the square of plan size. It also writes the whole snapshot on each save, and issues a pointer
+read, a retained-size scan, its payload `INSERT` statements, and the fenced pointer commit; the row
+layout removes that for a host that opts in. Batching and reuse don't change billable dispatch
+reservations, result acceptance, usage accounting, or cursor or publication semantics. Measure
+representative applications on real providers before you draw conclusions about end-to-end
+production speedups.

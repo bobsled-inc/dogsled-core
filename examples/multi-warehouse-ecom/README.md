@@ -1,16 +1,35 @@
 # Self-hosted multi-warehouse shop
 
-This public example contains only fictional data: eight customers, six products
-and 16 orders worth 1360 units. It loads CSV through the built-in file source to
-DuckDB and Postgres, executes models on both warehouses, validates metrics and
-relationships, and joins Postgres customers with DuckDB orders through a mixed
-model. It needs no hosted application or managed connection references.
+This example loads a fictional shop's CSV exports into DuckDB and PostgreSQL with one
+extraction, builds models in both databases, and joins data across them. It runs on
+your machine and needs no hosted service or cloud account.
 
-Run `pnpm e2e:multi-warehouse-ecom` with Docker available. The script provisions a
-disposable local Postgres container on a random port and writes the corresponding
-local config. It checks exact counts and revenue on both engines.
+## What the example shows
 
-1. Copy the committed project to a disposable directory, then start its local database:
+- Fictional data: eight customers, six products, and 16 orders with a total amount
+  of 1,360.
+- The built-in `local` file source loading into two named destinations in one run.
+- Models that run in DuckDB and in PostgreSQL.
+- A model, `mixed_order_report`, that joins PostgreSQL customers with DuckDB orders.
+- Two metrics, two relationships, and a verified query that Dogsled validates as
+  metadata.
+
+## Before you begin
+
+- Clone the Dogsled Core repository.
+- Install Node.js 24 or later, and Docker with Docker Compose.
+- Install Dogsled so that the `dogsled` command is on your `PATH`.
+
+## Run the example
+
+In a source checkout that you set up with `pnpm run setup`,
+`pnpm e2e:multi-warehouse-ecom` runs the same steps automatically. It starts a
+disposable PostgreSQL container on a random port, writes the matching local
+configuration, and checks the exact counts and revenue in both databases. To run the
+steps yourself, follow these steps:
+
+1. From the repository root, copy the example to a disposable folder, start its
+   PostgreSQL server, and configure the copied project:
 
    ```bash
    cp -R examples/multi-warehouse-ecom /tmp/dogsled-multi-warehouse-ecom
@@ -22,11 +41,13 @@ local config. It checks exact counts and revenue on both engines.
    docker compose exec postgres psql -U postgres -d showcase -c 'CREATE SCHEMA IF NOT EXISTS ecommerce'
    ```
 
-   Postgres binds a random loopback port, avoiding a local database conflict.
-   `configure-postgres.mjs` changes that port in the copied integration and
-   `destinations.json`; it leaves the committed fictional project shape intact.
+   PostgreSQL listens on a random loopback port, so it doesn't conflict with a local
+   database. The `configure-postgres.mjs` script writes that port into the copied
+   `integrations/local_pg.yml` and `destinations.json` files and changes nothing
+   else.
 
-2. Use the same destination JSON and single extraction as the automated test:
+1. Load the CSV exports into both databases with one extraction, build the models,
+   and query the results:
 
    ```bash
    cat destinations.json
@@ -37,32 +58,51 @@ local config. It checks exact counts and revenue on both engines.
    docker compose exec postgres psql -U postgres -d showcase -c 'SELECT count(*), SUM(amount) FROM ecommerce.postgres_order_summary'
    ```
 
-   Expect 8 customers, 6 products and 16 orders on each engine. Both summary queries
-   return 16 orders and 1360 revenue units. The committed JSON contains:
+   Each database has 8 customers, 6 products, and 16 orders. Both summary queries
+   return 16 orders and a total of 1,360.
 
-   ```json
-   [
-     { "name": "local_db", "type": "duckdb", "db_path": "data.duckdb", "schema": "main" },
-     {
-       "name": "postgres",
-       "type": "postgres",
-       "host": "127.0.0.1",
-       "port": 5432,
-       "database": "showcase",
-       "schema": "ecommerce",
-       "username": "postgres",
-       "password": "$SHOWCASE_PG_PASSWORD"
-     }
-   ]
-   ```
+1. To remove the PostgreSQL server, run `docker compose down --volumes`.
 
-   The port shown above is the initial placeholder; the configure command replaces it.
-   `secrets.example.yml` lists only the environment variables used by this local
-   example. Install Dogsled in the copied project if its public runner imports
-   cannot resolve. No cloud account is configured by these files.
+The committed `destinations.json` file contains the following destinations. The
+`port` value is a placeholder that `configure-postgres.mjs` replaces:
 
-3. Remove this example's service with `docker compose down --volumes`.
+```json
+[
+  {
+    "name": "local_db",
+    "type": "duckdb",
+    "db_path": "data.duckdb",
+    "schema": "main"
+  },
+  {
+    "name": "postgres",
+    "type": "postgres",
+    "host": "127.0.0.1",
+    "port": 5432,
+    "database": "showcase",
+    "schema": "ecommerce",
+    "username": "postgres",
+    "password": "$SHOWCASE_PG_PASSWORD",
+    "auth_env_vars": ["SHOWCASE_PG_PASSWORD"]
+  }
+]
+```
 
-Known limitation: the VQ CLI currently queries API sources. The warehouse VQ here
-is validated as metadata and its exact SQL is run using `dogsled query`; the verified-query example
-separately proves parameterized VQ CLI execution against the local API.
+The `secrets.example.yml` file lists only the environment variables that this local
+example uses.
+
+## Limitations
+
+The `dogsled vq` command runs verified queries over API sources only. This example's
+verified query, `vqs/shop_revenue.yml`, reads a warehouse model, so Dogsled validates
+it as metadata, and the automated check runs its SQL with `dogsled query`. For
+verified queries that `dogsled vq` runs with parameters, see the
+[semantic metadata and verified queries example](../semantic-layer-vq/).
+
+## What's next
+
+- [Build models](../../docs/guides/build-models.md): run models across warehouses.
+- [Semantic model](../../docs/guides/semantic-model.md): describe metrics,
+  relationships, and verified queries.
+- [One extraction, three destinations](../fan-out/): load one extraction into
+  DuckDB, PostgreSQL, and JSON Lines files.

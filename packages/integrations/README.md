@@ -1,10 +1,28 @@
 # @bobsled-inc/integrations
 
-This workspace is bundled inside `@bobsled-inc/dogsled` and is not published on its own. User documentation is in [`docs/`](../../docs/README.md); this README describes the package for contributors.
+The `@bobsled-inc/integrations` package is Dogsled's library of ready-made
+integrations for APIs, Model Context Protocol (MCP) servers, and databases. Each
+integration has a transport file, display metadata, and a resource file for each
+endpoint. The package also provides the query catalog for resources that support
+filtered queries. This page describes the package for contributors. To use the library
+in a project, see
+[Use library integrations](../../docs/guides/use-library-integrations.md).
 
-Pre-built API integration configs for the `Dogsled` extractor. Each integration contains spec and resource YAML specs ready for use.
+This package is bundled into `@bobsled-inc/dogsled` and isn't published to npm on its
+own, so applications import it from `@bobsled-inc/dogsled/integrations` and
+`@bobsled-inc/dogsled/integrations/catalog`.
 
-## Using an integration
+## Where it fits
+
+The `dogsled integrations` commands list and scaffold integrations from this library,
+and `dogsled extract` runs them. `@bobsled-inc/models` generates the source and staging
+models of its bundles from these resources. At run time, the package reads the sources
+from an embedded snapshot, `src/builtin-sources/generated-data.ts`, not from the
+`sources/` folder.
+
+## Use an integration
+
+To list, inspect, and scaffold library integrations, run the following commands:
 
 ```bash
 # List available integrations
@@ -24,40 +42,84 @@ dogsled integrations init github
 dogsled integrations init github --resources repos,issues
 ```
 
-## Adding an integration
+## Add an integration
 
-1. Find the OpenAPI spec (or write YAML by hand)
-2. Generate specs:
+To add an integration to the library, follow these steps. The `add-integration` skill
+automates the same workflow.
+
+1. Find the API's OpenAPI document, or plan to write the YAML by hand.
+1. Generate the specs into a staging folder:
+
    ```bash
-   dogsled extract generate <spec_url> --integration <name> --directory /tmp/staging
+   dogsled extract generate SPEC_URL --integration NAME --directory STAGING_DIR
    ```
-3. Review generated files, resolve all `# REVIEW:` markers
-4. Create `meta.yml` with display info and auth setup
-5. Move files to `integrations/<name>/`
-6. Run `pnpm --filter @bobsled-inc/integrations test` to validate
 
-Or use the `/add-integration` skill to automate this workflow.
+   Replace the following:
+
+   - `SPEC_URL`: the path or HTTPS URL of the OpenAPI document.
+   - `NAME`: the integration name, in lowercase `snake_case`.
+   - `STAGING_DIR`: a folder outside the repository, such as `/tmp/staging`.
+
+1. Review the generated files and resolve every `# REVIEW:` marker.
+1. Create `meta.yml` with the display information and authentication setup.
+1. Move the files to `sources/NAME/` and convert them to the library format. The
+   generator writes a `spec_version: '1'` integration file and resource files that
+   repeat `spec_version` and `integration`:
+
+   - Rename the integration file to `source.yml`, set `spec_version: '2'`, and turn
+     its `transport` into a `transports` list whose entry has an `id`.
+   - Remove `spec_version` and `integration` from each resource file. Resources
+     inherit both from `source.yml`.
+
+1. Rebuild the package. The `build` script first regenerates
+   `src/builtin-sources/generated-data.ts`, the embedded snapshot of the sources, and
+   the `dogsled` CLI reads the built package:
+
+   ```bash
+   pnpm --filter @bobsled-inc/integrations build
+   ```
+
+   Commit the regenerated snapshot. To regenerate it without building, run
+   `pnpm --filter @bobsled-inc/integrations generate:sources`.
+
+1. Run the checks in the following order:
+
+   ```bash
+   dogsled extract validate NAME
+   dogsled extract verify NAME
+   dogsled extract verify NAME --mock
+   pnpm --filter @bobsled-inc/integrations test:unit
+   ```
 
 ## Directory layout
 
-```
-integrations/<name>/
-├── integration.yml       # Transport config (base URL, auth, retry)
+Each integration has the following files:
+
+```text
+sources/NAME/
+├── source.yml            # Transport config (base URL, auth, retry)
 ├── meta.yml              # Display metadata (name, category, tags, auth setup)
 └── resources/
-    ├── <resource>.yml    # Extraction spec for one API endpoint
+    ├── RESOURCE.yml    # Extraction spec for one API endpoint
     └── ...
 ```
 
 ## Quality bar
 
-All integrations must pass CI validation:
+CI checks every integration as follows:
 
-- **Schema validation** — integration.yml, meta.yml, and resource YAMLs parse against Zod schemas
-- **Structural checks** — required files present, names consistent, no duplicates
-- **Quality checks** — no `# REVIEW:` markers, primary keys defined, descriptions present, HTTPS only
+- **Schema validation:** `source.yml`, `meta.yml`, and every resource file parse
+  against the Zod schemas.
+- **Structural checks:** required files are present, names are consistent, and
+  nothing is duplicated.
+- **Quality checks:** no `# REVIEW:` markers remain, primary keys and descriptions
+  are defined, and URLs use HTTPS.
 
-## Programmatic API
+## Library API
+
+The package exports functions to list, read, search, and query integrations. Code in
+this repository imports them from `@bobsled-inc/integrations`, and applications import
+them from `@bobsled-inc/dogsled/integrations`:
 
 ```typescript
 import {
@@ -87,18 +149,21 @@ const results = searchIntegrations('git');
 
 ## Query resources
 
-Free Resources that declare a `query:` block are discoverable and callable through this package.
-`queryResources.*` is the typed surface for a small set of common Resources.
-`queryIntegrationResource(integration, resource, opts)` works for the other Resources in the query
-catalog. `filter` uses the MongoDB-compatible DSL. Search-only Resources use the same API through
-the `search` option.
+You can discover and call free resources that declare a `query:` block through this
+package. `queryResources.*` is the typed interface for a few common resources, and
+`queryIntegrationResource(integration, resource, opts)` works for the other resources
+in the query catalog. `filter` uses a MongoDB-compatible syntax. Resources that only
+search use the same functions with the `search` option.
 
-Billable Resources are not added to this convenience catalog. A server must load the validated
-Integration and Resource from its project, then call `queryResource()` from
-`@bobsled-inc/dogsled/resources` with an `authorizeBillable` callback. This keeps paid calls,
-including Exa web search, blocked until the host app gives explicit approval.
+The query catalog leaves out billable resources. To call one, a server loads the
+validated integration and resource from its project and calls `queryResource()` from
+`@bobsled-inc/dogsled/resources` with an `authorizeBillable` callback. Paid calls,
+including Exa web search, stay blocked until the host application approves them.
 
-### 1. Discover queryable resources
+### Discover queryable resources
+
+To list the queryable resources and read one resource's query spec, call the
+following functions:
 
 ```typescript
 import { getQuerySpec, listQueryResources } from '@bobsled-inc/integrations';
@@ -108,7 +173,9 @@ const stripeProducts = getQuerySpec('stripe', 'products');
 const stripePaymentMethods = getQuerySpec('stripe', 'payment_methods');
 ```
 
-### 2. Use a typed wrapper
+### Use a typed wrapper
+
+A typed wrapper gives the filter fields and the returned records TypeScript types:
 
 ```typescript
 import { queryResources } from '@bobsled-inc/integrations';
@@ -122,7 +189,9 @@ const activeProducts = await queryResources.stripe.products.list({
 });
 ```
 
-### 3. Use the generic helper for discovery-only resources
+### Use the generic helper
+
+For a resource without a typed wrapper, use `queryIntegrationResource`:
 
 ```typescript
 import { queryIntegrationResource } from '@bobsled-inc/integrations';
@@ -136,7 +205,12 @@ const cardPaymentMethods = await queryIntegrationResource('stripe', 'payment_met
 });
 ```
 
-The filter DSL accepts scalars as `$eq` shorthand and currently supports `$eq`, `$contains`, `$gte`, `$lte`, `$ne`, `$lt`, `$gt`, and scalar `$not`.
+A filter value that is a scalar means `$eq`. The filter syntax supports `$eq`, `$ne`,
+`$gt`, `$gte`, `$lt`, `$lte`, `$contains`, and `$not` with a scalar value, and `$in`
+with a non-empty array. You can write an operator with or without the `$`. Each
+resource accepts only the fields and operators that its `query.filters` declares; the
+[query capability table](#query-capability-table) lists them. The following table shows
+how filters are read:
 
 | Shape                                              | Meaning                                  |
 | -------------------------------------------------- | ---------------------------------------- |
@@ -147,27 +221,36 @@ The filter DSL accepts scalars as `$eq` shorthand and currently supports `$eq`, 
 | `{ updated_at: { $gte: '2026-04-01T00:00:00Z' } }` | `updated_at $gte '2026-04-01T00:00:00Z'` |
 | `{ status: { $ne: 'closed' } }`                    | `status $ne 'closed'`                    |
 
-All filters in the same object are AND-combined. OR, `$in`, nested paths, projection, and operators such as `$regex` are not part of the first release. Search-only resources use the same entry points with `search`, for example `queryResources.jira.searchIssues.list({ search: 'project = FOO' })` or `queryIntegrationResource('jira', 'search_issues', { search: 'project = FOO' })`.
+All filters in the same object must match. The syntax doesn't support OR, nested
+paths, projection, or other operators, such as `$regex`. Resources that only search
+use the same functions with `search`, for example
+`queryResources.jira.searchIssues.list({ search: 'project = FOO' })` or
+`queryIntegrationResource('jira', 'search_issues', { search: 'project = FOO' })`.
 
-For agent/tool-use preflight, generate the machine-readable capabilities manifest with:
+To give a coding agent a machine-readable list of what each resource supports,
+generate the capabilities manifest:
 
 ```bash
 pnpm --filter @bobsled-inc/integrations render:query-capabilities
 ```
 
-CI can also run the static enum guard:
+To check query filter enums against the provider input enums that they bind to, run
+the static enum guard:
 
 ```bash
 pnpm --filter @bobsled-inc/integrations guard:query-enums
 ```
 
-The enum guard validates query filter enums against bound provider input enums where those provider enums exist. Provider rejection fixtures are not modeled yet, so the guard reports that fixture gap explicitly.
+The guard checks only these static enums. It has no recorded provider rejections to
+test against, and its report says so.
 
 ### Query capability table
 
-> **Note:** In the query capabilities context, "Source" refers to an integration
-> catalog entry. The package name and some compatibility APIs still use
-> "integration" terminology.
+The following table lists every resource in the query catalog. The **Source** column
+names the integration. A generator writes the table, and a test fails when the two
+differ. To update the table, run
+`pnpm --filter @bobsled-inc/integrations render:query-table` and paste the output
+between the markers.
 
 <!-- query-capability-table:start -->
 
@@ -292,11 +375,41 @@ The enum guard validates query filter enums against bound provider input enums w
 
 <!-- query-capability-table:end -->
 
-MongoDB is a trademark of MongoDB, Inc. This project is not affiliated with or endorsed by MongoDB, Inc.
+MongoDB is a trademark of MongoDB, Inc. This project isn't affiliated with or endorsed
+by MongoDB, Inc.
 
-## Updating an integration
+## Update an integration
 
-1. Regenerate from OpenAPI: `dogsled extract generate <spec_url> --integration <name> --directory /tmp/staging`
-2. Diff generated files against existing
-3. Merge changes, keeping manual customizations
-4. Run tests to validate
+To update an integration from a newer OpenAPI document, follow these steps:
+
+1. Generate the specs into a staging folder:
+
+   ```bash
+   dogsled extract generate SPEC_URL --integration NAME --directory STAGING_DIR
+   ```
+
+   The placeholders are the same as in [Add an integration](#add-an-integration).
+
+1. Compare the generated files with the files in `sources/NAME/`.
+1. Merge the changes in the library format, and keep the manual customizations.
+1. Rebuild the package, and then run the checks from
+   [Add an integration](#add-an-integration).
+
+## Development
+
+To build and test the package, run the following commands from the repository root:
+
+```bash
+pnpm --filter @bobsled-inc/integrations build
+pnpm --filter @bobsled-inc/integrations typecheck
+pnpm --filter @bobsled-inc/integrations test:unit
+```
+
+## Related documentation
+
+- [Use library integrations](../../docs/guides/use-library-integrations.md): run,
+  customize, or generate integrations.
+- [Connectors](../../docs/reference/connectors.md): every integration, source type,
+  and destination.
+- [Extract from an API](../../docs/guides/extract-from-an-api.md): write an
+  integration by hand.

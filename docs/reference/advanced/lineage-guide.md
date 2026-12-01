@@ -1,133 +1,162 @@
-# Dogsled Lineage Guide
+# Lineage
 
-Lineage in Dogsled has two complementary layers:
+This page shows how to trace where model columns and entity attributes come from, so
+that you can check the effect of a change before you make it. It's for engineers and
+coding agents that change sources, models, or entity graph specs.
 
-- **Model Spec model lineage**: static model and column lineage from YAML model specs. Use it before changing model expressions, source schemas, joins, or filters.
-- **Entity Graph lineage**: persisted attribute provenance for mastered entity profiles. Use it before changing survivorship rules, resolution inputs, or upstream columns that feed golden records.
+For a short introduction to model lineage, see
+[Build models](../../guides/build-models.md). Dogsled has two kinds of lineage:
 
-Together they answer two different questions:
+- **Model lineage:** static model and column lineage, from model files. Use it before
+  you change model expressions, source schemas, joins, or filters.
+- **Entity graph lineage:** saved attribute provenance for resolved entity profiles.
+  Use it before you change survivorship rules, resolution inputs, or upstream columns
+  that feed golden records.
 
-| Question                                            | Command family                 |
-| --------------------------------------------------- | ------------------------------ |
-| What models depend on this model or source?         | `dogsled model lineage`        |
-| What columns feed this model column?                | `dogsled model lineage`        |
-| What entity attributes depend on this source field? | `dogsled entity-graph lineage` |
-| Which attributes have incomplete provenance?        | `dogsled entity-graph lineage` |
+Each kind answers different questions, as the following table shows:
 
-## Quick Start: Model Lineage
+| Question                                             | Command                        |
+| ---------------------------------------------------- | ------------------------------ |
+| Which models depend on this model or source?         | `dogsled model lineage`        |
+| Which columns feed this model column?                | `dogsled model lineage`        |
+| Which entity attributes depend on this source field? | `dogsled entity-graph lineage` |
+| Which attributes have incomplete provenance?         | `dogsled entity-graph lineage` |
 
-Show the dependency DAG for one integration:
+## Model lineage
+
+To show the dependency graph of one integration's models, run `dogsled model lineage`:
 
 ```bash
 dogsled model lineage --integration duckdb
 ```
 
-Emit machine-readable model and column lineage:
+To get model and column lineage in a form that programs can read, add `--json` or
+`--yaml`:
 
 ```bash
 dogsled model lineage --integration duckdb --json
 dogsled model lineage --integration duckdb --yaml
 ```
 
-Focus on one model column:
+To focus on one model column, add `--column`:
 
 ```bash
 dogsled model lineage --integration duckdb --column fct_orders.ORDER_ID --json
 dogsled model lineage --integration duckdb --column fct_orders.ORDER_ID --yaml
 ```
 
-The JSON and YAML envelopes have the same shape and include:
+The JSON and YAML output have the same shape. For each integration in `integrations`,
+they include the following lists:
 
-- `integrations[].models[]`: model DAG nodes, model refs, source refs, materialization, declared trust tier, and effective trust tier
-- `integrations[].columnLineage[]`: one row per output column, with upstream column refs and `isComplete`
+- `models`: one entry for each model, with `name`, `refs` (the models it reads),
+  `source_refs`, `materialization`, `trust_tier`, and `effective_trust_tier`.
+- `column_lineage`: one entry for each output column, with `model`, `column`,
+  `upstream` (the columns that feed it), and `isComplete`.
 
-Use `isComplete=false` as a review signal. It means Dogsled found a lineage boundary it will not guess through, such as explicit `raw_sql`, a subquery, or a reshape operation that changes row/column shape.
+Treat `isComplete: false` as a signal to review the column. It means that Dogsled
+reached a lineage boundary that it doesn't guess through, such as `raw_sql`, a
+subquery, a reshaping operation, or an agentic model.
 
-## What Model Spec Column Lineage Traces
+### What model column lineage traces
 
-Model Spec lineage walks parsed model expression ASTs and records upstream `column_ref` nodes. It also includes common row-shaping dependencies:
+Model lineage reads each model's parsed expressions and records the upstream columns
+that they reference. It also includes the dependencies that decide which rows exist.
+The following table shows how each construct appears:
 
-| Construct                                     | Behavior                                                                                 |
-| --------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Explicit column expressions                   | Direct upstream column refs are listed.                                                  |
-| `include_all_columns`                         | Passthrough source columns become identity edges when source schema is known.            |
-| `joins[].on`                                  | Join predicate refs are attached to output columns that reference the joined table.      |
-| `source.filter`, `where`, `having`, `qualify` | Filter refs are attached to every output column because they constrain which rows exist. |
-| `raw_sql`, subqueries                         | Lineage row is emitted with `isComplete=false`.                                          |
-| `flatten_json`, `pivot`, `unpivot`            | Lineage row is emitted with `isComplete=false` until deeper reshape tracing lands.       |
+| Construct                                     | Behavior                                                                                           |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Column expressions                            | Dogsled lists the upstream columns that the expression references.                                 |
+| `include_all_columns`                         | Passed-through source columns map one to one, when Dogsled knows the source schema.                |
+| `joins[].on`                                  | Dogsled adds the join's columns to the output columns that reference the joined table.             |
+| `source.filter`, `where`, `having`, `qualify` | Dogsled adds the filter's columns to every output column, because filters decide which rows exist. |
+| `raw_sql`, subqueries                         | The entry has `isComplete: false`.                                                                 |
+| `flatten_json`, `pivot`, `unpivot`            | The entry has `isComplete: false`.                                                                 |
+| Agentic model outputs                         | The entry has no upstream columns and `isComplete: false`.                                         |
 
-## Quick Start: Entity Graph Lineage
+## Entity graph lineage
 
-Preview attribute provenance without writing to the warehouse:
+To preview attribute provenance without writing to the warehouse, compile it with
+`--dry-run`:
 
 ```bash
 dogsled entity-graph lineage compile --dry-run --json
 ```
 
-Persist schema-level provenance to `entity_graph.lineage`:
+To save the provenance in the `lineage` table of the entity graph schema,
+`entity_graph.lineage` by default, compile it with a runner:
 
 ```bash
 dogsled entity-graph lineage compile --runner ./runner.js --json
 ```
 
-Query one mastered attribute:
+To query the provenance of one entity attribute, run `dogsled entity-graph lineage`:
 
 ```bash
 dogsled entity-graph lineage --entity company --attribute name --runner ./runner.js --json
 ```
 
-Entity Graph lineage rows are schema-level by default (`entity_id = null`). They map survivorship attributes to resolution input refs and source columns, including standardization transforms and `is_complete`.
+The runner module exports `run(sql)` for `compile` and `query(sql)` for queries.
 
-For table schema, SQL examples, and `explain` integration, see [entity-graph-lineage-guide.md](entity-graph-lineage-guide.md).
+Entity graph lineage rows describe the schema by default, so their `entity_id` is
+`null`. They map survivorship attributes to resolution input references and source
+columns, including standardization transforms and `is_complete`. For the table schema,
+SQL examples, and the `explain` integration, see the
+[entity graph lineage guide](entity-graph-lineage-guide.md).
 
-## Change Safety Workflow
+## Check a change
 
-Use this workflow before removing, renaming, or materially changing a source field, Model Spec model column, or survivorship attribute.
+Before you remove, rename, or materially change a source field, a model column, or a
+survivorship attribute, follow these steps:
 
-1. Run Model Spec lineage for the model or column you plan to change.
+1. Get the model lineage of the model or column that you plan to change:
 
    ```bash
    dogsled model lineage --integration duckdb --column stg_orders.ORDER_ID --json
    ```
 
-   Use `--yaml` instead when the output will be read directly in an agent handoff or PR note.
+   For output that people read in a handoff or a pull request, use `--yaml` instead.
 
-2. If the change feeds mastered entities, compile entity lineage in dry-run mode.
+1. If the change feeds resolved entities, compile the entity lineage with `--dry-run`:
 
    ```bash
    dogsled entity-graph lineage compile --dry-run --json
    ```
 
-3. Query persisted entity lineage for affected attributes.
+1. Query the saved entity lineage of the affected attributes:
 
    ```bash
    dogsled entity-graph lineage --entity company --attribute name --runner ./runner.js --json
    ```
 
-4. Treat these as merge blockers until reviewed:
-   - A removed or renamed column appears in any `is_complete=true` lineage row.
-   - A change increases the number of `is_complete=false` rows.
-   - A survivorship `source_order` change switches the winning source table for a critical attribute.
+1. Don't merge the change until someone reviews each of the following results:
+   - A removed or renamed column appears in a lineage row with `is_complete` set to
+     `true`.
+   - The change increases the number of rows with `is_complete` set to `false`.
+   - A change to a survivorship `source_order` switches the winning source table for a
+     critical attribute.
 
-5. After merging and running the updated pipeline, refresh persisted lineage.
+1. After you merge the change and run the updated pipeline, refresh the saved lineage:
 
    ```bash
    dogsled entity-graph lineage compile --runner ./runner.js --json
    ```
 
-## Agent Checklist
+## Change checklist
 
-When an agent changes extraction specs, Model Spec models, resolution specs, or survivorship specs:
+Whether you or a coding agent change extraction specs, models, resolution specs, or
+survivorship specs, complete the following checklist:
 
-- [ ] Inspect model lineage for changed models or columns.
-- [ ] Inspect entity lineage for affected mastered attributes when entity graph specs exist.
-- [ ] Include any `isComplete=false` rows in the PR risk notes.
-- [ ] Add or update tests when lineage behavior changes.
-- [ ] Refresh docs when command semantics or output shape changes.
+- Inspect the model lineage of the changed models or columns.
+- When entity graph specs exist, inspect the entity lineage of the affected resolved
+  attributes.
+- List every row with `isComplete: false` in the pull request's risk notes.
+- Add or update tests when lineage behavior changes.
+- Update the documentation when the meaning of a command or the shape of its output
+  changes.
 
-## Related Docs and Skills
+## Related pages and skills
 
 - [Model lineage quick start](../../../packages/model-spec/docs/lineage-quickstart.md)
-- [Entity Graph lineage guide](entity-graph-lineage-guide.md)
-- [Entity Graph authoring guide](entity-graph-authoring-guide.md)
+- [Entity graph lineage guide](entity-graph-lineage-guide.md)
+- [Entity graph authoring guide](entity-graph-authoring-guide.md)
 - [Lineage skill](../../../.agents/skills/lineage/SKILL.md)

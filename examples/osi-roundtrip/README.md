@@ -1,24 +1,50 @@
-# OSI round trip
+# Ossie round trip
 
-Run `pnpm e2e:osi-roundtrip`. This example exports three fictional SQL models, two
-metrics and one verified query to OSI profile `0.2.0.dev0`, checks the `DOGSLED`
-extension vendor, imports into a fresh directory, validates the result, and compares
-compiled SQL before and after. Imported column semantics are checked in the native
-documents, and the verified query comes back unchanged under `verified_queries/`.
+This example exports fictional semantic models and a customer ontology to Apache Ossie
+(incubating) documents, imports them again, and checks that nothing is lost. It needs
+no account and opens no database connection.
 
-## Add business meaning with an ontology
+## What the example shows
 
-`context/shop.ontology.yml` says that an Order is an individual purchase with an
-identifier, an amount and a status. The `order_summary` model groups many orders
-by status; its rows are not individual orders. This distinction matters when an
-agent chooses which dataset to count.
+- An export of three SQL models, two metrics, and one verified query to Ossie version
+  `0.2.0.dev0`. Settings that only Dogsled uses travel in a `DOGSLED` custom
+  extension.
+- An import into a new folder that compiles to the same SQL as the original models.
+  Imported model columns keep their semantics, and the verified query comes back
+  unchanged.
+- A customer ontology and its mapping, which explain what an order is separately from
+  the models that aggregate orders.
+- An ontology export and import, and the version check that rejects ontology exports
+  to Ossie `0.1.1`.
 
-`context/shop.mapping.yml` connects Order to `orders.id`, and its amount and
-status relationships to `orders.amount` and `orders.status`. These fields come
-from the existing `local_duckdb.orders` source. The ontology explains the
-concepts; the semantic models and metrics supply transformations and calculations.
+## Before you begin
 
-In a fresh copy of this example, before creating the `converted/` folder below:
+- Install Node.js 24 or later.
+- Install Dogsled so that the `dogsled` command is on your `PATH`.
+- Copy this example folder to a new location. Use a fresh copy: the round trip in the
+  second part creates a `converted/` folder that the ontology commands in the first
+  part can't run with.
+
+## Run the example
+
+In a source checkout that you set up with `pnpm run setup`, `pnpm e2e:osi-roundtrip`
+runs both parts automatically. It also imports the exported ontology into a separate
+temporary project and checks the concepts, mappings, and source references again.
+
+### Explore the customer ontology
+
+The `context/shop.ontology.yml` file says that an `Order` is an individual purchase
+with an identifier, an amount, and a status. The `order_summary` model groups orders
+by status, so its rows aren't individual orders. This distinction matters when a
+coding agent chooses which dataset to count.
+
+The `context/shop.mapping.yml` file connects `Order` to `orders.id`, and the order's
+amount and status to `orders.amount` and `orders.status`. These fields come from the
+existing `local_duckdb.orders` source. The ontology explains the concepts; the
+semantic models and metrics define the transformations and calculations.
+
+To read, validate, export, and import the ontology, run the following commands in the
+fresh copy:
 
 ```bash
 dogsled ontology describe shop --concept Order --yaml
@@ -27,27 +53,47 @@ dogsled ontology export --ossie-version 0.2.0.dev0 --out ../shop-ontology-export
 dogsled ontology import ../shop-ontology-export/*.yml --json
 ```
 
-The export directory must be new. It contains the ontology, its mapping, and the
-mapped semantic scope. Import returns native file previews. Apply them in a
-separate project to avoid duplicate identities. All of these checks run without
-opening a database. Export to `0.1.1` fails because that version has no ontologies.
+The export folder must not exist yet. The export writes three files: the ontology,
+its mapping, and the semantic model that the mapping refers to. The import returns
+previews of native files and doesn't write them. To apply the imported files, use a
+separate project, so that they don't duplicate the original definitions. An export
+with `--ossie-version 0.1.1` fails, because that version has no ontologies.
 
-The automated showcase validates the definitions, tests that version error,
-imports the exported bundle in a separate temporary project, then checks its
-concepts, mappings and source references again.
+### Round-trip the semantic models
 
-## Round-trip the semantic models
+To export the models and import them into a new folder, follow these steps:
 
-To repeat manually after installing Dogsled in this example:
+1. Validate the models, export them to one Ossie document, and import that document
+   into a new `converted/` folder:
 
-```bash
-dogsled model validate --integration local_duckdb
-dogsled model ossie export --all --name shop --ossie-version 0.2.0.dev0 --out shop.ossie.yml
-dogsled model ossie import shop.ossie.yml --out converted
-```
+   ```bash
+   dogsled model validate --integration local_duckdb
+   dogsled model ossie export --all --name shop --ossie-version 0.2.0.dev0 --out shop.ossie.yml
+   dogsled model ossie import shop.ossie.yml --out converted
+   ```
 
-Copy the local `integrations/` into `converted/` before validating there; exchange
-documents do not carry connection credentials. The output path must be new.
-Known limitation: fully mapped native imports lack an explicit source-provenance
-marker.
-No database connection is opened by this round-trip test.
+   The output paths must not exist yet. The `converted/` folder contains `sources/`,
+   `models/`, `metrics/`, and `verified_queries/` folders.
+
+1. Copy the integrations into the converted project, and then validate it:
+
+   ```bash
+   cp -R integrations converted/
+   cd converted
+   dogsled model validate --integration local_duckdb
+   ```
+
+   Ossie documents don't carry connection details, so the converted project needs
+   the original `integrations/` folder.
+
+## Limitations
+
+When every imported field maps to a native Dogsled file, the imported files don't
+record that they came from an Ossie document.
+
+## What's next
+
+- [Semantic model](../../docs/guides/semantic-model.md): exchange models with Apache
+  Ossie and describe metrics and verified queries.
+- [Customer ontologies](../../docs/guides/customer-ontologies.md): write an ontology
+  and mapping for your own data.

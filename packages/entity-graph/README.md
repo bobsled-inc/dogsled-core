@@ -1,24 +1,29 @@
 # @bobsled-inc/entity-graph
 
-This workspace is bundled inside `@bobsled-inc/dogsled` and is not published on its own. User documentation is in [`docs/`](../../docs/README.md); this README describes the package for contributors.
+The `@bobsled-inc/entity-graph` package resolves records from several sources into
+entities. It compiles declarative matching rules into warehouse SQL and runs
+standardization, candidate blocking, scoring, review, clustering, survivorship,
+lineage, and agent-assisted workflows. This page describes the package for
+contributors.
 
-Declarative entity resolution for Dogsled projects. Entity Graph compiles matching
-rules into warehouse SQL and supports standardization, candidate blocking,
-scoring, review, clustering, survivorship, lineage, and agent-assisted workflows.
+This package is bundled into `@bobsled-inc/dogsled` and isn't published to npm on its
+own.
 
-## Install
+## Where it fits
 
-Install `@bobsled-inc/dogsled`; this code ships inside it.
-
-Most users run Entity Graph through the unified Dogsled CLI:
+Users run the entity graph through the `dogsled entity-graph` commands. The commands
+read the project in the current directory, so run them from the project folder. For
+example, the following commands validate the resolution spec for a `Customer` entity,
+build its graph, and export its review queue. They use the `runner.mjs` module from
+the [entity graph guide](../../docs/guides/entity-graph.md):
 
 ```bash
-dogsled entity-graph resolve run --project-dir .
-dogsled entity-graph review export --project-dir .
-dogsled entity-graph resolve cluster --project-dir .
+dogsled entity-graph resolve validate Customer
+dogsled entity-graph build Customer --runner ./runner.mjs --dialect duckdb --schema entity_graph
+dogsled entity-graph review export Customer --runner ./runner.mjs --dialect duckdb --schema entity_graph
 ```
 
-Programmatic workflows are available from the `api` export:
+Other code calls the workflows through the `api` export:
 
 ```typescript
 import {
@@ -30,8 +35,19 @@ import {
 
 ## Development
 
+To build and test the package, run the following commands from the repository root:
+
 ```bash
 pnpm --filter @bobsled-inc/entity-graph build
 pnpm --filter @bobsled-inc/entity-graph typecheck
 pnpm --filter @bobsled-inc/entity-graph test:unit
 ```
+
+## Related documentation
+
+- [Entity graph](../../docs/guides/entity-graph.md): resolve records into entities
+  and serve them.
+- [Entity graph authoring guide](../../docs/reference/advanced/entity-graph-authoring-guide.md):
+  which command to use at each step of authoring.
+- [CLI reference](../../docs/reference/cli.md): every `dogsled entity-graph` command
+  and flag.

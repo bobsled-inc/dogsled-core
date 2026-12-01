@@ -1,6 +1,6 @@
 # Dogsled — Agent Guide
 
-<!-- last-reviewed: 2026-10-28 -->
+<!-- last-reviewed: 2026-11-30 -->
 
 Dogsled is an agent-native, open-source data engineering toolkit. Keep this guide
 limited to durable rules that are difficult to infer from code, tests, or public
@@ -120,6 +120,9 @@ review work.
   then run the Dogsled suite. Each suite can start its own workers; unbounded
   package concurrency can exhaust small CI runners.
 - `pnpm precommit` is the required repository gate.
+- Write user documentation in the house style in `docs/documentation-style.md`, which
+  builds on the Google developer documentation style guide and lists the pages that
+  tests and skill generation depend on.
 
 Keep package/app guides short and local: purpose, boundaries, non-obvious invariants,
 security constraints, and verification commands. Do not duplicate READMEs, file

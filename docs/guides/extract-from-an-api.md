@@ -1,28 +1,37 @@
 # Extract from an API
 
-This guide shows how to write an integration for a REST API that Dogsled does not
-ship: authentication, pagination and incremental loads. The examples use a fictional
-help-desk API at `https://api.example.com/v1` that returns tickets.
+In this guide, you write an integration for a REST API that the integration library
+doesn't include, with authentication, pagination, and incremental loads. The examples
+use a fictional help-desk API at `https://api.example.com/v1` that returns tickets.
 
-If the API is in the [integration library](../reference/connectors.md#library-integrations),
-start from that instead: see [Use library integrations](use-library-integrations.md).
+If the API is in the integration library, start from that integration instead. For more
+information, see [Use library integrations](use-library-integrations.md).
 
-## Scaffold the files
+## Before you begin
 
-`dogsled extract init` writes an `extractor.yml`, an integration and one resource:
+- Install Dogsled. The commands in this guide are written as `dogsled`. If you installed
+  Dogsled in a project folder, as [Get started](../getting-started.md) does, run them as
+  `npx dogsled`.
+- Get a token for the API that you want to read.
+
+## Optional: Scaffold the files
+
+To start from commented example files, run `dogsled extract init`. It writes
+`extractor.yml`, an integration, and one example resource, and it adds `.extractor/` and
+`output/` to `.gitignore`. It doesn't replace files that already exist.
+
+This guide replaces the scaffolded integration and doesn't use the example `items`
+resource. To scaffold the files and remove that resource, run the following commands:
 
 ```bash
 dogsled extract init . --integration helpdesk
 rm resources/helpdesk/items.yml
 ```
 
-The scaffold is a commented starting point. This guide replaces
-`integrations/helpdesk.yml` and removes the example `items` resource.
-
 ## Describe the API
 
-The integration holds everything that is shared by all requests: the base URL,
-authentication, headers, retries and rate limits.
+The integration holds the settings that all requests share: the base URL,
+authentication, headers, retries, and rate limits.
 
 Create `integrations/helpdesk.yml`:
 
@@ -51,14 +60,15 @@ transport:
     burst: 20
 ```
 
-`${{ env.HELPDESK_TOKEN }}` reads the token from an environment variable when the
-request is sent. List the name in `auth_env_vars` before using it. The value stays
-out of your files. Dogsled also keeps it out of its output, logs and state files.
+`${{ env.HELPDESK_TOKEN }}` reads the token from an environment variable when Dogsled
+sends a request. List every variable that the integration reads in `auth_env_vars`. The
+token stays out of your files, and Dogsled keeps it out of its output, logs, and state
+files.
 
 ## Describe a resource
 
-A resource is one endpoint that becomes one table. This one reads
-`GET /tickets`, which returns a page of tickets under `data` and the page count
+A resource is one endpoint that becomes one table. The `tickets` resource reads
+`GET /tickets`, which returns a page of tickets under `data` and the number of pages
 under `meta.total_pages`:
 
 ```json
@@ -102,44 +112,61 @@ extract:
     primary_key: [id]
 ```
 
-- `query_params` values are strings, so quote numbers.
-- `record_path` selects the list of records in each response.
-- `output` maps each column to a JSONPath inside one record, with a type: `string`,
-  `integer`, `number`, `boolean`, `timestamp`, `array` or `object`.
-- `pagination` tells Dogsled how to ask for the next page. Here it adds
-  `page=2`, `page=3` and so on until it reaches `meta.total_pages`.
-- `incremental` makes later runs ask only for changes. Dogsled remembers the
-  highest `updated_at` it has seen and sends it as `updated_since`.
-- `primary_key` lets the loader merge changed rows instead of appending duplicates.
+The resource uses the following fields:
+
+- `query_params`: the query parameters to send. The values are strings, so quote
+  numbers.
+- `record_path`: the list of records in each response.
+- `output`: the columns. Each column maps a JSONPath inside one record to a type:
+  `string`, `integer`, `number`, `boolean`, `timestamp`, `array`, or `object`.
+- `pagination`: how Dogsled asks for the next page. Here it sends `page=1`, `page=2`,
+  and so on, until it reaches `meta.total_pages`.
+- `incremental`: how later runs ask only for changes. Dogsled saves the highest
+  `updated_at` value that it has read and sends it as `updated_since`.
+- `primary_key`: the key that lets the loader merge changed rows instead of appending
+  duplicates.
 
 ## Validate and test
 
-Check the files, and that every environment variable they use is set:
+To check the files and confirm that every environment variable that they read is set,
+run the following commands:
 
 ```bash
-export HELPDESK_TOKEN=your-token
+export HELPDESK_TOKEN=API_TOKEN
 dogsled extract validate helpdesk --check-env
 ```
 
-`dogsled extract scaffold-test helpdesk` then calls the API with your credentials and
-reads the first page of each resource. That confirms that authentication and the
+Replace `API_TOKEN` with your API token.
+
+To call the API with your credentials and read the first page of each resource, run
+`dogsled extract scaffold-test`. A passing test confirms that authentication and
 `record_path` work before you run a full extraction:
 
-```text
-✓ tickets   200 (3 records)
-Result: 1 passed of 1 resources
+```bash
+dogsled extract scaffold-test helpdesk --log-format pretty
 ```
 
-## Run it
+The output is similar to the following:
 
-Extract the tickets and load them into DuckDB. `--advance-state` tells Dogsled to
-save the incremental cursor when the extraction succeeds:
+```text
+ℹ Testing helpdesk
+ℹ   ✓ tickets   200 (3 records)
+ℹ
+  Result: 1 passed of 1 resources
+```
+
+## Extract and load the tickets
+
+`--advance-state` saves the incremental cursor after the extraction succeeds. To extract
+the tickets, load them into DuckDB, and query the result, run the following commands:
 
 ```bash
 dogsled extract run --integration helpdesk tickets --advance-state --quiet \
   | dogsled load run --dest duckdb --db-path helpdesk.duckdb
 dogsled query "SELECT id, status, updated_at FROM tickets ORDER BY id" --db-path helpdesk.duckdb
 ```
+
+The output is similar to the following:
 
 ```text
 [loader] tickets: strategy=merge
@@ -152,23 +179,30 @@ id	status	updated_at
 7	open	2026-01-07T00:00:00.000Z
 ```
 
-The resource has an incremental cursor and a primary key, so the loader picks the
-`merge` strategy: a row whose key already exists is updated instead of duplicated.
+The resource has an incremental cursor and a primary key, so the loader uses the `merge`
+strategy: when a row's key already exists, the loader updates that row instead of adding
+a duplicate.
 
 ## Load only what changed
 
-The cursor is now in `.extractor/state.json`:
+Dogsled saves the cursor in `.extractor/state.json`. To see it, run the following
+command:
 
 ```bash
 cat .extractor/state.json
 ```
 
+The output is similar to the following:
+
 ```text
-"cursor_value": "2026-01-07T00:00:00.000Z"
+...
+"cursor_value": "2026-01-07T00:00:00.000Z",
+...
 ```
 
-The next run sends `updated_since=2026-01-07T00:00:00.000Z`, so the API returns only
-tickets that changed since then. Here, ticket 1 was closed and ticket 8 was opened:
+The next run sends `updated_since=2026-01-07T00:00:00.000Z`, so the API returns only the
+tickets that changed after that time. In this example, ticket 1 was closed and ticket 8
+was opened. To load the changes and count the tickets, run the following commands:
 
 ```bash
 dogsled extract run --integration helpdesk tickets --advance-state --quiet \
@@ -177,6 +211,8 @@ dogsled query "SELECT count(*) AS tickets, count(*) FILTER (WHERE status = 'open
   --db-path helpdesk.duckdb
 ```
 
+The output is similar to the following:
+
 ```text
 [loader] tickets: loaded 2 rows
 ...
@@ -184,12 +220,12 @@ tickets	open
 8	3
 ```
 
-Without `--advance-state`, `extract run` reads from the saved cursor but does not
-move it. That is useful for previews: runs with `--limit` never save state.
+Without `--advance-state`, `extract run` reads from the saved cursor but doesn't move
+it, which is useful for previews. A run with `--limit` never saves state.
 
-`--advance-state` saves the cursor even if the load that follows fails. To save it
-only after a successful load, capture the extraction to a file, load the file, and
-then commit the state from the same file:
+`--advance-state` saves the cursor even if the load that follows fails. To save the
+cursor only after a successful load, capture the extraction to a file, load the file,
+and then commit the state from the same file:
 
 ```bash
 dogsled extract run --integration helpdesk tickets --quiet > capture.jsonl
@@ -197,14 +233,15 @@ dogsled load run --dest duckdb --db-path helpdesk.duckdb < capture.jsonl
 dogsled extract commit-state --integration helpdesk --capture-file capture.jsonl
 ```
 
-To start again from the beginning, add `--full-refresh` to `extract run`. To keep
-state somewhere other than the local file, for example a shared HTTPS endpoint, pass
-`--state-backend` or set `DOGSLED_STATE_BACKEND`.
+To start again from the beginning, add `--full-refresh` to `extract run`. To keep state
+somewhere other than the local file, such as a shared HTTPS endpoint, pass
+`--state-backend` or set `DOGSLED_STATE_BACKEND`. For more information, see
+[Keep state between runs](run-in-production.md#keep-state-between-runs).
 
 ## Authentication types
 
-Set `transport.auth.type` to one of these. Put every secret in an environment
-variable with `${{ env.NAME }}`.
+Set `transport.auth.type` to one of the values in the following table. Put every secret
+in an environment variable, and read it with `${{ env.NAME }}`.
 
 | Type                                           | Fields                                                                                                    |
 | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
@@ -212,60 +249,71 @@ variable with `${{ env.NAME }}`.
 | `bearer`                                       | `token`                                                                                                   |
 | `api-key`                                      | `key`, and `header` or `query_param`                                                                      |
 | `basic`                                        | `username`, `password`                                                                                    |
-| `oauth2` with `grant_type: client_credentials` | `token_url` (HTTPS), `client_id`, `client_secret`, optional `scopes`                                      |
-| `oauth2` with `grant_type: authorization_code` | as above plus `refresh_token`, optional `token_prefix`                                                    |
+| `oauth2` with `grant_type: client_credentials` | `token_url` (HTTPS), `client_id`, `client_secret`, optional `scopes` and `resource` (HTTPS)               |
+| `oauth2` with `grant_type: authorization_code` | `token_url` (HTTPS), `client_id`, `client_secret`, `refresh_token`, optional `scopes` and `token_prefix`  |
 | `custom-token`                                 | `token_url` (HTTPS), optional `token_request`, `token_response_path`, `token_prefix`, `token_ttl_seconds` |
 | `aws-sigv4`                                    | `region`, `service`, `access_key_id`, `secret_access_key`, optional `session_token`                       |
 
-A `custom-token` request that gets 429, 500, 502, 503 or 504 is retried with the
-transport's `retry` backoff and `Retry-After` handling, within 30 seconds. A token
-endpoint that answers 400, 401 or 403 fails as an authentication error at once. Any
-other failed token request keeps its HTTP status, and 429 and 5xx stay retryable.
+Dogsled retries a `custom-token` request that gets HTTP 429, 500, 502, 503, or 504 for up
+to 30 seconds, with the transport's `retry` backoff and `Retry-After` handling. A token
+endpoint that answers 400, 401, or 403 fails immediately with an authentication error.
+Any other failed token request keeps its HTTP status, and a 429 or 5xx status stays
+retryable.
 
 ## Timeouts and retries
 
-A request that reads, such as a page of a resource, is sent again when an attempt:
+Dogsled sends a read request again, such as a request for a page of a resource, when an
+attempt has one of the following results:
 
-- times out,
-- loses its connection before or while it reads the response, with a refusal
+- The attempt times out.
+- The attempt loses its connection before or while it reads the response: a refusal
   (`ECONNREFUSED`), a reset (`ECONNRESET`), a broken pipe (`EPIPE`), a timeout
-  (`ETIMEDOUT`, or a connect, headers or body timeout from the HTTP client) or
-  "other side closed" (`UND_ERR_SOCKET`),
-- gets HTTP 429, 502, 503 or 504.
+  (`ETIMEDOUT`, or a connect, headers, or body timeout from the HTTP client), or "other
+  side closed" (`UND_ERR_SOCKET`).
+- The attempt gets HTTP 429, 502, 503, or 504.
 
-`timeout_ms` is the time one attempt gets, from sending the request to reading the
-last byte of the response. A retry starts a new clock, so a slow page near the limit
-costs one attempt, not the run. The default is 30 seconds. With the defaults, a read,
-including a lookup or a live query, can take up to five attempts of `timeout_ms` each,
-plus the waits between them.
+`timeout_ms` is the time that one attempt gets, from sending the request to reading the
+last byte of the response. The default is 30 seconds. Each retry starts a new clock, so
+a slow page near the limit costs one attempt, not the run.
 
-A read makes up to 5 attempts by default. Under `retry`, `max_retries` (0 to 10)
-sets the retries after the first attempt, where `0` turns retries off, and `retry_on`
-replaces the list of statuses. Any other status ends the request. So does a size
-limit, a response that is not valid JSON, a TLS or HTTP parser error, and a request
-that Dogsled refuses before it sends it, such as one to a private host name, because
-another attempt would fail the same way. Cancelling a run stops it at once and never
-retries.
+By default, Dogsled makes up to five attempts at a read, including a lookup or a live
+query, so a read can take up to five times `timeout_ms`, plus the waits between them.
+Under `retry`, `max_retries` (0 to 10) sets the number of retries after the first
+attempt, and `0` turns retries off. `retry_on` replaces the list of statuses that
+Dogsled retries.
 
-The wait before a retry is the `Retry-After` header, up to 5 minutes, when the API
-sends one and `retry_after_header` is not `false`. Otherwise `backoff: exponential`
-waits a random time of up to 1 second after the first failure, 2 seconds after the
-second, then 4 and 8, never more than 30 seconds. `backoff: fixed` waits 1 second.
+Any other status ends the request, with two exceptions. When the integration uses
+authentication, a 401 response makes Dogsled get fresh credentials and send the request
+one more time. Dogsled also follows up to five redirects to the same origin. A request
+also ends without a retry when it reaches a size limit, when the response isn't valid
+JSON, on a TLS or HTTP parser error, or when Dogsled refuses to send it, such as a
+request to a private host name, because another attempt fails the same way.
+Canceling a run stops it immediately and never retries.
 
-Each retry writes a warning to the run log, a `LOG` message with `level: warn`,
-`event: http.request_retry` and the attributes `resource`, `attempt`,
-`max_attempts`, `reason` (`timeout`, `connection`, `response_body` or
-`http_status`), `detail`, `wait_ms` and, when the API answered, `status`. After the
-last attempt the run fails with an error that says how many attempts ran and why
-the last one failed.
+The wait before a retry is the value of the `Retry-After` header, up to 5 minutes, when
+the API sends one and `retry_after_header` isn't `false`. Otherwise,
+`backoff: exponential` waits a random time of up to 1 second after the first failure, up
+to 2 seconds after the second, then up to 4 and 8 seconds, and never more than 30
+seconds. `backoff: fixed` waits 1 second.
 
-An Action and an activation sync change data, so they keep their earlier retry
-behavior. For them `timeout_ms` is one deadline for the request and its waits, and
-the client retries HTTP 429 and 503, or the statuses in `retry_on`, and any error
-before a response, up to 3 times by default. An activation sync also retries by
-itself, as `error_handling` says.
+During `extract run` and `extract topup`, each retry of a page request writes a warning
+to the run log. The warning is a `LOG` message with `level: warn`,
+`event: http.request_retry`, and the attributes `resource`, `attempt`, `max_attempts`,
+`reason` (`timeout`, `connection`, `response_body`, or `http_status`), `detail`,
+`wait_ms`, and, when the API answered, `status`. Lookups, live queries, health checks,
+and discovery retry without this warning. After the last attempt, the run fails with an
+error that says how many attempts ran and why the last one failed.
+
+Actions and activation syncs change data, so they retry differently. For them,
+`timeout_ms` is one deadline for the request and its waits. The client retries HTTP 429
+and 503, or the statuses in `retry_on`, and any error before a response, up to three
+times by default. An activation sync also retries on its own, as its `error_handling`
+setting specifies. For more information about actions and syncs, see
+[Send data to other systems](syncs-and-actions.md).
 
 ## Pagination types
+
+Set `extract.pagination.type` to one of the following values:
 
 | Type          | How it gets the next page                          | Fields                                                                          |
 | ------------- | -------------------------------------------------- | ------------------------------------------------------------------------------- |
@@ -276,28 +324,54 @@ itself, as `error_handling` says.
 | `page_number` | Increments a page number.                          | `page_param`, `per_page_param`, `total_pages_path`, `start_page` (all optional) |
 | `next_url`    | Requests the URL found in the response.            | `next_url_path`                                                                 |
 
+Model Context Protocol (MCP) resources use their own pagination types. For more
+information, see [Extract from MCP servers](extract-from-mcp.md).
+
 ## Incremental strategies
 
-The `incremental` block above uses the default `cursor` strategy: it sends the last
-cursor value as `cursor_param`. Three other strategies exist:
+The `incremental` block in the `tickets` resource uses the default `cursor` strategy,
+which sends the saved cursor value as `cursor_param`. For every cursor setting, see the
+[incremental cursors reference](../../packages/extractor/docs/incremental-cursors-reference.md).
+The following strategies are also available:
 
-- `filter` and `server_filter` send the cursor through `since_argument`,
-  `until_argument` or `filter_argument`, with `value_format` (`iso8601`, `date`,
-  `unix_seconds`, `unix_milliseconds`), optional look-back and fixed-size windows.
-- `full_refresh` reads everything on every run.
+- `filter` and `server_filter`: send the saved cursor through `since_argument` or
+  `filter_argument`, one of which is required, and an upper bound through
+  `until_argument`. `value_format` sets the format of the values: `iso8601` (the
+  default), `date`, `unix_seconds`, or `unix_milliseconds`. `lookback_seconds` also
+  reads a period before the saved cursor. When there's no saved cursor,
+  `initial_lookback_seconds` is required and sets how far back the run starts.
+  `window_size_seconds` splits the range into fixed-size windows and requires
+  `until_argument`.
+- `full_refresh`: reads everything on every run.
 
 ## Other extract commands
 
-- `dogsled extract discover helpdesk` lists the resources of an integration.
-- `dogsled extract health-check helpdesk` makes one lightweight request.
-- `dogsled extract lookup --integration helpdesk --resource <name> --input id=42`
-  fetches single records when a resource defines a `lookup` operation.
-- `dogsled extract topup --integration helpdesk --resource tickets --since 2d`
-  extracts a cursor range without moving the saved state.
-- `dogsled extract verify helpdesk` runs the offline checks that library
-  integrations must pass, such as a `meta.yml` with a documentation link and the
-  declared environment variables, and compares the resources with an OpenAPI
-  document when one is configured.
+The following commands help you build and check an integration:
 
-The [CLI reference](../reference/cli.md#dogsled-extract) lists every flag, and
-[Project files](../reference/project-files.md#resources) lists every resource field.
+- `dogsled extract discover helpdesk` lists the resources of an integration. It also
+  calls the API, unless you pass `--no-check-api`.
+- `dogsled extract health-check helpdesk` requests the first page of one resource.
+- `dogsled extract lookup --integration helpdesk --resource RESOURCE --input id=42`
+  fetches the record with ID 42 from `RESOURCE`, a resource that defines a `lookup`
+  operation.
+- `dogsled extract topup --integration helpdesk --resource tickets --since 2026-01-01T00:00:00Z`
+  extracts a cursor range without moving the saved state. A relative value, such as
+  `2d`, works when the resource's `incremental` block sets `cursor_type: timestamp`.
+- `dogsled extract verify helpdesk` runs quality checks on the integration, such as
+  whether `auth_env_vars` declares every variable that the integration reads and whether
+  `meta.yml` has an HTTPS documentation link. When `meta.yml` or `--openapi` names an
+  OpenAPI document, the command also compares the resources with that document, which
+  it can fetch over the network.
+
+For every flag, see the [CLI reference](../reference/cli.md#dogsled-extract). For every
+resource field, see [Project files](../reference/project-files.md#resources).
+
+## What's next
+
+- [Load data](load-data.md): load the tickets into PostgreSQL, Snowflake, BigQuery, or
+  another destination.
+- [Run pipelines](run-pipelines.md): run the extraction from `dogsled.yml`.
+- [Run in production](run-in-production.md): schedule incremental runs and keep their
+  state.
+- [Use library integrations](use-library-integrations.md): start from one of 83
+  ready-made integrations.
