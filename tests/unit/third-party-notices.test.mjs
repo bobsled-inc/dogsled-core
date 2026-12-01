@@ -201,6 +201,33 @@ describe('bundled third-party notices', () => {
     expect(() => collectBundledPackages({ ...f, embeddedNotices })).toThrow('removed.js');
   });
 
+  it('pins reviewed bundled files by hash and lists vendored parts', () => {
+    const f = fixture();
+    const dir = f.add('example', '1.0.0');
+    const digest = createHash('sha256').update('export const example = 1;').digest('hex');
+    const embeddedNotices = {
+      'example@1.0.0': {
+        bundledFiles: { 'index.js': digest },
+        vendored: [{ name: 'inner', version: '2.0.0', license: 'Apache-2.0' }],
+        notices: [{ name: 'Inner part', text: 'Inner part notice' }],
+      },
+    };
+    expect(collectBundledPackages({ ...f, embeddedNotices })[0].vendored).toEqual([
+      { name: 'inner', version: '2.0.0', license: 'Apache-2.0' },
+    ]);
+    writeFileSync(path.join(dir, 'index.js'), 'export const example = 2;');
+    expect(() => collectBundledPackages({ ...f, embeddedNotices })).toThrow(
+      'Unreviewed bundled file: example@1.0.0/index.js'
+    );
+    embeddedNotices['example@1.0.0'].bundledFiles = {
+      'index.js': createHash('sha256').update('export const example = 2;').digest('hex'),
+      'removed.js': digest,
+    };
+    expect(() => collectBundledPackages({ ...f, embeddedNotices })).toThrow(
+      'Stale reviewed bundled file: example@1.0.0/removed.js'
+    );
+  });
+
   it('carries nested vendored licence files without replacing the package fallback', () => {
     const f = fixture();
     f.add(

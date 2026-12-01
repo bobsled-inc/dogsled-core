@@ -95,6 +95,23 @@ Dependabot security-update pull requests stay turned on in the repository settin
 fix version is younger than the 7-day release age, its pull request passes after the
 version is old enough, or the owner adds an exemption if the fix is urgent.
 
+### Code vendored inside a dependency
+
+`unpdf`, which the PDF parser bundles at build time, carries its own build of Mozilla's
+pdf.js. pdf.js isn't in the lockfile, so Dependabot and the dependency audits see only
+`unpdf`. The reviewed entry for `unpdf` in `scripts/release/embedded-notices.json` names
+the pdf.js version, which the SBOM lists as an inlined component and a parser test
+checks against the bundled code. It also pins the hash of the bundled file, so a new
+`unpdf` version fails the third-party notices check until a maintainer reviews what it
+carries and re-keys the entry.
+
+pdf.js changes only when `unpdf` releases, usually a few weeks after pdf.js. Dependabot
+proposes minor and patch versions of `unpdf` but not majors. When a pdf.js advisory
+appears, check the
+[advisories for `pdfjs-dist`](https://github.com/advisories?query=pdfjs-dist) against
+the reviewed version. If `unpdf` doesn't ship a fixed pdf.js in time, bundle
+`pdfjs-dist` directly in the same build step.
+
 ## Security-fix release-age exemptions
 
 pnpm installs only versions that were published at least 7 days earlier

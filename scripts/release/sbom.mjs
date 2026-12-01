@@ -28,6 +28,22 @@ export function mergeBundledComponents(sbom, packages) {
     component.properties ??= [];
     if (!component.properties.some((property) => property.name === 'dogsled:inlined'))
       component.properties.push({ name: 'dogsled:inlined', value: 'true' });
+    for (const part of pkg.vendored ?? []) {
+      const partPurl = packageUrl(part);
+      if (sbom.components.some((entry) => entry.purl === partPurl)) continue;
+      sbom.components.push({
+        type: 'library',
+        name: part.name,
+        version: part.version,
+        purl: partPurl,
+        'bom-ref': partPurl,
+        licenses: [{ expression: part.license }],
+        properties: [
+          { name: 'dogsled:inlined', value: 'true' },
+          { name: 'dogsled:vendored-in', value: purl },
+        ],
+      });
+    }
     const parent = sbom.metadata?.component?.['bom-ref'];
     if (parent) {
       sbom.dependencies ??= [];
