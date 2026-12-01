@@ -1,74 +1,95 @@
 # Load data
 
-`dogsled load run` reads Dogsled protocol messages from standard input and writes
-each stream to a table, or to files. This page shows how to load into the common
-destinations, how the load strategies work, and how to check a destination before
-you load.
+`dogsled load run` reads Dogsled protocol messages from standard input and writes each
+stream to a table or to files. This guide shows how to load into common destinations,
+how load strategies work, and how to check the data before and after you load it.
 
-The examples use the `shop` project from [Get started](../getting-started.md).
-Save one extraction to a file so that you can load it several times:
+## Before you begin
 
-```bash
-dogsled extract run --integration local_files orders --quiet > orders.jsonl
-```
+- Complete [Get started](../getting-started.md). The examples use its `shop` project.
+- To load the same records several times, save one extraction to a file:
+
+  ```bash
+  dogsled extract run --integration local_files orders --quiet > orders.jsonl
+  ```
 
 ## Destinations
 
-| `--dest`                | Writes to                                                        | Driver to install                             |
-| ----------------------- | ---------------------------------------------------------------- | --------------------------------------------- |
-| `local` (default)       | Files in `--output-dir`, as `jsonl`, `csv`, `parquet` or `arrow` | None                                          |
-| `duckdb`, `ducklake`    | A local DuckDB file, or a DuckLake catalog                       | None                                          |
-| `sqlite`                | A local SQLite file                                              | `better-sqlite3`                              |
-| `postgres`, `pgvector`  | PostgreSQL                                                       | None: `pg` is installed with Dogsled          |
-| `snowflake`             | Snowflake                                                        | `snowflake-sdk`                               |
-| `bigquery`              | BigQuery                                                         | `@google-cloud/bigquery`                      |
-| `mysql`                 | MySQL or MariaDB                                                 | `mysql2`                                      |
-| `mssql`                 | SQL Server                                                       | `tedious`                                     |
-| `databricks`            | Databricks SQL                                                   | `@databricks/sql`                             |
-| `clickhouse`            | ClickHouse                                                       | `@clickhouse/client`                          |
-| `gcs`, `s3`             | Files in a bucket                                                | None: both clients are installed with Dogsled |
-| `elasticsearch`         | Elasticsearch                                                    | None                                          |
-| `chroma`, `turbopuffer` | Vector stores                                                    | `chromadb`, `@turbopuffer/turbopuffer`        |
+The `--dest` flag chooses the destination. The following table lists each value, what
+it writes to, and the driver that it needs:
 
-The [connector reference](../reference/connectors.md#destinations) lists every
-destination's flags.
+| `--dest`                | Writes to                                                         | Driver to install                      |
+| ----------------------- | ----------------------------------------------------------------- | -------------------------------------- |
+| `local` (default)       | Files in `--output-dir`, as `jsonl`, `csv`, `parquet`, or `arrow` | None                                   |
+| `duckdb`, `ducklake`    | A local DuckDB file, or a DuckLake catalog                        | None                                   |
+| `sqlite`                | A local SQLite file                                               | `better-sqlite3`                       |
+| `postgres`, `pgvector`  | PostgreSQL                                                        | None: Dogsled installs `pg`            |
+| `snowflake`             | Snowflake                                                         | `snowflake-sdk`                        |
+| `bigquery`              | BigQuery                                                          | `@google-cloud/bigquery`               |
+| `mysql`                 | MySQL                                                             | `mysql2`                               |
+| `mssql`\*               | SQL Server                                                        | `tedious`                              |
+| `databricks`            | Databricks SQL                                                    | `@databricks/sql`                      |
+| `clickhouse`            | ClickHouse                                                        | `@clickhouse/client`                   |
+| `gcs`, `s3`             | Files in a bucket                                                 | None: Dogsled installs both clients    |
+| `elasticsearch`         | Elasticsearch                                                     | None                                   |
+| `chroma`, `turbopuffer` | Vector stores                                                     | `chromadb`, `@turbopuffer/turbopuffer` |
+
+\* `load run` can't load into SQL Server. For more information, see
+[Destinations](../reference/connectors.md#destinations) in Connectors.
+
+For every destination's flags, see
+[`dogsled load run`](../reference/cli.md#dogsled-load-run) in the CLI reference. For the
+driver versions that Dogsled supports, see
+[Drivers](../reference/compatibility.md#drivers) in Compatibility and support.
 
 ### Install a warehouse driver
 
-Warehouse drivers are optional. Install the ones you need in the same project as
-Dogsled, for example the Snowflake driver:
+Dogsled doesn't install most warehouse drivers. Install the driver for your destination
+in the same project as Dogsled, or globally if you installed Dogsled globally. For
+example, to install the Snowflake driver, run the following command:
 
 ```bash
 npm install 'snowflake-sdk@>=3.4.0'
 ```
 
-PostgreSQL needs no extra step: Dogsled installs `pg`, and if your project already
-has `pg` 8.4 or a later 8.x release, Dogsled uses that copy.
+PostgreSQL needs no extra step: Dogsled installs `pg`, and if your project already has
+`pg` 8.4 or a later 8.x release, Dogsled uses that copy.
 
-Dogsled checks the installed driver version before it connects and stops with a
-clear error if the driver is missing or too old. The minimum versions are listed in
-[Installed dependency security](../dependency-security.md#driver-security-minimums).
+For the drivers that have a security minimum, Dogsled checks the installed version
+before it connects. It stops with an error if the driver is missing or older than the
+minimum. For the minimum versions, see
+[Driver security minimums](../dependency-security.md#driver-security-minimums).
 
-For Databricks, install a 2.x driver: `npm install '@databricks/sql@>=2.0.0 <3'`.
-`npm audit` then shows high-severity rows for the driver. Dogsled's adapters do not
-reach that code, and the fix npm suggests, `@databricks/sql` 1.5.0, does not work with
-Dogsled. Do not run `npm audit fix --force`. See
-[What `npm audit` shows](../dependency-security.md#what-npm-audit-shows).
+For Databricks, install a 2.x driver:
 
-## DuckDB and DuckLake
+```bash
+npm install '@databricks/sql@>=2.0.0 <3'
+```
+
+`npm audit` then reports high-severity rows for the driver and its dependencies.
+Dogsled's adapters don't reach the affected code. Don't run `npm audit fix --force`: it
+installs `@databricks/sql` 1.5.0, which doesn't work with Dogsled. For more
+information, see [What `npm audit` shows](../dependency-security.md#what-npm-audit-shows).
+
+## Load into DuckDB or DuckLake
+
+To load the saved extraction into a DuckDB file, run the following command:
 
 ```bash
 dogsled load run --dest duckdb --db-path warehouse.duckdb --target-schema raw < orders.jsonl
 ```
 
+The output is similar to the following:
+
 ```text
 [loader] orders: strategy=full_refresh
-[loader] orders: loaded 5 rows stream=orders batchId=1 rowsAffected=5 loadMs=3
+[loader] orders: loaded 5 rows stream=orders batchId=1 rowsAffected=5 loadMs=4
+{"_v":1,"type":"STATE","stream":"orders","value":{"record_count":5,"last_run_at":"2026-11-30T17:32:53.572Z"}}
 ```
 
-[DuckLake](https://ducklake.select/) keeps table metadata in a catalog and the data
-in Parquet files. Loading needs the catalog URL. To query, attach the catalog in
-DuckDB:
+[DuckLake](https://ducklake.select/) keeps table metadata in a catalog and the data in
+Parquet files. To load into DuckLake, pass the catalog URL. To query the result, attach
+the catalog in DuckDB. The following commands do both:
 
 ```bash
 dogsled load run --dest ducklake --ducklake-catalog-url ducklake:lake.ducklake \
@@ -77,73 +98,118 @@ dogsled query "LOAD ducklake; ATTACH 'ducklake:lake.ducklake' AS lake; SELECT co
   --db-path query.duckdb
 ```
 
+The output is similar to the following:
+
 ```text
-[loader] orders: loaded 5 rows
+...
+[loader] orders: loaded 5 rows stream=orders batchId=1 rowsAffected=5 loadMs=20
 ...
 orders
 5
 ```
 
-DuckDB downloads its DuckLake extension the first time you use it.
+DuckDB downloads its DuckLake extension the first time that you use it. Without
+`--ducklake-data-path`, DuckLake writes the Parquet files to a folder next to the
+catalog, here `lake.ducklake.files`.
 
-## PostgreSQL
+## Load into PostgreSQL
 
-Pass connection details as flags. Pass secrets as an environment variable
-reference in single quotes, `'$PG_PASSWORD'`, so that Dogsled reads the value
-itself and the password never appears in your shell history or the process list:
+Pass the connection details as flags. For a secret, pass the name of an environment
+variable in single quotes, such as `'$PG_PASSWORD'`. Dogsled reads the value itself, so
+the password doesn't appear in your shell history or in the process list.
 
-```bash
-export PG_PASSWORD=<password>
-dogsled load check --dest postgres --postgres-host db.example.com --postgres-port 5432 \
-  --postgres-database analytics --postgres-schema raw --postgres-user loader \
-  --postgres-password '$PG_PASSWORD'
-dogsled load run --dest postgres --postgres-host db.example.com --postgres-port 5432 \
-  --postgres-database analytics --postgres-schema raw --postgres-user loader \
-  --postgres-password '$PG_PASSWORD' < orders.jsonl
-```
+To check the connection and load the extraction, follow these steps:
 
-```text
-✓ Postgres: connected to db.example.com:5432/analytics
-[loader] orders: strategy=full_refresh
-[loader] orders: loaded 5 rows
-```
+1. Read the password into an environment variable without showing it on the screen:
 
-Add `--postgres-ssl` for TLS. `load check` connects and creates the schema if it
-is missing, so run it before the first load.
+   ```bash
+   read -rs PG_PASSWORD
+   export PG_PASSWORD
+   ```
 
-## Snowflake
+1. Check the connection. `load check` connects and creates the schema if it's missing:
 
-Snowflake supports password, key-pair, OAuth token, token command and workload
-identity authentication. With a key pair:
+   ```bash
+   dogsled load check --dest postgres --postgres-host db.example.com --postgres-port 5432 \
+     --postgres-database analytics --postgres-schema raw --postgres-user loader \
+     --postgres-password '$PG_PASSWORD'
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   ✓ Postgres: connected to db.example.com:5432/analytics
+   ```
+
+1. Load the extraction:
+
+   ```bash
+   dogsled load run --dest postgres --postgres-host db.example.com --postgres-port 5432 \
+     --postgres-database analytics --postgres-schema raw --postgres-user loader \
+     --postgres-password '$PG_PASSWORD' < orders.jsonl
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   [loader] orders: strategy=full_refresh
+   [loader] orders: loaded 5 rows
+   ...
+   ```
+
+To connect with TLS, add `--postgres-ssl` to both commands.
+
+## Load into Snowflake
+
+Snowflake accepts password, key-pair, OAuth token, token command, and workload identity
+authentication. To load with a key pair, run the following command:
 
 ```bash
 dogsled load run --dest snowflake \
-  --sf-account <account> --sf-username <user> --sf-role <role> \
+  --sf-account ACCOUNT --sf-username USERNAME --sf-role ROLE \
   --sf-private-key-path ./snowflake_key.p8 \
-  --sf-warehouse <warehouse> --sf-database <database> --target-schema <schema> \
+  --sf-warehouse WAREHOUSE --sf-database DATABASE --target-schema SCHEMA \
   < orders.jsonl
 ```
+
+Replace the following:
+
+- `ACCOUNT`: your Snowflake account identifier.
+- `USERNAME`: the Snowflake user that loads the data.
+- `ROLE`: a role that can create and write tables in the schema.
+- `WAREHOUSE`: the warehouse that runs the load.
+- `DATABASE` and `SCHEMA`: where Dogsled creates the tables.
+
+The output is similar to the following:
 
 ```text
 [loader] orders: strategy=full_refresh
 ...
-{"_v":1,"type":"STATE","stream":"orders","value":{"record_count":5,
+{"_v":1,"type":"STATE","stream":"orders","value":{"record_count":5,"last_run_at":"2026-11-30T17:32:53.572Z"}}
 ```
 
-Dogsled stages the rows and loads them with `COPY INTO`. The Snowflake driver logs
-its own connection messages to standard error.
+Dogsled uploads the rows to a Snowflake stage and loads them with `COPY INTO`. The
+Snowflake driver writes its own connection messages to standard error.
 
-## BigQuery
+## Load into BigQuery
 
-BigQuery uses a service-account key file with `--key-filename`, or Application
-Default Credentials when you leave it out:
+BigQuery uses the service account key file that you pass with `--key-filename`. Without
+that flag, it uses Application Default Credentials. To load the extraction and query the
+result, run the following commands:
 
 ```bash
-dogsled load run --dest bigquery --project-id <project> --dataset-id <dataset> \
+dogsled load run --dest bigquery --project-id PROJECT_ID --dataset-id DATASET_ID \
   --location US < orders.jsonl
 dogsled query "SELECT customer, SUM(amount) AS total FROM orders GROUP BY customer ORDER BY total DESC" \
-  --dest bigquery --project-id <project> --dataset-id <dataset> --location US
+  --dest bigquery --project-id PROJECT_ID --dataset-id DATASET_ID --location US
 ```
+
+Replace the following:
+
+- `PROJECT_ID`: your Google Cloud project ID.
+- `DATASET_ID`: the BigQuery dataset for the tables.
+
+The output is similar to the following:
 
 ```text
 [loader] orders: strategy=full_refresh
@@ -156,10 +222,7 @@ grace	95.75
 
 ## Load strategies
 
-Each stream has a load strategy. The extractor sets it in the stream's `SCHEMA`
-message, from the resource's `extract.table.load_strategy`, or from its incremental
-settings and primary key. A file Resource with `replication.method: incremental_append`
-uses `append`:
+Each stream has a load strategy. The following table describes the strategies:
 
 | Strategy       | What it does                                                                             |
 | -------------- | ---------------------------------------------------------------------------------------- |
@@ -167,17 +230,50 @@ uses `append`:
 | `merge`        | Updates rows whose primary key already exists and inserts the rest. Needs a primary key. |
 | `full_refresh` | Replaces the table with this run's records.                                              |
 
-Override it for one run with `--load-strategy`, or for one stream with
-`--stream-load-strategy orders:append`.
+The extractor sets each stream's strategy in its `SCHEMA` message. It uses the first of
+the following rules that applies to the resource:
 
-New columns in the source are added to the table. `--schema-behavior` (or
-`--stream-schema-behavior`) changes that: `evolve` (the default) adds columns,
-`strict` fails when the schema changed, and `freeze` keeps the table as it is.
-Every loaded table also gets `_time_extracted` and `_dogsled_loaded_at` columns.
+1. `extract.table.load_strategy`, if the resource sets it.
+1. `full_refresh`, when you run the extraction with `--full-refresh`.
+1. `append`, for a file resource with `replication.method: incremental_append`.
+1. For a resource with `extract.incremental`, `merge` if it has a primary key, and
+   `append` if it doesn't.
+1. `full_refresh` in every other case.
 
-Other useful flags: `--table-prefix` (for example `stripe__`), `--stream-table
-stream:table` to rename one table, and `--dry-run` to print the strategy for each
-stream without writing.
+To override the strategy for one run, pass `--load-strategy` to `load run`. To override
+it for one stream, pass `--stream-load-strategy`, such as `orders:append`. It wins over
+both `--load-strategy` and the `SCHEMA` message.
+
+When the source has new columns, the loader adds them to the table. To change that,
+pass `--schema-behavior`, or `--stream-schema-behavior` for one stream, with one of the
+following values:
+
+- `evolve` (default): adds new columns and widens compatible column types.
+- `strict`: fails when a column is added, removed, or changes type.
+- `freeze`: leaves the table's columns as they are.
+
+Every loaded table also gets the `_time_extracted` and `_dogsled_loaded_at` columns.
+
+The following flags also change how the loader writes tables:
+
+- `--table-prefix` adds a prefix to every table name, for example `stripe__`.
+- `--stream-table` sets the table name for one stream, such as `orders:shop_orders`.
+  The name replaces the prefix and the stream name.
+- `--dry-run` prints each stream's strategy, keys, and cursor without loading anything.
+
+For example, to preview how the loader handles the saved extraction, run the following
+command:
+
+```bash
+dogsled load run --dest duckdb --db-path warehouse.duckdb --dry-run < orders.jsonl
+```
+
+The output is similar to the following:
+
+```text
+Stream               Strategy        Keys                 Cursor          Partition          Cluster
+orders               full_refresh    ["order_id"]         —               _time_extracted    ["order_id"]
+```
 
 ## Staged loads
 
@@ -214,50 +310,76 @@ saves it.
 
 ## Check loaded data
 
-`dogsled load assert` runs SQL checks against a DuckDB or BigQuery destination and
-exits with code 1 if any check fails.
+`dogsled load assert` runs SQL checks against a DuckDB or BigQuery destination, and
+exits with code `2` if any check fails.
 
-Create `checks.yml`:
+To check the loaded orders, follow these steps:
 
-```yaml
-checks:
-  - name: all orders loaded
-    sql: SELECT count(*) AS n FROM raw.orders
-    expect:
-      n: { equals: 5 }
-  - name: no negative amounts
-    sql: SELECT min(amount) AS lowest FROM raw.orders
-    expect:
-      lowest: { min: 0 }
-```
+1. Create `checks.yml`. Each expectation takes `equals`, `min`, or `max`:
 
-```bash
-dogsled load assert --checks checks.yml --db-path warehouse.duckdb
-```
+   ```yaml
+   checks:
+     - name: all orders loaded
+       sql: SELECT count(*) AS n FROM raw.orders
+       expect:
+         n: { equals: 5 }
+     - name: no negative amounts
+       sql: SELECT min(amount) AS lowest FROM raw.orders
+       expect:
+         lowest: { min: 0 }
+   ```
 
-```text
-ok all orders loaded
-ok no negative amounts
-```
+1. Run the checks:
 
-Each expectation takes `equals`, `min` or `max`.
+   ```bash
+   dogsled load assert --checks checks.yml --db-path warehouse.duckdb
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   Load assertions passed: 2/2
+   ok all orders loaded
+   ok no negative amounts
+   ```
+
+   A failed check prints `fail`, the check's name, and the reason, such as
+   `n expected <= 3; received 5`.
 
 ## Extract and load in one command
 
-`dogsled pipeline` runs `extract run` and `load run` together and saves the
-incremental state when the extraction succeeds. It takes the same destination
-flags, and ends with a JSON summary of the run:
+`dogsled pipeline` runs `extract run` and `load run` together, takes the same
+destination flags, and saves incremental state. A pipe of the two commands saves state
+only if you add `--advance-state` to `extract run`. To extract and load the orders in
+one command, run the following:
 
 ```bash
 dogsled pipeline --integration local_files --resource orders --log-format pretty \
   --dest duckdb --db-path pipeline.duckdb --target-schema raw
 ```
 
+The output is similar to the following:
+
 ```text
+[INFO] Starting extraction: local_files/orders
+...
 orders: 5 records, 0 API calls
 ...
-{"_v":1,"type":"PIPELINE_SUMMARY","integration":"local_files","elapsed_seconds":
+orders: loaded 5 rows
+...
+{"_v":1,"type":"PIPELINE_SUMMARY","integration":"local_files","elapsed_seconds":0.5,...}
 ```
 
-To describe destinations once and reuse them, and to load one extraction into
-several destinations, use `dogsled.yml`: see [Run pipelines](run-pipelines.md).
+The last line is a `PIPELINE_SUMMARY` message with the records extracted and rows loaded
+for each stream.
+
+To declare destinations once and reuse them, or to load one extraction into several
+destinations, use `dogsled.yml`. For more information, see
+[Run pipelines](run-pipelines.md).
+
+## What's next
+
+- [Run pipelines](run-pipelines.md): declare destinations and pipelines in `dogsled.yml`.
+- [Build models](build-models.md): build SQL models on the loaded tables.
+- [Connectors](../reference/connectors.md): every destination and its flags.
+- [Protocol](../reference/protocol.md): the messages that `load run` reads.

@@ -1,59 +1,114 @@
-# Model Profiler Quick Start
+# Profile a table
 
-Use `dogsled model profile` when you want a fast, read-only scan of a warehouse table or Model Spec model before authoring model specs, cleaning rules, or entity graph configs.
+In this quickstart, you use `dogsled model profile` to scan a warehouse table, read the
+confidence-scored report, and turn a cleaning suggestion into a model column. Profile a
+table before you write models, cleaning rules, or entity graph configuration.
 
-The profiler runs two SQL queries through the active integration or a custom runner:
+The profiler is read-only. It runs two SQL queries through the active integration, or
+through a custom runner:
 
-1. `SELECT COUNT(*) ...`
-2. `SELECT * ... LIMIT <sample-size>`
+1. `SELECT COUNT(*) AS row_count FROM TABLE`
+1. `SELECT * FROM TABLE LIMIT SAMPLE_SIZE`
 
-It then emits a confidence-scored report with column inferences, key candidates, anomalies, and cleaning suggestions.
+It then reports column inferences, key candidates, anomalies, and cleaning suggestions.
+The sample is the first rows that the warehouse returns, not a random sample.
 
-## Prerequisites
+## Before you begin
 
-- A Dogsled/Model Spec project with `integrations/`, `sources/`, and optionally `models/`.
-- An integration that can run warehouse SQL, or a custom runner module with `query(sql)`.
-- The unified CLI (`dogsled model ...` or `dogsled model ...`) or the standalone `model` binary.
+You need a Dogsled project with an `integrations/` file for a warehouse that can run
+SQL, and a source for the table that you want to profile. The examples continue the
+`shop` project from [Get started](../../../docs/getting-started.md), which uses a DuckDB
+integration named `warehouse` and has a `raw` schema after the load step. If you have no
+warehouse, you can profile with a custom runner. For more information, see
+[Test with a custom runner](#test-with-a-custom-runner).
 
-## 1. Validate the project
+## Create a sample table
+
+To create a table that has messy values, and to declare it as a source, follow these
+steps:
+
+1. Create the table `raw.customers` in the DuckDB database:
+
+   ```bash
+   dogsled query "CREATE OR REPLACE TABLE raw.customers AS SELECT * FROM (VALUES
+     (1, 'Acme Inc.', 'Owner@Example.com ', 'ca'),
+     (2, 'Example LLC', 'ops@example.com', 'NY'),
+     (3, 'Test Corporation', 'sales@example.com', 'tx'),
+     (4, 'Globex Ltd.', 'info@example.com', 'WA'))
+     AS t(customer_id, company_name, email, state)" --db-path .dogsled/dogsled.duckdb
+   ```
+
+1. Create `sources/customers.yml`:
+
+   ```yaml
+   spec_version: '0.2'
+   type: source
+   name: customers
+   source_type: warehouse_table
+   connection: warehouse
+   table: raw.customers
+   schema:
+     columns:
+       - { name: customer_id, type: INTEGER, primary_key: true }
+       - { name: company_name, type: VARCHAR }
+       - { name: email, type: VARCHAR }
+       - { name: state, type: VARCHAR }
+   ```
+
+1. Validate the project:
+
+   ```bash
+   dogsled model validate --integration warehouse
+   ```
+
+   Fix any validation errors before you profile. The profiler resolves source and model
+   references only when the project loads without errors.
+
+## Profile a source table
+
+To profile a source, pass its source reference, which has the form
+`INTEGRATION.SOURCE_NAME`:
 
 ```bash
-dogsled model validate --integration <handle>
+dogsled model profile warehouse.customers --integration warehouse
 ```
 
-Fix validation errors before profiling. The profiler can resolve Model Spec source refs and model refs only when the project loads cleanly.
+The output is similar to the following:
 
-## 2. Profile a source table
+```text
+ℹ Profiled raw.customers (4 row(s), 4 sampled).
+table: raw.customers
+rowCount: 4
+sampleSize: 4
+columns:
+  - name: customer_id
+    dataType: INTEGER
+    nullRate: 0
+...
+```
 
-Use the source ref from `sources/<connection>/<name>.yml`:
+The command accepts the following options:
+
+- `--sample-size ROWS`: the number of rows to sample. The default is `500`, and the
+  maximum is `100000`.
+- `--confidence-min NUMBER`: keeps only the inferences, key candidates, and cleaning
+  suggestions that have at least this confidence. The scan doesn't change.
+- `--json`: prints one machine-readable JSON line instead of YAML. Dogsled also prints
+  JSON when standard output isn't a terminal, when `CI` is `1` or `true`, or when
+  `DOGSLED_OUTPUT_FORMAT` is `json`.
+
+## Profile a model
+
+To profile the output of a model, pass the model name. The model must already exist in
+the warehouse, so run `dogsled model run` first:
 
 ```bash
-dogsled model profile ecom.raw_customers --integration ecom --json
+dogsled model profile customer_revenue --integration warehouse --json
 ```
 
-Useful flags:
-
-```bash
-dogsled model profile ecom.raw_customers \
-  --integration ecom \
-  --sample-size 1000 \
-  --confidence-min 0.8 \
-  --json
-```
-
-- `--sample-size` defaults to `500` and is capped at `100000`.
-- `--confidence-min` filters nested inferences, key candidates, and cleaning suggestions without changing the scan.
-- `--json` emits one machine-readable JSON line. YAML is used for human output.
-
-## 3. Profile a Model Spec model
-
-Use the model name from `models/<name>.yml`:
-
-```bash
-dogsled model profile fct_orders --integration ecom --json
-```
-
-When the model has column `references`, the CLI samples the referenced target model and passes those values into FK inference. For example:
+When a model column declares `references`, the profiler samples the referenced model and
+passes those values to foreign key inference. For example, a model named `fct_orders`
+can declare the following column:
 
 ```yaml
 columns:
@@ -62,113 +117,141 @@ columns:
     references: stg_customers.CUSTOMER_ID
 ```
 
-Profiling `fct_orders` can then emit an evidence-backed FK candidate from `CUSTOMER_ID` to `stg_customers.CUSTOMER_ID` with a sampled `hitRate`.
+Profiling `fct_orders` can then report a foreign key candidate from `CUSTOMER_ID` to
+`stg_customers.CUSTOMER_ID` with a sampled `hitRate`.
 
-## 4. Ask only for cleaning suggestions
+## Get cleaning suggestions
+
+To get only the cleaning suggestions, run `profile suggest cleaning`:
 
 ```bash
-dogsled model profile suggest cleaning ecom.raw_customers \
-  --integration ecom \
-  --confidence-min 0.9 \
-  --json
+dogsled model profile suggest cleaning warehouse.customers --integration warehouse \
+  --confidence-min 0.9
 ```
 
-Cleaning suggestions are proposals only. They do not rewrite data or apply a clean spec. Use them to guide model authoring, entity graph onboarding, or a reviewed follow-up cleaning layer.
+The output is similar to the following:
 
-## 5. Smoke-test with a custom runner
+```text
+ℹ Profiled raw.customers (4 row(s), 4 sampled).
+table: raw.customers
+suggestions:
+  - column: company_name
+    transforms:
+      - normalize_company
+    model_expr: normalize_company(company_name)
+    confidence: 0.95
+    evidence:
+      sampleSize: 4
+      examples:
+        - Acme Inc.
+        - Example LLC
+        - Test Corporation
+        - Globex Ltd.
+      legalSuffixRate: 1
+      casingChangedRate: 1
+    rationale: Remove legal suffix and normalize company names
+...
+```
 
-For local demos or tests, pass a runner file with `query(sql)`:
+Suggestions are proposals. They don't rewrite data or apply a cleaning spec. For entity
+graph onboarding, get the suggestions before you draft the resolution fields, so that you
+see the cleaning candidates early.
+
+To use a suggestion in a model, copy its `model_expr` into a column of the model:
+
+```yaml
+columns:
+  - name: company_name_clean
+    expr: normalize_company(company_name)
+```
+
+To use it in an entity graph `standardize` rule, copy the `transforms` list:
+
+```yaml
+standardize:
+  - field: company_name
+    transforms: [normalize_company]
+```
+
+> [!NOTE]
+> The profiler can suggest `parse_dates`, `parse_date_us`, and `parse_date_eu`. Those
+> names aren't valid in `standardize.transforms`. Parse dates in a model instead, with
+> `parse_date(column, 'iso8601')`, `parse_date(column, 'us')`, or
+> `parse_date(column, 'eu')`.
+
+## Test with a custom runner
+
+For demos and tests, pass a runner module with `--runner`. The module must export a `run`
+function, because every runner module needs one, and a `query` function that the
+profiler calls. The following module returns three fixed rows:
 
 ```js
 // profile-runner.mjs
+export async function run() {}
+
 export async function query(sql) {
   if (/COUNT\(\*\)/i.test(sql)) return [{ row_count: 3 }];
   return [
-    { ID: 1, NAME: 'Acme Inc.', EMAIL: 'FOUNDER@ACME.COM.example.com ' },
+    { ID: 1, NAME: 'Acme Inc.', EMAIL: 'OWNER@EXAMPLE.COM ' },
     { ID: 2, NAME: 'Example LLC', EMAIL: 'ops@example.com' },
     { ID: 3, NAME: 'Test Corporation', EMAIL: 'bad-email' },
   ];
 }
 ```
 
+To profile a source with the module, run the following command:
+
 ```bash
-dogsled model profile raw_customers \
-  --runner ./profile-runner.mjs \
-  --integration ecom \
-  --json
+dogsled model profile raw_customers --runner ./profile-runner.mjs --integration warehouse --json
 ```
 
-## Read The Report
+The report includes `normalize_company` for `NAME` and `trim` for `EMAIL`.
 
-Top-level fields:
+## Read the report
 
-- `table`: resolved table that was sampled.
-- `rowCount`: exact row count returned by the runner.
-- `sampleSize`: number of sampled rows actually returned.
-- `columns`: per-column summaries and inferences.
-- `pkCandidates`: possible primary keys.
-- `fkCandidates`: possible foreign keys.
-- `cleaningSuggestions`: deterministic v1 cleaning proposals.
+The report has the following top-level fields:
 
-Each inference includes:
+- `table`: the table that was sampled.
+- `rowCount`: the exact row count that the runner returned.
+- `sampleSize`: the number of rows that the runner returned for the sample.
+- `columns`: the per-column summaries and inferences.
+- `pkCandidates`: the possible primary keys.
+- `fkCandidates`: the possible foreign keys.
+- `cleaningSuggestions`: the cleaning proposals.
 
-- `kind`: inferred type, format, or semantic role.
-- `confidence`: number from `0` to `1`.
-- `evidence`: sample counts, match rates, examples, and explanatory signals.
+Each inference has the following fields:
 
-### Cleaning suggestion output
+- `kind`: the inferred type, format, or semantic role.
+- `confidence`: a number from `0` to `1`.
+- `evidence`: sample counts, match rates, examples, and the signals that explain the
+  result.
 
-Each `cleaningSuggestions` entry has this shape:
+Each entry in `cleaningSuggestions` has this shape:
 
 ```json
 {
-  "column": "company_name",
-  "transforms": ["strip_legal_suffixes", "lowercase", "collapse_whitespace"],
-  "model_expr": "collapse_whitespace(lower(strip_legal_suffixes(company_name)))",
-  "confidence": 0.9,
-  "rationale": "Remove legal suffix and normalize company names",
+  "column": "NAME",
+  "transforms": ["normalize_company"],
+  "model_expr": "normalize_company(NAME)",
+  "confidence": 0.95,
   "evidence": {
-    "sampleSize": 500,
-    "examples": ["Acme Inc.", "Example LLC", "Test  Corp."],
-    "legalSuffixRate": 0.72,
-    "casingChangedRate": 0.33
-  }
+    "sampleSize": 3,
+    "examples": ["Acme Inc.", "Example LLC", "Test Corporation"],
+    "legalSuffixRate": 1,
+    "casingChangedRate": 1
+  },
+  "rationale": "Remove legal suffix and normalize company names"
 }
 ```
 
-`model_expr` is a ready-to-use Model Spec column expression. It is `null` when the transform set has no direct SQL mapping — for example, `normalize_state` (requires a 51-entry state lookup):
+`model_expr` is a Model Spec column expression that you can paste into a model. For the
+columns that each suggestion checks, and the confidence formula, see the
+[profiler user guide](profiler-user-guide.md#cleaning-suggestions).
 
-```json
-{
-  "column": "billing_state",
-  "transforms": ["normalize_state"],
-  "model_expr": null,
-  "confidence": 0.72,
-  "rationale": "Normalize US state names and abbreviations",
-  "evidence": { "sampleSize": 500, "stateRate": 0.95 }
-}
-```
+## What's next
 
-When `model_expr` is `null`: skip it, hand-author a `raw_sql()` expression, or use the `transforms` list directly in an entity graph `standardize` block. See the [Profiler User Guide](profiler-user-guide.md#model-expressions-model_expr) for the full transform coverage table.
-
-To promote a non-null suggestion into a Model Spec model column:
-
-```yaml
-columns:
-  - name: company_name_clean
-    expr: 'collapse_whitespace(lower(strip_legal_suffixes(company_name)))'
-```
-
-To promote into an entity graph `standardize` rule (note: drop `parse_dates` — it is not valid in the standardize enum):
-
-```yaml
-standardize:
-  - field: company_name
-    transforms: [strip_legal_suffixes, lowercase, collapse_whitespace]
-```
-
-## Next Steps
-
-- For full behavior and limitations, read [Profiler User Guide](profiler-user-guide.md).
-- For agents, use the repo skill `.agents/skills/model-profiler/SKILL.md`.
-- For entity graph onboarding, run profiler suggestions before drafting resolution fields so cleaning candidates are visible early.
+- [Profiler user guide](profiler-user-guide.md): the options, the output shapes, the
+  detection rules, and the limits.
+- [model-profiler Built-in Skill](../../../.agents/skills/model-profiler/SKILL.md): the
+  same workflow for coding agents.
+- [Trace model lineage](lineage-quickstart.md): see where each column comes from.

@@ -1,17 +1,29 @@
-# Private Vercel Blob CSV source
+# Extract a private CSV file from Vercel Blob
 
-Dogsled can extract one private CSV object from Vercel Blob through an
-object-scoped signed HTTPS URL. The stable object reference is part of the
-integration and resource definition; the signed URL is supplied for the
-execution attempt through environment indirection.
+Dogsled can extract one private CSV object from Vercel Blob through an object-scoped
+signed HTTPS URL. The integration and resource files name the object with a stable
+reference. Your application supplies the signed URL for each execution attempt through
+environment variables. This page is for developers who run Dogsled from an application
+or a pipeline that issues the signed URLs.
 
-## Configuration
+Dogsled reads the object through the signed URL. It needs no Vercel store token and no
+authorization endpoint, so Dogsled never holds credentials for the store.
 
-The `blob_ref` is the Vercel Blob pathname returned by the caller's
-object store. It is provider-relative, has no leading slash, and must not
-contain a query, fragment, glob, or `..` segment. The resource `source.path`
-must repeat the exact same value. A `.csv` suffix is optional because
-`format: csv` selects the parser.
+## Before you begin
+
+Get the following from your object store for each execution attempt:
+
+- A fresh signed HTTPS URL that is scoped to the object.
+- The HTTPS origin of that URL, such as `https://blob.example.com`.
+
+## Configure the integration and resource
+
+The `blob_ref` is the Vercel Blob pathname of the object. It's relative to the provider,
+and it has no leading slash. It can't contain a query, a fragment, a glob character, or
+a `.` or `..` segment. The `source.path` of the resource must repeat the exact same
+value. The `.csv` suffix is optional, because `format: csv` selects the parser.
+
+To read the object, create the following two files:
 
 ```yaml
 # integrations/private_attachment.yml
@@ -45,63 +57,88 @@ replication:
 output: {}
 ```
 
-At runtime, `DOGSLED_BLOB_URL` contains a fresh, object-scoped signed URL issued by the storage provider, and `DOGSLED_BLOB_ORIGIN`
-contains the exact allowed HTTPS origin returned alongside it. The URL and its
-query are attempt-scoped secrets. They must not be written to pipeline YAML,
-state, logs, emitted metadata, or a durable task record. A normal authored
-pipeline may provide the same two environment values manually; the caller renews
-them for every task attempt.
+The `connection` block also accepts the following optional settings:
 
-Dogsled deliberately uses the direct signed URL. The current Dogsled file clients
-already own provider-relative listing and downloads, while the generic HTTP
-client authenticates API requests and carries an integration base URL. It does
-not bind one stable file reference to a separately supplied object-scoped URL,
-or provide the file client’s single-object state and staging semantics. A
-separate provider client keeps that binding explicit and reuses the existing
-`FileStorageClient` and DuckDB CSV reader. No Vercel store token or
-attachment authorization endpoint is required inside Dogsled.
+| Setting          | Default               | Allowed values             |
+| ---------------- | --------------------- | -------------------------- |
+| `max_bytes`      | 262,144,000 (250 MiB) | 1 to 5,368,709,120 (5 GiB) |
+| `max_retries`    | 3                     | 0 to 5                     |
+| `retry_delay_ms` | 250                   | 0 to 5,000                 |
+| `timeout_ms`     | 120,000               | 1 to 600,000               |
 
-The client requires the signed URL to be HTTPS, credential-free, and on the
-declared allowed origin. Its decoded pathname must equal `blob_ref`. Redirects
-are manual, limited to five hops, and must remain HTTPS on that same origin and
-pathname. Dogsled never forwards an authorization header. URLs in errors are
-sanitized so signed query parameters are replaced with `[redacted]`.
+Your application remains responsible for any application-specific size limit.
 
-## Transfer and metadata behavior
+## Supply the signed URL
 
-The client does not issue `HEAD`. It streams the GET response into the normal
-local staging file, counts bytes, and enforces `max_bytes` (250 MiB by default,
-with an upper configuration bound of 5 GiB). The caller remains responsible for enforcing any application-specific
-limit. Listing is local and emits the one stable object without remote
-validators, so `full_refresh` is the appropriate replication mode; an
-incremental resource may re-download when its prior bookmark is compared with
-the validator-free listing result. It retries only network failures and HTTP 408, 429, 500, 502, 503, and
-504, with bounded exponential backoff. HTTP 401/403, 404, redirects that leave
-the object, parser errors, and size violations fail immediately.
+Set the two environment variables that the `auth` block names:
 
-`ETag`, `Last-Modified`, and `Content-Length` are read from the GET response
-when present. Missing `HEAD`, `ETag`, or `Last-Modified` does not prevent a
-load: the transfer computes a streaming SHA-256 digest as the fallback ETag
-and records the actual byte count. The first response fingerprint is retained
-across retries for successful object responses; validators from provider error
-pages are ignored. If an ETag, Last-Modified value, or known size changes
-during a retry, Dogsled fails rather than combining bytes from different object
-versions. If an interrupted successful response supplies none of those
-validators, Dogsled restarts from byte zero and cannot prove that the later
-response is byte-identical; the partial file is still removed before retry.
-If a validator or known size is present on one successful response but absent
-on the next, Dogsled also fails closed instead of assuming the object is
-unchanged.
-The signed URL is refreshed by the caller for a later task attempt after an
-expired or revoked URL response.
+- `DOGSLED_BLOB_URL` contains the fresh, object-scoped signed URL.
+- `DOGSLED_BLOB_ORIGIN` contains the exact HTTPS origin of that URL, with no path, query,
+  or credentials.
 
-Cancellation is propagated to both the HTTP request and response-body stream.
-An interrupted transfer or cancellation removes the partial staging file before
-returning. The existing CSV reader handles quoting, embedded newlines, null and
-empty values, and type conversion after the download completes. `include_file_metadata`
-only controls whether `_file_*` columns are emitted; transfer validators and
-integrity state remain active when it is omitted or set to `false`.
+The signed URL and its query string are secrets that are valid for one attempt. Don't
+write them to pipeline YAML, state, logs, emitted metadata, or a durable task record.
+Issue a new URL for every attempt. If a pipeline that you author runs the extraction,
+set the same two variables in the environment of the run.
 
-The caller owns object retention, URL renewal, destination table
-identity, reconciliation, and final Snowflake table deletion. Dogsled owns the
-download, CSV parsing, schema inference, and protocol records.
+## Security checks
+
+Dogsled enforces the following rules before and during the transfer:
+
+- The signed URL must use HTTPS, must have no embedded credentials, and must be on the
+  declared origin. The host must be public.
+- The decoded path of the URL must equal `blob_ref`.
+- Dogsled follows redirects itself, at most five times. Each redirect must stay on
+  HTTPS, on the same origin, and on the same path.
+- Dogsled never sends an authorization header.
+- Error messages replace the query string of a URL with `?[redacted]`.
+
+## Transfer behavior
+
+The client doesn't send a `HEAD` request. It streams the `GET` response into the normal
+local staging file, counts the bytes, and enforces `max_bytes`. Listing is local. It
+emits the one object without remote validators, so `full_refresh` is the right
+replication method. An incremental resource can download the object again, because the
+listing has nothing to compare with the saved bookmark.
+
+The client retries network failures, timeouts, and HTTP 408, 429, 500, 502, 503, and 504,
+with bounded exponential backoff. The following failures aren't retried: HTTP 401 and
+403, HTTP 404, redirects that leave the object, parser errors, and size violations. After
+an expired or revoked URL, your application issues a new URL for a later attempt.
+
+Dogsled reads `ETag`, `Last-Modified`, and `Content-Length` from the response when they
+exist. A missing `ETag` or `Last-Modified` header doesn't prevent a load. Dogsled
+computes a SHA-256 digest while it streams the body, uses `sha256:HEX` as the `ETag`, and
+records the actual byte count.
+
+Dogsled keeps the fingerprint of the first successful response across retries, and it
+ignores validators from provider error pages. It fails instead of combining bytes from
+different versions of the object in the following cases:
+
+- The `ETag`, the `Last-Modified` value, or a known size changes during a retry.
+- A validator or a known size exists on one successful response and is missing on the
+  next.
+
+If an interrupted response supplied none of these validators, Dogsled restarts from byte
+zero. It can't prove that the later response is byte-identical, and it removes the
+partial file before it retries.
+
+Dogsled passes cancellation to both the HTTP request and the response body stream. An
+interrupted transfer or a cancellation removes the partial staging file before it
+returns. After the download completes, the CSV reader handles quoting, embedded newlines,
+null and empty values, and type conversion. The resource option `include_file_metadata`
+controls only whether the `_file_*` columns appear. Transfer validators and integrity
+checks stay active when the option is omitted or `false`.
+
+## Responsibilities
+
+Your application owns object retention, URL renewal, the identity of the destination
+table, reconciliation, and deletion of the destination table. Dogsled owns the download,
+the CSV parsing, schema inference, and the protocol records.
+
+## What's next
+
+- [Extract from files](../../../docs/guides/extract-from-files.md): read files from
+  other storage systems.
+- [Private blob staging](../../../docs/reference/advanced/private-blob-snowflake-staging.md):
+  stage the file in Snowflake.

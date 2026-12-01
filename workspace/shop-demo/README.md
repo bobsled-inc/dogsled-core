@@ -9,7 +9,7 @@ The raw data intentionally includes mixed-case emails, legal company suffixes, f
 ## Run It
 
 ```bash
-# 1. Seed and materialise all models
+# 1. Seed and materialize all models
 pnpm exec tsx rebuild-demo.ts
 
 # 2. Validate contracts against the live DB

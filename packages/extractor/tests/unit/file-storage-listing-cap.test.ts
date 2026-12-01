@@ -345,9 +345,9 @@ function capWarnings(result: RunResult): string[] {
   return result.warnings.filter((message) => message.includes('max_files_per_run'));
 }
 
-function bookmarkedUris(state: ExtractorState): string[] {
-  const stream = state.streams['exports/orders'] as { files?: Record<string, unknown> } | undefined;
-  return Object.keys(stream?.files ?? {}).sort();
+/** Files the saved state remembers one by one: one 11-character token each. */
+function trackedFiles(state: ExtractorState, stream = 'exports/orders'): number {
+  return (state.streams[stream]?.seen ?? '').length / 11;
 }
 
 const storages: Storage[] = [];
@@ -380,12 +380,12 @@ describe.each([s3Provider(), gcsProvider(), sftpProvider()])(
 
       const first = await run();
       expect(first.records).toHaveLength(CAP);
-      expect(bookmarkedUris(state)).toHaveLength(CAP);
+      expect(trackedFiles(state)).toBe(CAP);
 
       const second = await run();
       expect(second.records).toHaveLength(DAYS.length - CAP);
       expect(fileUris(second).filter((uri) => fileUris(first).includes(uri))).toEqual([]);
-      expect(bookmarkedUris(state)).toHaveLength(DAYS.length);
+      expect(trackedFiles(state)).toBe(DAYS.length);
 
       const third = await run();
       expect(third.records).toHaveLength(0);
@@ -445,7 +445,7 @@ describe('limit edge cases on the S3 client', () => {
     });
     expect(result.records).toHaveLength(CAP);
     expect(capWarnings(result)).toEqual([]);
-    expect(bookmarkedUris(state)).toHaveLength(DAYS.length);
+    expect(trackedFiles(state)).toBe(DAYS.length);
   });
 
   const oversizeLimits = { max_files_per_run: CAP, max_file_size_bytes: 100 };
@@ -562,7 +562,11 @@ describe('limit edge cases on the S3 client', () => {
 
     expect(result.states).toHaveLength(1);
     expect(stateKeys(result.states[0])).toEqual(['last_run_at', 'record_count']);
-    expect(bookmarkedUris(state)).toHaveLength(20_000 + CAP);
+    // The first run keeps the old entries' meaning, then saves version 2. Files no longer
+    // listed drop out, so only the files read this run remain.
+    expect(state.streams['exports/orders']).toMatchObject({ file_state: 2 });
+    expect(state.streams['exports/orders']).not.toHaveProperty('files');
+    expect(trackedFiles(state)).toBe(CAP);
   });
 });
 
@@ -797,8 +801,9 @@ describe('document resource over more than max_files_per_run matching files', ()
 
     expect(result.states).toHaveLength(1);
     expect(stateKeys(result.states[0])).toEqual(['last_run_at', 'record_count']);
-    const saved = state.streams['docs_source/docs'] as { files?: Record<string, unknown> };
-    expect(Object.keys(saved.files ?? {})).toHaveLength(20_000 + DOC_CAP);
+    expect(state.streams['docs_source/docs']).toMatchObject({ file_state: 2 });
+    expect(state.streams['docs_source/docs']).not.toHaveProperty('files');
+    expect(trackedFiles(state, 'docs_source/docs')).toBe(DOC_CAP);
   });
 
   it('stops trying to download at the limit even when every download fails', async () => {

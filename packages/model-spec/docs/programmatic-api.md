@@ -1,30 +1,48 @@
-# `@bobsled-inc/model-spec` — Programmatic API
+# Model Spec programmatic API
 
-Every Model Spec CLI verb is available as a library function. Hosts that want to drive
-`compile` / `run` / `validate` / `test` / `lineage` / `seed` pipelines without
-shelling out to the `dogsled model` CLI can import the same orchestrators the CLI itself
-uses. Layer 1 primitives (`compileAll`, `buildModelRegistry`, `generateSql`,
-`TransformSpecSchema`, ...) stay frozen — hand-rolled flows like the host application
-app's `data-model-compilation-service.ts` keep working byte-for-byte.
+Most `dogsled model` commands are also library functions. A host application can compile,
+run, validate, and test models, and trace their lineage, without starting the CLI. This
+page is for developers who embed Dogsled Core in their own application. It lists the
+entry points, shows one example of each function, and describes the error contract.
+
+## Import paths
+
+The examples import from the published `@bobsled-inc/dogsled` package. The package
+re-exports Model Spec under the `model-spec` subpaths, which map to the workspace
+package `@bobsled-inc/model-spec`:
+
+| Published import                          | Workspace import                  |
+| ----------------------------------------- | --------------------------------- |
+| `@bobsled-inc/dogsled/model-spec`         | `@bobsled-inc/model-spec`         |
+| `@bobsled-inc/dogsled/model-spec/project` | `@bobsled-inc/model-spec/project` |
+
+Code in this repository imports the workspace names.
 
 ## Entry points
 
-| Layer            | Import                                   | What it gives you                                                                                                              |
-| ---------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| 1. Primitives    | `from '@bobsled-inc/model-spec'`         | Raw compiler: parsers, DAG, codegen, registries.                                                                               |
-| 2. Loader        | `from '@bobsled-inc/model-spec/project'` | `loadProject(cwd)` — parse a project on disk into a typed `LoadedProject`.                                                     |
-| 3. Orchestrators | `from '@bobsled-inc/model-spec/project'` | `compileProject`, `runProject`, `validateProject`, `testProject`, `lineageProject`, `validateSeeds`, `loadSeeds`, `diffSeeds`. |
-| File-less        | `from '@bobsled-inc/model-spec/project'` | `compileInMemory` — for hosts whose model YAML lives outside the filesystem.                                                   |
+The API has three layers, and a file-less variant for hosts that keep model YAML outside
+the file system.
+
+| Layer            | Import                                    | What it provides                                                                                                                                                     |
+| ---------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Primitives    | `@bobsled-inc/dogsled/model-spec`         | The compiler: parsers, the dependency graph, code generation, and registries.                                                                                        |
+| 2. Loader        | `@bobsled-inc/dogsled/model-spec/project` | `loadProject(cwd)` parses a project on disk into a typed `LoadedProject`.                                                                                            |
+| 3. Orchestrators | `@bobsled-inc/dogsled/model-spec/project` | `compileProject`, `runProject`, `validateProject`, `testProject`, `lineageProject`, `expectProject`, `dryRunProject`, `validateSeeds`, `loadSeeds`, and `diffSeeds`. |
+| File-less        | `@bobsled-inc/dogsled/model-spec/project` | `compileInMemory` and `dryRunInMemory` work on specs that you pass in, with no files.                                                                                |
+
+The profiler has no library function. Run `dogsled model profile` to profile a table.
 
 ## Compile a project on disk
 
+`compileProject` returns the SQL for each model, grouped by integration:
+
 ```ts
-import { compileProject } from '@bobsled-inc/model-spec/project';
+import { compileProject } from '@bobsled-inc/dogsled/model-spec/project';
 
 const result = await compileProject(process.cwd(), {
-  integration: 'duckdb', // optional — omit to fan out over every integration
-  models: ['fct_orders'], // optional — default is all models
-  strict: true, // optional — reject implicit raw_sql fallbacks
+  integration: 'duckdb', // Optional. Omit it to compile every integration.
+  models: ['fct_orders'], // Optional. The default is all models.
+  warnings: true, // Optional. Adds compiler warnings to each result.
 });
 
 for (const group of result.byIntegration) {
@@ -36,72 +54,127 @@ for (const group of result.byIntegration) {
 }
 ```
 
-`CompileProjectResult` groups results by integration and carries `warnings`,
-`skipped` integrations, and optional `metadata` (metrics / relationships / VQs)
-when `includeMetadata: true`.
+The result has the following fields:
 
-## Run against a warehouse
+- `ok`: `false` when any model failed to compile.
+- `byIntegration`: one group for each integration, with `handle`, `dialect`,
+  `targetSchema`, and a `results` list. A result is `{ ok: true, sql, modelName }` or
+  `{ ok: false, error, modelName }`.
+- `warnings` and `skipped`: project load warnings, and integrations that no selected
+  model uses.
+- `metadata`: the metrics, relationships, and verified queries of the project. It's
+  present only when you set `includeMetadata: true`.
 
-`runProject` resolves runners via `@bobsled-inc/connections` — pass a
-`SecretResolver` for `${{ env.VAR }}` interpolation and a `CustomRunnerRegistry`
-for host-specific variants (e.g. `(snowflake, sledhouse_oidc)`).
+A fatal project error, such as an unknown reference, throws instead of appearing in
+`results`.
+
+## Run models against a warehouse
+
+`runProject` resolves a runner for each integration through `@bobsled-inc/connections`
+and executes the models in dependency order:
 
 ```ts
-import { runProject, buildSecretResolver } from '@bobsled-inc/model-spec/project';
+import { runProject } from '@bobsled-inc/dogsled/model-spec/project';
 
 const result = await runProject(process.cwd(), {
+  models: ['customer_revenue'],
   fullRefresh: false,
-  secretResolver: buildSecretResolver(process.env),
 });
 
 for (const group of result.byIntegration) {
-  console.log(`${group.handle}: ${group.results.filter((r) => r.ok).length} ok`);
+  const built = (group.executionResults ?? []).filter((r) => r.status === 'success');
+  console.log(`${group.handle}: ${built.length} models built`);
 }
 ```
 
-## Validate, test, lineage
+By default, `runProject` reads secrets from `process.env`, and it reads and writes the
+run state in `.dogsled/model-spec/run-state.json`. The following options change that:
 
-All three mirror the same `byIntegration` shape.
+| Option           | Purpose                                                                                                                                                                                        |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `secretResolver` | A `SecretResolver` that supplies values for `${{ env.NAME }}` references. To supply values from memory, pass `new EnvSecretResolver({ NAME: value })` from `@bobsled-inc/dogsled/connections`. |
+| `customRunners`  | A `CustomRunnerRegistry` for a dialect and authentication combination that has no built-in runner.                                                                                             |
+| `state`          | The prior `RunState`. Dogsled then neither reads nor writes the state file, and it returns the new state in `result.state`.                                                                    |
+| `signal`         | An `AbortSignal`. An abort cancels the active statement, starts no later statement, and sets `result.cancelled`.                                                                               |
+| `dryRun`         | Builds the plan without opening a runner or saving state.                                                                                                                                      |
+
+A model that fails doesn't throw. The result has `ok: false`, and the failed model
+appears in `byIntegration[].executionResults` with `status: 'failed'`. A model change
+that needs your action, such as schema drift or an unsupported materialization change,
+also appears there, with `exitCode: 3`. A model that publishes to another warehouse needs
+a `crossWarehousePublisher` option, and `runProject` throws before it runs anything when
+the option is missing.
+
+## Validate, test, and trace lineage
+
+The three functions have the same `byIntegration` shape:
 
 ```ts
-import { validateProject, testProject, lineageProject } from '@bobsled-inc/model-spec/project';
+import {
+  lineageProject,
+  testProject,
+  validateProject,
+} from '@bobsled-inc/dogsled/model-spec/project';
 
-const vr = await validateProject(cwd);
-if (!vr.ok) throw new Error('validation failed');
+const cwd = process.cwd();
 
-const tr = await testProject(cwd);
-for (const group of tr.byIntegration) {
+const validation = await validateProject(cwd);
+if (!validation.ok) throw new Error('Validation failed');
+
+const tests = await testProject(cwd);
+for (const group of tests.byIntegration) {
   for (const t of group.tests) {
     console.log(`-- ${t.modelName}::${t.testName}\n${t.sql}`);
   }
 }
 
-const lr = await lineageProject(cwd);
-// Each group has { models: DagNode[], effectiveTiers: Map<string, TrustTier> }
+const lineage = await lineageProject(cwd);
+// Each group has handle, dialect, models, columnLineage, and effectiveTiers.
 ```
 
-## Seeds
+- `validateProject` returns `ok`, the results for each model, and the cross-checked
+  metadata. It rejects implicit `raw_sql` fallbacks unless you set `strict: false`.
+- `testProject` generates the SQL of each model test and doesn't run it. Send the SQL to
+  any runner.
+- `lineageProject` returns `models` (`DagNode[]`), `columnLineage`, and `effectiveTiers`
+  (a `Map<string, TrustTier>`). For more information, see
+  [Trace model lineage](lineage-quickstart.md).
 
-Seeds split into three entry points so hosts pick the runner requirement that
-matches their need:
+## Run seeds
+
+The seed functions are separate, so a host can choose the runner that each one needs.
+`loadSeeds` and `diffSeeds` require a `dialect`:
 
 ```ts
-import { validateSeeds, loadSeeds, diffSeeds } from '@bobsled-inc/model-spec/project';
+import { diffSeeds, loadSeeds, validateSeeds } from '@bobsled-inc/dogsled/model-spec/project';
 
-validateSeeds(cwd); // parse + CSV checks only
-await loadSeeds(cwd, { runner }); // compile SQL, optionally execute
-await diffSeeds(cwd, { query: runnerModule.query }); // compare CSV vs warehouse
+// Parse the seed specs and check the CSV files.
+validateSeeds(cwd);
+
+// Compile the SQL and run it.
+await loadSeeds(cwd, { dialect: 'duckdb', runner: runnerModule.run });
+
+// Compare the CSV files with the warehouse.
+await diffSeeds(cwd, { dialect: 'duckdb', query: runnerModule.query });
 ```
 
-## File-less compile (`compileInMemory`)
+`runnerModule` is a runner module, which exports a `run` function and a `query`
+function. Without `runner`, `loadSeeds` compiles the SQL and doesn't run it. `diffSeeds`
+always needs `query`, because it reads the tables of the warehouse. Both functions throw a
+`CommandError` with exit code 2 when you omit `dialect`.
 
-For hosts that store model YAML outside the filesystem (for example, a host that
-persists specs in a database), `compileInMemory` takes already-parsed
-`TransformSpec`s plus a `SourceRegistry` and returns `CompileResult[]`:
+## Compile models without files
+
+For a host that keeps model YAML outside the file system, such as in a database,
+`compileInMemory` takes parsed `TransformSpec` objects and a `SourceRegistry`:
 
 ```ts
-import { TransformSpecSchema, quoteIdentifier, type SourceRegistry } from '@bobsled-inc/model-spec';
-import { compileInMemory } from '@bobsled-inc/model-spec/project';
+import {
+  TransformSpecSchema,
+  quoteIdentifier,
+  type SourceRegistry,
+} from '@bobsled-inc/dogsled/model-spec';
+import { compileInMemory } from '@bobsled-inc/dogsled/model-spec/project';
 
 const spec = TransformSpecSchema.parse(yamlParsed);
 const sources: SourceRegistry = new Map([
@@ -117,38 +190,48 @@ const result = compileInMemory({
   dialect: 'snowflake',
   targetSchema: 'ANALYTICS',
 });
+
+if (result.ok) console.log(result.results);
 ```
 
-The function does the DAG topo sort, `buildModelRegistry`, and `compileAll`
-internally — a drop-in replacement for hand-rolled orchestration loops.
+The result has `ok`, a `results` list of `CompileResult` objects, and the
+`modelRegistry` that it used. The function sorts the models by their dependencies,
+builds the model registry, and calls `compileAll`, so you don't have to write that loop.
+The options `selectOnly`, `strict`, `inlineDeps`, `targetDatabase`, and `entryRegistry`
+are also available.
 
-## Layer 1 primitives (unchanged)
+## Primitives
 
-Existing consumers keep their imports. The primitives re-exported from the
-package root (`compileAll`, `buildModelRegistry`, `buildSourceRegistry`,
-`parseTransformSpec`, `parseTransformSpecFromParsed`, `generateSql`,
-`generateSelectSql`, `generateTestSql`, `materializeSql`, `executeSqlStatements`,
-`TransformSpecSchema`, `SourceSpecSchema`, `SeedSpecSchema`, `ResolutionSpecSchema`,
-`quoteIdentifier`, `quoteLiteral`, `caseName`, `resolveDialectProfile`,
-`supportsDialectCapability`, `loadState`, `saveState`, `computeChecksum`,
-`stateKey`, `migrateLegacyState`, `inferDagIntegrations`, `filterDagByIntegration`,
-`filterSourceRegistry`) have the same signatures and semantics they had before
-this API.
+The root entry point also exports the primitives that the orchestrators use: `compileAll`,
+`buildModelRegistry`, `buildSourceRegistry`, `parseTransformSpec`,
+`parseTransformSpecFromParsed`, `generateSql`, `generateSelectSql`, `generateTestSql`,
+`materializeSql`, `executeSqlStatements`, `TransformSpecSchema`, `SourceSpecSchema`,
+`SeedSpecSchema`, `ResolutionSpecSchema`, `quoteIdentifier`, `quoteLiteral`, `caseName`,
+`resolveDialectProfile`, `supportsDialectCapability`, `loadState`, `saveState`,
+`computeChecksum`, `stateKey`, `inferDagIntegrations`, `filterDagByIntegration`, and
+`filterSourceRegistry`.
 
-The host application compatibility guardrail at
-`tests/integration/ai-app-compat.test.ts` pins the exact contract the host application
-relies on; breaking it requires a coordinated migration.
+A compatibility test in `packages/model-spec/tests/integration/` pins
+`buildModelRegistry`, `compileAll`, `quoteIdentifier`, `TransformSpecSchema`, and the
+types `CompileResult`, `DagNode`, `MaterializationType`, `SourceRegistry`,
+`SupportedDialect`, and `TransformSpec`. Changing them needs a coordinated migration.
 
-## Error model
+## Errors
 
-`loadProject` and `validateProject` normalize boundary failures into the typed
-`DogsledRuntimeError` exported by the project entry point. Validation failures
-have `kind: 'validation'`, and their `cause` retains the original
-`CommandError` when callers need its exit code or detailed message. Catch the
-typed error instead of assuming every failure is a `CommandError`:
+`loadProject` and `validateProject` turn failures at the project boundary into a typed
+`DogsledRuntimeError`, which the project entry point exports. The error has the fields
+`kind`, `code`, `operation`, `retryable`, and `cause`. Its `message` is a fixed public
+message, so read `cause` for details. A validation failure has `kind: 'validation'`, and
+its `cause` is the original `CommandError`, which carries the exit code and the detailed
+message. Catch the typed error instead of assuming that every failure is a
+`CommandError`:
 
 ```ts
-import { CommandError, DogsledRuntimeError, loadProject } from '@bobsled-inc/model-spec/project';
+import {
+  CommandError,
+  DogsledRuntimeError,
+  loadProject,
+} from '@bobsled-inc/dogsled/model-spec/project';
 
 try {
   await loadProject(cwd);
@@ -165,6 +248,13 @@ try {
 }
 ```
 
-Per-integration compile, validation, and test findings remain in each
-orchestrator's result. Check `result.ok` for compile and validation results,
-and inspect `byIntegration` for test findings.
+Compile and validation findings for each integration stay in the result of each
+orchestrator. Check `result.ok` for compile, validation, and run results, and inspect
+`byIntegration` for test findings.
+
+## What's next
+
+- [Trace model lineage](lineage-quickstart.md): the lineage output and its fields.
+- [Programmatic edit API](programmatic-edit-api.md): make targeted edits to model YAML.
+- [Library API](../../dogsled/docs/library-api.md): the other entry points of the
+  `@bobsled-inc/dogsled` package.
