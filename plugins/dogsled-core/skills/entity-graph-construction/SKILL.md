@@ -22,9 +22,11 @@ and **`relationship_extraction`**.
 > **Hard prerequisites — construction runs LAST, in strict order.** Each phase
 > consumes the prior phase's materialized output:
 >
-> 1. **Documents chunked** — `<resource>__chunks` exist. Author this with
->    **`add-file-storage-source`** (parse + token-chunk + embed). Mention
->    candidate retrieval needs the chunk embeddings.
+> 1. **Documents chunked** — a `__chunks` table exists in the schema that you pass with
+>    `--schema`, with `chunk_id`, `chunk_text` (or `text`), `document_id`, and
+>    `document_version_id` columns. File ingest with **`add-file-storage-source`**
+>    (parse + token-chunk) writes `<resource>__chunks`; create `__chunks` as a view over
+>    it. Mention candidate retrieval uses string similarity, so it needs no embeddings.
 > 2. **Entities resolved** — `__entity_profile` materialized. Author + run this
 >    with **`entity-resolution`** (`resolve → cluster → profile`). Mentions
 >    resolve a surface form to an `entity_id` against this table.
@@ -187,6 +189,9 @@ platform:
     per_source_rpm: 60
 ```
 
+Dogsled accepts `per_source_rpm` but doesn't apply it: mention extraction allows 60
+requests per minute for each source.
+
 Roles are swappable (`provider: anthropic` / `openai` / `bedrock`) with no spec
 changes — `moonshotai/kimi-k2` via OpenRouter is the documented default for
 extraction. Secrets are env-var indirection (`$OPENROUTER_API_KEY`), never raw.
@@ -219,82 +224,107 @@ evidence). Read public edges from `__entity_relationship`, never the internal
 
 ## Deep runtime detail (transcluded)
 
-# Mention Extraction — Linking Unstructured Text to Resolved Entities
+# Mention extraction
 
-<!-- last-reviewed: 2026-05-13 -->
+<!-- last-reviewed: 2026-11-30 -->
 
-Mention extraction is the bridge between unstructured ingest (PDFs, transcripts, threads, knowledge-base pages) and the typed entity graph. It produces `__document_mentions` — one row per detected mention of an entity inside a document chunk, with a resolved `entity_id` when extraction is confident enough.
+Mention extraction finds entity mentions in document chunks, such as PDFs, transcripts,
+threads, and knowledge-base pages, and links each mention to a resolved entity. It
+writes the `__document_mentions` table: one row per mention found in a chunk, with a
+resolved `entity_id` when extraction is confident enough. This page is for operators who
+run and review extraction and for developers who call the extraction runtime.
 
-Mentions are what make `customer.documents()` a single typed call instead of a manual `JOIN` between full-text search results and CRM rows.
+Relationship extraction reads these rows, and an SDK executor can use them to answer a
+`withDocuments()` request from the generated SDK.
 
-## Read This If
+## Before you begin
 
-- You have documents flowing through `format: document` ingest and want them linked to resolved entities.
-- You need to review or audit auto-resolved mentions before they propagate downstream.
-- You're writing a custom dialect adapter or a programmatic batch job that calls the extraction runtime.
+- Build entity profiles. Run `dogsled entity-graph resolve profile ENTITY` for each
+  entity type. For more information, see [Entity graph](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/entity-graph.md).
+- Load document chunks into a `__chunks` table in the schema that you pass to
+  `mentions extract` with `--schema`. Each row needs `chunk_id`, `chunk_text` (or
+  `text`), `document_id`, and `document_version_id`.
+- Configure the model role that the mention extraction spec names in
+  `extraction_role`, which is `mention_disambiguation_v1` by default, and give it a
+  per-call budget. For more information, see
+  [Embeddings and AI providers](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/embeddings-and-ai.md).
 
-## Prerequisites
+Without a model role, `mentions extract` uses the deterministic `compromise` fallback.
+Pass `--fallback compromise` to force the fallback even when a role is configured, or
+`--fallback none` to make a missing role an error.
 
-- Resolved entities materialized in `__entity_profile` (run `dogsled entity-graph resolve profile <entity...>` first — see the [Entity graph](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/entity-graph.md)).
-- Chunks materialized in `<resource>__chunks` from document ingest.
-- A configured `mention_disambiguation_v1` model role with a per-call budget (see [Embeddings and AI providers](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/embeddings-and-ai.md)).
+## Two-stage pipeline
 
-## Two-Stage Pipeline
+The following diagram shows how a chunk becomes mention rows:
 
-```text
-<resource>__chunks
-   │
-   ▼
-[ Stage 1 — Candidate Lookup ]
-   per-dialect similarity over __entity_profile
-   (DuckDB jaro_winkler, Postgres pg_trgm,
-    Snowflake JAROWINKLER_SIMILARITY,
-    BigQuery shingled ML.NGRAMS join)
-   │
-   ▼ top-K candidates per surface form
-   │
-   ▼
-[ Stage 2 — Resolve ]
-   sim > 0.95  → exact_match (auto-link, no LLM call)
-   else        → LLM disambiguation (constrained generation)
-   else        → compromise NER fallback (no LLM, deterministic)
-   │
-   ▼
-__document_mentions
-   │
-   ▼
-__entity_relationship (Document --mentions--> Entity)
-review queue + decision journal
+```mermaid
+flowchart TD
+    C["__chunks"] --> L["Stage 1: candidate lookup<br/>Similarity search over the entity profile table:<br/>DuckDB jaro_winkler, PostgreSQL pg_trgm,<br/>Snowflake JAROWINKLER_SIMILARITY, BigQuery ML.NGRAMS"]
+    L -->|"Top K candidates for each surface form"| R{"Stage 2: resolve"}
+    R -->|"Similarity above 0.95"| E["exact_match: link without a model call"]
+    R -->|"A model role is configured"| D["The model chooses among the candidates"]
+    R -->|"No model role"| F["Deterministic compromise fallback"]
+    E --> M["__document_mentions"]
+    D --> M
+    F --> M
+    M --> V["mentions review export:<br/>rows that need attention"]
 ```
 
-The pipeline is **fail-soft** at every stage. A missing LLM provider, exhausted cost cap, or schema violation routes the row to the agent/eval queue instead of crashing the run. Rows that should not auto-link land in the review queue with `notes.review_route`.
+Stage 1 looks up the top candidates for each surface form in the entity profile table.
+Stage 2 links the mention directly when the best candidate's similarity is greater than
+0.95. Otherwise, a model chooses among the candidates, or the `compromise` fallback
+runs when no model is available. Rows that shouldn't link automatically keep a
+`notes.review_route` value for review.
 
-## Confidence Bands
+The pipeline is fail-soft at every stage. A missing model role switches extraction to
+the `compromise` fallback. An exhausted cost cap or a provider error marks the row
+`unresolved`, and a malformed model response marks it `schema_violation`. None of these
+stops the run.
 
-| Band              | `resolution_method`  | Behavior                                                                           |
-| ----------------- | -------------------- | ---------------------------------------------------------------------------------- |
-| > 0.95            | `exact_match`        | Auto-link. No LLM call.                                                            |
-| 0.85 – 0.95       | `llm_disambiguation` | Linked with `notes.review_route: agent_applied`.                                   |
-| 0.55 – 0.85       | `llm_disambiguation` | Linked with `notes.review_route: agent_review` for agent/eval follow-up.           |
-| < 0.55            | `unresolved`         | Not linked. Surfaced in the review queue.                                          |
-| (LLM unavailable) | `compromise_ner`     | Deterministic NER fallback. `resolved_entity_id` NULL unless candidate sim > 0.95. |
-| (LLM bad output)  | `schema_violation`   | Unresolved. Prompt + validator notes preserved in `notes` for audit.               |
+For a single-type spec, the candidate lookup reads `SCHEMA.ENTITY__entity_profile`.
+For a spec with several entity types, it reads `SCHEMA.__entity_profile`.
 
-These are extraction thresholds. Review export labels are separate and mirror the review envelope: `auto_merge` at `confidence >= 0.92`, `agent_applied` at `confidence >= 0.75`, `agent_review` at `confidence >= 0.55`, and `unresolved` below that. Keep those two threshold sets distinct when debugging a row.
+## Confidence bands
 
-## The `mention_id` Primary Key
+The following table shows how extraction classifies each mention:
+
+| Score                  | `resolution_method`  | Result                                                                                                       |
+| ---------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------ |
+| > 0.95                 | `exact_match`        | Linked without a model call.                                                                                 |
+| 0.85–0.95              | `llm_disambiguation` | Linked, with `notes.review_route: agent_applied`.                                                            |
+| 0.55–0.85              | `llm_disambiguation` | Linked, with `notes.review_route: agent_review` for agent or evaluation follow-up.                           |
+| < 0.55                 | `unresolved`         | Not linked. The row appears in the review export.                                                            |
+| No model available     | `compromise_ner`     | Deterministic fallback. `resolved_entity_id` is `NULL` unless a candidate's similarity is greater than 0.95. |
+| Malformed model output | `schema_violation`   | Not linked. `notes` keeps the prompt's injection markers for audit.                                          |
+
+The first row compares candidate similarity. The next three rows compare the model's
+confidence.
+
+These are extraction thresholds. The review export labels rows with its own
+thresholds: `auto_merge` at `confidence >= 0.92`, `agent_applied` at
+`confidence >= 0.75`, `agent_review` at `confidence >= 0.55`, and `unresolved` for
+lower values. Keep the two threshold sets distinct when you debug a row.
+
+## The mention_id primary key
+
+Extraction computes each row's key from the chunk, the entity, and the span:
 
 ```text
 mention_id = sha256(JSON.stringify([chunk_id, entity_type, entity_name, span_start, span_end]))
 ```
 
-Computed in TypeScript at extract time (no dialect SHA support required). `span_end` is in the key — overlapping mentions of the same surface form, sharing a start offset, would otherwise collide.
+Extraction computes the key in TypeScript, so the warehouse doesn't need a SHA
+function. The key includes `span_end` so that overlapping mentions of the same surface
+form that share a start offset don't collide. Because the key hashes a JSON array, a
+`::` inside `chunk_id` or `entity_name` can't make two different rows collide.
 
-The canonical JSON array encoding is length-prefixed at the serializer level, so a literal `::` separator embedded in `chunk_id` or `entity_name` cannot create cross-row collisions.
+## Programmatic runtime
 
-## Programmatic Runtime
-
-`extractChunk` is the public entrypoint. Use it from background-task handlers, batch jobs, and test fixtures.
+`extractChunk` is the entry point for extracting one chunk from your own code, such as
+a background task handler, a batch job, or a test fixture. The
+`@bobsled-inc/entity-graph` workspace package exports it. That package is bundled inside
+`@bobsled-inc/dogsled` and isn't published on its own, so tooling inside this repository
+can import it. The following example extracts one chunk with DuckDB candidate lookup:
 
 ```ts
 import { createCompromiseFallback, extractChunk } from '@bobsled-inc/entity-graph/runtime/mention';
@@ -323,69 +353,98 @@ const rows = await extractChunk(
 );
 ```
 
-Use `mode: 'fallback'` (or pass `--fallback compromise` at the CLI) when Bedrock / OpenRouter / your provider is unavailable, your cost cap is exhausted, or you want a deterministic local run. Fallback rows still preserve spans and route to review.
+Use `mode: 'fallback'`, or `--fallback compromise` on the command line, when your model
+provider is unavailable, your cost cap is exhausted, or you want a deterministic local
+run. Fallback rows keep their spans and go to review. `llmCall` is required in
+`primary` mode and ignored in `fallback` mode.
 
-The function returns an array of `MentionRow`s ready to insert into `__document_mentions`.
+The function returns an array of `MentionRow` objects that are ready to insert into
+`__document_mentions`.
 
-## Candidate Lookup Strategies
+## Candidate lookup strategies
 
-Dogsled ships a common `CandidateRetrievalStrategy` interface with dialect-specific SQL builders:
+Candidate lookup uses a common `CandidateRetrievalStrategy` interface with a SQL
+builder for each dialect:
 
-| Dialect   | Strategy                                                                                    |
-| --------- | ------------------------------------------------------------------------------------------- |
-| DuckDB    | `jaro_winkler` executor — the canonical parity baseline.                                    |
-| Postgres  | `pg_trgm` `%` operator with `set_limit()` pushed into the CTE; runner via `pg` pool.        |
-| Snowflake | `JAROWINKLER_SIMILARITY` normalized to 0–1; runner via the official driver.                 |
-| BigQuery  | Shingled `ML.NGRAMS` join (no Jaro-Winkler in BQ SQL); runner via `@google-cloud/bigquery`. |
+| Dialect    | Similarity function                                                           |
+| ---------- | ----------------------------------------------------------------------------- |
+| DuckDB     | `jaro_winkler_similarity`. DuckDB is the reference for parity checks.         |
+| PostgreSQL | The `pg_trgm` `%` operator, with `set_limit()` pushed into the CTE.           |
+| Snowflake  | `JAROWINKLER_SIMILARITY`, normalized to 0–1.                                  |
+| BigQuery   | A join on a shingled `ML.NGRAMS` table, because BigQuery has no Jaro-Winkler. |
 
-The parity helper `topKEquivalent` compares top-K IDs across dialect-specific builders with a similarity drift tolerance `1e-3`. DuckDB, Postgres, Snowflake, and BigQuery retrieval runner adapters are wired through the common runner interface.
+`mentions extract` uses the project's dialect. It maps `pgvector` and `redshift` to the
+PostgreSQL builder and stops with an error for other dialects.
 
-If you write your own dialect adapter, implement `buildCandidateSelect(input)` returning a parameterized SQL string + binds, then plug it into your caller-provided execution layer.
+The parity helper `topKEquivalent` compares the top candidates from different dialect
+builders with a similarity tolerance of `1e-3`.
 
-## Prompt Safety
+To call a built-in dialect from your own code, use
+`createCandidateRetrieval({ dialect, profileTable, runner })`, which pairs the
+dialect's SQL builder with your runner's `query(sql, params)` function. BigQuery also
+needs `shinglesTable`. To use your own lookup, implement the
+`CandidateRetrievalStrategy` interface: a `dialect` property, which names one of the
+four dialects, and a `retrieve(input)` method that returns candidates.
 
-Chunk text is **untrusted input**. The prompt builder treats it as such:
+## Prompt safety
 
-- Trusted instructions appear both **before** and **after** the untrusted block.
-- The untrusted block is wrapped in XML-style tags.
-- Literal `</chunk>`, `<system>`, and `<instructions>` substrings in chunk text are neutralized before substitution.
-- The candidate set is XML-attribute-escaped — `entity_id` and `canonical_name` are not `JSON.stringify`'d into the prompt.
-- The LLM response is post-validated: `resolved_entity_id` **must** be in the candidate set. Out-of-set responses are rejected and the row is marked `unresolved`.
-- Unicode homograph candidates (NFKC + `unicode-confusables`) are detected and fail closed — the row gets `notes.injection_marker: 'unicode_homograph'` and is not auto-linked.
+Chunk text is untrusted input. The prompt builder handles it as follows:
+
+- Trusted instructions appear both before and after the untrusted block.
+- XML-style tags wrap the untrusted block.
+- The builder neutralizes literal `</chunk>`, `<system>`, and `<instructions>`
+  substrings in chunk text before substitution.
+- The builder XML-attribute-escapes the candidate set. It doesn't insert `entity_id`
+  and `canonical_name` into the prompt with `JSON.stringify`.
+- A validator checks the model response: `resolved_entity_id` must be in the candidate
+  set. Extraction rejects an out-of-set response and marks the row `unresolved`.
+- Extraction detects Unicode homograph candidates (NFKC normalization plus
+  `unicode-confusables`) and fails closed: the row gets
+  `notes.injection_marker: 'unicode_homograph'` and isn't linked automatically.
 
 Three marker types land in `__document_mentions.notes`:
 
-| Marker                 | Trigger                                                                                                                                    |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `instruction_override` | Chunk text contained instruction-override patterns. LLM still ran on neutralized input; mention only persists if the validator approves.   |
-| `unicode_homograph`    | Surface form matches a planted profile via NFKC + confusable-character check. Row is `unresolved` unless the operator explicitly resolves. |
-| `literal_tag_strip`    | Chunk text contained literal `</chunk>` / `<system>` / `<instructions>`. Stripped before substitution.                                     |
+| Marker                 | Trigger                                                                                                                                     |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `instruction_override` | Chunk text contained instruction-override patterns. LLM still ran on neutralized input; mention only persists if the validator approves.    |
+| `unicode_homograph`    | Surface form matches a planted profile through an NFKC and confusable-character check. Row is `unresolved` unless the operator resolves it. |
+| `literal_tag_strip`    | Chunk text contained literal `</chunk>` / `<system>` / `<instructions>`. Stripped before substitution.                                      |
 
-A 27-test regression suite exercises every marker path on each run; see `packages/entity-graph/tests/unit/mention-extract.test.ts`.
+The unit tests in `packages/entity-graph/tests/unit/mention-extract.test.ts` cover each
+marker path.
 
-## Constrained Generation
+## Constrained generation
 
-The LLM call is **constrained**, not free-form. The disambiguator's allowed output is:
+The model call is constrained, not free-form. The disambiguator can return only one of
+the following:
 
-- One `entity_id` value from the candidate set, **or**
+- One `entity_id` value from the candidate set.
 - The literal token sequence for "unresolved".
 
-This is enforced two ways:
+Extraction enforces this in two ways:
 
-1. The LLM provider's structured-output / tool-use mode is used when available (`generateStructured` in `@bobsled-inc/ai`).
-2. Post-hoc validation rejects any response whose `resolved_entity_id` is not in the candidate set, regardless of provider quirks.
+1. It uses the provider's structured-output or tool-use mode when available, through
+   `generateStructured` in `@bobsled-inc/ai`.
+1. A validator rejects any response whose `resolved_entity_id` isn't in the candidate
+   set, whatever the provider returns.
 
-Confidence must be a finite number in `[0, 1]`. Anything else is rejected as `schema_violation`.
+Confidence must be a finite number in `[0, 1]`. Extraction rejects anything else as
+`schema_violation`.
 
-## Per-Source Rate Limits
+## Per-source rate limits
 
-`PerSourceRateLimiter` is a token bucket keyed on integration handle. Default is 60 requests per minute; configurable via `platform.budget.per_source_rpm`. Negative or non-integer request counts are rejected with a typed error rather than silently masking as zero.
+`PerSourceRateLimiter` is a token bucket keyed on the integration handle. Its capacity
+is `perSourceRpm` requests per minute, and `mentions extract` uses 60. A request that
+finds the bucket empty fails with an error, and a request count that isn't a positive
+integer fails with a validation error instead of counting as zero.
 
-The limiter sits in front of the LLM call. Pair it with the `mode: 'fallback'` path in `extractChunk` (or `--fallback compromise` at the CLI) when you want the pipeline to keep producing rows under sustained pressure rather than blocking on the rate limit.
+The limiter sits in front of each model call. To keep producing rows without model
+calls, run with `--fallback compromise`, or use `mode: 'fallback'` in `extractChunk`.
 
-## Chunk And Mention Inspection
+## Inspect chunks and mentions
 
-Use `mentions inspect` when a count, review export row, or demo story row needs a source-level explanation:
+Use `mentions inspect` when a count, a review export row, or a demo row needs a
+source-level explanation:
 
 ```bash
 dogsled entity-graph mentions inspect \
@@ -396,9 +455,15 @@ dogsled entity-graph mentions inspect \
   --json
 ```
 
-The command returns source URI, document and chunk IDs, chunk index, excerpt or full chunk text, mention spans, `resolution_method`, confidence, resolved profile IDs/names, and same-chunk relationship evidence when `__entity_relationship_evidence` is present. It also accepts `--mention-id`, `--entity-type`, `--resolution-method`, `--limit`, `--json`, and `--yaml`.
+The command returns the source URI, document and chunk IDs, chunk index, excerpt or
+full chunk text, mention spans, `resolution_method`, confidence, resolved profile IDs
+and names, and same-chunk relationship evidence when `__entity_relationship_evidence`
+exists. It also accepts `--mention-id`, `--entity-type`, `--resolution-method`,
+`--limit`, `--json`, and `--yaml`.
 
-## Review Queue Export
+## Export the review queue
+
+To export the mentions that need review as CSV, run the following command:
 
 ```bash
 dogsled entity-graph mentions review export \
@@ -408,11 +473,15 @@ dogsled entity-graph mentions review export \
   > review/document_mentions.csv
 ```
 
-The CSV header is **byte-for-byte parity** with `dogsled model review export`, with mention-specific columns appended:
+The CSV starts with the review columns `review_id`, `decision`, and `confidence`, which
+`dogsled entity-graph relationships review export` also writes first. The
+mention-specific columns follow:
 
 ```csv
 review_id,decision,confidence,mention_id,chunk_id,document_id,entity_type,entity_name,resolved_entity_id,resolution_method,notes
 ```
+
+The command accepts the following flags:
 
 | Flag                | Use                                                                            |
 | ------------------- | ------------------------------------------------------------------------------ |
@@ -421,9 +490,9 @@ review_id,decision,confidence,mention_id,chunk_id,document_id,entity_type,entity
 | `--all`             | Include auto-merges (≥ 0.92) as well as review-only rows.                      |
 | `--limit <n>`       | Cap row count.                                                                 |
 | `--table <fqn>`     | Use a non-default mentions table (default `entity_graph.__document_mentions`). |
-| `--schema <name>`   | Schema prefix when `--table` is not supplied.                                  |
+| `--schema <name>`   | Schema prefix when `--table` isn't supplied.                                   |
 
-Default decision filter (no `--all`):
+Without `--all`, the export uses the following filter:
 
 ```sql
 WHERE superseded_at IS NULL
@@ -434,33 +503,30 @@ WHERE superseded_at IS NULL
   )
 ```
 
-That mirrors the model-review surface: rows that need attention.
+The filter returns the rows that need attention: unresolved, low-confidence, and
+fallback rows.
 
-## Chunker-Config Migrations
+## Chunker configuration changes
 
-Chunker configuration is part of the chunk identity (`chunkerConfigHash` + `CHUNKER_VERSION`). When config drifts:
+The chunker configuration is part of each chunk's identity (`chunkerConfigHash` and
+`CHUNKER_VERSION`). When the configuration changes, the following happens:
 
-1. New chunks have new `chunk_id`s.
-2. Existing mentions are orphaned (their `chunk_id` no longer exists).
-3. A follow-up worker or batch job marks orphans `superseded_at = now()` via parameterized SQL with identifier validation.
-4. Re-extraction lands on the new chunks once the cache-substrate manifest read paths complete.
+1. New chunks get new `chunk_id` values.
+1. Existing mentions become orphans, because their `chunk_id` no longer exists.
+1. A worker or batch job marks the orphans with `superseded_at = now()`, through
+   parameterized SQL with identifier validation.
+1. You run `mentions extract` again to extract mentions from the new chunks.
 
-Run `dogsled doctor --json` before and after a chunker config change to confirm.
+The runtime exports `buildSupersedeOrphansSql` and `createChunkerConfigChangeHandler`
+for step 3. The SQL marks every mention that isn't already superseded and whose
+`chunk_id` isn't in the new chunks table.
 
-## Operational Health Checks
+## A worked example
 
-`dogsled doctor` runs this check for this surface today:
-
-| Check                          | What it verifies                                           |
-| ------------------------------ | ---------------------------------------------------------- |
-| `mcp_unfiltered_in_production` | `DOGSLED_MCP_ALLOW_UNFILTERED=1` is not set in production. |
-
-Structured output includes the check names above. User-facing docs and runbooks should describe those names directly rather than relying on internal runner prefixes.
-
-## A Worked Example
+The following trace follows one chunk through both stages:
 
 ```text
-chunk text: "We followed up with Acme Corp this week. Their CFO Sarah Lin
+chunk text: "We followed up with Acme Corp this week. Their CFO, Ms. Lin,
             asked about renewal pricing for the Q3 contract."
 
 Stage 1 retrieves:
@@ -468,34 +534,45 @@ Stage 1 retrieves:
   entity_id=person_042 canonical_name="Sarah Lin" observed_aliases=["Sarah Lin", "S. Lin"]
 
 Stage 2:
-  Acme Corp → exact_match @ 0.98 → resolved_entity_id=customer_42
-  Sarah Lin → llm_disambiguation @ 0.87 → resolved_entity_id=person_117
+  Acme Corp → exact_match @ 0.98 → resolved_entity_id=company_001
+  Ms. Lin   → llm_disambiguation @ 0.87 → resolved_entity_id=person_042
               notes={review_route: agent_applied}
 
 Outputs:
   __document_mentions rows for both surface forms
-  __entity_relationship: Document(doc_01) --mentions--> Customer(customer_42)
-                              Document(doc_01) --mentions--> Person(person_117)
-  __document_mentions__quality: aggregated quality view per resolved entity
+  __document_mentions__quality: one quality row per mention
 ```
 
-## See Also
+The model can choose only an `entity_id` from the Stage 1 candidates, so both resolved
+IDs come from that set.
 
-- [Entity graph](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/entity-graph.md) — full workflow context.
-- [SDK Codegen](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/sdk-codegen.md) — query mentions back through `customer.documents()`.
-- [MCP `read_source`](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/mcp-read-source.md) — agent-side reads of the underlying chunks.
-- [Embeddings and AI providers](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/embeddings-and-ai.md) — set `mention_disambiguation_v1` and its budget.
-- [Entity Graph Authoring Guide](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/entity-graph-authoring-guide.md) — the resolve / cluster / profile loop.
+## See also
 
-# Relationship Extraction — Document Evidence to Public Entity Edges
+- [Entity graph](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/entity-graph.md): the full workflow.
+- [SDK generation](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/sdk-codegen.md): read entities and their documents through the
+  generated client.
+- [MCP read_source](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/mcp-read-source.md): agent reads of the underlying chunks.
+- [Embeddings and AI providers](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/embeddings-and-ai.md): configure
+  `mention_disambiguation_v1` and its budget.
+- [Entity graph authoring guide](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/entity-graph-authoring-guide.md): the resolve,
+  cluster, and profile loop.
 
-<!-- last-reviewed: 2026-05-13 -->
+# Relationship extraction
 
-Relationship extraction turns resolved document mentions into ontology-validated graph evidence. It is intentionally append-only until the final compaction step: extraction writes evidence, review writes decisions, and compaction rebuilds the public current-state `__entity_relationship` table.
+<!-- last-reviewed: 2026-11-30 -->
 
-Use this guide when you need document-derived predicates such as `competes_with`, `partners_with`, `works_with`, or `mentioned_in_contract` between already-resolved entities.
+Relationship extraction turns resolved document mentions into relationship evidence
+that an ontology validates, and then into public edges between entities. Use it for
+document-derived predicates, such as `competes_with`, `partners_with`, `works_with`, or
+`mentioned_in_contract`, between entities that you've already resolved.
 
-## Shipped Flow
+The workflow only appends to its tables until the last step. Extraction writes
+evidence, review writes decisions, and compaction rebuilds the public
+`__entity_relationship` table, which holds the current state.
+
+## Workflow
+
+The following diagram shows the steps from mentions to public edges:
 
 ```text
 __document_mentions
@@ -508,17 +585,21 @@ __document_mentions
   → public __entity_relationship
 ```
 
-`__entity_relationship_edge` is an internal staging surface used by relationship/profile compilation. App code, BI, generated SDK executors, and MCP readers should use public `__entity_relationship`.
+`__entity_relationship_edge` is an internal staging table that relationship and profile
+compilation use. Application code, BI tools, generated SDK executors, and Model Context
+Protocol (MCP) readers should read the public `__entity_relationship` table instead.
 
 ## Specs
 
-Define the allowed vocabulary with `type: relationship_ontology`, then opt chunks into extraction with `type: relationship_extraction`.
+Define the allowed vocabulary in a `type: relationship_ontology` spec, and then opt
+chunks into extraction with a `type: relationship_extraction` spec.
+
+The following ontology declares two relations that exclude each other:
 
 ```yaml
 spec_version: '0.2'
 type: relationship_ontology
 name: default
-ontology_version: v1
 relations:
   - relation_type: competes_with
     description: Two customers sell into the same market.
@@ -532,7 +613,21 @@ relations:
       auto_confirm: 0.92
       review: 0.55
       auto_reject: 0.30
+  - relation_type: partners_with
+    description: Two customers work together on joint deals.
+    left_entity: customer
+    right_entity: customer
+    direction: symmetric
+    cardinality: many_to_many
+    exclusive_with: [competes_with]
+    temporal: stateful
+    review_thresholds:
+      auto_confirm: 0.92
+      review: 0.55
+      auto_reject: 0.30
 ```
+
+The following extraction spec uses that ontology:
 
 ```yaml
 spec_version: '0.2'
@@ -544,55 +639,106 @@ extraction:
   prompt_version: v1
 ```
 
-Rules:
+The specs follow these rules:
 
-- `relation_type` values are lower_snake_case predicates from the ontology.
-- `exclusive_with` should be symmetric. If `competes_with` excludes `partners_with`, the inverse relation should exclude `competes_with`.
-- Ontology endpoint types must exist as entity graph entity types before extraction runs.
-- `relationship_extraction.ontology_ref` must point at a known ontology spec.
+- `relation_type` values are lower_snake_case predicates.
+- Each `exclusive_with` entry must name another relation in the same ontology, and the
+  exclusion must be symmetric. If `competes_with` excludes `partners_with`,
+  `partners_with` must also exclude `competes_with`.
+- `review_thresholds` must satisfy `auto_confirm > review >= auto_reject`, and
+  `review` must be 0.75 or lower.
+- Ontology endpoint types must exist as entity graph entity types before extraction
+  runs.
+- `relationship_extraction.ontology_ref` must name a known ontology spec.
 
-## Candidate-Pair Discipline
+Dogsled derives the ontology version from the ontology name and spec version, such as
+`default@0.2`, and records it on each evidence row.
 
-Extraction is pair-first. Dogsled only asks the model about candidate pairs built from already-resolved mentions in a chunk:
+The extraction spec also accepts the following optional fields:
 
-- unresolved mentions are excluded;
-- self-relations are rejected;
-- allowed relation types come from the ontology;
-- candidate entity IDs are enumerated in the prompt;
-- the model is not allowed to invent IDs, endpoints, or predicates.
+| Field                                               | Default | Effect                                                        |
+| --------------------------------------------------- | ------- | ------------------------------------------------------------- |
+| `chunk_filter.has_resolved_mentions_min`            | `2`     | Minimum resolved mentions a chunk needs before extraction.    |
+| `chunk_filter.document_format_in`                   | None    | Limit extraction to these document formats.                   |
+| `candidate_pair_rules.max_pairs_per_chunk`          | `8`     | Maximum candidate pairs to send for one chunk.                |
+| `candidate_pair_rules.same_chunk_only`              | `true`  | Pair only mentions from the same chunk.                       |
+| `candidate_pair_rules.max_pair_span_distance_chars` | `500`   | Maximum distance, in characters, between two paired mentions. |
+| `extraction.require_span_evidence`                  | `true`  | Require each extraction to cite a span of the chunk.          |
 
-The same untrusted-chunk defenses used by mention extraction apply here: chunk text is neutralized before prompt insertion, candidate IDs are escaped, and the response is post-validated before any evidence row is inserted.
+## Candidate pairs
 
-## Evidence and Review Tables
+Extraction works pair by pair. Dogsled asks the model only about candidate pairs built
+from resolved mentions in a chunk:
+
+- It skips unresolved mentions.
+- It rejects pairs that relate an entity to itself.
+- It takes the allowed relation types from the ontology.
+- It lists the candidate entity IDs in the prompt.
+- The model can't invent IDs, endpoints, or predicates.
+
+Relationship extraction uses the same defenses against untrusted chunk text as mention
+extraction. It neutralizes chunk text before inserting it into the prompt, escapes
+candidate IDs, and validates the response before it inserts any evidence row.
+
+To extract relationship evidence for an entity, run the following command:
+
+```bash
+dogsled entity-graph relationships extract customer \
+  --runner ./runner.js \
+  --schema entity_graph \
+  --json
+```
+
+The command also accepts `--fallback compromise` or `--fallback none`, which choose what
+happens when no model is available, and `--dry-run`, which validates the specs and
+prints the extraction plan.
+
+## Evidence and review tables
+
+The following table lists the tables that relationship extraction uses:
 
 | Table                             | Contract    | Purpose                                                                                                     |
 | --------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------- |
 | `__entity_relationship_evidence`  | Append-only | Raw accepted evidence from LLM extraction, profile joins, mention links, truthsets, or review-derived rows. |
 | `__entity_relationship_decisions` | Append-only | Human or agent decisions: `confirm`, `reject`, `supersede`, `conflicted`.                                   |
 | `__entity_relationship`           | Rebuilt     | Public current-state relationship table after compaction.                                                   |
-| `__entity_relationship_edge`      | Internal    | Compiler staging surface; do not treat it as a public contract.                                             |
+| `__entity_relationship_edge`      | Internal    | Compiler staging surface; don't treat it as a public contract.                                              |
 
-Evidence rows carry `relation_type`, endpoint IDs, `evidence_kind`, source document/chunk IDs, span offsets, exact evidence excerpt, confidence, ontology version, model metadata, review flag, and timestamps.
+Evidence rows carry `relation_type`, the endpoint IDs, `evidence_kind`, the source
+document and chunk IDs, span offsets, the exact evidence excerpt, confidence, the
+ontology version, model metadata, a review flag, and timestamps.
 
-## Validation and Rejection Reasons
+## Validation and rejection reasons
 
-The runtime rejects model output before persistence when any invariant fails:
+The runtime rejects model output before it persists anything when any of the following
+checks fails:
 
-| Reason                      | What failed                                                                  |
-| --------------------------- | ---------------------------------------------------------------------------- |
-| `missing_extractions_array` | Response did not contain `extractions: []`.                                  |
-| `schema_violation`          | A row is missing required fields or wrong types.                             |
-| `invalid_confidence`        | Confidence is not finite or outside `[0, 1]`.                                |
-| `self_relationship`         | Left and right entity IDs are identical.                                     |
-| `candidate_pair_mismatch`   | Endpoint pair or `relation_type` was not in the allowed candidate set.       |
-| `invalid_span`              | Span offsets are non-integer, inverted, or outside the chunk.                |
-| `evidence_excerpt_mismatch` | The excerpt does not exactly match `chunk_text.slice(span_start, span_end)`. |
+| Reason                      | What failed                                                                 |
+| --------------------------- | --------------------------------------------------------------------------- |
+| `missing_extractions_array` | Response didn't contain `extractions: []`.                                  |
+| `schema_violation`          | A row is missing required fields or wrong types.                            |
+| `invalid_confidence`        | Confidence isn't finite or is outside `[0, 1]`.                             |
+| `self_relationship`         | Left and right entity IDs are identical.                                    |
+| `candidate_pair_mismatch`   | Endpoint pair or `relation_type` wasn't in the allowed candidate set.       |
+| `invalid_span`              | Span offsets are non-integer, inverted, or outside the chunk.               |
+| `evidence_excerpt_mismatch` | The excerpt doesn't exactly match `chunk_text.slice(span_start, span_end)`. |
 
-Rejected rows are audit material; they should not be patched into the evidence table manually.
+Rejected rows are audit material. Don't patch them into the evidence table by hand.
 
-## Review and Compaction
+## Review and compaction
 
-Export review rows:
+At extraction, each evidence row gets a `review_flag` from its relation's
+`review_thresholds`:
+
+| Flag            | Condition                    |
+| --------------- | ---------------------------- |
+| `auto_merge`    | `confidence >= auto_confirm` |
+| `agent_applied` | `confidence >= 0.75`         |
+| `agent_review`  | `confidence >= review`       |
+| `eval_sample`   | `confidence >= auto_reject`  |
+| `unresolved`    | Lower than `auto_reject`     |
+
+To export the rows for review, run the following command:
 
 ```bash
 dogsled entity-graph relationships review export \
@@ -601,18 +747,21 @@ dogsled entity-graph relationships review export \
   --yaml
 ```
 
-The export classifies evidence into review labels with fallback thresholds:
+The export labels each row with its stored `review_flag`, and shows `human_review` as
+`agent_review`. For rows without a stored flag, such as older or manually loaded rows,
+it falls back to fixed thresholds:
 
-| Label           | Default threshold      |
-| --------------- | ---------------------- |
-| `auto_merge`    | `confidence >= 0.92`   |
-| `agent_applied` | `confidence >= 0.75`   |
-| `agent_review`  | `confidence >= 0.55`   |
-| `unresolved`    | below review threshold |
+| Label           | Default threshold    |
+| --------------- | -------------------- |
+| `auto_merge`    | `confidence >= 0.92` |
+| `agent_applied` | `confidence >= 0.75` |
+| `agent_review`  | `confidence >= 0.55` |
+| `unresolved`    | Lower than 0.55      |
 
-The persisted `review_flag` from extraction wins when present; numeric thresholds are fallback classification for older or manually loaded rows.
+Without `--all`, the export returns only `agent_review`, `eval_sample`, and
+`unresolved` rows.
 
-Apply reviewed decisions:
+To apply reviewed decisions, run the following command:
 
 ```bash
 dogsled entity-graph relationships review apply ./review/relationship_decisions.yml \
@@ -620,7 +769,8 @@ dogsled entity-graph relationships review apply ./review/relationship_decisions.
   --json
 ```
 
-Decision files are YAML or JSON arrays, or `{ rows: [...] }`:
+The runner module must export `query(sql, params)`. A decision file is a YAML or JSON
+array of rows, or an object with a `rows` array:
 
 ```yaml
 rows:
@@ -631,7 +781,7 @@ rows:
     rationale: Same market and explicit wording in contract addendum.
 ```
 
-Rebuild the public table:
+To rebuild the public table, run the following command:
 
 ```bash
 dogsled entity-graph relationships compact \
@@ -640,7 +790,7 @@ dogsled entity-graph relationships compact \
   --json
 ```
 
-Use dry-run mode to inspect generated SQL before mutating warehouse state:
+To inspect the generated SQL before you change warehouse state, add `--dry-run`:
 
 ```bash
 dogsled entity-graph relationships compact \
@@ -649,17 +799,23 @@ dogsled entity-graph relationships compact \
   --json
 ```
 
-Compaction performs log-odds aggregation over accepted evidence, applies review decisions, caps per-source diversity, preserves conflicts with `rank='conflicted'`, and writes public `__entity_relationship`.
+Compaction aggregates the log-odds of accepted evidence, applies review decisions, caps
+per-source diversity, keeps conflicts with `rank='conflicted'`, and writes the public
+`__entity_relationship` table.
 
-## See Also
+## See also
 
-- [Entity graph](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/entity-graph.md) — public contracts and end-to-end flow.
-- [Mention Extraction](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/mention-extraction.md) — the `__document_mentions` rows used as relationship inputs.
-- [SDK Codegen](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/sdk-codegen.md) — typed relationship traversal through generated clients.
+- [Entity graph](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/entity-graph.md): public contracts and the end-to-end
+  flow.
+- [Mention extraction](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/mention-extraction.md): the `__document_mentions` rows that
+  relationship extraction reads.
+- [SDK generation](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/reference/advanced/sdk-codegen.md): typed relationship traversal through generated
+  clients.
 
 ## Quality checklist
 
-- Prerequisites met: `<resource>__chunks` exist (with embeddings) and
+- Prerequisites met: `SCHEMA.__chunks` exists (for example, a view over
+  `<resource>__chunks`) and
   `__entity_profile` is materialized **before** running construction.
 - Every spec is `spec_version: '0.2'`, flat under `entity-graph/`, with the
   right `type:` discriminant.
@@ -678,7 +834,8 @@ Compaction performs log-odds aggregation over accepted evidence, applies review 
 ## Related skills
 
 - **`add-file-storage-source`** — upstream: parse, token-chunk, and embed
-  documents into `<resource>__chunks`, the input for mention extraction.
+  documents into `<resource>__chunks`, which feeds the `__chunks` table that mention
+  extraction reads.
 - **`entity-resolution`** — upstream: resolve entities into `__entity_profile`,
   the table mentions resolve against. Construction runs only after this.
 - **`dogsled-model-spec`** — the broader data-model reference for the tables involved.

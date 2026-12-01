@@ -24,17 +24,17 @@ they ask "which materialization should I use here?".
 ## Workflow
 
 1. **Identify the source.** Confirm the upstream tables/views and which
-   dialect (Snowflake, BigQuery, Postgres, Databricks, Redshift,
+   dialect (Snowflake, BigQuery, PostgreSQL, Databricks, ClickHouse,
    DuckDB) the model will run against. Dialect drives both the
    materialization options and the function syntax that gets
    auto-transpiled.
 
-2. **Pick the materialization.** Walk through the "Choosing a type"
-   guidance in the reference below. Defaults to `view` unless one of:
+2. **Pick the materialization.** Walk through the "Choose a type"
+   table in the reference below. Defaults to `view` unless one of:
    - the model is queried frequently and reads more than seconds of
      work → `table` or `materialized_view`
    - new/changed rows are cheap to identify (e.g. updated_at) →
-     `incremental` with the right `incremental_strategy`
+     `incremental` with the right `strategy`
    - the source feed needs SCD-2 history → `snapshot`
    - the warehouse offers a managed always-fresh primitive (Snowflake
      dynamic tables, BigQuery materialized views) → that primitive,
@@ -42,7 +42,7 @@ they ask "which materialization should I use here?".
 
 3. **Declare columns explicitly.** Even though the SQL implies column
    types, Model Spec authoring expects an explicit `columns:` block with the
-   canonical types from the type catalog. Use `string`, `integer`,
+   canonical Model Spec column types. Use `string`, `integer`,
    `number`, `boolean`, `timestamp`, `date`, `array`, `object`,
    `VECTOR` (uppercase, for embedding columns) — never the
    dialect-native names (`VARCHAR`, `INT64`, `JSON`). The compiler

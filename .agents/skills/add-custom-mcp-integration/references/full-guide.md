@@ -246,7 +246,7 @@ dogsled extract verify <source-name>
 dogsled extract verify <source-name> --mock
 # then, with the env var exported:
 export <ENV_VAR_NAME>=...
-dogsled extract run <source-name> --resource <entity> --limit 5
+dogsled extract run --integration <source-name> <entity> --limit 5
 ```
 
 - `validate` — schema-level check (source/transport/resource shapes,
@@ -385,8 +385,8 @@ Then run:
 export LINEAR_API_KEY=lin_api_...
 dogsled extract validate linear_mcp
 dogsled extract verify linear_mcp
-dogsled extract run linear_mcp --resource teams --limit 5
-dogsled extract run linear_mcp --resource cycles --limit 5
+dogsled extract run --integration linear_mcp teams --limit 5
+dogsled extract run --integration linear_mcp cycles --limit 5
 ```
 
 ## Common gotchas

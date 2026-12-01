@@ -1,66 +1,67 @@
 # Agentic publication benchmark
 
-This opt-in benchmark runs complete incremental agentic runs through the real
-coordinator, warehouse checkpoint store, warehouse cursor store and SQL publisher.
-Only the warehouse is simulated: one in-memory PostgreSQL- or Snowflake-dialect
-double keeps the checkpoint, cursor, publication metadata and target tables across
-runner instances.
-It models protocol decisions, not provider SQL acceptance, query planning, login
-cost or billing. Each scenario prepares its state without latency, then measures one
-run.
+This page describes an opt-in benchmark of agentic publication and reports its results.
+It's for maintainers who change the publication or checkpoint code. The benchmark runs
+complete incremental agentic runs through the real coordinator, warehouse checkpoint
+store, warehouse cursor store, and SQL publisher. Only the warehouse is simulated: one
+in-memory PostgreSQL- or Snowflake-dialect double keeps the checkpoint, cursor,
+publication metadata, and target tables across runner instances. It models protocol
+decisions, not provider SQL acceptance, query planning, sign-in cost, or billing. Each
+scenario prepares its state without latency, then measures one run.
 
-## What changed
+## Change under measurement
 
 A publication with no processed keys leaves the target unchanged, and its commit
-never reads a stage. `prepare()` previously still dropped and rebuilt a
+never reads a stage. Before the change, `prepare()` dropped and rebuilt a
 processed-key table and a stage, counted the retained rows, copied every existing
-target row into the stage and checked the copy. On PostgreSQL it now counts and
-checks an existing target in place when its columns compare values exactly like a
-stage's.
-The schema assertion, row limit, all final checks, the manifest, the fenced
-version bump and the receipt are unchanged, and another publication between
-prepare and commit still invalidates the claimed version.
+target row into the stage, and checked the copy. After the change, on PostgreSQL, it
+counts and checks an existing target in place when its columns compare values exactly
+like a stage's. The schema assertion, row limit, final checks, manifest, fenced
+version bump, and receipt are the same before and after, and another publication
+between prepare and commit still invalidates the claimed version.
 
-Each run's preflight already creates a probe stage with the output schema. It now
-creates the probe before asserting the target's schema, so the same information
+Each run's preflight creates a probe stage with the output schema. After the change,
+it creates the probe before it asserts the target's schema, so the same information
 schema query also returns the probe's column types and collations at no extra
 request. A no-op checks in place only when every target column has the same type
-and collation as the probe column; otherwise it stages the target as before. This
+and collation as the probe column; otherwise it stages the target. This
 covers accepted type aliases such as `json`, column collations such as a
-nondeterministic ICU collation, and schema default collations that a new stage
-would take.
+nondeterministic ICU collation, and schema default collations that a new stage takes.
 
 Only PostgreSQL documents `INFORMATION_SCHEMA.COLUMNS.COLLATION_NAME` as each
 column's effective collation. Snowflake documents it as not applicable, BigQuery
-does not document whether collations inherited from table or dataset defaults are
-reported, and Databricks does not report it. Without that metadata a publication
-cannot establish that a check compares values alike in place, so no-ops on those
-warehouses are staged as before.
+doesn't document whether collations inherited from table or dataset defaults are
+reported, and Databricks doesn't report it. Without that metadata, a publication
+can't establish that a check compares values alike in place, so no-ops on those
+warehouses are staged.
 
-A publication to a missing target no longer builds the processed-key table, which
-is read only to retain rows from an existing target. Preflight and inspection
-always initialize the publication tables; the claim that follows reuses that work
-until an operation fails.
+After the change, a publication to a missing target doesn't build the processed-key
+table, which is read only to retain rows from an existing target. Preflight and
+inspection always initialize the publication tables; the claim that follows reuses
+that work until an operation fails.
 
 ## Scenarios
 
 The incremental single-step model processes rows whose `updated_at` exceeds the
-saved cursor. "Populated" targets were written by a prior run of 100 rows.
+saved cursor. "Populated" targets were written by a prior run of 100 rows. The
+benchmark covers the following scenarios:
 
 - Missing target, empty input: the first run sees no rows.
 - Populated target, no new rows: a genuinely empty incremental run.
 - Second equivalent empty run: the same, after an earlier empty run.
 - Five changed rows: five keys are reprocessed and replaced.
-- Processed key without rows: as above, but one answer has no rows, removing that
-  key's prior output.
+- Processed key without rows: as in the preceding scenario, but one answer has no
+  rows, removing that key's prior output.
 - One new row advances the cursor: one new key is inserted.
 - Resume after an uncertain commit: the commit applies but its response is lost
   and the reconciling inspection fails; the measured run resumes, finds the
-  receipt, confirms it and only then advances the cursor.
+  receipt, confirms it, and only then advances the cursor.
 
 ## Reproduce
 
-```sh
+To run the benchmark, use the following command:
+
+```bash
 PUBLICATION_BENCHMARK=1 pnpm --filter @bobsled-inc/model-spec exec vitest run \
   tests/unit/agentic/agentic-publication.bench.test.ts
 ```
@@ -68,10 +69,10 @@ PUBLICATION_BENCHMARK=1 pnpm --filter @bobsled-inc/model-spec exec vitest run \
 `PUBLICATION_BENCHMARK_DIALECT` selects `postgres` (default) or `snowflake`.
 `PUBLICATION_BENCHMARK_LATENCY_MS` adds simulated latency to every measured request
 (default `0`); `PUBLICATION_BENCHMARK_SAMPLES` sets repeated samples (default `3`).
-PostgreSQL sends `BEGIN`, each statement and `COMMIT` as separate requests, and
+PostgreSQL sends `BEGIN`, each statement, and `COMMIT` as separate requests, and
 Snowflake sends each transaction as one script, so their request counts differ.
-Compare versions by running the same benchmark files in a worktree of the previous
-commit, as described in `checkpoint-transport-benchmark.md`.
+To compare versions, run the same benchmark files in a worktree of the previous commit,
+as described in [Warehouse checkpoint benchmark](checkpoint-transport-benchmark.md#reproduce).
 
 ## Results
 
@@ -79,7 +80,7 @@ Measured on one Apple M3 Max laptop (Node.js 25.9.0, macOS) while other benchmar
 jobs ran, so timings are indicative. Before is `main` at `8592f76`; after is this
 change at `69fa29a`, which also includes the checkpoint processing work, so
 checkpoint requests are shown separately. Request counts are deterministic. The
-double does not model login, query planning or scan cost: a skipped copy of a
+double doesn't model sign-in, query planning, or scan cost: a skipped copy of a
 large target saves far more on a real warehouse than one request suggests.
 
 **PostgreSQL, 0 ms simulated request latency** (before → after; medians of three samples):
@@ -130,10 +131,10 @@ large target saves far more on a real warehouse than one request suggests.
 | One new row advances the cursor  | 6,508 → 5,394 | 2,197 → 1,995 | 126 → 105 |             72 → 55 |              41 → 38 |         13 → 10 |         1 → 1 |
 | Resume after an uncertain commit | 2,264 → 1,809 |     255 → 256 |   41 → 35 |             26 → 20 |                4 → 4 |           3 → 3 |         0 → 0 |
 
-An empty PostgreSQL run against a populated target still makes 138 requests: 78
-checkpoint requests for eight durable transitions, 18 cursor requests, 4 schema
-creations and 38 publication requests. PostgreSQL sends `BEGIN`, each statement
-and `COMMIT` separately. On Snowflake the same run makes 94 requests (47, 8, 4
-and 35), and its publication requests still include the staged copy of the
+An empty PostgreSQL run against a populated target makes 138 requests after the
+change: 78 checkpoint requests for eight durable transitions, 18 cursor requests,
+4 schema creations, and 38 publication requests. PostgreSQL sends `BEGIN`, each
+statement, and `COMMIT` separately. On Snowflake, the same run makes 94 requests
+(47, 8, 4, and 35), and its publication requests include the staged copy of the
 target. Every run opens seven connections: one checkpoint session, two cursor
-updates and four publisher operations.
+updates, and four publisher operations.

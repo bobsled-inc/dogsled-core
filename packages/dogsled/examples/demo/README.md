@@ -1,94 +1,104 @@
-# dogsled Demo
+# Dogsled demo
 
-End-to-end walkthrough: extract data from REST and GraphQL APIs, build semantic models, query locally with DuckDB.
+This walkthrough extracts data from REST and GraphQL APIs, builds semantic models, and
+queries the results locally with DuckDB.
 
-Includes four integrations — run any combination depending on which tokens you have.
+The demo includes four integrations. Run any combination of them, depending on which
+tokens you have.
 
-## Quick Start
+## Quick start
+
+To copy the demo into a new folder, run the following commands:
 
 ```bash
 dogsled examples init demo
 cd demo
 ```
 
-Set one or more tokens (see below), then:
+Set one or more tokens, as described in [Tokens](#tokens), and then run the
+walkthrough:
 
 ```bash
 ./walkthrough.sh
 ```
 
 If you installed Dogsled into a project folder with `npm install @bobsled-inc/dogsled`,
-run the commands below with `npx dogsled`; the walkthrough finds it either way. The
-walkthrough needs bash 4 or later.
+run the commands in this README with `npx dogsled`; the walkthrough finds Dogsled
+either way. The walkthrough needs bash 4 or later.
 
-The script auto-detects which tokens are set and runs only those integrations.
+The script detects which tokens are set and runs only those integrations.
 
 ## Tokens
 
 ### GitHub
 
-Extract: public repos for an organization.
+The GitHub integration extracts the public repositories of an organization.
 
-1. Go to https://github.com/settings/tokens
-2. Generate a **classic** personal access token with `public_repo` scope
-3. Export it:
+1. Go to [GitHub token settings](https://github.com/settings/tokens).
+1. Generate a **classic** personal access token with the `public_repo` scope.
+1. Export the token:
 
-```bash
-export GITHUB_READ_TOKEN='ghp_...'
-```
+   ```bash
+   export GITHUB_READ_TOKEN='ghp_...'
+   ```
 
 ### Slack
 
-Extract: channels and users from a workspace.
+The Slack integration extracts the channels and users of a workspace.
 
-1. Go to https://api.slack.com/apps and create a new app (or use an existing one)
-2. Under **OAuth & Permissions**, add these bot token scopes:
+1. Go to [Slack apps](https://api.slack.com/apps), and create an app or use an
+   existing one.
+1. Under **OAuth & Permissions**, add the following bot token scopes:
    - `channels:read`
    - `groups:read`
    - `users:read`
-   - `users:read.email` (optional, for email field)
-3. Install the app to your workspace
-4. Copy the **Bot User OAuth Token** (`xoxb-...`)
+   - `users:read.email` (optional, for the email field)
+1. Install the app in your workspace.
+1. Copy the **Bot User OAuth Token** (`xoxb-...`), and export it:
 
-```bash
-export SLACK_BOT_TOKEN='xoxb-...'
-```
+   ```bash
+   export SLACK_BOT_TOKEN='xoxb-...'
+   ```
 
 ### Notion
 
-Extract: workspace users and pages.
+The Notion integration extracts the users and pages of a workspace.
 
-1. Open your Notion integration settings and create a new **internal integration**
-2. Under **Capabilities**, enable "Read content" and "Read user information"
-3. Copy the **Internal Integration Secret** (`ntn_...`)
-4. Share any pages/databases you want to extract with the integration
+1. Open your Notion integration settings, and create an **internal integration**.
+1. Under **Capabilities**, turn on **Read content** and **Read user information**.
+1. Copy the **Internal Integration Secret** (`ntn_...`).
+1. Share the pages and databases that you want to extract with the integration.
+1. Export the secret:
 
-```bash
-export NOTION_API_TOKEN='ntn_...'
-```
+   ```bash
+   export NOTION_API_TOKEN='ntn_...'
+   ```
 
 ### Linear
 
-Extract: issues and teams via GraphQL.
+The Linear integration extracts issues and teams through the Linear GraphQL API.
 
-1. Go to https://linear.app/settings/api
-2. Create a **Personal API key**
-3. Copy the key (`lin_api_...`)
+1. Go to [Linear API settings](https://linear.app/settings/api).
+1. Create a **Personal API key**.
+1. Copy the key (`lin_api_...`), and export it:
 
-```bash
-export LINEAR_API_KEY='lin_api_...'
-```
+   ```bash
+   export LINEAR_API_KEY='lin_api_...'
+   ```
 
-## What the Walkthrough Does
+## What the walkthrough does
 
-1. **Validate** — checks all extractor specs and Model Spec model definitions
-2. **Extract** — pulls data from each active integration into local parquet files
-3. **Compile** — generates SQL from Model Spec model definitions
-4. **Query** — loads parquet into DuckDB, deploys modeled views, runs sample analytics
+1. **Validate:** checks the extractor specs and Model Spec model definitions.
+1. **Extract:** pulls data from each active integration into local Parquet files.
+1. **Compile:** generates SQL from the Model Spec model definitions.
+1. **Query:** loads the Parquet files into DuckDB, creates the modeled views, and
+   runs sample analytics queries.
 
-## Project Structure
+## Project structure
 
-```
+The demo contains the following files and folders:
+
+```text
 integrations/       One YAML per API (auth, transport, rate limits), plus the warehouse
   github.yml
   slack.yml
@@ -106,7 +116,9 @@ extractor.yml       Extractor framework config
 walkthrough.sh      Run everything end-to-end
 ```
 
-## Running Individual Steps
+## Run individual steps
+
+To run the walkthrough's steps one at a time, use the following commands:
 
 ```bash
 # Validate
@@ -114,10 +126,10 @@ dogsled extract validate github
 dogsled model validate
 
 # Extract a single resource
-dogsled pipeline repos --integration github --format parquet --output-dir ./output --input org=octocat
-dogsled pipeline channels --integration slack --format parquet --output-dir ./output
-dogsled pipeline users --integration notion --format parquet --output-dir ./output
-dogsled pipeline issues --integration linear --format parquet --output-dir ./output
+dogsled pipeline --integration github --resource repos --format parquet --output-dir ./output --input org=octocat
+dogsled pipeline --integration slack --resource channels --format parquet --output-dir ./output
+dogsled pipeline --integration notion --resource users --format parquet --output-dir ./output
+dogsled pipeline --integration linear --resource issues --format parquet --output-dir ./output
 
 # Compile models (writes ./compiled/warehouse/*.sql)
 dogsled model compile -o ./compiled
@@ -125,7 +137,8 @@ dogsled model compile -o ./compiled
 
 ## Prerequisites
 
-- **Node.js** 24+
-- **bash** 4+ for `walkthrough.sh`
-- **dogsled** CLI installed (`dogsled --version`)
-- **DuckDB** (optional, for query step) — `brew install duckdb`
+- **Node.js** 24 or later.
+- **bash** 4 or later, for `walkthrough.sh`.
+- The **Dogsled** CLI. To check the installation, run `dogsled --version`.
+- **Optional:** the **DuckDB** CLI, for the query step. On macOS, install it with
+  `brew install duckdb`.
