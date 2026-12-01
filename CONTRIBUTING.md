@@ -1,116 +1,169 @@
 # Contributing to Dogsled
 
-Thank you for helping improve Dogsled. We currently focus outside code contributions
-on small fixes: roughly twelve changed lines whose complete effect a maintainer can
-check by reading the patch. We are not seeking broader outside implementation work.
+Thank you for helping improve Dogsled. This page explains what contributions the
+project accepts, how to sign off your commits, how to set up a development environment,
+and what the maintainers expect in commits and pull requests.
 
-AI makes producing code faster. Reviewing a change and keeping the whole product
-consistent still takes careful attention, so our maintainers and agents implement
-accepted ideas. Please share useful problems and proposals even when they need a
-larger change. We may revise this policy as the project matures.
+## Contribution policy
 
-## What is welcome
+Outside code contributions are limited to small fixes: roughly twelve changed lines
+whose complete effect a maintainer can check by reading the patch. The project isn't
+looking for broader outside implementation work.
 
-- Report reproducible bugs in [GitHub issues](https://github.com/bobsled-inc/dogsled-core/issues/new/choose).
-- Discuss ideas, features and connector requests in [GitHub Discussions](https://github.com/bobsled-inc/dogsled-core/discussions).
-  For a connector, describe the API or system, authentication type, objects needed
-  and a synthetic response shape in the [connector request form](https://github.com/bobsled-inc/dogsled-core/discussions/new?category=connector-requests).
-- Submit a small fix when reading the patch is enough to establish that it is
-  correct. Explain the concrete bug and why every effect is easy to verify.
+AI makes producing code faster, but reviewing a change and keeping the whole product
+consistent still takes careful attention. For that reason, the maintainers and their
+agents implement accepted ideas. Share useful problems and proposals even when they
+need a larger change. The maintainers might revise this policy as the project matures.
 
-Maintainers close larger patches and low-value changes, including typo-only PRs,
-with a link to this policy. Meeting a line count does not guarantee acceptance;
-maintainers decide whether a fix fits. The contribution-policy workflow only
-adds a label and one notice when an outside PR exceeds the guide. It never closes a PR.
+## What we welcome
 
-Follow the [Code of Conduct](CODE_OF_CONDUCT.md). Keep security reports private:
-use the contact and private reporting instructions in [SECURITY.md](SECURITY.md), never a public issue or discussion.
-Do not include credentials, customer details or private data in any submission.
+- **Bug reports.** Report a reproducible bug in a
+  [GitHub issue](https://github.com/bobsled-inc/dogsled-core/issues/new/choose).
+- **Ideas, features, and connector requests.** Discuss them in
+  [GitHub Discussions](https://github.com/bobsled-inc/dogsled-core/discussions). For a
+  connector, use the
+  [connector request form](https://github.com/bobsled-inc/dogsled-core/discussions/new?category=connector-requests)
+  to describe the API or system, its authentication type, the objects that you need,
+  and a synthetic response.
+- **Small fixes.** Submit a fix when reading the patch is enough to establish that it's
+  correct. Explain the concrete bug and how a reviewer can verify every effect of the fix by
+  reading the patch.
+
+Maintainers close larger patches and low-value changes, including pull requests that
+only fix typos, with a link to this policy. Meeting the line count doesn't guarantee
+acceptance; the maintainers decide whether a fix fits. When an outside pull request
+exceeds the guideline, the contribution-policy workflow adds a label and posts one
+notice. The workflow never closes a pull request.
+
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md). Keep security reports private: use
+the contact and private reporting instructions in the [security policy](SECURITY.md),
+never a public issue or discussion. Don't include credentials, customer details, or
+private data in any submission.
 
 ## Sign off accepted fixes
 
-Dogsled remains Apache-2.0. Contributions submitted for inclusion use that license
-and require the [Developer Certificate of Origin, version 1.1](https://developercertificate.org/).
-A sign-off certifies that you have the right to submit the contribution under that
-certificate. Read it before signing; a sign-off is not a cryptographic signature.
+Dogsled is licensed under Apache-2.0. Contributions that you submit for inclusion use
+that license and require the
+[Developer Certificate of Origin, version 1.1](https://developercertificate.org/)
+(DCO). A sign-off certifies that you have the right to submit the contribution under
+that certificate. Read the certificate before you sign off; a sign-off isn't a
+cryptographic signature.
 
-Add your own sign-off to each commit:
+To add your sign-off to a commit, run the following command:
 
 ```bash
 git commit -s
 ```
 
-For a missing sign-off on your latest unpublished commit:
+To add a missing sign-off to your latest unpublished commit, run the following command:
 
 ```bash
 git commit --amend --no-edit -s
 ```
 
-For your own commits on a PR branch, use an interactive rebase against the current
-upstream base and amend each unsigned commit. If already pushed, coordinate with
-collaborators before pushing the rewritten branch with `--force-with-lease`.
-Do not sign off on someone else's behalf or rewrite the shared default branch.
+To sign off several of your own commits on a pull request branch, use an interactive
+rebase against the current upstream base and amend each unsigned commit. If you
+already pushed the branch, coordinate with your collaborators before you push the
+rewritten branch with `--force-with-lease`. Don't sign off on someone else's behalf,
+and don't rewrite the shared default branch.
 
 ## Develop and verify a small fix
 
-Use Node.js 24 or newer and pnpm 10.30.2. Start from current `main`, install frozen
-dependencies, prepare SQLite when exercising native data commands, and run the gate:
+Before you begin, install Node.js 24 or later and pnpm 10.30.2.
 
-```bash
-pnpm install --frozen-lockfile
-pnpm setup:sqlite
-pnpm precommit
-```
+To set up the repository and run the full gate, follow these steps:
 
-Dependency lifecycle scripts stay disabled. Focused package build, typecheck, lint
-and unit commands help while iterating. See [AGENTS.md](AGENTS.md) for package
-boundaries and the rest of the engineering guidance. Never commit credentials.
+1. Start from the current `main` branch.
+1. Install the dependencies from the lockfile, prepare the SQLite native module, and
+   run the gate:
 
-Fork PR CI uses a read-only GitHub token and no repository secrets. It runs the
-build, security guards, types/lint/docs/format checks, unit and structural tests,
-packed-catalog checks, credential-free showcases and an installed-package outsider
-suite. GitHub may require maintainer approval before a new contributor's run starts.
-The public metadata-only policy job runs in the base context with permission to
-label and comment on PRs; it never checks out or executes the submitted code.
-The required `pr-metadata` check verifies the Change Type of every PR and the DCO sign-off on every commit.
+   ```bash
+   pnpm install --frozen-lockfile
+   pnpm setup:sqlite
+   pnpm precommit
+   ```
 
-Select exactly one Change Type in the PR template. A merge into `main`
-releases a new version that a maintainer approves before publication. The Change
-Type sets the bump: `minor` and `major` release that increment; `dependencies`
-does not release on its own and ships with the next release; everything else
-releases a patch. A dependency update that also changes behaviour or code picks
-`patch`, `minor` or `major`. On a Dependabot PR, a maintainer sets this with one
-`change-type: patch`, `change-type: minor` or `change-type: major` label.
-`skip-release` is a rare escape hatch for changes that must not publish. A
-revert of released code is `patch`; a revert of unreleased code is
-`skip-release`. Maintainers can help classify a small fix.
-[Release guidance](docs/releases.md) explains releases.
+   The `pnpm setup:sqlite` step installs the native SQLite module that some data
+   commands use.
+
+Dependency lifecycle scripts stay turned off. While you iterate, use the focused build,
+typecheck, lint, and unit-test commands of the package that you change. For package
+boundaries and the rest of the engineering guidance, see [AGENTS.md](AGENTS.md). Never
+commit credentials.
+
+### Continuous integration for pull requests
+
+CI for pull requests from forks uses a read-only GitHub token and no repository
+secrets. It runs the following checks:
+
+- The build and the security guards.
+- Type, lint, documentation, and format checks.
+- Unit and structural tests.
+- Packed-catalog checks.
+- Showcases that need no credentials.
+- An outsider suite that tests the installed package.
+
+GitHub might require a maintainer to approve the first run for a new contributor. The
+public, metadata-only policy job runs in the context of the base branch, with
+permission to label and comment on pull requests; it never checks out or runs the
+submitted code. The required `pr-metadata` check verifies the Change Type of every pull
+request and the DCO sign-off on every commit.
+
+### Change Types and releases
+
+Select exactly one Change Type in the pull request template. When a pull request merges
+into `main`, a new version is released after a maintainer approves it. The Change Type
+sets the version increment:
+
+- `major` and `minor` release that increment.
+- `dependencies` doesn't release on its own; the change ships with the next release.
+- `skip-release` releases nothing, and every other Change Type releases a patch.
+
+A dependency update that also changes behavior or code uses `patch`, `minor`, or
+`major`. On a Dependabot pull request, a maintainer sets the type with one
+`change-type: patch`, `change-type: minor`, or `change-type: major` label.
+`skip-release` is a rarely used option for changes that must not publish. A revert of
+released code is `patch`, and a revert of unreleased code is `skip-release`.
+Maintainers can help you classify a small fix. For more information, see
+[Cutting a release](docs/releases.md).
+
+### Dependency checks
 
 The network dependency audit runs on pull requests that change `package.json`,
-`pnpm-lock.yaml` or `pnpm-workspace.yaml`, on main, the weekly schedule and
-manual dispatch, and in release artifact checks. Run `pnpm security:audit` when
-network access is available. The 7-day dependency release age remains in force, except for owner-approved
-exact-version security-fix exemptions listed in `docs/dependency-security.md`. A daily health check
-monitors expired exemptions, approaching deadlines, and consumer audit findings; see
-the [health check section](docs/dependency-security.md#daily-release-health-check) in
-the dependency security guide.
+`pnpm-lock.yaml`, or `pnpm-workspace.yaml`, on `main`, on a weekly schedule, on manual
+dispatch, and in release artifact checks. When you have network access, run
+`pnpm security:audit`.
+
+Dependency updates wait for a 7-day minimum release age, except for owner-approved,
+exact-version security-fix exemptions that are listed in
+[Installed dependency security](docs/dependency-security.md). A daily health check
+monitors expired exemptions, approaching deadlines, and consumer audit findings. For
+more information, see
+[Daily release health check](docs/dependency-security.md#daily-release-health-check).
 
 ## Commits and pull requests
 
-These apply to everyone, maintainers included.
+The following rules apply to everyone, maintainers included:
 
-- **Pull request title:** an imperative sentence of about 72 characters or fewer
-  that describes the effect for users, for example "Add an RFC 8707 resource to
-  OAuth2 client credentials". Release notes are generated from these titles. No
-  `feat:` or `fix:` prefixes; the Change Type records the kind of change.
-- **Pull request description:** what changes and why, written so that anyone
-  can read it. Fill in the template and select exactly one Change Type.
-- **Commits:** one logical change per commit, an imperative subject line, a body
-  that explains why, and a DCO sign-off (`git commit -s`).
+- **Pull request title:** an imperative sentence of about 72 characters or fewer that
+  describes the effect for users, such as "Add an RFC 8707 resource to OAuth2 client
+  credentials." Release notes are generated from these titles. Don't use `feat:` or
+  `fix:` prefixes; the Change Type records the kind of change.
+- **Pull request description:** what changes and why, written so that anyone can read
+  it. Fill in the template and select exactly one Change Type.
+- **Commits:** one logical change per commit, an imperative subject line, a body that
+  explains why, and a DCO sign-off (`git commit -s`).
+
+## Documentation changes
+
+Documentation follows the [documentation style guide](docs/documentation-style.md),
+which builds on the Google developer documentation style guide. Before you submit a
+documentation change, run the checks in
+[Before you submit](docs/documentation-style.md#before-you-submit).
 
 ## AI-assisted contributions
 
-You may use AI tools to prepare a contribution.
-Your DCO sign-off certifies that you have the right to submit all contributed material, including AI-assisted output.
-Do not submit third-party code or text without the required rights and attribution.
-Disclose any upstream material reproduced by a tool.
+You can use AI tools to prepare a contribution. Your DCO sign-off certifies that you
+have the right to submit all contributed material, including output that an AI tool
+helped produce. Don't submit third-party code or text without the required rights and
+attribution, and disclose any upstream material that a tool reproduced.

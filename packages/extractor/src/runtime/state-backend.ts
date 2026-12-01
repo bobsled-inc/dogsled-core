@@ -121,6 +121,12 @@ export class HttpStateStore implements StateStore {
   }
 
   async save(state: ExtractorState): Promise<void> {
+    const body = JSON.stringify(state);
+    if (Buffer.byteLength(body) > RESPONSE_BODY_LIMITS.state) {
+      throw new ExtractorDataError(
+        `HTTP state backend save exceeds its ${RESPONSE_BODY_LIMITS.state}-byte read limit`
+      );
+    }
     const headers: Record<string, string> = {
       ...this.buildHeaders(),
       'Content-Type': 'application/json',
@@ -133,7 +139,7 @@ export class HttpStateStore implements StateStore {
       response = await this.fetchImpl(this.url, {
         method: 'PUT',
         headers,
-        body: JSON.stringify(state),
+        body,
         redirect: 'error',
         signal: AbortSignal.timeout(this.timeoutMs),
       });

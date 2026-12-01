@@ -26,8 +26,9 @@ the build cache.
 ## Project Document Contracts
 
 - A leading guide YAML block is Dogsled front matter only when it is a mapping with
-  its own `description`. Keep unknown-only blocks as Markdown and tolerate extra
-  keys beside `description`.
+  its own `description` or with `type: guide`. Keep unknown-only blocks as Markdown,
+  tolerate extra keys beside `description`, and reject any `type` value other than
+  `guide`.
 - Measure `ProjectGuide.byteLength` and the 32 KiB limit from raw source bytes.
   Accept only exact-case `AGENTS.md`, as a file or an in-root link to a file.
 - Preserve exact strict v1 manifests for projects without a guide. Emit strict v2,

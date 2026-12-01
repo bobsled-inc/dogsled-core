@@ -58,6 +58,8 @@ const staged = (overrides: { attempt?: string; diskReserveBytes?: number } = {})
   attempt: overrides.attempt ?? 'attempt-1',
   diskReserveBytes: overrides.diskReserveBytes ?? DEFAULT_STAGED_DISK_RESERVE_BYTES,
 });
+/** Plenty of free disk, so a staged file load does not depend on the disk of the machine. */
+const roomyDisk = async (): Promise<number> => Number.MAX_SAFE_INTEGER;
 
 async function tree(root: string): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
@@ -104,6 +106,7 @@ describe('staged file loads', () => {
         stdout: new BufferingWritable(),
         stderr: new BufferingWritable(),
         staged: staged(),
+        freeDiskBytes: roomyDisk,
       });
       await expect(fs.readdir(later)).rejects.toThrow();
       expect(
@@ -145,6 +148,7 @@ describe('staged file loads', () => {
       stdout: new BufferingWritable(),
       stderr: new BufferingWritable(),
       staged: staged(),
+      freeDiskBytes: roomyDisk,
     });
     expect(uploads).toEqual([]);
 
@@ -195,6 +199,7 @@ describe('staged file loads', () => {
         stdout: new BufferingWritable(),
         stderr: new BufferingWritable(),
         staged: { ...staged(), dir: failedDir },
+        freeDiskBytes: roomyDisk,
       })
     ).rejects.toThrow(/before SCHEMA/);
     expect(uploads).toHaveLength(3);

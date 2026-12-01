@@ -1,17 +1,25 @@
-# Explorer
+# Dogsled Explorer
 
-Explorer is a local web app for browsing what Dogsled can do: the integration
+Dogsled Explorer is a local web app for browsing what Dogsled can do: the integration
 library, prebuilt model packages, a pipeline builder that exports `dogsled.yml`, a
-terminal that runs `dogsled` commands, data previews of local DuckDB files, and the
-entity graph.
+terminal that runs `dogsled` commands, previews of local DuckDB files, and the entity
+graph. This page shows how to start Explorer and what each of its pages does.
 
-Explorer is not part of the npm package. It runs from a source checkout of this
-repository, has no login, and listens on 127.0.0.1 only. Do not expose it to a
-network.
+Explorer isn't part of the npm package; it runs from a source checkout of this
+repository. It listens only on a loopback address, `127.0.0.1` by default.
 
-## Start it
+> [!WARNING]
+> Explorer has no sign-in, and its terminal runs `dogsled` commands on your machine.
+> Don't expose it to a network.
 
-You need Node.js 24 or later and pnpm.
+## Before you begin
+
+Install [Node.js](https://nodejs.org/) 24 or later, [pnpm](https://pnpm.io/), and Git.
+
+## Start Explorer
+
+To clone the repository, install its dependencies, build its packages, and start
+Explorer, run the following commands:
 
 ```bash
 git clone https://github.com/bobsled-inc/dogsled-core.git
@@ -20,26 +28,47 @@ pnpm run setup
 pnpm --filter @bobsled-inc/explorer dev
 ```
 
+The output is similar to the following:
+
 ```text
-▲ Next.js 15.5.28
+...
 - Local:        http://127.0.0.1:3333
 ```
 
-Open <http://127.0.0.1:3333>. `pnpm --filter @bobsled-inc/explorer dev -- --port 4000`
-uses another port.
+Open <http://127.0.0.1:3333>. If port 3333 is in use, Explorer starts on the next free
+port and prints its address. To choose a port, pass it after `--`:
+
+```bash
+pnpm --filter @bobsled-inc/explorer dev -- --port 4000
+```
 
 ## Pages
 
-| Page                                    | What it shows                                                                                                            |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `/`                                     | Overview: counts of integrations, resources and model packages, and quick links.                                         |
-| `/integrations`, `/integrations/<name>` | The integration library and each integration's resources, fields and auth setup.                                         |
-| `/models`, `/models/<package>`          | Prebuilt model packages with their staging models, marts and metrics.                                                    |
-| `/pipelines/new`                        | A step-by-step pipeline builder; `/pipelines/new/export` shows the resulting files.                                      |
-| `/terminal`                             | Runs `dogsled` commands and keeps a run history (`/runs`).                                                               |
-| `/data`                                 | Previews tables in local DuckDB files.                                                                                   |
-| `/journeys`                             | Guided tours that connect the pages into one workflow.                                                                   |
-| `/entity-graph`                         | The entity graph design and resolution views.                                                                            |
-| `/setup`                                | The setup wizard (see [Set up a project](setup-and-doctor.md)).                                                          |
-| `/docs`                                 | A built-in reference for commands, integrations and model packages.                                                      |
-| `/agent`                                | A chat assistant that answers questions about Dogsled. It runs the `claude` command line tool installed on your machine. |
+The following table lists Explorer's pages:
+
+| Page                                  | What it shows                                                                                                                                       |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/`                                   | The dashboard: counts of integrations, resources, and model packages, and links to common tasks.                                                    |
+| `/integrations`, `/integrations/NAME` | The integration library, and each integration's resources, fields, and authentication setup.                                                        |
+| `/models`, `/models/PACKAGE`          | Prebuilt model packages with their staging models, marts, and metrics.                                                                              |
+| `/modeling`                           | A guide to the model file format and `model-spec.yml`.                                                                                              |
+| `/learn`                              | Lessons about Dogsled concepts, with commands to run and SQL to inspect.                                                                            |
+| `/journeys`                           | Guided tours that connect the pages into one workflow.                                                                                              |
+| `/pipelines/new`                      | A step-by-step pipeline builder. `/pipelines/new/export` shows the resulting files.                                                                 |
+| `/operate/connections`                | Destination connections that the pipeline builder can reuse. Explorer keeps their settings in your browser, and their secrets only for the session. |
+| `/operate/data`                       | Previews of tables in local DuckDB files. `/data` redirects here.                                                                                   |
+| `/terminal`                           | Runs `dogsled` commands and keeps a run history, which `/runs` opens.                                                                               |
+| `/agent`                              | A chat assistant that answers questions about Dogsled. It runs the `claude` command-line tool, which must be installed on your machine.             |
+| `/entity-graph`                       | The entity graph overview, with design, resolve, and data views.                                                                                    |
+| `/demo/shop`                          | A demo shop project: its data, models, lineage, metrics, verified queries, and relationships.                                                       |
+| `/demo/entity-resolution-sdk`         | A demo of entity resolution across sources with the typed SDK.                                                                                      |
+| `/setup`                              | The setup wizard. For more information, see [Set up a project and check its health](setup-and-doctor.md).                                           |
+| `/docs`                               | Built-in help for Explorer's pages and common `dogsled` commands.                                                                                   |
+
+## What's next
+
+- [Set up a project and check its health](setup-and-doctor.md): the commands behind the
+  setup wizard.
+- [Run pipelines](run-pipelines.md): run the pipelines that the pipeline builder exports.
+- [Tutorial and examples](learn-and-examples.md): the terminal tutorial and example
+  projects.

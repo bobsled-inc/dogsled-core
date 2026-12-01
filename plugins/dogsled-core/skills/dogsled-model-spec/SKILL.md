@@ -17,7 +17,7 @@ Compile YAML data model specs into warehouse SQL. Define sources, transformation
 dogsled model compile --integration snowflake           # All models -> stdout (dialect derived from integration)
 dogsled model compile stg_customers --integration duckdb  # Single model
 dogsled model compile -o target/ --integration bigquery # Write to target/<integration>/MODEL.sql
-dogsled model compile --strict --integration snowflake  # Reject implicit raw_sql fallbacks
+dogsled model validate --integration snowflake  # Rejects implicit raw_sql fallbacks unless you pass --no-strict
 
 dogsled model run --integration snowflake --secrets secrets.yml   # Execute via @bobsled-inc/connections resolveRunner
 dogsled model run --integration duckdb --full-refresh             # Force table rebuild
@@ -566,7 +566,7 @@ related_models: ... # Optional, related model references
 environments: ... # Optional, environment-specific config
 
 pre_hook: # Optional, SQL to run before model
-  - "ALTER SESSION SET TIMEZONE = 'UTC'"
+  - 'CALL refresh_lookup_tables()'
 post_hook: # Optional, SQL to run after model
   - 'ANALYZE {schema}.{name}'
 
@@ -770,17 +770,17 @@ materialization:
 
 ### Hooks
 
-- `pre_hook` and `post_hook` are SQL string arrays on the materialization spec.
+- `pre_hook` and `post_hook` are model-level SQL string arrays, peers of `materialization:`. Nested inside `materialization:`, they are dropped with an `ignored unknown key` warning (`dynamic_table` and `materialized_view` reject them).
 - Template substitution: `{schema}` and `{name}` resolve at run time.
 - `dangerousHookRegex` rejects semicolons and any hook starting with `DROP` / `ALTER` / `TRUNCATE` / `DELETE` / `GRANT` / `REVOKE`. Use stored procedures (`CALL`) or admin tooling for those operations.
 
 ```yaml
 materialization:
   type: table
-  pre_hook:
-    - "CALL ops.set_session_tag('build:{name}')"
-  post_hook:
-    - 'ANALYZE {schema}.{name}'
+pre_hook:
+  - "CALL ops.set_session_tag('build:{name}')"
+post_hook:
+  - 'ANALYZE {schema}.{name}'
 ```
 
 ### `dynamic_table` options (Snowflake-only)
@@ -788,7 +788,7 @@ materialization:
 ```yaml
 materialization:
   type: dynamic_table
-  target_lag: '1 hour' # required; either DOWNSTREAM or a duration ≥ 60s
+  target_lag: '1 hour' # optional (default DOWNSTREAM); either DOWNSTREAM or a duration ≥ 60s
   warehouse: TRANSFORMING_WH # required if not on the integration
 ```
 
@@ -817,7 +817,7 @@ Plain `materialization: { type: materialized_view }` works on Snowflake / Postgr
 
 ### Materialization Strategy Validation Rules
 
-- `dynamic_table.target_lag` — required (defaults to `DOWNSTREAM`); duration form must be ≥ 60 seconds.
+- `dynamic_table.target_lag` — optional (defaults to `DOWNSTREAM`); duration form must be ≥ 60 seconds.
 - `dynamic_table.warehouse` — required unless inherited from `connection.warehouse` on the Snowflake integration.
 - `materialized_view.max_staleness` — BigQuery-only; range 30 minutes to 3 days inclusive.
 - `snapshot.on_schema_change` — must be `fail` (parser-enforced).
