@@ -105,7 +105,7 @@ If `cursor_type` is omitted, it is auto-detected from the first value seen. The 
 - `run` and `topup` emit `STATE` messages for incremental resources.
 - Durable bookmarks only advance when `--advance-state` is passed.
 - `--limit` runs are preview-only and never persist durable state.
-- In `dogsled pipeline` multi-destination fan-out mode, Dogsled captures extractor `STATE` messages and runs `dogsled extract commit-state` only after every destination loader succeeds.
+- In `dogsled pipeline` multi-destination fan-out mode, Dogsled captures extractor `STATE` messages and runs `dogsled extract commit-state` only after every destination loader succeeds. The `STATE` messages of a file source leave out the files it read, so the extractor keeps that source's state in the capture folder, and `commit-state` saves it from there.
 
 - In a `dogsled pipeline` run with an embed stage and one destination, the extractor keeps the state of a file source back, and the pipeline runs `dogsled extract commit-state` only after embed and load succeed. Other sources save their state when extraction ends.
 

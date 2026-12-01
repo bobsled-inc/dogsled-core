@@ -442,9 +442,8 @@ succeeds, for two reasons:
 
 - With one destination, the extractor saves each resource's cursor when its extraction
   finishes, even if the load that follows fails. A state file from a failed run can be
-  ahead of the data in the warehouse. With several destinations, Dogsled saves API and
-  warehouse cursors only after every destination loads. It doesn't save the list of
-  files that a file resource reads, so the next run reads those files again.
+  ahead of the data in the warehouse. With several destinations, Dogsled saves the
+  state of every resource only after every destination loads.
 - If one resource fails, `runner run` fails, but the cursors of the resources that
   succeeded have already moved. If you don't save them, the next run reads those
   changes again.

@@ -612,7 +612,7 @@ describe('the state of documents that a run embeds', () => {
       expect(service.state).toEqual(saved);
       expect(service.puts).toEqual([]);
       const logs = vi.mocked(process.stderr.write).mock.calls.map(([chunk]) => String(chunk));
-      expect(logs.join('')).toContain('saved state of \\"files/docs\\" changed while this run');
+      expect(logs.join('')).toContain('saved state of \\"files/docs\\" changed during this run');
       expect(logs.join('')).not.toContain('synthetic-state-token');
     }, 120_000);
   });
