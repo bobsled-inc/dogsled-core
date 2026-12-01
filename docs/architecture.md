@@ -153,9 +153,8 @@ You can connect the stages with shell pipes, or let Dogsled connect them:
   the same code. A pipeline's `embed` block adds the embedding stage.
 
 With several destinations, Dogsled runs one extraction into a temporary capture file,
-loads each destination from that file, and saves API and warehouse cursors only after
-every destination succeeds. It doesn't save the list of files that a file resource
-reads, so the next run reads those files again. Dogsled has no scheduler: cron, a CI workflow, or an
+loads each destination from that file, and saves the state of every resource only after
+every destination succeeds. Dogsled has no scheduler: cron, a CI workflow, or an
 orchestrator starts each run. For more information, see
 [Run pipelines](guides/run-pipelines.md).
 
@@ -274,8 +273,7 @@ if the load that follows fails, so a failed load can leave the saved cursor ahea
 the loaded data. There are two exceptions: a resource that copies files saves its state
 only after the loader writes every file, and file sources in a run with an embed stage
 save theirs only after every stage succeeds. With several destinations, Dogsled saves
-API and warehouse cursors only after every destination loads. It doesn't save the list
-of files that a file resource reads, so the next run reads those files again.
+the state of every resource only after every destination loads.
 
 A new CI runner or container starts without these files. In production, copy the
 extraction, model, and sync state to and from storage that outlives each run, mount
