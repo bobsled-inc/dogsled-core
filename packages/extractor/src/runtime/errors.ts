@@ -310,6 +310,45 @@ export function classifyFailureReason(error: unknown): FailureReason {
   return 'transient_error';
 }
 
+/** An error's message, with the provider's HTTP status when the error carries one. */
+export function describeFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return error instanceof DogsledRuntimeError && error.providerStatus !== undefined
+    ? `${message} (HTTP ${error.providerStatus})`
+    : message;
+}
+
+/**
+ * True when a failed request left records unread that the provider still has:
+ * a timeout, a dropped connection, an authentication failure, a cancelled run,
+ * an HTTP 401, 407, 408, 429 or 5xx status that outlasts the read retries
+ * (HTTP or MCP), or an HTTP response that came back too large or not as valid
+ * JSON. Other failures, such as a 404 for one parent that no longer exists or
+ * an input that fails validation, belong to that one item.
+ */
+export function isUnreadDataFailure(error: unknown): boolean {
+  if (!(error instanceof DogsledRuntimeError)) return error instanceof ExtractorTransientError;
+  if (error.kind === 'timeout' || error.kind === 'auth' || error.kind === 'cancellation') {
+    return true;
+  }
+  const status = error.providerStatus;
+  if (status !== undefined) {
+    return status === 401 || status === 407 || status === 408 || status === 429 || status >= 500;
+  }
+  switch (error.kind) {
+    case 'provider':
+      return error.retryable;
+    case 'validation':
+      return (
+        error.code === 'EXTRACTOR_HTTP_RESPONSE_BODY_LIMIT' ||
+        (error.code === 'EXTRACTOR_HTTP_VALIDATION_FAILURE' &&
+          error.cause instanceof ExtractorDataError)
+      );
+    case 'internal':
+      return false;
+  }
+}
+
 // ── Circuit breaker ──
 
 export class ResourceCircuitBreaker {

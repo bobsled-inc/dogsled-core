@@ -1,4 +1,5 @@
 generated/
+review/
 .smoke-receipt.json
 .tmp/
 *.duckdb
