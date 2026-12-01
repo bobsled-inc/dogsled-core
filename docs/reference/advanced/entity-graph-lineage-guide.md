@@ -1,51 +1,87 @@
-# Entity Graph Column-Level Lineage
+# Entity graph column-level lineage
 
-Column-level lineage tracks which source columns ultimately contribute to each attribute in an entity profile. This guide covers how to compile lineage, query it, and use it to reason about the safety of upstream changes.
+Column-level lineage records which source table feeds each attribute of an entity
+profile. This page explains how to compile lineage, query it, and use it to judge the
+effect of an upstream change. It's for operators and coding agents that maintain
+resolution and survivorship specs.
 
-For stable entity ID semantics see [entity-graph-stable-entity-ids.md](entity-graph-stable-entity-ids.md). For the full entity graph authoring loop see [entity-graph-authoring-guide.md](entity-graph-authoring-guide.md). For the cross-project workflow that starts with Model Spec model/column lineage and then checks mastered-attribute provenance, see [lineage-guide.md](lineage-guide.md).
+For the stable entity ID model, see
+[Entity graph stable entity IDs](entity-graph-stable-entity-ids.md). For the full
+authoring loop, see the [Entity graph authoring guide](entity-graph-authoring-guide.md).
+For model and column lineage across a whole project, see the
+[Dogsled lineage guide](lineage-guide.md).
 
-## Overview
+## Before you begin
 
-When you run `lineage compile`, Dogsled joins your Model Spec column-level extraction metadata with the survivorship `source_order` configuration and writes one row per `(entity_type, attribute, source_table, source_column)` combination to `entity_graph.lineage`. Each row records:
+- Add at least one survivorship spec to the entity graph spec directory. Lineage comes
+  from survivorship attribute rules, so `lineage compile` fails without one. It skips,
+  with a warning, any survivorship spec that has no matching resolution spec.
+- To write lineage rows, use a SQL runner module that exports `run(sql)`. To query
+  them, use one that exports `query(sql)`.
 
-- **Where the data came from** — `source_system`, `source_table`, `source_column`, `field_path`
-- **How it was transformed** — `transform_ref`, `transform_step`
-- **Whether the full chain is known** — `is_complete`
+## How lineage rows are built
 
-The table is safe to query from any BI tool or downstream pipeline that has access to the `entity_graph` schema.
+`dogsled entity-graph lineage compile` pairs each survivorship spec with its resolution
+spec. For each attribute rule, it writes one row for every source alias in the rule's
+`source_order` list:
 
-## The `entity_graph.lineage` Table
+- If the alias names one of the resolution spec's inputs, the row has
+  `is_complete = true` and `source_table` is that input's fully qualified table.
+- If the alias doesn't name an input, the row has `is_complete = false` and an empty
+  `source_table`.
+- If `source_order` is empty, the command writes one row with `is_complete = false`.
 
-```sql
-entity_graph.lineage (
-  entity_type    STRING,        -- e.g. 'acme.company'
-  entity_id      STRING NULL,   -- NULL for schema-level rows; populated for instance-level (future)
-  attribute      STRING,        -- survivorship output column name
-  profile_table  STRING,        -- entity_graph profile table
-  profile_column STRING,        -- attribute column in profile table
-  source_system  STRING NULL,   -- source system from resolution spec input
-  source_table   STRING,        -- fully-qualified upstream table
-  source_column  STRING,        -- upstream column name
-  field_path     STRING NULL,   -- JSON path for nested fields
-  transform_ref  STRING NULL,   -- Model Spec transform function reference(s)
-  transform_step STRING NULL,   -- Model Spec transform step name
-  is_complete    BOOLEAN,       -- false when source path is opaque
-  loaded_at      TIMESTAMP      -- refresh timestamp
-)
-```
+The `source_column` value is the attribute name, because the resolution pipeline
+standardizes fields without renaming them. The `transform_ref` value lists the
+standardize transforms for that field, separated by commas.
 
-Each lineage refresh writes a `lineage_refresh` event to `entity_graph.audit_log` (category=mutation).
+Each refresh runs the following statements:
 
-## Compiling Lineage
+1. Create the lineage table if it doesn't exist.
+1. Delete the entity type's existing rows that have a `NULL` `entity_id`.
+1. Insert the new rows.
+1. Write a `lineage_refresh` event with category `mutation` to
+   `entity_graph.audit_log`.
 
-Before compiling entity lineage after a model change, inspect the model side:
+Because the command deletes before it inserts, you can run it again safely.
+
+## The lineage table
+
+`lineage compile` writes to the `lineage` table in the contract schema, which is
+`entity_graph` unless you pass `--contract-schema`. Any BI tool or pipeline that can
+read that schema can query the table. The table has the following columns:
+
+| Column           | Type        | Description                                                                 |
+| ---------------- | ----------- | --------------------------------------------------------------------------- |
+| `entity_type`    | `VARCHAR`   | The entity name from the survivorship spec, such as `company`.              |
+| `entity_id`      | `VARCHAR`   | Always `NULL`. The compile step writes schema-level rows only.              |
+| `attribute`      | `VARCHAR`   | The survivorship attribute.                                                 |
+| `profile_table`  | `VARCHAR`   | The profile table, `ENTITY__entity_profile`.                                |
+| `profile_column` | `VARCHAR`   | The attribute's column in the profile, which is its profile alias if set.   |
+| `source_system`  | `VARCHAR`   | The source alias from `source_order`, or `NULL` when the list is empty.     |
+| `source_table`   | `VARCHAR`   | The fully qualified input table. Empty when `is_complete` is `false`.       |
+| `source_column`  | `VARCHAR`   | The attribute name.                                                         |
+| `field_path`     | `VARCHAR`   | Reserved for nested fields. Always `NULL`.                                  |
+| `transform_ref`  | `VARCHAR`   | The standardize transforms for the field, such as `lowercase,trim`.         |
+| `transform_step` | `VARCHAR`   | `standardize` when the field has transforms, otherwise `NULL`.              |
+| `is_complete`    | `BOOLEAN`   | `false` when a source alias doesn't resolve to an input, or none is listed. |
+| `loaded_at`      | `TIMESTAMP` | When the refresh ran.                                                       |
+
+## Compile lineage
+
+Before you compile entity lineage after a model change, check the model side with
+`dogsled model lineage`:
 
 ```bash
-dogsled model lineage --integration <handle> --column <model.column> --json
-dogsled model lineage --integration <handle> --column <model.column> --yaml
+dogsled model lineage --integration HANDLE --column MODEL.COLUMN --json
+dogsled model lineage --integration HANDLE --column MODEL.COLUMN --yaml
 ```
 
-Then preview the entity graph rows:
+Replace `HANDLE` with the name of a `type: integration` file and `MODEL.COLUMN`
+with the model column to trace. You need `--integration` only when the project defines
+more than one integration.
+
+To preview and then write the entity graph lineage rows, run the following commands:
 
 ```bash
 # Preview what would be written (no warehouse writes)
@@ -54,52 +90,38 @@ dogsled entity-graph lineage compile --dry-run --json
 # Write to entity_graph.lineage (idempotent DELETE+INSERT per entity type)
 dogsled entity-graph lineage compile --runner ./runner.js --json
 
-# Limit to one spec directory
+# Read survivorship specs from a specific directory
 dogsled entity-graph lineage compile --spec-dir ./entity-graph --runner ./runner.js --json
 ```
 
-The compile step uses `--contract-schema` (default: `entity_graph`) to control which schema the output table lives in. Pass `--contract-schema <name>` to target a non-default schema.
+Without `--runner`, `lineage compile` also previews: the JSON output lists the SQL
+statements for each entity type instead of running them. To write to another schema,
+pass `--contract-schema NAME`.
 
-### What compile does
+## Query lineage
 
-For each `(survivorship spec, resolution spec)` pair:
-
-1. Builds a `tableByAlias` map from the resolution spec's `inputs` (alias → `fqTableName`)
-2. For each survivorship output attribute, walks the `source_order` list to find the first resolvable source alias
-3. If the alias resolves, emits an `is_complete=true` row with `source_table=fqTableName`
-4. If no alias resolves (empty `source_order`, all aliases unresolvable), emits an `is_complete=false` row
-5. Executes `DELETE FROM entity_graph.lineage WHERE entity_type = ?` then `INSERT` for the new rows
-
-### Incomplete lineage (`is_complete=false`)
-
-A row has `is_complete=false` when:
-
-- The `source_order` list is empty
-- Every source alias in `source_order` is missing from the resolution spec's inputs
-- The Model Spec model uses a raw SQL expression rather than a column reference (no column-level metadata available)
-
-Incomplete rows still appear in query output so you can identify which attributes have opaque provenance.
-
-## Querying Lineage
+The `dogsled entity-graph lineage` command returns the lineage rows for one attribute.
+It needs both `--entity` and `--attribute`:
 
 ```bash
-# All lineage rows for an entity type
-dogsled entity-graph lineage --entity company --runner ./runner.js --json
-
 # One attribute
 dogsled entity-graph lineage --entity company --attribute name --runner ./runner.js --json
 
-# Formatted as a Markdown table
+# As Markdown
 dogsled entity-graph lineage --entity company --attribute name --runner ./runner.js --format markdown
 ```
 
-### SQL queries
+The `--format` flag also accepts `table`. With `--entity-id`, the command returns the
+rows for that entity plus the schema-level rows that `lineage compile` writes. Without
+`--runner`, the command prints the SQL query instead of running it.
+
+To query across entity types or attributes, use SQL:
 
 ```sql
 -- Complete lineage for all company attributes
 SELECT attribute, source_system, source_table, source_column, transform_ref
 FROM entity_graph.lineage
-WHERE entity_type = 'acme.company'
+WHERE entity_type = 'company'
   AND is_complete = true
 ORDER BY attribute, source_table;
 
@@ -118,29 +140,25 @@ WHERE source_table = 'raw.salesforce.accounts'
 ORDER BY entity_type, attribute;
 ```
 
-## Provenance in `explain`
+## Lineage in entity explanations
 
-When lineage rows exist, `entity-graph explain --subject entity` includes a `lineage_provenance` block for each attribute:
-
-```bash
-dogsled entity-graph explain --subject entity --entity-id <id> --runner ./runner.js --json
-```
-
-The block lists the upstream source columns that contributed to each resolved attribute, joining `entity_graph.lineage` with the entity's profile rows.
-
-## Using Lineage to Assess Change Safety
-
-Before changing a Model Spec model column, extraction spec field, or survivorship rule, query lineage to understand downstream impact.
-
-### Find attributes that depend on a column
+The `dogsled entity-graph explain` command returns rows grouped by a `section` field.
+For an entity, one of the sections is `lineage_provenance`:
 
 ```bash
-# Which entity attributes source from salesforce.accounts.Name?
-dogsled entity-graph lineage --runner ./runner.js --json \
-| jq '.rows[] | select(.source_table == "raw.salesforce.accounts" and .source_column == "Name")'
+dogsled entity-graph explain --subject entity --id ENTITY_ID --runner ./runner.js --json
 ```
 
-Or in SQL:
+Replace `ENTITY_ID` with the entity's `entity_id`. Each `lineage_provenance` row names an
+attribute in `subject_id` and its upstream source table in `payload`. The rows come
+from `entity_graph.lineage` rows whose `entity_type` matches the entity's type in the
+`entity_graph.entity_profiles` contract view.
+
+## Assess an upstream change
+
+Before you change a model column, a resolution input, or a survivorship rule, query
+lineage to see which attributes depend on it. For example, the following query finds
+the attributes that read the `Name` column of `raw.salesforce.accounts`:
 
 ```sql
 SELECT entity_type, attribute, is_complete
@@ -149,52 +167,53 @@ WHERE source_table = 'raw.salesforce.accounts'
   AND source_column = 'Name';
 ```
 
-### Risk by change type
+The following table lists common changes and how they show up in lineage:
 
-| Change                                              | Risk            | Signal                                                                   |
-| --------------------------------------------------- | --------------- | ------------------------------------------------------------------------ |
-| Rename or remove a source column                    | **High**        | Any `is_complete=true` row with that `source_column` loses data silently |
-| Change a Model Spec transform expression to raw SQL | **Medium**      | Downstream attribute gains `is_complete=false` rows (loses traceability) |
-| Add a new source alias to `source_order`            | **Low**         | New rows appear; no existing rows change                                 |
-| Reorder `source_order`                              | **Medium**      | Different `source_table` may win; compile with `--dry-run` and compare   |
-| Remove a source alias from `source_order`           | **Medium–High** | Attribute may fall through to a different source or become incomplete    |
+| Change                                                     | Risk        | Signal                                                                   |
+| ---------------------------------------------------------- | ----------- | ------------------------------------------------------------------------ |
+| Rename or remove a source column                           | High        | Any `is_complete=true` row with that `source_column` loses data silently |
+| Point a `source_order` alias at a name that isn't an input | Medium      | The attribute gains an `is_complete=false` row                           |
+| Add a new source alias to `source_order`                   | Low         | New rows appear; no existing rows change                                 |
+| Reorder `source_order`                                     | Medium      | A different `source_table` can win; compile with `--dry-run` and compare |
+| Remove a source alias from `source_order`                  | Medium–High | The attribute can fall through to another source or become incomplete    |
 
-### Safe change checklist
+To check an upstream schema change before you merge it, follow these steps:
 
-Before merging an upstream schema change:
+1. Run `lineage compile --dry-run` and confirm the expected rows.
+1. Check that no `is_complete=true` row references the removed or renamed column.
+1. If new `is_complete=false` rows appear, decide whether you can accept the lost
+   traceability.
+1. After the change, run `lineage compile --runner ./runner.js` to refresh the rows.
 
-- [ ] Run `lineage compile --dry-run` and confirm expected rows
-- [ ] Check no `is_complete=true` rows reference the removed/renamed column
-- [ ] If new `is_complete=false` rows appear, assess whether traceability loss is acceptable
-- [ ] Run `lineage compile --runner ./runner.js` after the schema change to refresh provenance
+## Lineage refresh history
 
-## Joining Lineage to Other Contract Surfaces
+Each refresh writes a `lineage_refresh` event to the audit log. Its payload holds the
+entity type and the row counts. The following query lists the refreshes, newest first:
 
 ```sql
--- Lineage + audit: who refreshed lineage and when?
-SELECT l.entity_type, l.attribute, a.created_at, a.payload->>'run_id' AS run_id
-FROM entity_graph.lineage l
-JOIN entity_graph.audit_log a
-  ON a.payload->>'entity_type' = l.entity_type
- AND a.payload->>'kind' = 'lineage_refresh'
-ORDER BY a.created_at DESC;
-
--- Lineage + entity quality: trust tier by lineage completeness
-SELECT eq.trust_tier,
-       COUNT(DISTINCT l.attribute) AS attributes_with_complete_lineage
-FROM entity_graph.entity_quality_current eq
-JOIN entity_graph.lineage l
-  ON l.entity_type = eq.entity_type
- AND l.is_complete = true
-WHERE eq.entity_type LIKE '%.company'
-GROUP BY eq.trust_tier;
+-- Lineage refreshes, newest first
+SELECT a.payload->>'entity_type' AS entity_type,
+       a.payload->>'complete_count' AS complete_rows,
+       a.payload->>'incomplete_count' AS incomplete_rows,
+       a.occurred_at
+FROM entity_graph.audit_log a
+WHERE a.payload->>'kind' = 'lineage_refresh'
+ORDER BY a.occurred_at DESC;
 ```
 
-## Related Docs and Skills
+The `->>` operator works in DuckDB and PostgreSQL. Use your warehouse's JSON functions
+elsewhere.
 
-- Dogsled lineage guide: [`docs/reference/advanced/lineage-guide.md`](lineage-guide.md)
-- Model Spec lineage quick start: [`packages/model-spec/docs/lineage-quickstart.md`](../../../packages/model-spec/docs/lineage-quickstart.md)
-- Entity graph authoring guide: [`docs/reference/advanced/entity-graph-authoring-guide.md`](entity-graph-authoring-guide.md)
-- Stable entity ID reference: [`docs/reference/advanced/entity-graph-stable-entity-ids.md`](entity-graph-stable-entity-ids.md)
-- Lineage skill: [`.agents/skills/lineage/SKILL.md`](../../../.agents/skills/lineage/SKILL.md)
-- Authoring skill: [`.agents/skills/entity-graph-authoring/SKILL.md`](../../../.agents/skills/entity-graph-authoring/SKILL.md)
+## Related pages
+
+- [Dogsled lineage guide](lineage-guide.md): model lineage and mastered-attribute
+  provenance across a project.
+- [Model Spec lineage quick start](../../../packages/model-spec/docs/lineage-quickstart.md):
+  static model and column lineage from YAML specs.
+- [Entity graph authoring guide](entity-graph-authoring-guide.md): the full resolve,
+  review, and survivorship loop.
+- [Entity graph stable entity IDs](entity-graph-stable-entity-ids.md): how
+  `entity_id` stays stable across runs.
+- The [lineage skill](../../../.agents/skills/lineage/SKILL.md) and the
+  [entity graph authoring skill](../../../.agents/skills/entity-graph-authoring/SKILL.md)
+  for coding agents.

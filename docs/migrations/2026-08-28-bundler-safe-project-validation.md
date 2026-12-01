@@ -1,15 +1,20 @@
-# Migration — Bundler-safe project validation
+# Migrate to bundler-safe project validation
 
-**Date:** 2026-08-28 · **Affected package:** `@bobsled-inc/dogsled`
+This page is for developers of server applications that validate Dogsled projects with
+`@bobsled-inc/dogsled`. It describes a change from August 28, 2026, and what, if
+anything, your application needs to change.
 
-Dogsled's project compiler now carries its built-in source-validation metadata as generated
-JavaScript. `resolveProjectPipelines()` and `generateProjectManifest()` no longer discover the
-catalog through runtime reads of the integrations package's `sources/**/*.yml` files.
+## What changed
 
-## Consumer contract
+Dogsled's project compiler carries its built-in source-validation metadata as generated
+JavaScript. `resolveProjectPipelines()` and `generateProjectManifest()` don't read the
+integrations package's `sources/**/*.yml` files at runtime to find the catalog, so the
+compiler works in an application that a bundler packages.
 
-Server applications should continue to import the project compiler from Dogsled's public manifest
-surface:
+## Import the project compiler
+
+Keep importing the project compiler from the `@bobsled-inc/dogsled/manifest` entry point,
+as in the following example:
 
 ```typescript
 import { generateProjectManifest } from '@bobsled-inc/dogsled/manifest';
@@ -17,12 +22,15 @@ import { generateProjectManifest } from '@bobsled-inc/dogsled/manifest';
 const manifest = await generateProjectManifest({ projectRoot });
 ```
 
-This path validates built-in sources, resources, transports, entity variants, resource inputs,
-incremental metadata, and `for_each` relationships without loading Dogsled's extractor, connections,
-loader, embedder runtime, DuckDB, or integration YAML assets.
+This entry point validates built-in sources, resources, transports, entity variants,
+resource inputs, incremental metadata, and `for_each` relationships without loading
+Dogsled's extractor, connections, loader, embedder runtime, DuckDB, or integration YAML
+files.
 
-The built-in metadata is the default. Hosts with a separate catalog can inject the documented
-lightweight interface:
+## Optional: Supply your own catalog
+
+The built-in metadata is the default. A host with a separate catalog can pass its own
+implementation of the `ValidationCatalog` interface, as in the following example:
 
 ```typescript
 import { generateProjectManifest } from '@bobsled-inc/dogsled/manifest';
@@ -32,4 +40,9 @@ const validationCatalog: ValidationCatalog = createHostCatalog();
 const manifest = await generateProjectManifest({ projectRoot, validationCatalog });
 ```
 
-Injection is optional and is not required to make a server bundle work.
+In this example, `createHostCatalog()` stands for your application's own function. A
+`ValidationCatalog` implements `getIntegration`, `getResources`, `listEntities`, and
+`getEntityVariants`. An implementation throws from `getIntegration` and `getResources` for
+an unknown source, and returns an empty list for an unknown entity.
+
+You don't need a catalog of your own to make a server bundle work.

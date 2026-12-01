@@ -238,52 +238,58 @@ a request parameter, which MCP tools do not have).
 
 ## Incremental sync (cursors)
 
-By default a resource does a **full refresh** every run. To pull only new or
-changed records, add an `extract.incremental` block. Dogsled persists a per-stream
-**bookmark** as a `STATE` protocol message and, on the next run, uses it to ask
-the API for only the rows past the last cursor value.
+By default, a resource does a full refresh on every run. To pull only new or changed
+records, add an `extract.incremental` block. Dogsled saves a bookmark for each stream as
+a `STATE` protocol message. On the next run, it uses the bookmark to ask the API for only
+the rows after the last cursor value.
 
-Core rules:
+The examples show the fields of a resource. For a complete resource file in a project, see
+[Extract from an API](https://github.com/bobsled-inc/dogsled-core/blob/main/docs/guides/extract-from-an-api.md).
 
-- Put `incremental` inside the resource's `extract:` block — the canonical
-  placement used throughout this doc. A bare top-level `incremental:` is also
-  accepted (but **never both**); prefer `extract.incremental`, because the
-  `SCHEMA` message's `cursor_field` and the `topup` backfill command only honor
-  that placement.
-- `cursor_field` **must** be one of the declared `output` fields — it is the
-  column whose value Dogsled tracks as the high-water mark.
-- After a run the bookmark advances to the largest `cursor_field` value seen and
-  is emitted as a `STATE` message (`{ cursor_field, cursor_type, cursor_value }`).
-  Durable runs persist it. **`--limit` runs are always preview-only and never
-  persist durable state**, including when state advancement is otherwise enabled.
-- A resource with `extract.incremental` plus a `table.primary_key` makes the
-  loader infer a `merge` (upsert) load strategy, and surfaces `cursor_field` on
-  the `SCHEMA` message.
+The following rules apply to every strategy:
 
-Choose one of four strategies via `strategy:`. Quick pick:
+- Put `incremental` in the `extract:` block of the resource. A top-level `incremental:`
+  block also works, but you can't use both. Prefer `extract.incremental`, because the
+  `cursor_field` of the `SCHEMA` message and the `dogsled extract topup` command honor
+  only that placement.
+- `cursor_field` must be one of the declared `output` fields. Dogsled tracks its value as
+  the high-water mark.
+- After a run, the bookmark advances to the largest `cursor_field` value that Dogsled saw,
+  and Dogsled emits it as a `STATE` message
+  (`{ cursor_field, cursor_type, cursor_value }`). A run saves the bookmark only when you
+  pass `--advance-state`, and pipelines pass it for you. A run with `--limit` is a
+  preview. It never saves state, even with `--advance-state`.
+- When a resource has `extract.incremental` and `extract.table.primary_key`, the `SCHEMA`
+  message sets the load strategy to `merge`, which upserts rows, and carries
+  `cursor_field`. Without a primary key, the load strategy is `append`. An explicit
+  `extract.table.load_strategy` takes precedence, and `--full-refresh` forces
+  `full_refresh`.
 
-| pick            | when                                                                |
-| --------------- | ------------------------------------------------------------------- |
-| `cursor`        | the API echoes back one replay param (`?since=`, `?updated_after=`) |
-| `filter`        | you must send explicit window bounds (since/until) on each call     |
-| `server_filter` | the resource already declares a `query:` filter surface             |
-| `full_refresh`  | the API has no server-side filter, but you still want upserts       |
+Choose one of four strategies with the `strategy` field:
 
-### `cursor` — saved cursor sent back as a request parameter (default; HTTP only)
+| Strategy        | Use it when                                                          |
+| --------------- | -------------------------------------------------------------------- |
+| `cursor`        | The API echoes back one replay parameter, such as `?since=`.         |
+| `filter`        | You must send explicit window bounds, since and until, on each call. |
+| `server_filter` | The resource already declares a `query:` filter surface.             |
+| `full_refresh`  | The API has no server-side filter, but you still want upserts.       |
 
-The simplest and most common case. Dogsled sends the saved cursor value back as a
-request parameter named by `cursor_param`, so the API returns only newer rows.
+### The `cursor` strategy
 
-| field          | required | meaning                                                          |
-| -------------- | -------- | ---------------------------------------------------------------- |
-| `cursor_field` | yes      | output field tracked as the high-water mark                      |
-| `cursor_param` | yes      | request parameter that carries the saved cursor value            |
-| `cursor_type`  | no       | `timestamp` \| `integer` \| `number` \| `string` (else inferred) |
+`cursor` is the default strategy, and it works only with HTTP resources. Dogsled sends
+the saved cursor value back as the request parameter that `cursor_param` names, so the
+API returns only newer rows.
 
-`cursor_param` is routed automatically: it becomes a **query-string** parameter
-for `GET` endpoints, or a **request-body** field for `POST` endpoints that
-declare a `request_body` (use a dotted name like `filter.since` to target a
-nested body field). You do not need to also declare it in `query_params`.
+| Field          | Required | Meaning                                                                                                                              |
+| -------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `cursor_field` | Yes      | The output field that Dogsled tracks as the high-water mark.                                                                         |
+| `cursor_param` | Yes      | The request parameter that carries the saved cursor value.                                                                           |
+| `cursor_type`  | No       | `timestamp`, `integer`, `number`, or `string`. Dogsled infers it if you omit it. `lsn` is also valid for PostgreSQL change tracking. |
+
+Dogsled routes `cursor_param` automatically. It becomes a query string parameter for a
+`GET` endpoint, and a request body field for a `POST` endpoint that declares a
+`request_body`. Use a dotted name such as `filter.since` to target a nested body field.
+You don't need to declare the parameter in `query_params` too.
 
 ```yaml
 type: resource
@@ -313,12 +319,12 @@ extract:
     primary_key: [id]
 ```
 
-The first run (no bookmark) fetches everything and records the max `updated_at`.
-Each later run sends `?since=<bookmark>` and advances the bookmark.
+The first run has no bookmark. It fetches everything and records the largest
+`updated_at`. Each later run sends `?since=BOOKMARK` and advances the bookmark.
 
-For a **`POST` query endpoint**, the same `cursor_param` lands in the request
-body instead of the query string — use a dotted name to nest it. This is the
-shape for endpoints like `POST /runs/query`:
+For a `POST` query endpoint, `cursor_param` lands in the request body instead of the
+query string. A dotted name nests it. This is the shape for endpoints such as
+`POST /runs/query`:
 
 ```yaml
 type: resource
@@ -344,28 +350,30 @@ extract:
     primary_key: [id]
 ```
 
-### `filter` — client-driven time windows (HTTP + MCP)
+### The `filter` strategy
 
-Use when the cursor must be expressed as an explicit time range, or when you
-want bounded backfill windows. `since_argument` / `until_argument` /
-`filter_argument` are the **names of the request parameters** that receive the
-window bounds — Dogsled sets them directly on each request (query-string params
-for `GET`, body fields for a `POST` with `request_body`, tool arguments for
-MCP). No `${{ input.X }}` wiring is required.
+The `filter` strategy sends client-driven time windows, and it works with HTTP and Model
+Context Protocol (MCP) resources. Use it when the cursor must be an explicit time range,
+or when you want bounded backfill windows. The `since_argument`, `until_argument`, and
+`filter_argument` fields are the names of the request parameters that receive the window
+bounds. Dogsled sets them directly on each request: query string parameters for `GET`,
+body fields for a `POST` with `request_body`, and tool arguments for MCP. You don't need
+to wire them through `${{ input.NAME }}`.
 
-| field                      | required | meaning                                                                |
-| -------------------------- | -------- | ---------------------------------------------------------------------- |
-| `cursor_field`             | yes      | output field tracked as the high-water mark                            |
-| `since_argument`           | yes\*    | request parameter that receives the window **start**                   |
-| `filter_argument`          | yes\*    | alias for `since_argument` (single-bound filters)                      |
-| `until_argument`           | no       | request parameter that receives the window **end**                     |
-| `value_format`             | no       | `iso8601` (default) \| `date` \| `unix_seconds` \| `unix_milliseconds` |
-| `initial_lookback_seconds` | no\*\*   | how far back the very first run reaches (no bookmark yet)              |
-| `lookback_seconds`         | no       | re-fetch this safety margin before the bookmark each run               |
-| `window_size_seconds`      | no       | split the range into fixed chunks (requires `until_argument`)          |
-| `cursor_type`              | no       | cursor data type (else inferred)                                       |
+| Field                      | Required | Meaning                                                              |
+| -------------------------- | -------- | -------------------------------------------------------------------- |
+| `cursor_field`             | Yes      | The output field that Dogsled tracks as the high-water mark.         |
+| `since_argument`           | Yes\*    | The request parameter that receives the window start.                |
+| `filter_argument`          | Yes\*    | An alias for `since_argument`, for filters with a single bound.      |
+| `until_argument`           | No       | The request parameter that receives the window end.                  |
+| `value_format`             | No       | `iso8601` (default), `date`, `unix_seconds`, or `unix_milliseconds`. |
+| `initial_lookback_seconds` | No\*\*   | How far back the first run reaches, when there is no bookmark yet.   |
+| `lookback_seconds`         | No       | A safety margin: each run fetches this far before the bookmark.      |
+| `window_size_seconds`      | No       | Splits the range into fixed chunks. Requires `until_argument`.       |
+| `cursor_type`              | No       | The cursor data type. Dogsled infers it if you omit it.              |
 
-\* Exactly one of `since_argument` or `filter_argument` is required.
+\* Set exactly one of `since_argument` or `filter_argument`.
+
 \*\* Required the first time a stream runs, when there is no bookmark yet.
 
 ```yaml
@@ -394,17 +402,18 @@ extract:
     primary_key: [id]
 ```
 
-For a `POST` query endpoint, point the arguments at body fields (dotted names
-nest into `request_body`), e.g. `since_argument: filter.start_time`.
+For a `POST` query endpoint, point the arguments at body fields. Dotted names nest into
+`request_body`, for example `since_argument: filter.start_time`.
 
-### `server_filter` — time windows routed through the `query:` block (HTTP + MCP)
+### The `server_filter` strategy
 
-Same fields as `filter`, but the bounds are not sent as raw parameters. Dogsled
-converts the window into `cursor_field gte <since>` / `lte <until>` and emits
-them through the resource's `query.filters` block, reusing its `bind` / `compile`
-targets. Use this when the resource already exposes a `query:` filter surface.
-The `cursor_field` **must** be declared in `query.filters` with `gte` (and, if
-you set `until_argument`, `lte`) operators.
+The `server_filter` strategy works with HTTP and MCP resources. It has the same fields as
+`filter`, but Dogsled doesn't send the bounds as raw parameters. It converts the window
+to `cursor_field gte SINCE` and `cursor_field lte UNTIL`, and it emits them through the
+`query.filters` block of the resource, which reuses its `bind` and `compile` targets. Use
+it when the resource already exposes a `query:` filter surface. You must declare
+`cursor_field` in `query.filters` with the `gte` operator, and with `lte` when you set
+`until_argument`.
 
 ```yaml
 type: resource
@@ -439,17 +448,15 @@ extract:
     primary_key: [id]
 ```
 
-The `query.filters` `bind` / `compile` syntax, exact operator vocabularies, and
-pushdown modes are documented authoritatively in
-`.agents/skills/extract-pipelines/SKILL.md`. Maintainers implementing the
-underlying query block can additionally use `extractor-query-authoring`.
+For the `bind` and `compile` syntax of `query.filters`, the operators, and the pushdown
+modes, use the `extract-pipelines` Built-in Skill.
 
-### `full_refresh` — re-pull everything, still dedupe-able
+### The `full_refresh` strategy
 
-No incremental windowing — every run fetches the full set — but pairing a
-`table.primary_key` with `cursor_field` lets the loader merge/dedupe (upsert)
-instead of appending blindly. Use when the API exposes no usable filter but you
-still want upsert semantics.
+The `full_refresh` strategy has no incremental windowing. Every run fetches the full set.
+When you pair a `table.primary_key` with `cursor_field`, the loader merges and
+deduplicates the rows instead of appending them blindly. Use it when the API has no
+usable filter but you still want upsert semantics.
 
 ```yaml
 type: resource
@@ -471,51 +478,66 @@ extract:
     primary_key: [id]
 ```
 
-### Transport applicability
+### Transport support
 
-| strategy        | HTTP (`api:`) | MCP (`tool:`)                            |
-| --------------- | ------------- | ---------------------------------------- |
-| `cursor`        | ✅            | ❌ — needs a request param; MCP has none |
-| `filter`        | ✅            | ✅ — bounds bind to tool `arguments`     |
-| `server_filter` | ✅            | ✅                                       |
-| `full_refresh`  | ✅            | ✅                                       |
+The following table shows which strategies each transport supports:
 
-For **MCP** (`tool:`) resources the `cursor` strategy's direct parameter
-injection does not apply — there is no query string. Use `filter` or
-`server_filter`; the window bounds are passed as the tool's own `arguments`.
+| Strategy        | HTTP (`api:`) | MCP (`tool:`)                                         |
+| --------------- | ------------- | ----------------------------------------------------- |
+| `cursor`        | Yes           | No. MCP has no request parameter to carry the cursor. |
+| `filter`        | Yes           | Yes. The bounds bind to the tool `arguments`.         |
+| `server_filter` | Yes           | Yes                                                   |
+| `full_refresh`  | Yes           | Yes                                                   |
 
-> **⚠️ `cursor` on a `tool:` resource validates but does nothing.** Nothing
-> rejects `strategy: cursor` on an MCP resource — `validate` and `verify` both
-> pass, then every run silently full-refreshes because the cursor is never
-> injected. On MCP, always use `filter` or `server_filter`.
+On an MCP resource, the `cursor` strategy can't inject its parameter, because a tool call
+has no query string. Use `filter` or `server_filter`. The window bounds go to the
+`arguments` of the tool.
 
-`cursor_type` accepts `string | number | integer | timestamp`. Relative
-durations (e.g. `2h`, `1d`) are valid **only** for `timestamp` cursors.
+> [!CAUTION]
+> Nothing rejects `strategy: cursor` on a `tool:` resource. `dogsled extract validate` and
+> `dogsled extract verify` both pass, and then every run does a full refresh, because
+> Dogsled never injects the cursor. On MCP, always use `filter` or `server_filter`.
 
-### Two things that look like incremental cursors but are not
+### Top up a range
 
-- **`pagination.type: cursor`** is a _pagination_ strategy (walking pages within
-  a single run). `incremental.strategy: cursor` is about _resuming across runs_.
-  They are unrelated despite the shared word.
-- **The `query:` block** declares caller-facing filters for ad-hoc queries;
-  `extract.incremental` controls the extractor's own state windows.
-  `server_filter` is the one place the two connect.
+To fetch a range of cursor values outside the normal incremental window, use
+`dogsled extract topup`. The `--since` and `--until` options accept an ISO 8601 timestamp.
+For a `timestamp` cursor, they also accept a relative duration, such as `30m`, `2h`, or
+`1d`. For an `integer`, `number`, or `string` cursor, pass a literal value.
 
-### Verify it end to end
+### Names that look related
 
-Each step proves a different thing — only two live runs prove resumption:
+Two other features have similar names, but they work differently:
+
+- `pagination.type: cursor` is a pagination strategy. It walks the pages of a single run.
+  `incremental.strategy: cursor` resumes across runs. They share a word and nothing else.
+- The `query:` block declares filters that callers use for ad-hoc queries.
+  `extract.incremental` controls the state windows of the extractor. `server_filter` is
+  the one place where the two connect.
+
+### Verify the incremental setup
+
+Each step proves something different, and only two real runs prove that a run resumes.
+To verify a resource, run the following commands:
 
 ```bash
-dogsled extract validate <source>        # shape only: the incremental block parses
-dogsled extract verify <source> --mock   # request shaping only — NOT cross-run resumption
-# the two runs below need live credentials and prove the bookmark advances:
-dogsled extract run <source> --resource <r>   # first run: full fetch, records the bookmark
-dogsled extract run <source> --resource <r>   # second run: resumes from the bookmark
+dogsled extract validate SOURCE_NAME
+dogsled extract verify SOURCE_NAME --mock
+# The next two runs need live credentials. They prove that the bookmark advances:
+dogsled extract run --integration SOURCE_NAME RESOURCE_NAME --advance-state
+dogsled extract run --integration SOURCE_NAME RESOURCE_NAME --advance-state
 ```
 
-`verify --mock` runs a single pass from empty state, so it confirms the
-cursor/filter params shape the request correctly but cannot prove the second run
-resumes. Confirm resumption with two real runs.
+Replace the following:
+
+- `SOURCE_NAME`: the name of the integration or source.
+- `RESOURCE_NAME`: the name of the resource.
+
+The `validate` command checks only that the incremental block parses. The `verify --mock`
+command runs one pass from an empty state. It confirms that the cursor and filter
+parameters shape the request correctly, but it can't prove that a second run resumes. The
+first real run does a full fetch and saves the bookmark, and the second run resumes from
+the bookmark.
 
 ## Step 4 — Validate → verify → extract
 
@@ -525,7 +547,7 @@ dogsled extract verify <source-name>
 dogsled extract verify <source-name> --mock
 # then, with the env var exported:
 export <ENV_VAR_NAME>=...
-dogsled extract run <source-name> --resource <entity> --limit 5
+dogsled extract run --integration <source-name> <entity> --limit 5
 ```
 
 - `validate` — schema-level check (source/transport/resource shapes,
@@ -664,8 +686,8 @@ Then run:
 export LINEAR_API_KEY=lin_api_...
 dogsled extract validate linear_mcp
 dogsled extract verify linear_mcp
-dogsled extract run linear_mcp --resource teams --limit 5
-dogsled extract run linear_mcp --resource cycles --limit 5
+dogsled extract run --integration linear_mcp teams --limit 5
+dogsled extract run --integration linear_mcp cycles --limit 5
 ```
 
 ## Common gotchas

@@ -1,74 +1,104 @@
 # Set up a project and check its health
 
 `dogsled init` creates an empty project. `dogsled setup` goes further: it turns a
-plain-English goal into a recommended set of integrations, a destination and a
-schedule, and writes the configuration, a Project guide and notes for the next
-steps. `dogsled doctor` checks a project at any time.
+plain-English goal into a recommended set of integrations, a destination, and a
+schedule, and writes the configuration, a Project guide, and notes for the next steps.
+`dogsled doctor` checks a project's health at any time. This guide shows how to use
+both.
+
+## Before you begin
+
+Install Dogsled, as described in [Get started](../getting-started.md#install-dogsled),
+and create an empty folder for the project.
 
 ## Start from a goal
 
-```bash
-dogsled setup recommend --goal "Sync Stripe and HubSpot into BigQuery every 4 hours." --write
-```
+To set up a project from a goal, follow these steps:
 
-```text
-Recommended preset: SaaS Analytics
-Sources: hubspot, stripe
-Destination: bigquery
-⚠ Missing items: HUBSPOT_ACCESS_TOKEN, STRIPE_SECRET_KEY, GCP_SERVICE_ACCOUNT_JSON
-```
+1. Describe the goal and save the recommended answers:
 
-`--write` saves the answers to `dogsled.setup.answers.yml`. Edit that file to change
-any choice, then render the project files:
+   ```bash
+   dogsled setup recommend --goal "Sync Stripe and HubSpot into BigQuery every 4 hours." --write
+   ```
 
-```bash
-dogsled setup render
-```
+   The output is similar to the following:
 
-```text
-✓ Rendered 10 setup files.
-dogsled.yml
-README.md
-AGENTS.md
-skills/project-overview/SKILL.md
-...
-```
+   ```text
+   ...
+   ℹ Recommended preset: SaaS Analytics
+   ℹ Sources: hubspot, stripe
+   ℹ Destination: bigquery
+   ⚠ Missing items: HUBSPOT_ACCESS_TOKEN, STRIPE_SECRET_KEY, GCP_SERVICE_ACCOUNT_JSON
+   ```
 
-`render` writes `dogsled.yml` with the destination and one pipeline per source, a
-`README.md`, step-by-step notes under `docs/`, a summary
-(`dogsled.setup.summary.md`) and `dogsled.dashboard.state.json`. It creates
-`AGENTS.md` and `skills/project-overview/SKILL.md` only if they do not exist yet,
-and reports them as preserved otherwise, and links the skill for agents as
-`dogsled skill configure` does. Rendering again refreshes the generated files from
-the answers.
+   `--write` saves the answers to `dogsled.setup.answers.yml`.
 
-`dogsled setup doctor` explains what still blocks the setup, here the three
-secrets, and exits with code 2 until nothing does:
+1. Optional: To change a choice, edit `dogsled.setup.answers.yml`.
 
-```bash
-dogsled setup doctor --json || echo "exit code $?"
-```
+1. Render the project files from the answers:
 
-```text
-{"status":"blocked","summary":"Setup is blocked by 3 item(s): HUBSPOT_ACCESS_TOKEN, STRIPE_SECRET_KEY, GCP_SERVICE_ACCOUNT_JSON",
-exit code 2
-```
+   ```bash
+   dogsled setup render
+   ```
 
-`dogsled setup describe` prints the questionnaire, presets and validation rules as
-JSON, for an agent that asks the questions itself.
+   The output is similar to the following:
 
-The setup flow also ships as a plugin for Claude Cowork. `dogsled setup install`
-copies it into a repository and `dogsled setup export` writes it as a zip file, or
-as a folder with `--format dir`.
+   ```text
+   ✓ Rendered 10 setup files.
+   ℹ dogsled.yml
+   ℹ README.md
+   ℹ AGENTS.md
+   ℹ skills/project-overview/SKILL.md
+   ...
+   ```
+
+1. Check what still blocks the setup:
+
+   ```bash
+   dogsled setup doctor --json || echo "exit code $?"
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   {"status":"blocked","summary":"Setup is blocked by 3 item(s): HUBSPOT_ACCESS_TOKEN, STRIPE_SECRET_KEY, GCP_SERVICE_ACCOUNT_JSON",...}
+   exit code 2
+   ```
+
+   `setup doctor` exits with code `2` until nothing blocks the setup. In this example,
+   the three missing secrets block it.
+
+`setup render` writes the following files:
+
+- `dogsled.yml`, with the destination and one pipeline for each source.
+- `README.md`, and step-by-step notes in the `docs/` folder.
+- `dogsled.setup.summary.md`, a summary of the setup, and `dogsled.dashboard.state.json`.
+- `AGENTS.md`, the Project guide, and `skills/project-overview/SKILL.md`, a Project Skill.
+
+`setup render` creates `AGENTS.md` and `skills/project-overview/SKILL.md` only if they
+don't exist, and reports them as preserved otherwise. It also links the skill for coding
+agents, as `dogsled skill configure` does. When you render again, Dogsled refreshes the
+other files from the answers.
+
+For a coding agent that asks the setup questions itself, `dogsled setup describe --json`
+prints the questionnaire, the integration catalog, the presets, and the validation
+rules.
+
+The setup flow is also packaged as a plugin for Claude Cowork. To copy it into a
+repository, run `dogsled setup install`. To export it as a zip file, run
+`dogsled setup export`, or add `--format dir` to export a folder.
 
 ## Check a project
 
-`dogsled doctor` validates the configuration, every AI model role, the project files,
-the Project guide and the skills. In the project rendered above:
+`dogsled doctor` checks the configuration, every AI model role, the project files, the
+Project guide, and the Project Skills. To check the project that you rendered, run the
+following command:
 
 ```bash
 dogsled doctor
 ```
+
+The output is similar to the following:
 
 ```text
 WARN platform.models: No model roles configured
@@ -80,10 +110,20 @@ OK project.skills: 1 Project Skill valid
 WARN project.guide: Project guide AGENTS.md still contains the setup scaffold placeholder; describe the data before agents rely on it
 ```
 
-It exits with code 2 when any check fails. `--json` and `--yaml` print the same
-checks for scripts, `--config` and `--project-root` select the project, and
-`--no-guide` skips the Project guide check.
+`dogsled doctor` exits with code `2` when any check fails; a warning doesn't change the
+exit code. `--json` and `--yaml` print the same checks for scripts, `--config` and
+`--project-root` select the project, and `--no-guide` skips the Project guide check.
 
-Other checks you can run on their own: `dogsled runner validate` for pipelines,
-`dogsled model validate` for models, `dogsled extract validate` for integrations
-and resources, and `dogsled skill validate` for the guide and skills.
+The following commands each check one part of a project:
+
+- `dogsled runner validate`: pipelines and destinations.
+- `dogsled extract validate`: integrations and resources.
+- `dogsled model validate`: models.
+- `dogsled skill validate`: the Project guide and Project Skills.
+
+## What's next
+
+- [Run pipelines](run-pipelines.md): run the pipelines that `setup render` declared.
+- [Project guide and skills](project-skills.md): describe your data for coding agents.
+- [Embeddings and AI providers](embeddings-and-ai.md): configure the AI model roles that
+  `dogsled doctor` checks.

@@ -9,10 +9,17 @@ export function fixedFolder(pattern: string): string {
   return literal.slice(0, literal.lastIndexOf('/') + 1);
 }
 
-/** Match a provider-relative key against a resource glob (`*`, `**`, `?`). */
-export function globToRegExp(pattern: string, provider: string): RegExp {
+/** Match a provider-relative key against a resource glob. The GCS dialect covers simple globs. */
+export function globToRegExp(
+  pattern: string,
+  provider: string,
+  dialect: 'dogsled' | 'gcs' = 'dogsled'
+): RegExp {
   if (pattern.length > 240) {
     throw new ExtractorConfigError(`${provider} path glob exceeds 240 characters`);
+  }
+  if (dialect === 'gcs' && /[[\]{}\\]|\*{3}/u.test(pattern)) {
+    throw new ExtractorConfigError(`${provider} path glob uses unsupported GCS syntax`);
   }
   const wildcardRuns = pattern.match(/[*?]{4,}/g);
   if (wildcardRuns) {
@@ -27,8 +34,9 @@ export function globToRegExp(pattern: string, provider: string): RegExp {
     const char = pattern[i];
     const next = pattern[i + 1];
     if (char === '*' && next === '*' && pattern[i + 2] === '/') {
-      // `**/` also matches zero folders, so `**/*.csv` includes top-level files.
-      out += '(?:.*/)?';
+      // GCS allows zero folders only at a directory boundary.
+      const needsSlash = dialect === 'gcs' && i !== 0 && pattern[i - 1] !== '/';
+      out += needsSlash ? '.*/' : '(?:.*/)?';
       i += 2;
     } else if (char === '*' && next === '*') {
       out += '.*';
@@ -42,5 +50,5 @@ export function globToRegExp(pattern: string, provider: string): RegExp {
     }
   }
   out += '$';
-  return new RegExp(out);
+  return new RegExp(out, dialect === 'gcs' ? 'u' : '');
 }

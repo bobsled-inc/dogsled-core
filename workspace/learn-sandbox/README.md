@@ -1,52 +1,60 @@
-# learn-sandbox
+# Learn sandbox
 
-Credential-free sandbox dataset for the `dogsled learn` tutorial. Teaches the extract, load, model, and query workflow using synthetic e-commerce data against a local DuckDB file.
+This workspace is the credential-free dataset for the `dogsled learn` tutorial. It
+teaches the extract, load, model, and query workflow with synthetic e-commerce data in
+a local DuckDB file.
 
 ## Tables
 
-| Table      | Rows | Description                           |
-| ---------- | ---- | ------------------------------------- |
-| products   | 25   | Product catalog (5 categories)        |
-| orders     | 60   | Customer orders (Nov 2025 – Apr 2026) |
-| line_items | 90   | Order line items referencing products |
+The sandbox has the following seed tables:
 
-## Requirements
+| Table        | Rows | Description                                      |
+| ------------ | ---- | ------------------------------------------------ |
+| `products`   | 25   | Product catalog in five categories               |
+| `orders`     | 60   | Customer orders from November 2025 to April 2026 |
+| `line_items` | 90   | Order line items that reference products         |
 
-- Zero credentials required — uses a local DuckDB file (`learn.duckdb`).
-- All data is synthetic and self-contained in `seeds/data/`.
+The sandbox needs no credentials. It uses a local DuckDB file, `learn.duckdb`, and all
+data is synthetic and stored in `seeds/data/`.
 
-## Quick start
+## Run the sandbox
+
+To load the seeds, validate and compile the models, and query the results, run the
+following commands from this folder:
 
 ```bash
-# Load seed CSVs into DuckDB
-dogsled model seed load --integration duckdb
+# Load the seed CSV files into DuckDB
+dogsled model seed load --runner ./runner.duckdb.js --dialect duckdb
 
-# Query loaded data
+# Query the loaded data
 dogsled load query --db-path ./learn.duckdb "SELECT * FROM products LIMIT 5"
 
-# Validate and compile Model Spec models
+# Validate the models and compile one of them
 dogsled model validate --integration duckdb
 dogsled model compile stg_orders --integration duckdb
 
-# Run all models (creates views and tables)
+# Run all models, which creates views and tables
 dogsled model run --integration duckdb
 
-# Query the materialized fact table
+# Query the fact table
 dogsled load query --db-path ./learn.duckdb "SELECT * FROM fct_order_summary"
 ```
 
 ## Models
 
-| Model             | Type  | Description                                      |
-| ----------------- | ----- | ------------------------------------------------ |
-| stg_orders        | VIEW  | Staging layer: typed and cleaned orders          |
-| fct_order_summary | TABLE | Fact table: revenue per customer with item count |
+The sandbox defines the following models:
+
+| Model               | Type  | Description                                      |
+| ------------------- | ----- | ------------------------------------------------ |
+| `stg_orders`        | View  | Staging layer: typed and cleaned orders          |
+| `fct_order_summary` | Table | Fact table: revenue per customer with item count |
 
 ## Used by
 
-This workspace is used by `dogsled learn` (Phase 1 and Phase 4). Run the tutorial with:
+The `dogsled learn` tutorial uses this workspace in Phase 1 and Phase 4. To run those
+phases, use the following commands:
 
 ```bash
-dogsled learn --section "Phase 1"   # Credential-free extract & load
-dogsled learn --section "Phase 4"   # Model Spec data modeling
+dogsled learn --section "Phase 1"   # Credential-free extract and load
+dogsled learn --section "Phase 4"   # Data modeling
 ```

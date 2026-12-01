@@ -1,35 +1,50 @@
 # @bobsled-inc/skills
 
-This is a private workspace bundled inside `@bobsled-inc/dogsled`. Users
-install only `@bobsled-inc/dogsled`; they do not install this package.
+The `@bobsled-inc/skills` package holds Dogsled's skill content and the code that
+loads it. It contains two separate Skill concepts:
 
-The workspace contains two separate Skill concepts:
+- **Built-in Skills** are Dogsled authoring guidance that ships from this
+  repository's `.agents/skills/` folder.
+- **Project Skills** are guidance that one Dogsled project owns, written in that
+  project's `skills/` folder.
 
-- **Built-in Skills** are Dogsled authoring guidance shipped from this repository's `.agents/skills/` directory.
-- **Project Skills** are guidance owned by one Dogsled project and authored under that project's `skills/` directory.
+The two have separate schemas, source folders, and manifests. The package also owns
+the parser for a project's optional root `AGENTS.md`, the Project guide. This page
+describes the package for contributors.
 
-Their schemas, source directories, and manifests are separate.
-The workspace also owns the parser for a project's optional root `AGENTS.md`.
+This package is bundled into `@bobsled-inc/dogsled` and isn't published to npm on its
+own. Applications use Project Skills through `@bobsled-inc/dogsled/project-skills`.
+
+## Where it fits
+
+The `dogsled skill` commands and `@bobsled-inc/dogsled/project-skills` read a
+project's Project Skills and Project guide through the `/project` subpath. Dogsled
+agent hosts read the Built-in Skills manifest from the package root. The plugin build
+publishes the Built-in Skills to Claude Code and Codex.
 
 ## Built-in Skills
 
-Versioned re-publish of the action-oriented authoring skills under
-`.agents/skills/<name>/SKILL.md` plus the three discriminator catalogs
-that the host agent uses when emitting Dogsled / Model Spec YAML.
+The package publishes the action-oriented authoring skills in
+`.agents/skills/<name>/SKILL.md`, plus the three catalogs (`integration-kinds`,
+`pipeline-kinds`, and `resource-kinds`) that a host agent uses when it writes
+Dogsled and Model Spec YAML.
 
-The package mirrors the build-time-bake pattern used by
-`@bobsled-inc/integrations/catalog`: a script
-(`scripts/build-manifest.ts`) walks the source skills, resolves
-transclusions, and writes a typed constant to `src/generated-data.ts`
-which is bundled into the JS output. There is zero filesystem I/O at
-runtime when using the package root or `/dogsled` subpath.
+The package follows the same build-time pattern as
+`@bobsled-inc/integrations/catalog`. The `scripts/build-manifest.ts` script reads the
+source skills, resolves includes, and writes a typed constant to
+`src/generated-data.ts`, which the build bundles into the JavaScript output. The
+package root and the `/dogsled` subpath read no files at run time.
 
-The same generation command also writes the installable Claude Code and Codex
-plugin under `plugins/dogsled-core/`, with host-specific marketplace catalogs. See the
-[plugin installation guide](../../plugins/dogsled-core/README.md). Plugin skill copies
-are generated from the authored sources and include expanded document references.
+The `generate:manifest` command also runs `scripts/build-plugins.ts`, which writes
+the installable Claude Code and Codex plugin in `plugins/dogsled-core/` and the
+marketplace catalogs at the repository root, `.claude-plugin/marketplace.json` and
+`.agents/plugins/marketplace.json`. The plugin's skill copies come from the source
+skills and include the expanded documents. For more information, see the
+[plugin installation guide](../../plugins/dogsled-core/README.md).
 
-## Internal Dogsled catalog API
+## Built-in Skill catalog API
+
+The package root exports functions that read the manifest:
 
 ```ts
 import {
@@ -45,16 +60,17 @@ const skill = getSkill('dogsled-add-pipeline');
 const integrationKinds = getCatalog('integration-kinds');
 ```
 
-A clean-island subpath is also available:
+The `/dogsled` subpath exports the same functions. It's reserved for consumers that
+want only the manifest, even if the package root grows:
 
 ```ts
 import { listSkills } from '@bobsled-inc/skills/dogsled';
 ```
 
-## Internal Project document API
+## Project document API
 
-The `/project` subpath parses and loads checked-in Project Skills and the optional
-Project guide at runtime:
+The `/project` subpath parses and loads a project's checked-in Project Skills and its
+optional Project guide at run time:
 
 ```ts
 import {
@@ -70,34 +86,42 @@ const guide = loadProjectGuideDocument('/srv/my-dogsled-project');
 const manifest = buildProjectSkillDocumentsManifest(registry, guide);
 ```
 
-Only a leading YAML mapping with its own `description` is Dogsled Project guide
-front matter. Other blocks stay in the Markdown body, while extra keys beside
-`description` are tolerated and ignored.
+A Project guide follows these rules:
 
-The filename is exact-case `AGENTS.md`. A link to a regular file inside the
-project is allowed. `byteLength` and the 32 KiB cap use the raw source bytes,
-before text normalization or body trimming.
+- Only a leading YAML mapping that has a `description` or `type: guide` is front
+  matter. Other blocks stay in the Markdown body, and the parser ignores keys other
+  than `description` and `type`.
+- The file name is `AGENTS.md`, with that exact case. A symbolic link to a regular
+  file inside the project is allowed.
+- `byteLength` and the 32 KiB limit use the raw source bytes, before the parser
+  normalizes text or trims the body.
 
-A guide-free manifest keeps the exact strict v1 output and omits `guide`. A
-manifest containing a guide uses strict v2, where `guide` is required. Both
-versions reject unknown top-level fields.
+The manifest's schema version depends on its content:
 
-This low-level subpath owns strict Skill schemas, bounded file loading,
-deterministic hashes, and injected reference validation. Dogsled project
-integration is exposed from `@bobsled-inc/dogsled/project-skills`.
+- Version 1: Skills without a guide. The manifest omits `guide`.
+- Version 2: Skills and a guide. `guide` is required.
+- Version 3: at least one Skill uses package fields, such as `resources` or
+  `license`. `guide` is optional.
+- Version 4: built with the `scopedGuides` option, which lists guides in a `guides`
+  array.
 
-## Which skills are exposed?
+Every version rejects unknown top-level fields.
 
-Any `.agents/skills/<name>/SKILL.md` with `exposed: true` in its YAML
-front-matter is included in the manifest. Skills without that flag are
-considered internal to Dogsled development.
+This low-level subpath owns the strict Skill schemas, bounded file loading,
+deterministic hashes, and reference validation that callers inject. Dogsled's project
+integration is public through `@bobsled-inc/dogsled/project-skills`.
 
-## Dogsled agent host usage
+## Exposed skills
 
-Dogsled-maintained hosts can use this internal workspace as the bundled source of
-Dogsled authoring and operating guidance. Load the manifest once, route by trigger
-or name, then keep the selected Skill body in the agent context while editing
-YAML or invoking Dogsled commands:
+The manifest includes each `.agents/skills/<name>/SKILL.md` whose YAML front matter
+has `exposed: true`. Skills without that flag are internal to Dogsled development.
+
+## Dogsled agent hosts
+
+Hosts that the Dogsled maintainers run can use this internal package as the bundled
+source of Dogsled authoring and operating guidance. Load the manifest once, route by
+trigger or name, and keep the selected Skill body in the agent's context while the
+agent edits YAML or runs Dogsled commands:
 
 ```ts
 import { getSkill, listSkills } from '@bobsled-inc/skills/dogsled';
@@ -107,48 +131,49 @@ const entityResolution = getSkill('entity-resolution');
 const cleaning = getSkill('dogsled-model-spec-cleaning');
 ```
 
-For entity graph work, the two most important exposed skills are:
+For entity graph work, the two most important exposed skills are the following:
 
-- `entity-resolution` — resolution spec authoring, full vs incremental runs,
-  review workflow, `get`/`match`/`serve` access-plane commands, PII scan, and
+- `entity-resolution`: resolution spec authoring, full and incremental runs, the
+  review workflow, the `get`, `match`, and `serve` access commands, PII scans, and
   right-to-erasure operations.
-- `dogsled-model-spec-cleaning` — Model Spec cleaning expressions and entity-graph
-  `standardize.transforms`, including address normalization, UID2-compatible
-  email normalization, `hmac_sha256`, and `pre_hashed` match keys.
+- `dogsled-model-spec-cleaning`: Model Spec cleaning expressions and entity graph
+  `standardize.transforms`, including address normalization, UID2-compatible email
+  normalization, `hmac_sha256`, and `pre_hashed` match keys.
 
-Runtime Dogsled MCP entity-graph tools are read-only (`entity_search`,
-`entity_get`, `entity_match`, `entity_relationships`, `entity_explain`). When a
-host agent needs to mutate graph state, route through the explicit CLI/HTTP
-write surfaces documented in `entity-resolution`, such as `match --mode stage`,
-`match --mode assign`, or `forget`; never infer a write from a read-only MCP
-tool name.
+The Dogsled Model Context Protocol (MCP) entity graph tools are read-only: `entity_search`, `entity_get`,
+`entity_match`, `entity_relationships`, and `entity_explain`. When a host agent needs
+to change graph state, it uses the explicit CLI and HTTP write commands that
+`entity-resolution` documents, such as `match --mode stage`, `match --mode assign`, or
+`forget`. A host must never infer a write from the name of a read-only MCP tool.
 
-## Transclusion
+## Includes
 
-Skill source files can keep prose in `.agents/skills/<name>/SKILL.md`
-and pull canonical reference content from elsewhere in the repo using
-two marker forms:
+A skill's source file in `.agents/skills/<name>/SKILL.md` can pull reference content
+from elsewhere in the repository with two markers:
 
-- `{{include: <repo-relative path>}}` — full file body
-- `{{include-section: <repo-relative path>#<heading>}}` — single
-  markdown section (slug-matched, picks the heading line through the
-  next same-or-shallower heading)
+- `{{include: <repo-relative path>}}` includes the whole file.
+- `{{include-section: <repo-relative path>#<heading>}}` includes one Markdown section:
+  from the heading whose text exactly matches `<heading>` to the next heading of the
+  same or a higher level.
 
-The build script resolves them, so the agent always receives a
-self-contained skill body.
+The build script resolves the markers, so the agent always receives a self-contained
+skill body.
 
 ## Release model
 
-- This workspace is private and is embedded in the single published
-  `@bobsled-inc/dogsled` package.
-- The manifest carries a combined SHA256 hash across every skill body
-  and catalog. Any edit to a source skill, a transcluded doc, or a
-  catalog value bumps the hash — consumers can cache on it.
-- Catalog values and exposed Skill names are **append-only** for agent hosts.
-  Removing a value or Skill is a breaking change and needs coordinated
-  migration guidance.
+The package releases as follows:
+
+- It's private and embedded in the single published `@bobsled-inc/dogsled` package.
+- The manifest carries one SHA-256 hash across every resolved skill body and catalog.
+  A change to a skill body, an included document, or a catalog value changes the hash,
+  so consumers can cache on it. A change to front matter alone doesn't.
+- Catalog values and exposed Skill names are append-only for agent hosts. Removing a
+  value or a Skill is a breaking change that needs coordinated migration guidance.
 
 ## Development
+
+To regenerate, build, and test the package, run the following commands from the
+repository root:
 
 ```bash
 pnpm --filter @bobsled-inc/skills generate:manifest  # regenerate src/generated-data.ts
@@ -158,5 +183,12 @@ pnpm --filter @bobsled-inc/skills lint
 pnpm --filter @bobsled-inc/skills test:unit
 ```
 
-The drift-guard test (`tests/generated-data.test.ts`) fails CI if the
-committed `src/generated-data.ts` doesn't match a fresh build.
+The `tests/generated-data.test.ts` test fails CI if the committed
+`src/generated-data.ts` doesn't match a fresh build.
+
+## Related documentation
+
+- [Project guide and skills](../../docs/guides/project-skills.md): `AGENTS.md` and
+  Project Skills in a project.
+- [Dogsled Core plugin](../../plugins/dogsled-core/README.md): install the Built-in
+  Skills in Claude Code or Codex.

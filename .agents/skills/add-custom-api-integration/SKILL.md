@@ -274,7 +274,7 @@ dogsled extract validate <source-name>
 dogsled extract verify <source-name>
 dogsled extract verify <source-name> --mock
 # then, with the env var exported:
-dogsled extract run <source-name> --resource <entity> --limit 5
+dogsled extract run --integration <source-name> <entity> --limit 5
 ```
 
 `verify` cross-checks every `${{ env.X }}` reference against the source's
@@ -436,7 +436,7 @@ Then:
 export LANGSMITH_API_KEY=ls__...
 dogsled extract validate langsmith
 dogsled extract verify langsmith
-dogsled extract run langsmith --resource datasets --limit 5
+dogsled extract run --integration langsmith datasets --limit 5
 ```
 
 ## Quality checklist

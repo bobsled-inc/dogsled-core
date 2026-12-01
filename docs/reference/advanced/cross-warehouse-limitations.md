@@ -1,117 +1,169 @@
-# Cross-Warehouse Publishing Limitations
+# Cross-warehouse publishing limitations
 
-This doc lists what `publish:` supports now and the boundaries that still matter for operators.
+This page lists what cross-warehouse publishing supports and the limits that matter
+when you run it. It's for operators who publish models with `publish` or with
+`execution.engine`.
 
-For setup, see [`cross-warehouse-cookbook.md`](cross-warehouse-cookbook.md). For data flow and security, see [`cross-warehouse-data-flow.md`](cross-warehouse-data-flow.md).
+For model basics, see [Build models](../../guides/build-models.md). To set up a
+published model, see [Publish a model across warehouses](cross-warehouse-cookbook.md).
+For where rows and credentials travel, see
+[Cross-warehouse data flow and residency](cross-warehouse-data-flow.md).
 
-## What Is Supported
+## What publishing supports
 
-- Sources from any combination of Postgres, Snowflake, BigQuery, Databricks, and DuckDB
-- Live/lazy **API sources** (`api_resource` with `mode: live` / `lazy`) as mixed-model leaves, joined with warehouse tables via `execution.engine` (or its `publish:` alias)
-- A **DuckDB-engine `view`** variant: live/lazy API leaves hydrate into the DuckDB and foreign warehouse leaves stage into it, recomputed on every run (no warehouse publish)
-- Destinations backed by the existing loader database destinations: Postgres, Snowflake, BigQuery, Databricks, and DuckDB
-- `materialization.type: table`, `incremental`, and `snapshot`
-- Destination-side model SELECT evaluation against transient `_xwh_stage_*` tables
-- Per-source substrate selection:
-  - Native UNLOAD to Parquet when `cross_warehouse_staging.uri` is configured and the source supports `unload()`
-  - Streaming fallback when UNLOAD is unavailable or fails
-- Destination schema drift handling for incremental and snapshot materializations
-- Incremental source pruning with `materialization.cursor_field`
-- SIGINT/SIGTERM cleanup of local streaming temp files
-- Best-effort cleanup of destination-side staging/result tables
-- Secret scrubbing on operator-visible callbacks (`onError`, `onWarn`)
-- Driver-level type fidelity for Decimal/Timestamp/Binary where supported by the source runner
+Cross-warehouse publishing supports the following:
 
-## Hard Limits
+- Sources: `warehouse_table` sources from PostgreSQL, Snowflake, BigQuery, Databricks,
+  and DuckDB integrations, in any combination.
+- API sources: `api_resource` sources with `mode: live` or `mode: lazy`, joined with
+  warehouse tables. For the rules, see
+  [Mixed models with API sources](#mixed-models-with-api-sources).
+- Destinations: DuckDB, PostgreSQL, Snowflake, BigQuery, and Databricks integrations.
+- Materializations: `table`, `incremental`, and `snapshot`.
+- A model `SELECT` statement that runs in the destination against temporary
+  `_xwh_stage_*` tables.
+- A copy method for each source: UNLOAD to Parquet when the destination sets
+  `cross_warehouse_staging.uri` and both sides support it, and streaming otherwise.
+- Schema drift checks for incremental and snapshot targets.
+- Source pruning with `materialization.cursor_field` for incremental models.
+- Cleanup of the host's temporary files, including on `SIGINT` and `SIGTERM`, and of
+  the destination's temporary tables at the end of each publish.
+- Redaction of warehouse integration values in warnings and errors.
+- Conversion of driver values before a streamed load: decimal objects and integers
+  beyond JavaScript's safe range become strings, `Date` values become ISO 8601
+  strings, and binary values become Base64 strings.
 
-### Zero-Data-Movement Materializations
+With `execution.engine` set to a DuckDB integration, a `view` model can also join live
+or lazy API sources with tables from other warehouses. Dogsled copies those tables into
+the DuckDB file and recomputes the view on every run. This path doesn't publish to a
+warehouse.
 
-Published models reject these materializations:
+## Materializations
+
+Published models reject the following materializations, because each one lives inside
+one warehouse and doesn't move data:
 
 - `view`
 - `materialized_view`
 - `dynamic_table`
 - `ephemeral`
 
-Those objects live inside one warehouse and do not move data. Cross-warehouse publish materializes data into a destination warehouse, so use `table`, `incremental`, or `snapshot`.
+Use `table`, `incremental`, or `snapshot` instead. A snapshot accepts only
+`on_schema_change: fail`.
 
-### Live / Lazy API Source Leaves (Mixed Models)
+## Model columns
 
-A mixed model can join a live/lazy `api_resource` source with warehouse tables. Three rules keep "source freshness" (`mode`) and "where the model runs / is it persisted" (`execution.engine` + materialization) from colliding:
+A published model must list its output columns. Dogsled rejects
+`include_all_columns: true` on a published model, because it needs a fixed schema for
+the temporary tables and the target.
 
-- **API leaves always stream.** There is no source warehouse to `UNLOAD` from, so the `cross_warehouse_staging.uri` Parquet substrate applies only to warehouse leaves; the API rows are fetched and streamed into the engine.
-- **A persisted model cannot root on a `live` source** — it must be a `view`. A live source has no persistent home, so freezing it into a `table`/`incremental`/`snapshot` contradicts "live". Use a `lazy` source to materialize a snapshot.
-- **A published model's `execution.engine` must not be the live source cache's own DuckDB file.** The live orchestrator hydrates the cache file while the publisher opens it as a separate handle; two uncoordinated read-write handles corrupt it. Point persisted mixed models at a distinct warehouse / DuckDB file. (OAuth note below still applies, but API-resource leaves themselves are exempt from the OAuth-source rejection.)
+## Mixed models with API sources
 
-### Source Authentication
+A published model can join a live or lazy `api_resource` source with warehouse
+tables. The following rules apply:
 
-OAuth and OAuth M2M auth on sources is rejected at validation time when the model has `publish:` set. Snowflake sources should use `rsa_key` or `pat`; Databricks sources should use `pat`. (Live/lazy `api_resource` leaves are exempt — their own auth is handled by the extractor.)
+- Dogsled always streams API sources: there's no source warehouse to run UNLOAD. It
+  fetches the source on every publish, so `live` and `lazy` behave the same here.
+- The resource needs a `query` block. Without one, the publish fails.
+- The extractor reads the API credentials from the process environment. The
+  `--secrets` file doesn't apply to API sources.
+- A `table`, `incremental`, `snapshot`, `materialized_view`, or `dynamic_table` model
+  can't read from a `live` source, directly or through other models. Use a `view`, or
+  use a `lazy` source to materialize a snapshot of the data.
+- A published model's destination must not be the DuckDB file that caches live and
+  lazy sources. Two connections to one DuckDB file corrupt it, so use a separate
+  warehouse or DuckDB file.
+- API sources are exempt from the OAuth rule in the next section.
 
-Why: OAuth tokens can expire during multi-hour publishes, and source runners do not refresh tokens mid-stream or mid-UNLOAD yet.
+## Authentication
 
-### UNLOAD Requires Shared Storage
+When a model sets `publish`, Dogsled rejects warehouse sources that use `oauth` or
+`oauth_m2m` auth. It reports the error when it validates the project, because an OAuth
+token can expire during a long publish. For Snowflake sources, use `rsa_key` or `pat`;
+for Databricks sources, use `pat`.
 
-The configured `cross_warehouse_staging.uri` must be writable by the source warehouse and readable by the destination warehouse. Dogsled does not abstract cloud IAM, storage integrations, external locations, or cross-cloud network policy.
+The destination integration also needs a supported auth type:
 
-If UNLOAD fails at runtime, Dogsled warns and falls back to streaming for that source. The publish can still complete, but slower and with the Dogsled host in the row-data path for that source.
+- DuckDB: `file`
+- PostgreSQL: `password`
+- Databricks: `pat`
 
-### Postgres Sources
+## Publish targets
 
-Postgres has no native cloud UNLOAD primitive in this implementation. Postgres sources always use the streaming fallback. Mixed-source publishes still work: for example, Postgres streams while Snowflake UNLOADs, then the destination joins both staging tables.
+The following limits apply to the destination:
 
-### Postgres Destinations
+- `publish` accepts an integration of type `duckdb`, `postgres`, `snowflake`,
+  `bigquery`, or `databricks`. MySQL isn't a model integration type, so it can't be a
+  target.
+- A model has one target. To publish the same model to several warehouses, declare one
+  model for each target, or use an external orchestrator.
+- `publish` names an integration directly and doesn't accept `${{ env.NAME }}`
+  references. To publish to different targets in development and production, use
+  separate model files or generate them with a template.
+- A custom SQL runner that a library host passes to `runProject` can read a source if
+  it implements `query()` or `streamQueryRows()`. A target must be one of the built-in
+  warehouse types.
 
-Postgres destinations do not support `loadFromUri()`. Published models targeting Postgres still work through streaming staging and destination-side SQL, but they do not use the UNLOAD substrate.
+## UNLOAD and shared storage
 
-### Concurrency
+Dogsled uses UNLOAD for a source only when all of the following are true:
 
-There is no file lock or destination-side claim. Two concurrent `dogsled model run` invocations against the same published model can race on the same destination target.
+- The destination integration sets `cross_warehouse_staging.uri`.
+- The source is a Snowflake, BigQuery, Databricks, or DuckDB table.
+- The destination is Snowflake, BigQuery, Databricks, or DuckDB.
 
-Operator guidance: serialize publish runs per model in CI, CRON, and workflow schedulers.
+PostgreSQL has no UNLOAD support in Dogsled, so PostgreSQL sources and PostgreSQL
+destinations always stream. A model can still mix both methods: for example, a
+PostgreSQL source streams while a Snowflake source uses UNLOAD, and the destination
+joins both temporary tables.
 
-Roadmap: a destination-side `_dogsled_xwh_locks` table plus stale-lock recovery command.
+The staging location must be writable by the source warehouse and readable by the
+destination warehouse. BigQuery accepts only `gs://` locations, both for an export
+and for a load. Dogsled doesn't configure cloud IAM, storage integrations, external
+locations, or cross-cloud network policy.
 
-### Single Destination Per Model
+If UNLOAD fails at runtime, Dogsled prints a warning and streams that source. The
+publish can still succeed, but it's slower, and that source's rows pass through the
+Dogsled host. Dogsled doesn't delete the files that UNLOAD writes.
 
-`publish:` accepts one integration handle. A model cannot publish to multiple destinations in a single run.
+## Concurrency
 
-If you need the same model in three warehouses, declare three models with different `publish:` targets or use an external orchestrator.
+Dogsled doesn't lock a published model or its target. Two `dogsled model run`
+invocations of the same published model can write to the same target at the same
+time. Run each published model one at a time in CI, cron, and workflow schedulers.
 
-### Per-Environment Publish Targets
+## Cost controls
 
-`publish:` does not support `${{ env.X }}` interpolation. A model that publishes to dev versus prod needs separate model files or a templating wrapper.
+`--dry-run` shows the plan only. It doesn't count source rows, estimate egress, or
+estimate destination compute, and publishing has no row cap of its own.
 
-### Custom Warehouse Runners
+Use the cost controls of each warehouse and store, such as Databricks SQL warehouse
+auto-stop, Snowflake warehouse limits, BigQuery reservations and quotas, and
+object-store lifecycle rules for staging prefixes.
 
-The publish target type is restricted to bundled warehouse integrations. Custom runners registered through `@bobsled-inc/connections` can participate as sources only if they expose the required query/stream capabilities, but custom publish targets are not wired through the default destination factory.
+## Observability
 
-### MySQL Destination
+When a publish succeeds, the CLI prints one summary line with the row count, the time
+spent copying sources, the rest of the publish time, the streaming format, and the
+copy method. Cross-warehouse publishing doesn't emit protocol `METRIC` messages. The
+`substrate` value in the summary says only whether the destination sets a staging URI.
+A warning names each source that fell back to streaming.
 
-MySQL is not supported as a publish target because there is no `MySQLDestination` in `@bobsled-inc/loader`.
+## Restarts
 
-### Cost Controls
+A failed publish doesn't resume. The next `dogsled model run` starts again from the
+beginning: it gets a new publish ID, copies every source again, and runs the model
+again. Dogsled records a published model in `.dogsled/model-spec/run-state.json` only
+after the publish succeeds, so a failed run doesn't change the state that incremental
+and snapshot models read. Resume options such as `--agent-resume` apply only to
+agentic models, which don't support `publish`.
 
-`--dry-run` shows the publish plan only. It does not count source rows, estimate egress, estimate destination compute, or enforce a publish-specific row cap.
+## Scale guidance
 
-Operator guidance: use warehouse-native cost controls such as Databricks SQL warehouse auto-stop, Snowflake warehouse limits, BigQuery reservations/quotas, and object-store lifecycle policy for staging prefixes.
-
-### Observability
-
-The CLI prints a phase summary at completion (`stage`, `publish`, `format`, `substrate`, row count). It does not emit protocol `METRIC` messages for cross-warehouse publish yet.
-
-### Restartability
-
-If a publish fails late, the next invocation restarts from the beginning. There is no checkpoint/resume protocol.
-
-Roadmap: per-phase checkpoints plus `dogsled model run --resume-run <run_id>`.
-
-## Scale Guidance
-
-Native UNLOAD plus destination-side SELECT is the preferred path for large warehouse-to-warehouse publishes. Streaming fallback is functional and preserves v1 behavior, but the Dogsled host carries the row data for streamed sources. For very large Postgres sources, consider a normal extract/load pipeline into the destination first, then a single-warehouse Model Spec model.
-
-## See Also
-
-- [`cross-warehouse-cookbook.md`](cross-warehouse-cookbook.md) - setup walkthrough
-- [`cross-warehouse-data-flow.md`](cross-warehouse-data-flow.md) - security and residency
-- [`packages/model-spec/README.md`](../../../packages/model-spec/README.md) - model spec reference
-- [`examples/cross-warehouse/`](../../../examples/cross-warehouse/) - runnable fixture
+For large warehouse-to-warehouse publishes, use UNLOAD, so that the warehouses move
+the rows and the destination runs the model. Streaming works, but every streamed row
+passes through the Dogsled host, and the host holds the whole result of a PostgreSQL,
+BigQuery, or DuckDB source in memory. For a very large PostgreSQL source, load it into
+the destination with an extract and load pipeline first, and then use a model that
+runs in one warehouse. For more information, see
+[Run pipelines](../../guides/run-pipelines.md).
