@@ -3,12 +3,14 @@
  *
  * The build bundles this file and pdf.js into one self-contained module that
  * `pdf.ts` starts from a `data:` URL, so it needs no file next to the bundle.
- * It reads the document from memory only: network access and Node built-in
- * modules are blocked before pdf.js loads, and pdf.js runs without scripting,
- * XFA, font loading or URLs for external data.
+ * It reads the document from memory only: `fetch` and Node built-in modules
+ * are replaced before pdf.js loads, and pdf.js gets no URL, no font loading,
+ * no XFA, no WebAssembly and a data factory that refuses every request.
  */
 
 import { parentPort, workerData } from 'node:worker_threads';
+
+import { PageTextBuilder } from './pdf-text-layout.js';
 
 export interface PdfWorkerRequest {
   readonly bytes: Uint8Array;
@@ -16,29 +18,71 @@ export interface PdfWorkerRequest {
   readonly maxTextChars: number;
 }
 
+/**
+ * What the worker reports. It carries no free text besides the extracted
+ * text: the parent checks the shape and builds every error message itself.
+ */
 export type PdfWorkerResponse =
   | {
       readonly status: 'parsed';
       readonly text: string;
       readonly pageCount: number;
       readonly unreadableChars: number;
+      readonly missingCMaps: readonly string[];
+      readonly guarded: boolean;
     }
   | {
       readonly status: 'error';
-      readonly errorCode: 'corrupt_input' | 'encrypted_input' | 'file_too_large';
-      readonly message: string;
+      readonly reason: 'encrypted' | 'corrupt' | 'pages' | 'text';
     };
 
-class PdfWorkerLimitError extends Error {}
+class PdfWorkerLimitError extends Error {
+  constructor(readonly reason: 'pages' | 'text') {
+    super(reason);
+  }
+}
 
 const ENCRYPT_KEY = Buffer.from('/Encrypt');
+const GUARDED_GLOBALS: readonly [object, string][] = [
+  [globalThis, 'fetch'],
+  [process, 'getBuiltinModule'],
+];
+
+function outsideAccess(): never {
+  throw new Error('Outside access is disabled while parsing a PDF');
+}
 
 function blockOutsideAccess(): void {
-  const blocked = (): never => {
-    throw new Error('Outside access is disabled while parsing a PDF');
+  for (const [owner, key] of GUARDED_GLOBALS) {
+    Object.defineProperty(owner, key, {
+      value: outsideAccess,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+  }
+}
+
+/** Whether the replacements are still in place and cannot be changed. */
+function outsideAccessBlocked(): boolean {
+  return GUARDED_GLOBALS.every(([owner, key]) => {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+    return descriptor?.value === outsideAccess && !descriptor.writable && !descriptor.configurable;
+  });
+}
+
+/**
+ * Replaces pdf.js's loader for CMaps, standard fonts, ICC profiles and
+ * WebAssembly. It refuses every request and records the CMaps that were
+ * needed, so text in fonts that rely on them can be reported.
+ */
+function createRefusingDataFactory(missingCMaps: Set<string>) {
+  return class RefusingDataFactory {
+    async fetch({ kind, filename }: { kind: string; filename: string }): Promise<never> {
+      if (kind === 'cMapUrl') missingCMaps.add(filename.replace(/\.bcmap$/, ''));
+      throw new Error('External PDF data is not available');
+    }
   };
-  Object.defineProperty(globalThis, 'fetch', { value: blocked, configurable: false });
-  Object.defineProperty(process, 'getBuiltinModule', { value: blocked, configurable: false });
 }
 
 /** The same check the parser has always made: any `/Encrypt` name refuses the file. */
@@ -80,35 +124,45 @@ export function unreadableRunChars(text: string): number {
 
 /**
  * Text that a page shows through annotations rather than its content stream:
- * typed-in FreeText annotations and the values of text form fields.
+ * typed-in FreeText annotations, sticky-note comments, and the values of text
+ * and choice form fields.
  */
 function annotationText(annotation: Record<string, unknown>): string[] {
-  if (annotation['subtype'] === 'FreeText' && Array.isArray(annotation['textContent'])) {
-    return annotation['textContent'].filter((part): part is string => typeof part === 'string');
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((part): part is string => typeof part === 'string')
+      : typeof value === 'string'
+        ? [value]
+        : [];
+  const subtype = annotation['subtype'];
+  if (subtype === 'FreeText') {
+    const parts = strings(annotation['textContent']);
+    if (parts.length > 0) return parts;
+  }
+  if (subtype === 'FreeText' || subtype === 'Text') {
+    const contents = annotation['contentsObj'] as { str?: unknown } | undefined;
+    return strings(contents?.str);
   }
   if (
-    annotation['subtype'] === 'Widget' &&
-    annotation['fieldType'] === 'Tx' &&
-    typeof annotation['fieldValue'] === 'string'
+    subtype === 'Widget' &&
+    (annotation['fieldType'] === 'Tx' || annotation['fieldType'] === 'Ch')
   ) {
-    return [annotation['fieldValue']];
+    return strings(annotation['fieldValue']);
   }
   return [];
 }
 
 async function extract(request: PdfWorkerRequest): Promise<PdfWorkerResponse> {
-  if (hasEncryptKey(request.bytes)) {
-    return {
-      status: 'error',
-      errorCode: 'encrypted_input',
-      message: 'Encrypted PDF inputs are not supported',
-    };
-  }
+  if (hasEncryptKey(request.bytes)) return { status: 'error', reason: 'encrypted' };
   blockOutsideAccess();
+  const missingCMaps = new Set<string>();
   const pdfjs = await import('unpdf/pdfjs');
   const task = pdfjs.getDocument({
     data: request.bytes,
     verbosity: pdfjs.VerbosityLevel.ERRORS,
+    BinaryDataFactory: createRefusingDataFactory(missingCMaps),
+    useWorkerFetch: false,
+    useWasm: false,
     disableFontFace: true,
     useSystemFonts: false,
     enableXfa: false,
@@ -117,55 +171,41 @@ async function extract(request: PdfWorkerRequest): Promise<PdfWorkerResponse> {
     disableAutoFetch: true,
     disableStream: true,
     stopAtErrors: false,
-  });
+  } as Parameters<typeof pdfjs.getDocument>[0]);
   try {
     let document;
     try {
       document = await task.promise;
     } catch (error) {
-      if (error instanceof pdfjs.PasswordException) {
-        return {
-          status: 'error',
-          errorCode: 'encrypted_input',
-          message: 'Encrypted PDF inputs are not supported',
-        };
-      }
       return {
         status: 'error',
-        errorCode: 'corrupt_input',
-        message: 'Input is not a readable PDF',
+        reason: error instanceof pdfjs.PasswordException ? 'encrypted' : 'corrupt',
       };
     }
-    if (document.numPages > request.maxPages) {
-      throw new PdfWorkerLimitError(`PDF contains more than ${request.maxPages} pages`);
-    }
+    if (document.numPages > request.maxPages) throw new PdfWorkerLimitError('pages');
     const pages: string[] = [];
     let chars = 0;
     let unreadableChars = 0;
-    const addRun = (run: string): string => {
+    const count = (run: string): boolean => {
       chars += run.length;
-      if (chars > request.maxTextChars) {
-        throw new PdfWorkerLimitError(
-          `PDF extracted text exceeds the ${request.maxTextChars}-character limit`
-        );
-      }
+      if (chars > request.maxTextChars) throw new PdfWorkerLimitError('text');
       const unreadable = unreadableRunChars(run);
       unreadableChars += unreadable;
-      return unreadable > 0 ? '' : run;
+      return unreadable === 0;
     };
     for (let number = 1; number <= document.numPages; number += 1) {
       const page = await document.getPage(number);
       const content = await page.getTextContent({ includeMarkedContent: false });
-      let pageText = '';
+      const builder = new PageTextBuilder();
       for (const item of content.items) {
-        if (!('str' in item)) continue;
-        pageText += addRun(item.str);
-        if (item.hasEOL) pageText += '\n';
+        if ('str' in item) builder.add(item, count(item.str));
       }
       for (const annotation of await page.getAnnotations({ intent: 'display' })) {
-        for (const run of annotationText(annotation)) pageText += `\n${addRun(run)}`;
+        for (const run of annotationText(annotation)) {
+          if (count(run)) builder.addBlock(run);
+        }
       }
-      pages.push(pageText);
+      pages.push(builder.toString());
       page.cleanup();
     }
     return {
@@ -173,12 +213,12 @@ async function extract(request: PdfWorkerRequest): Promise<PdfWorkerResponse> {
       text: pages.join('\n\n'),
       pageCount: document.numPages,
       unreadableChars,
+      missingCMaps: [...missingCMaps].sort(),
+      guarded: outsideAccessBlocked(),
     };
   } catch (error) {
-    if (error instanceof PdfWorkerLimitError) {
-      return { status: 'error', errorCode: 'file_too_large', message: error.message };
-    }
-    return { status: 'error', errorCode: 'corrupt_input', message: 'Input is not a readable PDF' };
+    if (error instanceof PdfWorkerLimitError) return { status: 'error', reason: error.reason };
+    return { status: 'error', reason: 'corrupt' };
   } finally {
     await task.destroy();
   }
@@ -188,11 +228,6 @@ if (parentPort && workerData) {
   const port = parentPort;
   void extract(workerData as PdfWorkerRequest).then(
     (response) => port.postMessage(response),
-    () =>
-      port.postMessage({
-        status: 'error',
-        errorCode: 'corrupt_input',
-        message: 'Input is not a readable PDF',
-      } satisfies PdfWorkerResponse)
+    () => port.postMessage({ status: 'error', reason: 'corrupt' } satisfies PdfWorkerResponse)
   );
 }

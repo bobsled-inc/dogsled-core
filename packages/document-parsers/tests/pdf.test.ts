@@ -1,9 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { deflateSync } from 'node:zlib';
 
-import { pdfParser } from '../src/index.js';
+import { readFileSync } from 'node:fs';
+
+import pdfWorkerSource from 'virtual:pdf-worker-source';
+
+import { createDefaultRegistry, pdfParser } from '../src/index.js';
 import type { ParseError, ParsedDocument } from '../src/index.js';
-import { createPdfParser, PDF_SECURITY_LIMITS } from '../src/parsers/pdf.js';
+import {
+  createPdfParser,
+  pdfParseConcurrency,
+  PDF_SECURITY_LIMITS,
+  validatePdfWorkerMessage,
+} from '../src/parsers/pdf.js';
 
 const baseOpts = { sourceUri: 'file:test.pdf', contentHash: 'abc123' };
 
@@ -418,5 +427,174 @@ describe('pdfParser refusals and limits', () => {
     expect(growth).toMatchObject({ status: 'error', errorCode: 'file_too_large' });
     expect((growth as ParseError).message).toContain('memory limit');
     expect(flat(await parseText(pdf))).toBe('After the limit');
+  });
+});
+
+/** A page whose content stream is `content`, with Helvetica as /F1 and a form XObject /X. */
+function layoutPdf(content: string, form = ''): Uint8Array {
+  return buildPdf({
+    1: '<< /Type /Catalog /Pages 2 0 R >>',
+    2: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    3: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << ${HELVETICA} >> /XObject << /X 5 0 R >> >> /Contents 4 0 R >>`,
+    4: { dict: '', stream: stream(content) },
+    5: {
+      dict: `/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << ${HELVETICA} >> >>`,
+      stream: stream(form),
+    },
+  });
+}
+
+describe('pdfParser layout', () => {
+  it('separates text that pdf.js does not mark as a new line, such as a form or a stamp', async () => {
+    const pdf = layoutPdf(
+      'BT /F1 12 Tf 72 600 Td (Stream one) Tj ET q 1 0 0 1 0 -100 cm /X Do Q ' +
+        'BT /F1 12 Tf 300 600 Td (Stamp) Tj ET',
+      'BT /F1 12 Tf 72 600 Td (In form) Tj ET'
+    );
+
+    const text = await parseText(pdf);
+    expect(text).not.toMatch(/oneIn|oneStamp|StampIn/);
+    expect(text.split(/\s+/)).toEqual(['Stream', 'one', 'In', 'form', 'Stamp']);
+  });
+
+  it('keeps lines of a paragraph together and starts a paragraph at a larger gap', async () => {
+    const pdf = layoutPdf(
+      'BT /F1 12 Tf 14 TL 72 700 Td (First line) Tj T* (second line) Tj ET ' +
+        'BT /F1 12 Tf 72 640 Td (Next paragraph) Tj ET'
+    );
+
+    expect(await parseText(pdf)).toBe('First line\nsecond line\n\nNext paragraph');
+  });
+
+  it('adds the text of comments, FreeText annotations and text and choice fields', async () => {
+    const pdf = buildPdf({
+      1: '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R 8 0 R] >> >>',
+      2: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      3: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << ${HELVETICA} >> >> /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >>`,
+      4: { dict: '', stream: stream('BT /F1 12 Tf 72 720 Td (Page text) Tj ET') },
+      5: '<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Contents (Sticky comment) >>',
+      6: '<< /Type /Annot /Subtype /FreeText /Rect [0 0 100 20] /Contents (Typed note) /DA (/Helv 9 Tf) >>',
+      7: '<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [0 0 100 20] /V (Field value) >>',
+      8: '<< /Type /Annot /Subtype /Widget /FT /Ch /T (choice) /Rect [0 0 100 20] /Opt [(First) (Second)] /V (Second) >>',
+    });
+
+    const text = await parseText(pdf);
+    for (const part of ['Page text', 'Sticky comment', 'Typed note', 'Field value', 'Second']) {
+      expect(text).toContain(part);
+    }
+  });
+});
+
+const CJK_FONTS =
+  '/C1 << /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>] >>';
+
+describe('pdfParser text in predefined CJK character maps', () => {
+  it('reports a PDF whose only text needs a character map that is not shipped', async () => {
+    const pdf = onePagePdf('BT /C1 12 Tf 72 700 Td <4E2D6587> Tj ET', CJK_FONTS, {});
+
+    const result = (await pdfParser.parse(pdf, baseOpts)) as ParseError;
+    expect(result).toMatchObject({ status: 'error', errorCode: 'unsupported_format' });
+    expect(result.message).toContain('UniGB-UCS2-H');
+  });
+
+  it('keeps the readable text and warns about the missing text', async () => {
+    const pdf = onePagePdf(
+      'BT /F1 12 Tf 72 720 Td (Title) Tj ET BT /C1 12 Tf 72 700 Td <4E2D6587> Tj ET',
+      `${HELVETICA} ${CJK_FONTS}`,
+      {}
+    );
+
+    const result = (await pdfParser.parse(pdf, baseOpts)) as ParsedDocument;
+    expect(result).toMatchObject({ status: 'parsed', text: 'Title' });
+    expect(result.metadata['warnings']).toEqual([
+      'Text in fonts that need the predefined character maps UniGB-UCS2-H is missing',
+    ]);
+  });
+});
+
+describe('pdfParser worker isolation', () => {
+  it('parses one PDF at a time by default, and more when allowed', async () => {
+    const pdf = plainPages(['One', 'Two', 'Three']);
+
+    pdfParseConcurrency.reset();
+    await Promise.all([pdfParser.parse(pdf, baseOpts), pdfParser.parse(pdf, baseOpts)]);
+    expect(pdfParseConcurrency.peak).toBe(1);
+
+    const parallel = createPdfParser({ ...PDF_SECURITY_LIMITS, maxConcurrentParses: 2 });
+    pdfParseConcurrency.reset();
+    const results = await Promise.all([
+      parallel.parse(pdf, baseOpts),
+      parallel.parse(pdf, baseOpts),
+    ]);
+    expect(pdfParseConcurrency.peak).toBe(2);
+    expect(results.map((result) => result.status)).toEqual(['parsed', 'parsed']);
+  });
+
+  it('accepts only the result shapes the worker is meant to send', () => {
+    const parsed = {
+      status: 'parsed',
+      text: 'Text',
+      pageCount: 1,
+      unreadableChars: 0,
+      missingCMaps: ['UniGB-UCS2-H', '../../etc/passwd'],
+      guarded: true,
+    };
+    expect(validatePdfWorkerMessage(parsed, 100)).toEqual({
+      ...parsed,
+      missingCMaps: ['UniGB-UCS2-H'],
+    });
+    expect(validatePdfWorkerMessage({ ...parsed, guarded: false }, 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage({ ...parsed, text: 42 }, 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage({ ...parsed, text: 'x'.repeat(201) }, 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage({ ...parsed, pageCount: -1 }, 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage({ status: 'error', reason: 'pages' }, 100)).toEqual({
+      status: 'error',
+      reason: 'pages',
+    });
+    expect(
+      validatePdfWorkerMessage({ status: 'error', errorCode: 'corrupt_input', message: 'x' }, 100)
+    ).toBeUndefined();
+    expect(validatePdfWorkerMessage('parsed', 100)).toBeUndefined();
+  });
+
+  it('stops using CPU once a document passes the time limit', async () => {
+    const stall = layoutPdf(`${'q '.repeat(1_000_000)}BT /F1 12 Tf (x) Tj ET`);
+    const slow = await createPdfParser({
+      ...PDF_SECURITY_LIMITS,
+      timeoutMs: 300,
+      timeoutMsPerMb: 0,
+    }).parse(stall, baseOpts);
+    expect(slow).toMatchObject({ status: 'error', errorCode: 'file_too_large' });
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const before = process.cpuUsage();
+    const started = performance.now();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const used = process.cpuUsage(before);
+    const share = (used.user + used.system) / 1000 / (performance.now() - started);
+    expect(share).toBeLessThan(0.5);
+  });
+
+  it('lets a host lower the PDF limits through the default registry', async () => {
+    const registry = createDefaultRegistry({ pdfLimits: { maxPages: 1 } });
+    const result = await registry.parse('file:two.pdf', plainPages(['One', 'Two']), baseOpts);
+    expect(result).toMatchObject({ status: 'error', errorCode: 'file_too_large' });
+  });
+
+  it('bundles the pdf.js version that the third-party notices review', () => {
+    const reviewed = JSON.parse(
+      readFileSync(
+        new URL('../../../scripts/release/embedded-notices.json', import.meta.url),
+        'utf8'
+      )
+    ) as Record<string, { vendored?: { name: string; version: string }[] }>;
+    const pdfjs = Object.values(reviewed)
+      .flatMap((entry) => entry.vendored ?? [])
+      .find((part) => part.name === 'pdfjs-dist');
+    expect(pdfjs).toBeDefined();
+    const bundled = [
+      ...pdfWorkerSource.matchAll(/`(\d+\.\d+\.\d+)`[;,]\s*[a-zA-Z$_]+ ?= ?`[0-9a-f]{9}`/g),
+    ].map((match) => match[1]);
+    expect(new Set(bundled)).toEqual(new Set([pdfjs!.version]));
   });
 });

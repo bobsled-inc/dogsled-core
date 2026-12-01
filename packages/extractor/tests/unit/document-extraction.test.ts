@@ -112,7 +112,8 @@ async function runExtraction(args: RunArgs = {}) {
     .filter((s) => s.length > 0)
     .flatMap((s) => s.split('\n').filter((line) => line.length > 0))
     .map((line) => JSON.parse(line) as { type: string; stream?: string });
-  return { result, messages, baseDir, state };
+  const logs = stderr.chunks.map((chunk) => chunk.toString()).join('');
+  return { result, messages, baseDir, state, logs };
 }
 
 describe('extractDocumentResource', () => {
@@ -267,6 +268,39 @@ describe('extractDocumentResource', () => {
     expect(errors.length).toBe(1);
     const errorRow = errors[0]! as unknown as { record: { error_code: string; format: string } };
     expect(errorRow.record.error_code).toBe('unsupported_format');
+  });
+
+  it('loads the readable text of a PDF and warns about text in a missing character map', async () => {
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /C1 5 0 R >> >> /Contents 4 0 R >>',
+      null,
+      '<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>] >>',
+    ];
+    const content = 'BT /F1 12 Tf 72 720 Td (Title) Tj ET BT /C1 12 Tf 72 700 Td <4E2D6587> Tj ET';
+    const pdf = [
+      '%PDF-1.7',
+      ...objects.map((object, index) =>
+        object === null
+          ? `4 0 obj << /Length ${content.length} >> stream\n${content}\nendstream endobj`
+          : `${index + 1} 0 obj ${object} endobj`
+      ),
+      'trailer << /Root 1 0 R >>',
+      '%%EOF',
+    ].join('\n');
+
+    const { messages, logs } = await runExtraction({
+      files: [{ name: 'mixed.pdf', content: pdf }],
+      resourceOpts: { pathPattern: '*', formats: ['pdf'] },
+    });
+    const documents = messages.filter(
+      (m) => m.type === 'RECORD' && m.stream === 'docs__documents'
+    ) as unknown as { record: { text: string } }[];
+    expect(documents.map((m) => m.record.text)).toEqual(['Title']);
+    expect(logs).toContain(
+      'mixed.pdf: Text in fonts that need the predefined character maps UniGB-UCS2-H is missing'
+    );
   });
 
   it('on_error: skip does NOT bookmark a parser-failure file (allows retry on re-run)', async () => {

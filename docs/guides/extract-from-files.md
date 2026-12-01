@@ -268,37 +268,59 @@ the format differently. To parse, chunk, and embed every file again, run one tim
 ### PDF text and limits
 
 Dogsled reads PDF text with Mozilla's pdf.js, in a separate worker thread for each file.
-Text comes page by page in reading order, with spaces between words, a line break at
-the end of each line, and a blank line between pages. Text typed into FreeText
-annotations and the values of text form fields are added to their page. Dogsled does no
-OCR, so a scanned PDF with no text layer loads with empty text.
+Text comes page by page in the order the page draws it, with spaces between words, a line
+break at the end of each line, a blank line where the gap between lines is clearly larger
+than a line, and a blank line between pages. Most producers draw text in reading order.
+A page drawn row by row across two columns comes out with the columns interleaved.
+
+Dogsled reads this text from a page:
+
+- Text drawn on the page, including text in form XObjects and invisible text, such as
+  the text layer of a scanned page that was run through OCR.
+- Text typed into FreeText annotations, sticky-note comments, and the values of text
+  and choice form fields, each as its own paragraph after the page's text.
+
+It doesn't read document properties, such as the title, alternative text, link
+comments, or images. Dogsled does no OCR, so a scanned PDF with no text layer loads with
+empty text.
 
 Each file must stay within these limits. A file that passes one is stopped, and
-`__parse_errors` records it as `file_too_large` with the limit in the message. The run
-goes on with the next file.
+`__parse_errors` records it as `file_too_large` with the limit in the message. The whole
+file is rejected, not cut short, and the run goes on with the next file.
 
-| Limit                                                 | Value                                                        |
-| ----------------------------------------------------- | ------------------------------------------------------------ |
-| Pages                                                 | 10,000                                                       |
-| Extracted text                                        | 8,388,608 characters                                         |
-| Time                                                  | 30 seconds plus 1 second per MB of the file, up to 5 minutes |
-| Memory of the parsing thread                          | 1,024 MB (never set below 64 MB)                             |
-| Growth of the process's memory while the file is read | 1,024 MB                                                     |
+| Limit                                       | Value                                                                        |
+| ------------------------------------------- | ---------------------------------------------------------------------------- |
+| Pages                                       | 10,000                                                                       |
+| Extracted text                              | 8,388,608 characters                                                         |
+| Time                                        | 30 seconds plus 1 second per MB of the file, up to 5 minutes                 |
+| Memory for one file                         | About 3/8 of the memory free when Dogsled starts, between 64 MB and 1,024 MB |
+| File size                                   | `parse.max_file_size_mb`, and at most half of the memory for one file        |
+| PDFs parsed at the same time in one process | 1                                                                            |
 
-The time limit grows with the file size, so it follows `parse.max_file_size_mb`. The
-memory check covers the whole process, so other work running at the same time counts
-toward it.
+The memory for one file counts the parsing thread's heap and the buffers that hold the
+file and its decoded streams. Dogsled sizes it from the container's memory limit, or
+from the machine's memory when there's no limit. A file that stalls pdf.js costs the
+full time limit even when it's small, so a batch of such files costs 30 seconds each.
 
 Other PDFs go to `__parse_errors` as follows:
 
 - `encrypted_input`: the file is encrypted.
-- `corrupt_input`: the file isn't a PDF, or pdf.js can't read its structure.
-- `unsupported_format`: the file has no readable text, only text in fonts that have no
-  Unicode map, which would come out as control or private-use characters. In a file that
-  also has readable text, Dogsled drops only those runs of text.
+- `corrupt_input`: the file isn't a PDF, pdf.js can't read its structure, or it is cut
+  short, for example by an interrupted upload.
+- `unsupported_format`: the file has no readable text. Either its text is in fonts that
+  have no Unicode map, which would come out as control or private-use characters, or it
+  needs a predefined CJK character map, which Dogsled doesn't ship.
 
-Text in fonts that rely on a predefined CJK character map and embed no Unicode map comes
-out empty, because Dogsled doesn't ship the data files that pdf.js needs for them.
+In a file that also has readable text, Dogsled drops only the unreadable runs of text.
+Text in fonts that need a predefined CJK character map is missing from the document, and
+the parse result's metadata carries a warning that names the map.
+
+An application that embeds Dogsled's parsers can set other limits with
+`createDefaultRegistry({ pdfLimits })`, for example a shorter time limit. On a host with 1
+to 3 GB of memory, keep one PDF at a time, the memory for one file at about 35% of the
+memory less the process's usual use (about 400 MB for 1.5 GB, about 700 MB for 2 GB),
+`parse.max_file_size_mb` at most a sixth of the memory, and a time limit of 30 to 60
+seconds.
 
 ### Hidden HTML content
 

@@ -378,6 +378,14 @@ export async function extractDocumentResource(
           extractedAt
         );
         documentsEmitted += 1;
+        const warnings = result.metadata['warnings'];
+        if (Array.isArray(warnings)) {
+          for (const warning of warnings) {
+            if (typeof warning === 'string') {
+              await logger.warn(`${sanitizeUriForError(file.uri)}: ${warning}`);
+            }
+          }
+        }
 
         const chunks = chunkText(result.text, chunkOpts);
         let limitTruncated = false;
