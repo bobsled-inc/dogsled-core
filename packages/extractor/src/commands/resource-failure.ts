@@ -3,6 +3,8 @@ import type { JsonObject } from '@bobsled-inc/protocol';
 import type { ControlLogger } from '../runtime/control.js';
 import {
   classifyFailureReason,
+  describeFailure,
+  isAbsentFailure,
   isUnreadDataFailure,
   type ResourceCircuitBreaker,
   serializeExtractorErrorCause,
@@ -66,26 +68,41 @@ export interface IterationFailure {
 /**
  * Collects the failed iterations of a `for_each` Resource. An iteration that
  * failed for its own reason, such as a 404 for a parent that is gone, is
- * skipped. One that left records unread (`isUnreadDataFailure`), or a run in
- * which every iteration failed, fails the Resource, so the run fails and a
- * host that saves positions only after success does not move past them.
+ * skipped. One that left records unread fails the Resource, so the run fails
+ * and a host that saves positions only after success does not move past them:
+ * one whose error says so (`isUnreadDataFailure`), or one that fails after it
+ * received a page, since the rest of its listing stays unread. A run in which
+ * every iteration failed fails the Resource too, unless each failure was a
+ * 404 or 410 before any page (`isAbsentFailure`): those parents have no such
+ * records, as with a sub-resource that some accounts lack.
  */
 export function createIterationFailures() {
   let count = 0;
-  let first: IterationFailure | undefined;
+  let firstPresent: IterationFailure | undefined;
   let firstUnread: IterationFailure | undefined;
   return {
-    record(error: unknown, label: string): void {
+    /** Records a failed iteration and returns its warning. */
+    record(
+      resourceName: string,
+      inputs: Record<string, unknown>,
+      error: unknown,
+      pagesRead: number
+    ): string {
       count += 1;
-      first ??= { error, label };
-      if (isUnreadDataFailure(error)) firstUnread ??= { error, label };
+      const afterPage = pagesRead > 0;
+      const label =
+        `${resourceName} (${JSON.stringify(inputs)}): ${describeFailure(error)}` +
+        (afterPage ? ` after ${pagesRead} ${pagesRead === 1 ? 'page' : 'pages'}` : '');
+      if (afterPage || isUnreadDataFailure(error)) firstUnread ??= { error, label };
+      if (afterPage || !isAbsentFailure(error)) firstPresent ??= { error, label };
+      return label;
     },
     get count(): number {
       return count;
     },
     /** The failure that fails the Resource, if any, with its message. */
     resourceFailure(iterations: number): (IterationFailure & { message: string }) | undefined {
-      const failure = firstUnread ?? (count === iterations ? first : undefined);
+      const failure = firstUnread ?? (count === iterations ? firstPresent : undefined);
       if (failure === undefined) return undefined;
       const message =
         `${count} of ${iterations} for_each iterations failed` +

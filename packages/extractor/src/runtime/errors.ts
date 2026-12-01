@@ -349,6 +349,15 @@ export function isUnreadDataFailure(error: unknown): boolean {
   }
 }
 
+/**
+ * True for an HTTP or MCP 404 or 410: the provider says it has no such
+ * records for that item, as for a sub-resource that some parents lack.
+ */
+export function isAbsentFailure(error: unknown): boolean {
+  if (!(error instanceof DogsledRuntimeError)) return false;
+  return error.providerStatus === 404 || error.providerStatus === 410;
+}
+
 // ── Circuit breaker ──
 
 export class ResourceCircuitBreaker {
