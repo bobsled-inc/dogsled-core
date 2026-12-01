@@ -30,6 +30,14 @@ export function mergeBundledComponents(sbom, packages) {
       component.properties.push({ name: 'dogsled:inlined', value: 'true' });
     for (const part of pkg.vendored ?? []) {
       const partPurl = packageUrl(part);
+      sbom.dependencies ??= [];
+      let vendoring = sbom.dependencies.find((entry) => entry.ref === purl);
+      if (!vendoring) {
+        vendoring = { ref: purl, dependsOn: [] };
+        sbom.dependencies.push(vendoring);
+      }
+      vendoring.dependsOn ??= [];
+      if (!vendoring.dependsOn.includes(partPurl)) vendoring.dependsOn.push(partPurl);
       if (sbom.components.some((entry) => entry.purl === partPurl)) continue;
       sbom.components.push({
         type: 'library',

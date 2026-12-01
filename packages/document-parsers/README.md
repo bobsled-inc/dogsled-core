@@ -51,3 +51,12 @@ pnpm --filter @bobsled-inc/document-parsers test:unit
 
 - [Extract from files](../../docs/guides/extract-from-files.md): document resources,
   chunks, and the formats they read.
+
+## PDF parsing and processes
+
+The PDF parser runs pdf.js outside the calling thread. On Linux and macOS it starts a child
+process for each PDF: `/bin/sh` sets a CPU-time limit and runs the same `node` executable
+with Node's permission model on, and on macOS the parser reads the child's memory with
+`/bin/ps`. Where that isn't possible it uses a worker thread instead. Dependency scanners
+that report child processes or shell access in this package see these calls. For the
+limits and the isolation, see the [files guide](../../docs/guides/extract-from-files.md#pdf-text-and-limits).

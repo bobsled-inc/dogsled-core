@@ -29,6 +29,15 @@ export const DocumentParseConfigSchema = z
       .default(['pdf', 'docx', 'pptx', 'html', 'md', 'txt', 'eml']),
     max_file_size_mb: z.number().int().positive().max(500).default(100).optional(),
     on_error: z.enum(['record', 'skip', 'fail']).default('record').optional(),
+    pdf: z
+      .object({
+        /** Wall-clock limit for one PDF, in seconds. */
+        timeout_seconds: z.number().int().positive().max(300).optional(),
+        /** `auto` uses a locked-down child process when one can start, else a worker thread. */
+        isolation: z.enum(['auto', 'child', 'worker']).optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

@@ -1,4 +1,4 @@
-import { constrainedMemory, memoryUsage } from 'node:process';
+import { constrainedMemory } from 'node:process';
 import { totalmem } from 'node:os';
 
 export const MB = 1024 * 1024;
@@ -37,18 +37,22 @@ export interface PdfParserLimits {
 }
 
 export const MIN_HEAP_MB = 64;
+const MIN_DEFAULT_MEMORY_MB = 256;
 const MAX_DEFAULT_MEMORY_MB = 1_024;
 
 /**
- * About three eighths of the memory left to the process (its container limit
- * or the machine's memory, less what it already uses), between 64 MB and
- * 1,024 MB. One document holds its bytes and their decoded streams within
- * this, so the parser refuses files larger than half of it.
+ * A quarter of the memory available to the process (its container limit, or
+ * the machine's memory when there is none), between 256 MB and 1,024 MB. It
+ * depends only on the host, not on what the process uses when it loads.
+ * Ordinary PDFs need about 256 MB; a host with less memory should lower
+ * `maxConcurrentParses` rather than this value.
  */
 function defaultMemoryMb(): number {
   const available = constrainedMemory() || totalmem();
-  const free = Math.max(0, available - memoryUsage.rss());
-  return Math.max(MIN_HEAP_MB, Math.min(MAX_DEFAULT_MEMORY_MB, Math.floor((free * 0.375) / MB)));
+  return Math.max(
+    MIN_DEFAULT_MEMORY_MB,
+    Math.min(MAX_DEFAULT_MEMORY_MB, Math.floor((available * 0.25) / MB))
+  );
 }
 
 const DEFAULT_MEMORY_MB = defaultMemoryMb();

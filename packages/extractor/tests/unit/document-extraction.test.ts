@@ -32,6 +32,7 @@ interface ResourceOpts {
   onError?: 'record' | 'skip' | 'fail';
   formats?: ('pdf' | 'docx' | 'pptx' | 'html' | 'md' | 'txt' | 'eml')[];
   maxFileSizeMb?: number;
+  pdf?: { timeout_seconds?: number; isolation?: 'auto' | 'child' | 'worker' };
   chunk?: Record<string, unknown>;
 }
 
@@ -52,6 +53,7 @@ function documentResource(opts: ResourceOpts = {}): FileResourceSpec {
         formats: opts.formats ?? ['md', 'txt', 'pdf'],
         on_error: opts.onError ?? 'record',
         ...(opts.maxFileSizeMb !== undefined && { max_file_size_mb: opts.maxFileSizeMb }),
+        ...(opts.pdf && { pdf: opts.pdf }),
       },
       chunk: opts.chunk ?? { max_tokens: 200, overlap_tokens: 20, tokenizer: 'cl100k_base' },
       ingest: { mode: 'extract' },
@@ -301,6 +303,39 @@ describe('extractDocumentResource', () => {
     expect(logs).toContain(
       'mixed.pdf: Text in fonts that need the predefined character maps UniGB-UCS2-H is missing'
     );
+    const warnings = messages.filter(
+      (m) => m.type === 'RECORD' && m.stream === 'docs__parse_errors'
+    ) as unknown as { record: { error_code: string; error_message: string } }[];
+    expect(warnings.map((m) => m.record.error_code)).toEqual(['partial_text']);
+    expect(warnings[0]?.record.error_message).toContain('UniGB-UCS2-H');
+  });
+
+  it('applies parse.pdf.timeout_seconds and parse.pdf.isolation, and warns about a worker once', async () => {
+    const content = `${'q '.repeat(1_000_000)}BT /F1 12 Tf (x) Tj ET`;
+    const pdf = [
+      '%PDF-1.7',
+      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+      '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 4 0 R >> endobj',
+      `4 0 obj << /Length ${content.length} >> stream\n${content}\nendstream endobj`,
+      'trailer << /Root 1 0 R >>',
+      '%%EOF',
+    ].join('\n');
+
+    const { messages, logs } = await runExtraction({
+      files: [{ name: 'stall.pdf', content: pdf }],
+      resourceOpts: {
+        pathPattern: '*',
+        formats: ['pdf'],
+        pdf: { timeout_seconds: 1, isolation: 'worker' },
+      },
+    });
+    const errors = messages.filter(
+      (m) => m.type === 'RECORD' && m.stream === 'docs__parse_errors'
+    ) as unknown as { record: { error_code: string; error_message: string } }[];
+    expect(errors.map((m) => m.record.error_code)).toEqual(['file_too_large']);
+    expect(errors[0]?.record.error_message).toContain('1000 ms time limit');
+    expect(logs.match(/PDF files are parsed in a worker thread/g)).toHaveLength(1);
   });
 
   it('on_error: skip does NOT bookmark a parser-failure file (allows retry on re-run)', async () => {

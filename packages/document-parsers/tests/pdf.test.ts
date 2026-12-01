@@ -9,7 +9,14 @@ import { createDefaultRegistry, pdfParser } from '../src/index.js';
 import type { ParseError, ParsedDocument } from '../src/index.js';
 import { spawn } from 'node:child_process';
 
-import { pdfChildCommand, probeChildSupport } from '../src/parsers/pdf-child-runner.js';
+import { build } from 'esbuild';
+import net from 'node:net';
+
+import {
+  pdfChildCommand,
+  probeChildSupport,
+  runPdfChild,
+} from '../src/parsers/pdf-child-runner.js';
 import {
   createPdfParser,
   pdfParseConcurrency,
@@ -469,6 +476,18 @@ describe('pdfParser layout', () => {
     expect(await parseText(pdf)).toBe('First line\nsecond line\n\nNext paragraph');
   });
 
+  it('keeps double-spaced lines together and a raised footnote mark on its line', async () => {
+    const pdf = layoutPdf(
+      'BT /F1 12 Tf 24 TL 72 700 Td (First double spaced line) Tj T* (second double spaced line) Tj ' +
+        'T* (third line) Tj T* (fourth line) Tj T* (fifth line) Tj ET ' +
+        'BT /F1 12 Tf 72 500 Td (See the note) Tj 7.2 Ts ( 1) Tj 0 Ts ( for details) Tj ET'
+    );
+
+    expect(await parseText(pdf)).toBe(
+      'First double spaced line\nsecond double spaced line\nthird line\nfourth line\nfifth line\n\nSee the note 1 for details'
+    );
+  });
+
   it('adds the text of comments, FreeText annotations and text and choice fields', async () => {
     const pdf = buildPdf({
       1: '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R 8 0 R] >> >>',
@@ -606,18 +625,13 @@ const permissionModel = process.allowedNodeEnvironmentFlags.has('--permission');
 
 /** Runs `program` in a child started exactly as the parser starts one, and returns its report. */
 async function runInLockedChild(program: string): Promise<Record<string, string>> {
-  const { command, args } = pdfChildCommand(64);
-  const child = spawn(command, [...args], {
-    stdio: ['pipe', 'ignore', 'ignore', 'ipc'],
-    serialization: 'advanced',
-    env: {},
-  });
+  const { command, args } = pdfChildCommand(256, 10);
+  const child = spawn(command, [...args], { stdio: ['pipe', 'ignore', 'ignore', 'pipe'], env: {} });
   child.stdin.end(program);
-  const report = await new Promise<Record<string, string>>((resolve) =>
-    child.once('message', (message) => resolve(message as Record<string, string>))
-  );
+  let output = '';
+  for await (const chunk of child.stdio[3] as AsyncIterable<Buffer>) output += chunk.toString();
   child.kill('SIGKILL');
-  return report;
+  return JSON.parse(output) as Record<string, string>;
 }
 
 describe('pdfParser process isolation', () => {
@@ -631,11 +645,11 @@ describe('pdfParser process isolation', () => {
         const attempt = (run) => { try { run(); return 'allowed'; } catch (error) { return error.code ?? 'failed'; } };
         const fs = process.getBuiltinModule('fs');
         const childProcess = process.getBuiltinModule('child_process');
-        process.send({
+        new (process.getBuiltinModule('net').Socket)({ fd: 3, writable: true }).end(JSON.stringify({
           read: attempt(() => fs.readFileSync(process.execPath)),
           write: attempt(() => fs.writeFileSync('pdf-child-probe.txt', 'x')),
           spawn: attempt(() => childProcess.execFileSync(process.execPath, ['--version'])),
-        });
+        }));
       `);
     expect(report).toEqual({
       read: 'ERR_ACCESS_DENIED',
@@ -685,4 +699,123 @@ describe('pdfParser process isolation', () => {
       expect(flat(await parseText(plainPages(['After the limit'])))).toBe('After the limit');
     }
   );
+});
+
+/** A child program that answers on the pipe with `body`, after reading the request. */
+function respondingChild(body: string): string {
+  return `
+    const pipe = new (process.getBuiltinModule('net').Socket)({ fd: 3, readable: true, writable: true });
+    pipe.once('data', () => { ${body} });
+  `;
+}
+
+/** Bundles the parser's guards with `probe`, which runs after them and reports over the pipe. */
+async function guardedProbe(probe: string): Promise<string> {
+  const result = await build({
+    stdin: {
+      contents: `
+        import { blockOutsideAccess } from './src/parsers/pdf-sandbox-guards.ts';
+        const net = process.getBuiltinModule('net');
+        const pipe = new net.Socket({ fd: 3, readable: true, writable: true });
+        blockOutsideAccess();
+        const attempt = async (run) => { try { await run(); return 'allowed'; } catch (error) { return 'blocked'; } };
+        ${probe}
+      `,
+      resolveDir: new URL('..', import.meta.url).pathname,
+      loader: 'ts',
+    },
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    write: false,
+    logLevel: 'silent',
+  });
+  return result.outputFiles[0]!.text;
+}
+
+describe('pdfParser child process boundaries', () => {
+  const limits = { ...PDF_SECURITY_LIMITS, timeoutMs: 5_000, timeoutMsPerMb: 0 };
+  const pdf = plainPages(['Hostile child']);
+
+  it.skipIf(!permissionModel)(
+    'survives a child that sends an oversized, malformed or extra response',
+    async () => {
+      const oversized = await runPdfChild(
+        pdf,
+        limits,
+        respondingChild(
+          'const h = Buffer.alloc(4); h.writeUInt32BE(0x7fffffff); pipe.write(h); pipe.write(Buffer.alloc(1 << 20));'
+        )
+      );
+      expect(oversized).toMatchObject({ status: 'failed' });
+      const garbage = await runPdfChild(
+        pdf,
+        limits,
+        respondingChild(
+          "const h = Buffer.alloc(4); h.writeUInt32BE(5); pipe.end(Buffer.concat([h, Buffer.from('xxxxx')]));"
+        )
+      );
+      expect(garbage).toMatchObject({ status: 'failed' });
+      const extra = await runPdfChild(
+        pdf,
+        limits,
+        respondingChild(
+          "const v8 = process.getBuiltinModule('v8'); const b = v8.serialize({ status: 'error', reason: 'corrupt' }); const h = Buffer.alloc(4); h.writeUInt32BE(b.length); pipe.end(Buffer.concat([h, b, Buffer.from('more')]));"
+        )
+      );
+      expect(extra).toMatchObject({ status: 'failed' });
+      const silent = await runPdfChild(pdf, limits, respondingChild('process.exit(0);'));
+      expect(silent).toMatchObject({ status: 'failed' });
+      expect(flat(await parseText(pdf))).toBe('Hostile child');
+    }
+  );
+
+  it.skipIf(!permissionModel)('bounds a child by the kernel even if nothing kills it', async () => {
+    const { command, args } = pdfChildCommand(64, 1);
+    const child = spawn(command, [...args], {
+      stdio: ['pipe', 'ignore', 'ignore', 'pipe'],
+      env: {},
+    });
+    child.stdin.end('for (;;) {}');
+    const started = performance.now();
+    const signal = await new Promise<NodeJS.Signals | null>((resolve) =>
+      child.once('exit', (_code, exitSignal) => resolve(exitSignal))
+    );
+    expect(['SIGXCPU', 'SIGKILL']).toContain(signal);
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+
+  it.skipIf(!permissionModel)(
+    'blocks what the permission model leaves open, once the guards are in place',
+    async () => {
+      const report = await runInLockedChild(
+        await guardedProbe(`
+          const result = {
+            sqlite: await attempt(() => { const s = process.getBuiltinModule('sqlite'); if (!s) throw new Error(); new s.DatabaseSync(':memory:'); }),
+            killParent: await attempt(() => process._kill(process.ppid, 0)),
+            signal: await attempt(() => process.kill(process.ppid, 0)),
+            resolver: await attempt(() => new (process.getBuiltinModule('dns').Resolver)()),
+            dnsPromises: await attempt(() => import('node:dns/promises').then((d) => d.lookup('localhost'))),
+            tracing: await attempt(() => import('node:trace_events').then((t) => t.createTracing({ categories: ['node'] }))),
+            heapSnapshot: await attempt(() => import('node:v8').then((v8) => v8.writeHeapSnapshot())),
+            connect: await attempt(() => import('node:net').then((n) => n.connect(9, '127.0.0.1'))),
+            fetch: await attempt(() => fetch('http://127.0.0.1:9/')),
+          };
+          pipe.end(JSON.stringify(result));
+        `)
+      );
+      expect(Object.values(report)).toEqual(Array(Object.keys(report).length).fill('blocked'));
+    }
+  );
+
+  it("leaves the host thread's own modules alone after a worker parse", async () => {
+    const connect = net.connect;
+    const fetchBefore = globalThis.fetch;
+    const killBefore = process.kill;
+    const worker = createPdfParser(PDF_SECURITY_LIMITS, { isolation: 'worker' });
+    expect(await worker.parse(pdf, baseOpts)).toMatchObject({ status: 'parsed' });
+    expect(net.connect).toBe(connect);
+    expect(globalThis.fetch).toBe(fetchBefore);
+    expect(process.kill).toBe(killBefore);
+  });
 });

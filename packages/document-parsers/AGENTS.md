@@ -19,20 +19,24 @@ used by extractor document resources.
   move or reread the hidden element around it. It stays linear with a capped stack.
 - The built-in parser surface extracts text from PDF, DOCX, PPTX, HTML, Markdown,
   text, and email without requiring hosted services.
-- PDF text comes from pdf.js (`unpdf`'s build, a pinned dev dependency). Each file is
-  parsed in a new child process started from `process.execPath` with `--permission` and no
-  grants, an empty environment, the program on stdin and the request and result over
-  advanced-serialization IPC; one parse at a time per process by default. When no such
-  child can start, decided once per process and never because of a file, it falls back to
-  a worker thread. `scripts/pdf-worker-bundle.mjs` inlines the entry (`pdf-worker.ts`)
-  and pdf.js into one module string used by both modes. Keep it that way: no file paths.
-- Inside the child or worker, `pdf-sandbox-guards.ts` replaces `fetch`, WebSocket, the
-  network built-ins, `process.binding`, `process.kill` and `process.getBuiltinModule`
-  before pdf.js loads; it is the only network barrier on Node 24. pdf.js gets bytes only
-  and a data factory that refuses every external data request.
-- The parent validates every message and writes every error message. A child is killed
-  on its time limit or when its own resident memory (by pid) passes the limit; a worker
-  is measured with `getHeapStatistics`. Each breach returns `file_too_large`.
+- PDF text comes from pdf.js (`unpdf`'s build, a pinned dev dependency). On Linux and
+  macOS each file is parsed in a new child process: `/bin/sh` sets `ulimit -t` and execs
+  `process.execPath` with `--permission`, no grants, `--no-experimental-sqlite`, a heap
+  flag and an empty environment. The command is passed as positional parameters, never
+  in the script text. The program comes on stdin; the request and the result are
+  length-prefixed frames on a plain pipe at fd 3 (`pdf-child-protocol.ts`), never Node
+  IPC. One parse at a time per process by default.
+- A child is used only where its resident memory can be read (`/proc` or `/bin/ps`).
+  Otherwise, or when no child can start, parsing falls back to a worker thread, one at a
+  time; a failed probe is retried after a minute, and a file never decides the mode.
+  `scripts/pdf-worker-bundle.mjs` inlines the entry (`pdf-worker.ts`) and pdf.js into one
+  module string used by both modes. Keep it that way: no file paths.
+- `pdf-sandbox-guards.ts` replaces outward functions before pdf.js loads, in both modes:
+  file, process, network, DNS, inspector, trace and SQLite modules, process signals and
+  `_kill`, heap snapshots, `process.binding` and `process.getBuiltinModule`. It covers what
+  the permission model leaves open and is the only network barrier on Node 24.
+- The parent caps the response size before buffering, validates its shape and writes
+  every error message. Each limit breach returns `file_too_large`.
 - Changing `unpdf` needs the reviewed entry in the repository's release
   `embedded-notices.json` re-keyed: the bundled file hash, the vendored pdf.js version
   and the embedded licences.

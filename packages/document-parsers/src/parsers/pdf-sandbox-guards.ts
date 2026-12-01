@@ -18,17 +18,59 @@ export function outsideAccess(): never {
 
 const GLOBAL_ENTRY_POINTS = ['fetch', 'WebSocket', 'EventSource', 'XMLHttpRequest'] as const;
 
-const PROCESS_ENTRY_POINTS = ['binding', '_linkedBinding', 'dlopen', 'kill'] as const;
+const PROCESS_ENTRY_POINTS = [
+  'binding',
+  '_linkedBinding',
+  'dlopen',
+  'kill',
+  '_kill',
+  '_debugProcess',
+  '_debugEnd',
+  'setuid',
+  'setgid',
+  'seteuid',
+  'setegid',
+  'setgroups',
+  'initgroups',
+  'loadEnvFile',
+  'chdir',
+] as const;
 
-/** Network functions of Node built-ins, replaced on the module's exports. */
-const NETWORK_EXPORTS: readonly (readonly [string, readonly string[]])[] = [
+/** Built-ins whose every function is replaced: none of them is needed while a PDF is read. */
+const BLOCKED_MODULES = [
+  'fs',
+  'fs/promises',
+  'child_process',
+  'cluster',
+  'dns',
+  'dns/promises',
+  'dgram',
+  'http',
+  'https',
+  'http2',
+  'inspector',
+  'inspector/promises',
+  'trace_events',
+  'wasi',
+  'sqlite',
+] as const;
+
+/** Functions replaced on built-ins that the parser still uses in part. */
+const BLOCKED_EXPORTS: readonly (readonly [string, readonly string[]])[] = [
   ['net', ['connect', 'createConnection', 'createServer']],
   ['tls', ['connect', 'createServer', 'createSecureContext']],
-  ['http', ['request', 'get', 'createServer']],
-  ['https', ['request', 'get', 'createServer']],
-  ['http2', ['connect', 'createServer', 'createSecureServer']],
-  ['dgram', ['createSocket']],
-  ['dns', ['lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny']],
+  ['v8', ['writeHeapSnapshot', 'setFlagsFromString', 'setHeapSnapshotNearHeapLimit']],
+  ['os', ['setPriority']],
+  ['crypto', ['setEngine']],
+  ['module', ['register', 'registerHooks', 'createRequire']],
+  ['worker_threads', ['Worker']],
+];
+
+/** Prototype methods that open connections or listen, whatever created the object. */
+const BLOCKED_METHODS: readonly (readonly [string, string, readonly string[]])[] = [
+  ['net', 'Socket', ['connect']],
+  ['net', 'Server', ['listen']],
+  ['dgram', 'Socket', ['bind', 'send', 'connect']],
 ];
 
 function replace(owner: object, key: string): void {
@@ -45,26 +87,48 @@ function replace(owner: object, key: string): void {
   }
 }
 
+function loadBuiltin(
+  getBuiltinModule: (name: string) => unknown,
+  name: string
+): Record<string, unknown> | undefined {
+  try {
+    return getBuiltinModule(`node:${name}`) as Record<string, unknown> | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Replaces every outward entry point that code in this thread or process can
- * reach. `process.getBuiltinModule` goes last, because the network built-ins
- * are reached through it.
+ * reach. `process.getBuiltinModule` goes last, because the built-ins are
+ * reached through it.
  */
 export function blockOutsideAccess(): void {
-  const getBuiltinModule = process.getBuiltinModule.bind(process);
-  for (const [name, keys] of NETWORK_EXPORTS) {
-    const exports = getBuiltinModule(name) as Record<string, unknown> | undefined;
+  const getBuiltinModule = process.getBuiltinModule.bind(process) as (name: string) => unknown;
+  for (const name of BLOCKED_MODULES) {
+    const exports = loadBuiltin(getBuiltinModule, name);
     if (!exports) continue;
-    for (const key of keys) replace(exports, key);
+    for (const key of Object.getOwnPropertyNames(exports)) {
+      if (typeof exports[key] === 'function') replace(exports, key);
+    }
   }
-  const net = getBuiltinModule('net') as { Socket?: { prototype: object } } | undefined;
-  if (net?.Socket) replace(net.Socket.prototype, 'connect');
-  const dgram = getBuiltinModule('dgram') as { Socket?: { prototype: object } } | undefined;
-  if (dgram?.Socket) {
-    replace(dgram.Socket.prototype, 'bind');
-    replace(dgram.Socket.prototype, 'send');
+  for (const [name, keys] of BLOCKED_EXPORTS) {
+    const exports = loadBuiltin(getBuiltinModule, name);
+    if (exports) for (const key of keys) replace(exports, key);
   }
-  (getBuiltinModule('module') as { syncBuiltinESMExports?: () => void }).syncBuiltinESMExports?.();
+  for (const [name, className, methods] of BLOCKED_METHODS) {
+    const exports = loadBuiltin(getBuiltinModule, name);
+    const prototype = (exports?.[className] as { prototype?: object } | undefined)?.prototype;
+    if (prototype) for (const method of methods) replace(prototype, method);
+  }
+  const moduleExports = loadBuiltin(getBuiltinModule, 'module') as
+    { syncBuiltinESMExports?: () => void } | undefined;
+  moduleExports?.syncBuiltinESMExports?.();
+  const report = (process as { report?: object }).report;
+  if (report) {
+    replace(report, 'getReport');
+    replace(report, 'writeReport');
+  }
   for (const key of GLOBAL_ENTRY_POINTS) replace(globalThis, key);
   for (const key of PROCESS_ENTRY_POINTS) replace(process, key);
   replace(process, 'getBuiltinModule');

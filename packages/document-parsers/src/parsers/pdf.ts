@@ -1,6 +1,6 @@
 import type { DocumentParser, ParseOptions, ParseResult } from '../types.js';
 
-import { pdfChildSupport, runPdfChild } from './pdf-child-runner.js';
+import { maxChildInputBytes, pdfChildSupport, runPdfChild } from './pdf-child-runner.js';
 import { MB, PDF_SECURITY_LIMITS } from './pdf-limits.js';
 import type { PdfParserLimits } from './pdf-limits.js';
 import type { PdfRunOutcome } from './pdf-worker-message.js';
@@ -79,7 +79,14 @@ export function createPdfParser(
       if (requested === 'child' && !(await pdfChildSupport()).available) {
         return pdfError('parser_internal_error', 'Could not start the PDF parser process');
       }
-      await acquireParseSlot(limits.maxConcurrentParses);
+      if (mode === 'child' && input.byteLength > maxChildInputBytes(limits)) {
+        return pdfError(
+          'file_too_large',
+          `File ${input.byteLength} bytes is too large to parse within the ${limits.maxMemoryMb} MB PDF memory limit`
+        );
+      }
+      // Worker threads share the host's memory, so they run one at a time whatever the cap.
+      await acquireParseSlot(mode === 'worker' ? 1 : limits.maxConcurrentParses);
       let outcome: PdfRunOutcome;
       try {
         outcome =

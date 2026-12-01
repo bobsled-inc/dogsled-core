@@ -106,11 +106,23 @@ checks against the bundled code. It also pins the hash of the bundled file, so a
 carries and re-keys the entry.
 
 pdf.js changes only when `unpdf` releases, usually a few weeks after pdf.js. Dependabot
-proposes minor and patch versions of `unpdf` but not majors. When a pdf.js advisory
-appears, check the
-[advisories for `pdfjs-dist`](https://github.com/advisories?query=pdfjs-dist) against
-the reviewed version. If `unpdf` doesn't ship a fixed pdf.js in time, bundle
-`pdfjs-dist` directly in the same build step.
+proposes minor and patch versions of `unpdf` but not majors. No tool watches pdf.js for
+advisories, so the release owner checks by hand, before each release and every Monday with
+the weekly dependency review:
+
+- Look up `pdfjs-dist` in the [GitHub Advisory Database](https://github.com/advisories?query=pdfjs-dist)
+  and on [OSV](https://osv.dev/list?q=pdfjs-dist&ecosystem=npm), and read the
+  [pdf.js security advisories](https://github.com/mozilla/pdf.js/security/advisories).
+- Compare each affected range with the `vendored` version of `pdfjs-dist` recorded for
+  `unpdf` in `scripts/release/embedded-notices.json`.
+- When the recorded version is affected, update `unpdf` to a release that bundles a fixed
+  pdf.js, or bundle `pdfjs-dist` directly in the same build step if `unpdf` doesn't ship
+  one in time.
+
+To update `unpdf`, change its catalog pin, rebuild, and re-key its entry in
+`embedded-notices.json`: the hash of the bundled `dist/pdfjs.mjs`, the vendored pdf.js
+version, and the reviewed licence files. The third-party notices check and the parser's
+version test fail until all three match.
 
 ## Security-fix release-age exemptions
 
