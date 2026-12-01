@@ -8,7 +8,7 @@ const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH =
   process.env.ENTITY_RESOLUTION_EXAMPLE_DB_PATH ??
   path.join(ROOT_DIR, '.tmp', 'entity-resolution.duckdb');
-const SEED_VERSION = 'entity-resolution-sdk-v1';
+const SEED_VERSION = 'entity-resolution-sdk-v2';
 
 let runnerPromise;
 
