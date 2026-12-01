@@ -263,6 +263,41 @@ setting or the pipeline's `embed` block changed, or when a new Dogsled version p
 the format differently. To parse, chunk, and embed every file again, run one time with
 `--full-refresh`.
 
+### PDF text and limits
+
+Dogsled reads PDF text with Mozilla's pdf.js, in a separate worker thread for each file.
+Text comes page by page in reading order, with spaces between words, a line break at
+the end of each line, and a blank line between pages. Text typed into FreeText
+annotations and the values of text form fields are added to their page. Dogsled does no
+OCR, so a scanned PDF with no text layer loads with empty text.
+
+Each file must stay within these limits. A file that passes one is stopped, and
+`__parse_errors` records it as `file_too_large` with the limit in the message. The run
+goes on with the next file.
+
+| Limit                                                 | Value                                                        |
+| ----------------------------------------------------- | ------------------------------------------------------------ |
+| Pages                                                 | 10,000                                                       |
+| Extracted text                                        | 8,388,608 characters                                         |
+| Time                                                  | 30 seconds plus 1 second per MB of the file, up to 5 minutes |
+| Memory of the parsing thread                          | 1,024 MB                                                     |
+| Growth of the process's memory while the file is read | 1,024 MB                                                     |
+
+The time limit grows with the file size, so it follows `parse.max_file_size_mb`. The
+memory check covers the whole process, so other work running at the same time counts
+toward it.
+
+Other PDFs go to `__parse_errors` as follows:
+
+- `encrypted_input`: the file is encrypted.
+- `corrupt_input`: the file isn't a PDF, or pdf.js can't read its structure.
+- `unsupported_format`: the file has no readable text, only text in fonts that have no
+  Unicode map, which would come out as control or private-use characters. In a file that
+  also has readable text, Dogsled drops only those runs of text.
+
+Text in fonts that rely on a predefined CJK character map and embed no Unicode map comes
+out empty, because Dogsled doesn't ship the data files that pdf.js needs for them.
+
 ### Hidden HTML content
 
 The HTML parser, which also reads the HTML body of an email, drops the content of
@@ -303,7 +338,8 @@ The `paragraph` strategy follows these rules:
   the blank lines between them.
 - Dogsled cuts a paragraph longer than `max_tokens` the way that `recursive` cuts it.
   Only a single character that takes more tokens than `max_tokens` makes a longer chunk.
-  PDF text usually has no blank lines, so `paragraph` cuts it by size.
+  PDF text has a blank line between pages and usually none within a page, so
+  `paragraph` cuts it by page and then by size.
 - A short last paragraph joins the chunk before it when both fit in `max_tokens`.
 - Chunks don't overlap: `overlap_tokens` must be 0 or left out.
 
