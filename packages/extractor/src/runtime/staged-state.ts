@@ -125,8 +125,7 @@ export async function commitStagedState(backend: StateStore, file: string): Prom
     });
   if (taken !== undefined) {
     throw new ExtractorTransientError(
-      `The saved state of "${taken}" changed while this run was embedding and loading, so its ` +
-        'new state was not saved.'
+      `The saved state of "${taken}" changed during this run, so its new state was not saved.`
     );
   }
   // The backend saves over the state it just loaded, or refuses.
