@@ -303,10 +303,10 @@ export function registerExtractCommand(program: Command): void {
           }
           const integration = applyDefaultViaOverride(integrationResult.spec, opts.defaultVia);
           // Other sources keep their own order: a CDC slot moves with the saved state.
-          const stagesState = opts.stagedState !== undefined && isFileStorageSource(integration);
-          const runStateStore = stagesState
-            ? openStagedState(ctx.cwd, stateStore, state, opts)
-            : stateStore;
+          const runStateStore =
+            opts.stagedState !== undefined && isFileStorageSource(integration)
+              ? openStagedState(ctx.cwd, stateStore, state, opts)
+              : stateStore;
           let hostEnvNames: string[] | undefined;
           if (opts.hostEnvNamesJson !== undefined) {
             let names: unknown;
@@ -497,7 +497,6 @@ export function registerExtractCommand(program: Command): void {
                 logger,
                 state,
                 stateStore: runStateStore,
-                stagesState,
                 batchDir: path.join(ctx.cwd, ctx.config.batch_dir),
                 cliInputs,
                 resourceInputsMap,

@@ -59,7 +59,7 @@ import {
   type PipelineExecutionStage,
   type StartedPipelineChild,
 } from './pipeline-control.js';
-import { buildPipelineExtractArgs } from './pipeline-extract-args.js';
+import { buildPipelineExtractArgs, stagedStatePath } from './pipeline-extract-args.js';
 import {
   buildExtractEnv,
   capturedStateSource,
@@ -384,13 +384,7 @@ async function runSingleDestPipeline(
   const extractInvocation = resolveCliInvocation(
     'extract',
     metaUrl,
-    buildPipelineExtractArgs(
-      resourceNames,
-      options,
-      preparedEmbed,
-      { deferred: false, stagedIn: preparedEmbed?.tmpDir },
-      childEnv
-    )
+    buildPipelineExtractArgs(resourceNames, options, preparedEmbed, false, childEnv)
   );
   const loadInvocation = resolveCliInvocation('load', metaUrl, buildLoadArgs(options));
   const extractEnv = await buildExtractEnv(childEnv);
@@ -644,17 +638,13 @@ async function runMultiDestPipeline(
     logStream
   );
 
-  const extractInvocation = resolveCliInvocation(
-    'extract',
-    metaUrl,
-    buildPipelineExtractArgs(
-      resourceNames,
-      options,
-      preparedEmbed,
-      { deferred: true, stagedIn: captureDir },
-      childEnv
-    )
-  );
+  // A file source keeps its state in the capture folder: its STATE messages leave out the files
+  // it read. The commit after the loads saves it from there.
+  const extractInvocation = resolveCliInvocation('extract', metaUrl, [
+    ...buildPipelineExtractArgs(resourceNames, options, preparedEmbed, true, childEnv),
+    '--staged-state',
+    stagedStatePath(captureDir),
+  ]);
   const embedInvocation = preparedEmbed
     ? resolveCliInvocation('embed', metaUrl, buildEmbedArgs(preparedEmbed.configPath, options))
     : undefined;
