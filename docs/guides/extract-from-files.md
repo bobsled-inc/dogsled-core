@@ -282,7 +282,7 @@ goes on with the next file.
 | Pages                                                 | 10,000                                                       |
 | Extracted text                                        | 8,388,608 characters                                         |
 | Time                                                  | 30 seconds plus 1 second per MB of the file, up to 5 minutes |
-| Memory of the parsing thread                          | 1,024 MB                                                     |
+| Memory of the parsing thread                          | 1,024 MB (never set below 64 MB)                             |
 | Growth of the process's memory while the file is read | 1,024 MB                                                     |
 
 The time limit grows with the file size, so it follows `parse.max_file_size_mb`. The

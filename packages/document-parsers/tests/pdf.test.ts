@@ -389,13 +389,27 @@ describe('pdfParser refusals and limits', () => {
 
   it('stops a document at the memory limits, and the next document still parses', async () => {
     const pdf = plainPages(['After the limit']);
+    const objects: Record<number, PdfObject> = {
+      1: '<< /Type /Catalog /Pages 2 0 R >>',
+      2: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      3: `<< /Type /Page /Parent 2 0 R /Resources << /Font << ${HELVETICA} >> >> /Contents 4 0 R /Annots 5 0 R >>`,
+      4: { dict: '', stream: stream('BT /F1 12 Tf 72 720 Td (Notes) Tj ET') },
+    };
+    const notes: string[] = [];
+    for (let i = 0; i < 40_000; i += 1) {
+      objects[10 + i] =
+        '<< /Type /Annot /Subtype /FreeText /Rect [0 0 10 10] /Contents (note) /DA (/Helv 9 Tf) >>';
+      notes.push(`${10 + i} 0 R`);
+    }
+    objects[5] = `[${notes.join(' ')}]`;
+    const heavy = buildPdf(objects);
 
     const heap = await createPdfParser({ ...PDF_SECURITY_LIMITS, maxWorkerHeapMb: 1 }).parse(
-      pdf,
+      heavy,
       baseOpts
     );
     expect(heap).toMatchObject({ status: 'error', errorCode: 'file_too_large' });
-    expect((heap as ParseError).message).toContain('memory limit');
+    expect((heap as ParseError).message).toContain('64 MB memory limit');
 
     const growth = await createPdfParser({ ...PDF_SECURITY_LIMITS, maxMemoryGrowthMb: 0 }).parse(
       pdf,

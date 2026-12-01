@@ -25,7 +25,11 @@ export interface PdfParserLimits {
   readonly timeoutMsPerMb: number;
   /** Upper bound on the time for one document. */
   readonly maxTimeoutMs: number;
-  /** V8 heap of the worker (`resourceLimits.maxOldGenerationSizeMb`). */
+  /**
+   * V8 heap of the worker (`resourceLimits.maxOldGenerationSizeMb`). Values below
+   * 64 MB are raised to 64 MB: V8 aborts the whole process when a new thread's
+   * heap is too small to start.
+   */
   readonly maxWorkerHeapMb: number;
   /** Growth of the process's resident memory while the document is read. */
   readonly maxMemoryGrowthMb: number;
@@ -44,6 +48,7 @@ export const PDF_SECURITY_LIMITS: PdfParserLimits = {
 /** Text runs dropped as unreadable before a PDF with no readable text is an error. */
 const MIN_UNREADABLE_CHARS = 20;
 const MEMORY_CHECK_INTERVAL_MS = 50;
+const MIN_WORKER_HEAP_MB = 64;
 
 let workerUrl: URL | undefined;
 
@@ -120,7 +125,7 @@ function runPdfWorker(request: PdfWorkerRequest, limits: PdfParserLimits): Promi
         stdout: true,
         stderr: true,
         resourceLimits: {
-          maxOldGenerationSizeMb: limits.maxWorkerHeapMb,
+          maxOldGenerationSizeMb: Math.max(limits.maxWorkerHeapMb, MIN_WORKER_HEAP_MB),
           maxYoungGenerationSizeMb: 64,
           stackSizeMb: 4,
         },
@@ -159,7 +164,9 @@ function runPdfWorker(request: PdfWorkerRequest, limits: PdfParserLimits): Promi
     worker.on('error', (error: Error & { code?: string }) => {
       finish(
         error.code === 'ERR_WORKER_OUT_OF_MEMORY'
-          ? limitError(`PDF parsing exceeded the ${limits.maxWorkerHeapMb} MB memory limit`)
+          ? limitError(
+              `PDF parsing exceeded the ${Math.max(limits.maxWorkerHeapMb, MIN_WORKER_HEAP_MB)} MB memory limit`
+            )
           : internalError('The PDF worker failed')
       );
     });
