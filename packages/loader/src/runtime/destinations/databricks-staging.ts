@@ -5,7 +5,10 @@
  * setting that would tag the commit. So publish stamps every row with one publish time, kept in a
  * staging table property, and inserts with INSERT INTO ... REPLACE WHERE `_dogsled_loaded_at` is
  * that time: a retry replaces the rows an earlier try inserted. REPLACE slices join the same
- * predicate, so their delete commits with the insert.
+ * predicate, so their delete commits with the insert. That insert reads the target, so a Delta
+ * write conflict can fail it; the kept publish time makes it safe to send again. A schema whose
+ * tables `system.information_schema` does not list, such as `hive_metastore`, loads directly:
+ * there, a missing staging table could not be told from a published one.
  */
 
 import { randomInt } from 'node:crypto';
@@ -23,6 +26,7 @@ import {
   quoteDatabricksStringLiteral,
 } from './databricks.js';
 import { readJsonlRecords } from '../jsonl.js';
+import { withRetry } from '../retry.js';
 
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
 import type {
@@ -38,11 +42,24 @@ const STAGED_INSERT_ROWS = 10_000;
 /** Bytes of VALUES per INSERT, well under the size of one SQL statement. */
 const STAGED_INSERT_BYTES = 8 * 1024 * 1024;
 const PUBLISH_AT_PROPERTY = 'dogsled_publish_at';
+const CONFLICT_ATTEMPTS = 4;
+const CONFLICT_FIRST_DELAY_MS = 5_000;
 const PUBLISH_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
 
 export function isDatabricksPermissionDenied(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /INSUFFICIENT_PERMISSIONS|PERMISSION_DENIED|does not have (?:the )?(?:permission|privilege)/i.test(
+    message
+  );
+}
+
+/**
+ * A write conflict between Delta transactions, which a repeat of the same statement can get past
+ * (Databricks's list of conflict exceptions, by class name and by error class).
+ */
+export function isDeltaConflict(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /ConcurrentAppendException|ConcurrentDeleteReadException|ConcurrentDeleteDeleteException|MetadataChangedException|DELTA_CONCURRENT_(?:APPEND|DELETE_READ|DELETE_DELETE|WRITE)|DELTA_METADATA_CHANGED/i.test(
     message
   );
 }
@@ -111,6 +128,22 @@ export class DatabricksStagingDestination
         throw new StagingNotPermittedError(
           `The Databricks principal cannot create a table in schema "${schema}".`,
           { cause: error }
+        );
+      }
+      if ((await this.columns(schema, ref.staging)).length === 0) {
+        // Publish reads "no columns" as "already published", so a schema that does not list its
+        // tables (`hive_metastore`, or one the principal may not see) cannot stage.
+        let dropped = '';
+        try {
+          await this.query(`DROP TABLE IF EXISTS ${staging}`);
+        } catch (error) {
+          dropped = ` It also could not drop the staging table ${ref.staging}: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        throw new StagingNotPermittedError(
+          `Databricks created the staging table in schema "${schema}", but ` +
+            'system.information_schema does not list it. That view lists no hive_metastore ' +
+            'tables, and only objects the principal may see, so publish could not tell a ' +
+            `missing staging table from a published one.${dropped}`
         );
       }
       return;
@@ -194,18 +227,29 @@ export class DatabricksStagingDestination
     const publishAt = await this.publishTime(staging);
     const [counted] = await this.query(`SELECT COUNT(*) AS staged FROM ${staging}`);
     const staged = Number(counted?.['staged'] ?? counted?.['STAGED'] ?? 0);
-    const targetColumns = (await this.columns(schema, table)).map(([name]) => name);
     await this.assertOwnershipBeforeMutation(schema, table);
-    await this.query(
-      buildDatabricksPublishSql({
-        target: this.qualified(schema, table),
-        staging,
-        targetColumns,
-        stagingColumns: new Set(stagingColumns.map(([name]) => name)),
-        publishAt,
-        fullRefresh: unit.strategy === 'full_refresh',
-        ...(unit.replace ? { replace: unit.replace } : {}),
-      })
+    // The statement reads the target, so a write that lands meanwhile can fail it. The target's
+    // columns are read again with each try, in case that write changed them.
+    await withRetry(
+      async () => {
+        const targetColumns = (await this.columns(schema, table)).map(([name]) => name);
+        await this.query(
+          buildDatabricksPublishSql({
+            target: this.qualified(schema, table),
+            staging,
+            targetColumns,
+            stagingColumns: new Set(stagingColumns.map(([name]) => name)),
+            publishAt,
+            fullRefresh: unit.strategy === 'full_refresh',
+            ...(unit.replace ? { replace: unit.replace } : {}),
+          })
+        );
+      },
+      {
+        retryable: isDeltaConflict,
+        maxAttempts: CONFLICT_ATTEMPTS,
+        initialDelayMs: CONFLICT_FIRST_DELAY_MS,
+      }
     );
     await this.query(`DROP TABLE IF EXISTS ${staging}`);
     return { rowsAffected: staged };

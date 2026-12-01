@@ -2,11 +2,13 @@
  * Staged mode for ClickHouse. Rows wait in a staging table made AS the target, with its columns,
  * engine, partition and order keys, so whole partitions can move from it. An append moves each
  * staged partition into the target with MOVE PARTITION, which takes it out of staging, so a retry
- * moves only what is left. A full refresh swaps the tables with EXCHANGE TABLES on Atomic and
- * Shared databases, and elsewhere replaces each partition with REPLACE PARTITION and drops the
- * target partitions staging lacks. These operations move parts as they are, so
- * `_dogsled_loaded_at` keeps the staging load time, and they fire no materialized view: a target
- * that feeds one, or a replicated one, loads directly instead.
+ * moves only what is left, and drops staging only once it is empty. A full refresh swaps the
+ * tables with EXCHANGE TABLES on Atomic and Shared databases, and elsewhere replaces each
+ * partition with REPLACE PARTITION and drops the target partitions staging lacks. These
+ * operations move parts as they are, so `_dogsled_loaded_at` keeps the staging load time, and
+ * they fire no materialized view. So a target loads directly instead when it feeds one, is
+ * replicated, has an engine other than a MergeTree (only those have partitions to move), or is
+ * one that the user lacks the privileges to publish to.
  */
 
 import { sanitizeSchemaName, sanitizeTableName, StagingNotPermittedError } from './database.js';
@@ -34,6 +36,26 @@ const STAGED_INSERT_ROWS = 10_000;
 /** Staging's comment once publish deleted the REPLACE slices, so a retry does not delete again. */
 export const SLICES_DELETED_COMMENT = 'dogsled: REPLACE slices deleted';
 const EXCHANGE_PREFIX = 'dogsled-exchange:';
+/** Only a MergeTree-family engine (`MergeTree`, `ReplacingMergeTree`, ...) has partitions to move. */
+const MERGE_TREE = /MergeTree$/;
+/**
+ * What staged publish asks of the user, by ClickHouse's privilege names, from its sources
+ * (InterpreterAlterQuery.cpp and InterpreterRenameQuery.cpp): `MOVE PARTITION ... TO TABLE` needs
+ * ALTER MOVE PARTITION on staging and INSERT on the target; `REPLACE PARTITION ... FROM` needs
+ * SELECT on staging, and ALTER DELETE and INSERT on the target; `ALTER ... DELETE` and
+ * `DROP PARTITION` need ALTER DELETE; `MODIFY COMMENT` needs ALTER MODIFY COMMENT; `EXCHANGE
+ * TABLES` needs SELECT, DROP TABLE, CREATE TABLE and INSERT on both tables. Staging and the
+ * target are both held to the whole list, whichever way a table publishes.
+ */
+const PUBLISH_PRIVILEGES = [
+  'SELECT',
+  'INSERT',
+  'CREATE TABLE',
+  'DROP TABLE',
+  'ALTER DELETE',
+  'ALTER MOVE PARTITION',
+  'ALTER MODIFY COMMENT',
+] as const;
 
 interface ClickHouseTableInfo {
   name: string;
@@ -52,6 +74,15 @@ export function isClickHousePermissionDenied(error: unknown): boolean {
   return (
     typeof candidate?.message === 'string' &&
     /ACCESS_DENIED|Not enough privileges/i.test(candidate.message)
+  );
+}
+
+/** A server that does not know the statement answers with a syntax error (code 62). */
+export function isClickHouseSyntaxError(error: unknown): boolean {
+  const candidate = error as { code?: unknown; type?: unknown; message?: unknown } | null;
+  if (String(candidate?.code) === '62' || candidate?.type === 'SYNTAX_ERROR') return true;
+  return (
+    typeof candidate?.message === 'string' && /SYNTAX_ERROR|Syntax error/i.test(candidate.message)
   );
 }
 
@@ -106,6 +137,19 @@ export class ClickHouseStagingDestination
       throw new StagingNotPermittedError(
         `ClickHouse table ${database}.${target} feeds materialized views or is replicated, ` +
           'and whole partitions cannot move into it as staged publish needs.'
+      );
+    }
+    if (info && !MERGE_TREE.test(info.engine)) {
+      throw new StagingNotPermittedError(
+        `ClickHouse table ${database}.${target} uses the ${info.engine} engine, and staged ` +
+          'publish moves whole partitions, which only MergeTree engines have.'
+      );
+    }
+    // Before staging exists: a user who cannot drop it could not clean it up either.
+    const missing = await this.missingPrivileges(database, [target, ref.staging]);
+    if (missing.length > 0) {
+      throw new StagingNotPermittedError(
+        `The ClickHouse user lacks privileges that staged publish needs: ${missing.join(', ')}.`
       );
     }
     try {
@@ -178,7 +222,10 @@ export class ClickHouseStagingDestination
       if (swapped?.staging === unit.staging) await this.comment(qualifiedTarget, swapped.original);
       return { rowsAffected: 0 };
     }
-    const counted = await this.rows(`SELECT count() AS staged FROM ${qualifiedStaging}`);
+    // After a swap, the staging name holds the old rows, and the new ones are in the target.
+    const counted = await this.rows(
+      `SELECT count() AS staged FROM ${swapped?.staging === unit.staging ? qualifiedTarget : qualifiedStaging}`
+    );
     const staged = Number(counted[0]?.['staged'] ?? 0);
 
     if (unit.strategy === 'full_refresh') {
@@ -189,13 +236,20 @@ export class ClickHouseStagingDestination
         const original = swapped ? swapped.original : (targetInfo?.comment ?? '');
         if (swapped?.staging !== unit.staging) {
           await this.comment(qualifiedStaging, exchangeComment(unit.staging, original));
-          await this.run(`EXCHANGE TABLES ${qualifiedTarget} AND ${qualifiedStaging}`);
+          await this.exchange(database, target, unit.staging);
         }
         await this.run(`DROP TABLE IF EXISTS ${qualifiedStaging}`);
         await this.comment(qualifiedTarget, original);
         return { rowsAffected: staged };
       }
       const stagedPartitions = await this.partitions(database, unit.staging);
+      if (staged > 0 && stagedPartitions.length === 0) {
+        // Dropping the partitions staging lacks would then drop all of the target's.
+        throw new Error(
+          `ClickHouse lists no partitions for ${database}.${unit.staging}, which holds ${staged} ` +
+            'rows, so the target was left as it is.'
+        );
+      }
       for (const partition of stagedPartitions) {
         await this.run(
           `ALTER TABLE ${qualifiedTarget} REPLACE PARTITION ID '${escapeStringLiteral(partition)}' FROM ${qualifiedStaging}`
@@ -220,6 +274,7 @@ export class ClickHouseStagingDestination
         `ALTER TABLE ${qualifiedStaging} MOVE PARTITION ID '${escapeStringLiteral(partition)}' TO TABLE ${qualifiedTarget}`
       );
     }
+    await this.assertEmpty(database, unit.staging);
     await this.run(`DROP TABLE IF EXISTS ${qualifiedStaging}`);
     return { rowsAffected: staged };
   }
@@ -256,6 +311,78 @@ export class ClickHouseStagingDestination
     return this.run(
       `ALTER TABLE ${qualifiedTable} MODIFY COMMENT '${escapeStringLiteral(comment)}'`
     );
+  }
+
+  /**
+   * Swap the two tables, sending the statement once. A statement the client sends again after a
+   * lost reply would swap them back and leave the old rows in the target, so EXCHANGE gets no
+   * retry. After an error, the target's comment says whether the swap happened: publish put the
+   * marker on staging first, and a swap carries it to the target.
+   */
+  private async exchange(database: string, target: string, staging: string): Promise<void> {
+    const query = `EXCHANGE TABLES ${this.qualified(database, target)} AND ${this.qualified(database, staging)}`;
+    try {
+      await this.getClient().exec({ query });
+    } catch (error) {
+      let comment = '';
+      try {
+        comment = (await this.tables(database, [target])).get(target)?.comment ?? '';
+      } catch {
+        throw error;
+      }
+      if (parseExchangeComment(comment)?.staging !== staging) throw error;
+    }
+  }
+
+  /** Staging goes only when it is empty: rows that a move left behind would go with it. */
+  private async assertEmpty(database: string, staging: string): Promise<void> {
+    const [row] = await this.rows(
+      `SELECT count() AS remaining FROM ${this.qualified(database, staging)}`
+    );
+    const remaining = Number(row?.['remaining'] ?? 0);
+    if (remaining > 0) {
+      throw new Error(
+        `ClickHouse staging table ${database}.${staging} still holds ${remaining} rows after ` +
+          'its partitions moved, so it was kept.'
+      );
+    }
+  }
+
+  /**
+   * The privileges from PUBLISH_PRIVILEGES that the user lacks, as `<privilege> on <table>`. One
+   * CHECK GRANT per table asks for all of them and answers 1 only if every one is granted; the
+   * privileges are asked one at a time only to name the ones that are missing. A client that
+   * cannot run the statement, as a custom `connectionFactory`'s may not, skips the check.
+   */
+  private async missingPrivileges(database: string, names: string[]): Promise<string[]> {
+    const client = this.getClient();
+    const execText = client.execText?.bind(client);
+    if (!execText) return [];
+    const granted = async (privileges: readonly string[], name: string): Promise<boolean> => {
+      const query = `CHECK GRANT ${privileges.join(', ')} ON ${this.qualified(database, name)}`;
+      try {
+        return (await withRetry(() => execText({ query }))).trim() === '1';
+      } catch (error) {
+        if (!isClickHouseSyntaxError(error)) throw error;
+        // An unknown privilege name is a syntax error too, so the server's words go in.
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new StagingNotPermittedError(
+          `This ClickHouse server did not accept CHECK GRANT (${reason}), so staged publish ` +
+            'cannot tell whether the user may publish.',
+          { cause: error }
+        );
+      }
+    };
+    const missing: string[] = [];
+    for (const name of names) {
+      if (await granted(PUBLISH_PRIVILEGES, name)) continue;
+      for (const privilege of PUBLISH_PRIVILEGES) {
+        if (!(await granted([privilege], name))) {
+          missing.push(`${privilege} on ${database}.${name}`);
+        }
+      }
+    }
+    return missing;
   }
 
   private async tables(

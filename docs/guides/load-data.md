@@ -323,13 +323,24 @@ Each warehouse publishes its own way:
   time and inserts with `INSERT INTO ... REPLACE WHERE` that time, so a retry replaces
   the rows an earlier try inserted. REPLACE slices are deleted in the same commit. On a
   table wider than Delta's 32 indexed columns, that check reads `_dogsled_loaded_at`
-  from every file.
+  from every file. The insert reads the target, so a Delta write conflict with another
+  writer is tried again with the same publish time. A schema that
+  `system.information_schema` does not list, such as one in `hive_metastore`, loads
+  directly: there, a missing staging table could not be told from a published one.
 - **ClickHouse.** The staging table is made `AS` the target. An append moves each
   staged partition into the target with `MOVE PARTITION`; a full refresh swaps the
   tables with `EXCHANGE TABLES` on Atomic and Shared databases, and elsewhere replaces
-  each partition. Moved rows keep the staging load time in `_dogsled_loaded_at`. These
-  moves fire no materialized view, so a target that feeds one, or a replicated target,
-  loads directly with a warning.
+  each partition. Moved rows keep the staging load time in `_dogsled_loaded_at`. The
+  swap is sent once, because a second one would swap the tables back; after an error, a
+  marker comment on the target shows whether it happened. Publish is not one
+  transaction: REPLACE slices are deleted before their new rows move in, and partitions
+  appear one at a time, so readers can see a slice missing, or old and new partitions
+  together, until publish ends. A target loads directly, with a warning, when it feeds a
+  materialized view (moved parts fire no view), is replicated, has an engine other than
+  a `MergeTree` one, or when the user lacks a privilege that publish needs on the target
+  or on the staging table: `SELECT`, `INSERT`, `CREATE TABLE`, `DROP TABLE`,
+  `ALTER DELETE`, `ALTER MOVE PARTITION` and `ALTER MODIFY COMMENT`. Staging checks them
+  with `CHECK GRANT` before it creates anything.
 
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's

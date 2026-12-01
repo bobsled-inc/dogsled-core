@@ -35,6 +35,12 @@ export interface ClickHouseClientLike {
   }>;
   command?(options: { query: string; query_params?: Record<string, unknown> }): Promise<void>;
   exec(options: { query: string; query_params?: Record<string, unknown> }): Promise<void>;
+  /**
+   * Run a statement that takes no FORMAT clause, such as CHECK GRANT, and return its reply as
+   * text. `query` cannot: the client adds a FORMAT clause to every query. A client that does not
+   * have it, such as a custom `connectionFactory`'s, cannot be asked about privileges.
+   */
+  execText?(options: { query: string }): Promise<string>;
   insert(options: {
     table: string;
     values: Array<Record<string, unknown>>;
@@ -42,6 +48,14 @@ export interface ClickHouseClientLike {
     clickhouse_settings?: Record<string, string | number | boolean | undefined>;
   }): Promise<void>;
   close(): Promise<void>;
+}
+
+/** The part of the ClickHouse client's `exec` that `execText` uses: it answers with a stream. */
+interface TextExecClient {
+  exec(options: {
+    query: string;
+    clickhouse_settings?: Record<string, string | number | boolean>;
+  }): Promise<{ stream: AsyncIterable<Buffer | string> }>;
 }
 
 export interface ClickHouseDestinationOptions {
@@ -231,6 +245,15 @@ export class ClickHouseDestination implements DatabaseDestination {
           } else {
             await executeLegacyClickHouseCommand(client, options);
           }
+        },
+        async execText(options) {
+          const { stream } = await (client as unknown as TextExecClient).exec({
+            query: options.query,
+            clickhouse_settings: { default_format: 'TabSeparated' },
+          });
+          let reply = '';
+          for await (const chunk of stream) reply += chunk.toString();
+          return reply;
         },
         async insert(options) {
           await client.insert(options);

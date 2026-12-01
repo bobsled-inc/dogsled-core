@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ClickHouseStagingDestination,
   exchangeComment,
+  isClickHouseSyntaxError,
   parseExchangeComment,
   SLICES_DELETED_COMMENT,
 } from '../../../src/runtime/destinations/clickhouse-staging.js';
@@ -23,6 +24,9 @@ const columns: SchemaColumn[] = [
 const STAGING = '_dogsled_stg_20261130_0123456789ab_orders';
 const TARGET_SQL = '`analytics`.`orders`';
 const STAGING_SQL = `\`analytics\`.\`${STAGING}\``;
+/** What publish asks of the user on each table, as `CHECK GRANT` names it. */
+const PRIVILEGES =
+  'SELECT, INSERT, CREATE TABLE, DROP TABLE, ALTER DELETE, ALTER MOVE PARTITION, ALTER MODIFY COMMENT';
 
 interface FakeTable {
   engine: string;
@@ -33,19 +37,40 @@ interface FakeTable {
   fromStaging: string[];
   columns: Array<[string, string]>;
   dependencies: string[];
+  /** The rows the table holds, when they are not the ten of each partition. */
+  rows?: number;
 }
 
-/** A ClickHouse server that keeps tables, partitions and comments, and logs every statement. */
+/**
+ * A ClickHouse server that keeps tables, partitions and comments, and logs every statement. A
+ * statement can fail before it changes anything (`failOnce`), or run and then lose its reply
+ * (`loseReply`), as a dropped connection does.
+ */
 function fakeClickHouse(
-  options: { databaseEngine?: string; dependencies?: string[]; skewKeys?: boolean } = {}
+  options: {
+    databaseEngine?: string;
+    dependencies?: string[];
+    skewKeys?: boolean;
+    /** The target's table engine. */
+    engine?: string;
+    /** Privileges that CHECK GRANT answers 0 for. */
+    denied?: string[];
+    /** A server that does not know CHECK GRANT. */
+    noCheckGrant?: boolean;
+    /** MOVE PARTITION leaves the parts in staging, as it would for rows it did not list. */
+    stuck?: boolean;
+  } = {}
 ) {
   const statements: string[] = [];
+  const grantChecks: Array<{ query: string; stagingExisted: boolean }> = [];
   const failOnce = new Set<string>();
+  const loseReply = new Set<string>();
+  const denied = new Set(options.denied ?? []);
   const tables = new Map<string, FakeTable>([
     [
       'orders',
       {
-        engine: 'MergeTree',
+        engine: options.engine ?? 'MergeTree',
         comment: "orders' table",
         sortingKey: 'id',
         partitions: ['202609', '202610'],
@@ -79,8 +104,10 @@ function fakeClickHouse(
           dependencies_table: info.dependencies,
         }));
     }
-    if (query.startsWith('SELECT count() AS staged FROM')) {
-      return [{ staged: String((tables.get(STAGING)?.partitions.length ?? 0) * 10) }];
+    const counting = /^SELECT count\(\) AS (\w+) FROM (\S+)$/.exec(query);
+    if (counting) {
+      const table = tables.get(name(counting[2]!));
+      return [{ [counting[1]!]: String(table?.rows ?? (table?.partitions.length ?? 0) * 10) }];
     }
     if (query.startsWith('SELECT engine FROM system.databases')) {
       return [{ engine: options.databaseEngine ?? 'Atomic' }];
@@ -121,7 +148,7 @@ function fakeClickHouse(
       (match = /^ALTER TABLE (\S+) MOVE PARTITION ID '([^']+)' TO TABLE (\S+)$/.exec(query))
     ) {
       const from = tables.get(name(match[1]!))!;
-      from.partitions = from.partitions.filter((id) => id !== match![2]);
+      if (!options.stuck) from.partitions = from.partitions.filter((id) => id !== match![2]);
       const into = tables.get(name(match[3]!))!;
       if (!into.partitions.includes(match[2]!)) into.partitions.push(match[2]!);
       into.fromStaging.push(match[2]!);
@@ -155,6 +182,22 @@ function fakeClickHouse(
     exec: async ({ query }) => {
       statements.push(query);
       apply(query);
+      const lost = [...loseReply].find((prefix) => query.startsWith(prefix));
+      if (lost) {
+        loseReply.delete(lost);
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
+    },
+    execText: async ({ query }) => {
+      const asked = /^CHECK GRANT (.+) ON (\S+)$/.exec(query);
+      if (options.noCheckGrant || !asked) {
+        throw Object.assign(new Error('Syntax error: failed at position 1 (CHECK)'), {
+          code: '62',
+          type: 'SYNTAX_ERROR',
+        });
+      }
+      grantChecks.push({ query, stagingExisted: tables.has(STAGING) });
+      return asked[1]!.split(', ').some((privilege) => denied.has(privilege)) ? '0\n' : '1\n';
     },
     insert: async ({ table, values }) => {
       statements.push(`INSERT ${table} ${values.length}`);
@@ -166,7 +209,7 @@ function fakeClickHouse(
     database: 'analytics',
     connectionFactory: async () => client,
   });
-  return { destination, statements, tables, failOnce };
+  return { destination, statements, grantChecks, tables, failOnce, loseReply };
 }
 
 const ref = { schema: 'analytics', table: 'orders', stagingSchema: 'analytics', staging: STAGING };
@@ -189,6 +232,9 @@ async function staged(fake: ReturnType<typeof fakeClickHouse>, partitions = ['20
   fake.statements.length = 0;
 }
 
+const created = (fake: ReturnType<typeof fakeClickHouse>) =>
+  fake.statements.some((statement) => statement.startsWith('CREATE TABLE'));
+
 describe('ClickHouse staged loads', () => {
   it('loads staging in inserts of up to 10,000 rows', async () => {
     const fake = fakeClickHouse();
@@ -208,7 +254,9 @@ describe('ClickHouse staged loads', () => {
       `INSERT ${STAGING_SQL} 10000`,
       `INSERT ${STAGING_SQL} 5000`,
     ]);
-    expect(fake.statements.some((statement) => /TRUNCATE|DELETE/.test(statement))).toBe(false);
+    expect(fake.statements.some((statement) => /TRUNCATE|DELETE WHERE/.test(statement))).toBe(
+      false
+    );
   });
 
   it('moves staged partitions, deletes REPLACE slices once, and a retry moves the rest', async () => {
@@ -231,6 +279,16 @@ describe('ClickHouse staged loads', () => {
     });
   });
 
+  it('keeps staging when rows are left in it after its partitions moved', async () => {
+    const fake = fakeClickHouse({ stuck: true });
+    await staged(fake);
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow(
+      /still holds 20 rows after its partitions moved/
+    );
+    expect(fake.tables.has(STAGING)).toBe(true);
+    expect(fake.statements.some((statement) => statement.startsWith('DROP TABLE'))).toBe(false);
+  });
+
   it('swaps a full refresh in once, and gives the target its own comment back', async () => {
     const fake = fakeClickHouse();
     await staged(fake);
@@ -250,6 +308,54 @@ describe('ClickHouse staged loads', () => {
     expect(fake.tables.has(STAGING)).toBe(false);
   });
 
+  it('reports the rows of the new target when a retry finds the tables swapped', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake, ['202610', '202611', '202612']);
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    await expect(
+      fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }))
+    ).rejects.toThrow('lost connection');
+    // The staging name holds the old table now, with two partitions; the new rows have three.
+    const retried = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(retried.rowsAffected).toBe(30);
+  });
+
+  it('sends EXCHANGE once, and reads a lost reply from the comment of the target', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    // The swap happens, and the connection drops before the answer. A statement the client sent
+    // again would swap the tables back, and publish would then drop the new rows.
+    fake.loseReply.add('EXCHANGE TABLES');
+    const published = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(published.rowsAffected).toBe(20);
+    expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toHaveLength(1);
+    expect(fake.tables.get('orders')).toMatchObject({
+      comment: "orders' table",
+      partitions: ['202610', '202611'],
+    });
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('reports an EXCHANGE that failed before it swapped, and swaps on the next try', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    fake.failOnce.add('EXCHANGE TABLES');
+    await expect(
+      fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }))
+    ).rejects.toThrow('lost connection during EXCHANGE TABLES');
+    expect(fake.tables.get('orders')).toMatchObject({
+      comment: "orders' table",
+      partitions: ['202609', '202610'],
+    });
+    await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toHaveLength(2);
+    expect(fake.tables.get('orders')).toMatchObject({
+      comment: "orders' table",
+      partitions: ['202610', '202611'],
+    });
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
   it('replaces partitions one by one where the database cannot exchange tables', async () => {
     const fake = fakeClickHouse({ databaseEngine: 'Ordinary' });
     await staged(fake);
@@ -262,13 +368,98 @@ describe('ClickHouse staged loads', () => {
     expect(fake.statements.some((statement) => statement.startsWith('EXCHANGE'))).toBe(false);
   });
 
+  it('leaves the target alone when staging holds rows but lists no partitions', async () => {
+    const fake = fakeClickHouse({ databaseEngine: 'Ordinary' });
+    await staged(fake, []);
+    fake.tables.get(STAGING)!.rows = 5;
+    await expect(
+      fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }))
+    ).rejects.toThrow(/lists no partitions/);
+    expect(fake.statements.some((statement) => statement.includes('PARTITION'))).toBe(false);
+    expect(fake.tables.get('orders')!.partitions).toEqual(['202609', '202610']);
+    expect(fake.tables.has(STAGING)).toBe(true);
+  });
+
   it('loads straight into a target that feeds materialized views', async () => {
     const fake = fakeClickHouse({ dependencies: ['orders_daily'] });
     await fake.destination.initialize();
     await expect(fake.destination.prepareStagingTable(ref, columns)).rejects.toBeInstanceOf(
       StagingNotPermittedError
     );
-    expect(fake.statements.some((statement) => statement.startsWith('CREATE TABLE'))).toBe(false);
+    expect(created(fake)).toBe(false);
+  });
+
+  it('loads straight into a replicated target', async () => {
+    const fake = fakeClickHouse({ engine: 'ReplicatedMergeTree' });
+    await fake.destination.initialize();
+    await expect(fake.destination.prepareStagingTable(ref, columns)).rejects.toBeInstanceOf(
+      StagingNotPermittedError
+    );
+    expect(created(fake)).toBe(false);
+    expect(fake.grantChecks).toEqual([]);
+  });
+
+  it('loads straight into a target whose engine has no partitions to move', async () => {
+    const fake = fakeClickHouse({ engine: 'Log' });
+    await fake.destination.initialize();
+    const failure = await fake.destination
+      .prepareStagingTable(ref, columns)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(StagingNotPermittedError);
+    expect((failure as Error).message).toContain('Log engine');
+    expect(created(fake)).toBe(false);
+  });
+
+  it('stages a target of any MergeTree engine', async () => {
+    const fake = fakeClickHouse({ engine: 'ReplacingMergeTree' });
+    await fake.destination.initialize();
+    await fake.destination.prepareStagingTable(ref, columns);
+    expect(created(fake)).toBe(true);
+  });
+
+  it('asks for the privileges publish needs, on both tables, before it creates staging', async () => {
+    const fake = fakeClickHouse();
+    await fake.destination.initialize();
+    await fake.destination.prepareStagingTable(ref, columns);
+    expect(fake.grantChecks).toEqual([
+      { query: `CHECK GRANT ${PRIVILEGES} ON ${TARGET_SQL}`, stagingExisted: false },
+      { query: `CHECK GRANT ${PRIVILEGES} ON ${STAGING_SQL}`, stagingExisted: false },
+    ]);
+    expect(created(fake)).toBe(true);
+  });
+
+  it('loads straight into the target when the user lacks a privilege publish needs', async () => {
+    const fake = fakeClickHouse({ denied: ['DROP TABLE', 'ALTER MODIFY COMMENT'] });
+    await fake.destination.initialize();
+    const failure = await fake.destination
+      .prepareStagingTable(ref, columns)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(StagingNotPermittedError);
+    const message = (failure as Error).message;
+    expect(message).toContain('DROP TABLE on analytics.orders');
+    expect(message).toContain('ALTER MODIFY COMMENT on analytics.orders');
+    expect(message).toContain(`DROP TABLE on analytics.${STAGING}`);
+    expect(message).not.toContain('SELECT on');
+    expect(created(fake)).toBe(false);
+  });
+
+  it('loads straight into the target when the server does not know CHECK GRANT', async () => {
+    const fake = fakeClickHouse({ noCheckGrant: true });
+    await fake.destination.initialize();
+    const failure = await fake.destination
+      .prepareStagingTable(ref, columns)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(StagingNotPermittedError);
+    expect((failure as Error).message).toContain('Syntax error: failed at position 1');
+    expect(created(fake)).toBe(false);
+  });
+
+  it('knows a syntax error by its code, its type or its text', () => {
+    expect(isClickHouseSyntaxError({ code: '62' })).toBe(true);
+    expect(isClickHouseSyntaxError({ type: 'SYNTAX_ERROR' })).toBe(true);
+    expect(isClickHouseSyntaxError(new Error('Syntax error: failed at position 7'))).toBe(true);
+    expect(isClickHouseSyntaxError({ code: '497' })).toBe(false);
+    expect(isClickHouseSyntaxError(new Error('socket hang up'))).toBe(false);
   });
 
   it('drops a staging table that did not get the target keys', async () => {

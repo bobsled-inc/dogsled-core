@@ -2,12 +2,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   buildDatabricksPublishSql,
   databricksPublishTime,
   DatabricksStagingDestination,
+  isDeltaConflict,
 } from '../../../src/runtime/destinations/databricks-staging.js';
 import { StagingNotPermittedError } from '../../../src/runtime/destinations/database.js';
 
@@ -29,23 +30,48 @@ const TARGET_COLUMNS: Array<[string, string]> = [
   ['_time_extracted', 'timestamp'],
   ['_dogsled_loaded_at', 'timestamp'],
 ];
+/** The load time of the rows that the target holds before publish. */
+const OLD = '2026-11-01T00:00:00.000000Z';
+const CONFLICT =
+  '[DELTA_CONCURRENT_APPEND.WITHOUT_SNAPSHOT_ISOLATION] io.delta.exceptions.ConcurrentAppendException: ' +
+  'Files were added to the root of the table by a concurrent update. Please try the operation again.';
 
-/** A SQL warehouse that keeps staging, its properties and its rows, and logs every statement. */
-function fakeDatabricks(options: { denyCreate?: boolean } = {}) {
+interface TargetRow {
+  id: number;
+  doc: string;
+  at: string;
+}
+
+/**
+ * A SQL warehouse that keeps staging, its properties and the rows of staging and of the target,
+ * and logs every statement. A statement can fail before it changes anything (`failOnce`), run and
+ * then lose its reply (`loseReply`), or meet a Delta write conflict (`conflicts` times).
+ */
+function fakeDatabricks(
+  options: { denyCreate?: boolean; hideCatalog?: boolean; conflicts?: number } = {}
+) {
   const statements: string[] = [];
   const failOnce = new Set<string>();
+  const loseReply = new Set<string>();
   const state = {
     staging: undefined as Array<[string, string]> | undefined,
+    stagingRows: [] as Array<{ id: number; doc: string }>,
     publishAt: undefined as string | undefined,
+    target: [
+      { id: 9, doc: 'a', at: OLD },
+      { id: 10, doc: 'z', at: OLD },
+    ] as TargetRow[],
+    conflicts: options.conflicts ?? 0,
   };
-  const respond = (sql: string): Record<string, unknown>[] => {
-    const failure = [...failOnce].find((prefix) => sql.startsWith(prefix));
-    if (failure) {
-      failOnce.delete(failure);
-      throw new Error(`lost connection during ${failure}`);
-    }
+  const insertHead = `INSERT INTO ${TARGET_SQL} REPLACE WHERE `;
+  const effect = (sql: string): Record<string, unknown>[] => {
     if (sql.includes('information_schema.columns')) {
-      const columnsOf = sql.includes(`'${STAGING}'`) ? (state.staging ?? []) : TARGET_COLUMNS;
+      const forStaging = sql.includes(`'${STAGING}'`);
+      const columnsOf: Array<[string, string]> = forStaging
+        ? options.hideCatalog
+          ? []
+          : (state.staging ?? [])
+        : TARGET_COLUMNS;
       return columnsOf.map(([name, type]) => ({ column_name: name, full_data_type: type }));
     }
     if (sql.startsWith(`CREATE TABLE IF NOT EXISTS ${STAGING_SQL} LIKE`)) {
@@ -55,6 +81,11 @@ function fakeDatabricks(options: { denyCreate?: boolean } = {}) {
         );
       }
       state.staging = TARGET_COLUMNS.filter(([name]) => name !== 'note');
+      state.stagingRows = [
+        { id: 1, doc: 'a' },
+        { id: 2, doc: 'b' },
+        { id: 3, doc: 'c' },
+      ];
     }
     if (sql.startsWith('SHOW TBLPROPERTIES')) {
       return [
@@ -66,9 +97,39 @@ function fakeDatabricks(options: { denyCreate?: boolean } = {}) {
     }
     const kept = /SET TBLPROPERTIES \('dogsled_publish_at' = '([^']+)'\)/.exec(sql);
     if (kept) state.publishAt = kept[1];
-    if (sql.startsWith('SELECT COUNT(*) AS staged')) return [{ staged: 3 }];
+    if (sql.startsWith('SELECT COUNT(*) AS staged')) return [{ staged: state.stagingRows.length }];
+    if (sql.startsWith(insertHead)) {
+      if (state.conflicts > 0) {
+        state.conflicts -= 1;
+        throw new Error(CONFLICT);
+      }
+      const predicate = sql.slice(insertHead.length, sql.indexOf(' SELECT '));
+      const stamp = /TIMESTAMP '([^']+)'/.exec(predicate)![1]!;
+      const listed = /`doc` IN \((.*)\)/.exec(predicate)?.[1];
+      const docs = listed ? listed.split(', ').map((value) => value.slice(1, -1)) : [];
+      state.target = state.target.filter((row) => row.at !== stamp && !docs.includes(row.doc));
+      state.target.push(...state.stagingRows.map((row) => ({ ...row, at: stamp })));
+    }
+    if (sql.startsWith(`INSERT OVERWRITE ${TARGET_SQL} SELECT`)) {
+      const stamp = /TIMESTAMP '([^']+)'/.exec(sql)![1]!;
+      state.target = state.stagingRows.map((row) => ({ ...row, at: stamp }));
+    }
     if (sql.startsWith(`DROP TABLE IF EXISTS ${STAGING_SQL}`)) state.staging = undefined;
     return [];
+  };
+  const respond = (sql: string): Record<string, unknown>[] => {
+    const failure = [...failOnce].find((prefix) => sql.startsWith(prefix));
+    if (failure) {
+      failOnce.delete(failure);
+      throw new Error(`lost connection during ${failure}`);
+    }
+    const rows = effect(sql);
+    const lost = [...loseReply].find((prefix) => sql.startsWith(prefix));
+    if (lost) {
+      loseReply.delete(lost);
+      throw new Error(`lost the reply to ${lost}`);
+    }
+    return rows;
   };
   const connection: DatabricksConnectionLike = {
     openSession: async () => ({
@@ -89,7 +150,7 @@ function fakeDatabricks(options: { denyCreate?: boolean } = {}) {
     schema: 'analytics',
     clientFactory: async () => connection,
   });
-  return { destination, statements, state, failOnce };
+  return { destination, statements, state, failOnce, loseReply };
 }
 
 const ref = { schema: 'analytics', table: 'orders', stagingSchema: 'analytics', staging: STAGING };
@@ -102,8 +163,20 @@ const unit = (overrides: Partial<StagedTablePublish> = {}): StagedTablePublish =
 
 const tempDirs: string[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
+
+/** A fake whose staging table exists and holds three rows. */
+async function staged(options: Parameters<typeof fakeDatabricks>[0] = {}) {
+  const fake = fakeDatabricks(options);
+  await fake.destination.initialize();
+  await fake.destination.prepareStagingTable(ref, columns);
+  return fake;
+}
+
+const inserts = (fake: ReturnType<typeof fakeDatabricks>) =>
+  fake.statements.filter((sql) => sql.startsWith(`INSERT INTO ${TARGET_SQL}`));
 
 describe('Databricks publish SQL', () => {
   it('replaces the rows of one publish time and the REPLACE slices in one statement', () => {
@@ -133,6 +206,18 @@ describe('Databricks publish SQL', () => {
   });
 });
 
+describe('Databricks write conflicts', () => {
+  it('knows a Delta write conflict by its exception or by its error class', () => {
+    expect(isDeltaConflict(new Error(CONFLICT))).toBe(true);
+    expect(isDeltaConflict(new Error('ConcurrentDeleteReadException: a file was deleted'))).toBe(
+      true
+    );
+    expect(isDeltaConflict(new Error('[DELTA_CONCURRENT_WRITE] another writer'))).toBe(true);
+    expect(isDeltaConflict(new Error('[INSUFFICIENT_PERMISSIONS] no access'))).toBe(false);
+    expect(isDeltaConflict(new Error('lost connection'))).toBe(false);
+  });
+});
+
 describe('Databricks staged loads', () => {
   it('stages LIKE the target in bounded inserts, without touching the target', async () => {
     const fake = fakeDatabricks();
@@ -149,45 +234,104 @@ describe('Databricks staged loads', () => {
     expect(fake.statements).toContain(
       `CREATE TABLE IF NOT EXISTS ${STAGING_SQL} LIKE ${TARGET_SQL}`
     );
-    const inserts = fake.statements.filter((sql) => sql.startsWith('INSERT'));
-    expect(inserts).toHaveLength(3);
-    expect(inserts.every((sql) => sql.startsWith(`INSERT INTO ${STAGING_SQL} (`))).toBe(true);
+    const stagingInserts = fake.statements.filter((sql) => sql.startsWith('INSERT'));
+    expect(stagingInserts).toHaveLength(3);
+    expect(stagingInserts.every((sql) => sql.startsWith(`INSERT INTO ${STAGING_SQL} (`))).toBe(
+      true
+    );
     expect(
       fake.statements.some((sql) => sql.includes(TARGET_SQL) && /DELETE|INSERT/.test(sql))
     ).toBe(false);
   });
 
-  it('publishes an append on one kept publish time, so a retry replaces the same rows', async () => {
-    const fake = fakeDatabricks();
-    await fake.destination.initialize();
-    await fake.destination.prepareStagingTable(ref, columns);
-    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+  it('replaces the rows of a lost insert on a retry, on the publish time it kept', async () => {
+    const fake = await staged();
+    fake.loseReply.add(`INSERT INTO ${TARGET_SQL}`);
     const replace = { key: 'doc', values: ['a'] };
     await expect(fake.destination.publishStagedTable(unit({ replace }))).rejects.toThrow(
-      'lost connection'
+      'lost the reply'
     );
     const publishAt = fake.state.publishAt!;
     expect(publishAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+    // The insert ran, though the caller never heard: the REPLACE slice is gone, the rows are in.
+    expect(fake.state.target.map((row) => row.id)).toEqual([10, 1, 2, 3]);
+
     expect((await fake.destination.publishStagedTable(unit({ replace }))).rowsAffected).toBe(3);
-    const inserts = fake.statements.filter((sql) => sql.startsWith(`INSERT INTO ${TARGET_SQL}`));
-    expect(inserts).toHaveLength(2);
-    for (const sql of inserts) {
+    expect(fake.state.target).toEqual([
+      { id: 10, doc: 'z', at: OLD },
+      { id: 1, doc: 'a', at: publishAt },
+      { id: 2, doc: 'b', at: publishAt },
+      { id: 3, doc: 'c', at: publishAt },
+    ]);
+    for (const sql of inserts(fake)) {
       expect(sql).toContain(
         `REPLACE WHERE \`_dogsled_loaded_at\` = TIMESTAMP '${publishAt}' OR \`doc\` IN ('a')`
       );
     }
+    expect(inserts(fake)).toHaveLength(2);
     expect(fake.statements.filter((sql) => sql.includes('SET TBLPROPERTIES'))).toHaveLength(1);
     expect(fake.state.staging).toBeUndefined();
   });
 
+  it('keeps one publish time when the drop after the insert fails', async () => {
+    const fake = await staged();
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('lost connection');
+    const publishAt = fake.state.publishAt!;
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(3);
+    expect(inserts(fake)).toHaveLength(2);
+    expect(fake.state.target.filter((row) => row.at === publishAt)).toHaveLength(3);
+    expect(fake.statements.filter((sql) => sql.includes('SET TBLPROPERTIES'))).toHaveLength(1);
+    expect(fake.state.staging).toBeUndefined();
+  });
+
+  it('sends the insert again after a Delta write conflict, with the same publish time', async () => {
+    const fake = await staged({ conflicts: 2 });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const publishing = fake.destination.publishStagedTable(
+      unit({ replace: { key: 'doc', values: ['a'] } })
+    );
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect((await publishing).rowsAffected).toBe(3);
+    const publishAt = fake.state.publishAt!;
+    expect(inserts(fake)).toHaveLength(3);
+    expect(fake.statements.filter((sql) => sql.includes('SET TBLPROPERTIES'))).toHaveLength(1);
+    expect(fake.state.target).toEqual([
+      { id: 10, doc: 'z', at: OLD },
+      { id: 1, doc: 'a', at: publishAt },
+      { id: 2, doc: 'b', at: publishAt },
+      { id: 3, doc: 'c', at: publishAt },
+    ]);
+    expect(fake.state.staging).toBeUndefined();
+  });
+
+  it('gives up on a Delta write conflict that does not clear, and keeps staging', async () => {
+    const fake = await staged({ conflicts: 10 });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    const outcome = expect(publishing).rejects.toThrow(/ConcurrentAppendException/);
+    await vi.advanceTimersByTimeAsync(400_000);
+    await outcome;
+    expect(inserts(fake)).toHaveLength(4);
+    expect(fake.state.staging).toBeDefined();
+    expect(fake.state.target.map((row) => row.id)).toEqual([9, 10]);
+  });
+
+  it('does not send the insert again after an error that is not a write conflict', async () => {
+    const fake = await staged();
+    fake.failOnce.add(`INSERT INTO ${TARGET_SQL}`);
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('lost connection');
+    expect(inserts(fake)).toHaveLength(1);
+    expect(fake.state.staging).toBeDefined();
+  });
+
   it('overwrites the target for a full refresh', async () => {
-    const fake = fakeDatabricks();
-    await fake.destination.initialize();
-    await fake.destination.prepareStagingTable(ref, columns);
+    const fake = await staged();
     await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
     expect(
       fake.statements.some((sql) => sql.startsWith(`INSERT OVERWRITE ${TARGET_SQL} SELECT`))
     ).toBe(true);
+    expect(fake.state.target.map((row) => row.id)).toEqual([1, 2, 3]);
   });
 
   it('changes nothing when staging is already gone', async () => {
@@ -200,9 +344,7 @@ describe('Databricks staged loads', () => {
   });
 
   it('gives staging the columns a later schema added to the target', async () => {
-    const fake = fakeDatabricks();
-    await fake.destination.initialize();
-    await fake.destination.prepareStagingTable(ref, columns);
+    const fake = await staged();
     await fake.destination.prepareStagingTable(ref, columns);
     expect(fake.statements.at(-1)).toBe(`ALTER TABLE ${STAGING_SQL} ADD COLUMNS (\`note\` string)`);
   });
@@ -213,5 +355,26 @@ describe('Databricks staged loads', () => {
     await expect(fake.destination.prepareStagingTable(ref, columns)).rejects.toBeInstanceOf(
       StagingNotPermittedError
     );
+  });
+
+  it('falls back to a direct load when the catalog does not list the staging table', async () => {
+    const fake = fakeDatabricks({ hideCatalog: true });
+    await fake.destination.initialize();
+    await expect(fake.destination.prepareStagingTable(ref, columns)).rejects.toBeInstanceOf(
+      StagingNotPermittedError
+    );
+    expect(fake.statements).toContain(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    expect(fake.state.staging).toBeUndefined();
+  });
+
+  it('says so when it cannot drop that staging table either', async () => {
+    const fake = fakeDatabricks({ hideCatalog: true });
+    await fake.destination.initialize();
+    fake.failOnce.add('DROP TABLE IF EXISTS');
+    const failure = await fake.destination
+      .prepareStagingTable(ref, columns)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(StagingNotPermittedError);
+    expect((failure as Error).message).toContain(`could not drop the staging table ${STAGING}`);
   });
 });
