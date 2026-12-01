@@ -126,9 +126,15 @@ lists the upcoming expiry dates of the exemptions, the `audit-ci.json` allowlist
 consumer exceptions. The Release workflow runs it early so that an expired entry fails
 the run quickly.
 
-No exemptions are active. The three previous entries (`body-parser@2.4.0`,
-`fast-uri@3.1.9`, and `follow-redirects@1.16.2`) met the 7-day release age, and
-maintainers removed them on November 9, 2026.
+The following table lists the active exemption:
+
+| Package@version     | Advisories fixed    | Published            | Remove after         | Evidence                                                                                                                                                                                                                                          |
+| ------------------- | ------------------- | -------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cross-spawn@7.1.0` | GHSA-ghv9-86vm-4v8m | 2026-11-28T18:48:48Z | 2026-12-05T18:48:48Z | Same sole maintainer (satazor) as earlier releases; npm registry signature verified (SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U); 7.0.6 and 7.1.0 have no provenance; no install scripts; the 7.0.6 diff matches the v7.1.0 release notes |
+
+The three previous entries (`body-parser@2.4.0`, `fast-uri@3.1.9`, and
+`follow-redirects@1.16.2`) met the 7-day release age, and maintainers removed them on
+November 9, 2026.
 
 ## Driver security minimums
 
