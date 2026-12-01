@@ -368,7 +368,17 @@ export class McpExtractorClient implements RuntimeClient {
   }
 
   private resolveToolArguments(options: McpCallToolOptions): Record<string, unknown> | undefined {
-    const resolvedInput = this.resolveInput(options.operation.input, options.input);
+    let resolvedInput: Record<string, unknown>;
+    try {
+      resolvedInput = this.resolveInput(options.operation.input, options.input);
+    } catch (err) {
+      // An input that fails validation is a config error of this call, as it
+      // is for HTTP: fail fast, don't retry.
+      throw new ExtractorConfigError(
+        `Invalid tool input: ${getErrorMessage(err)}`,
+        err instanceof Error ? err : undefined
+      );
+    }
 
     const context = {
       env: this.env,
