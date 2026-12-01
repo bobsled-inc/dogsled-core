@@ -229,4 +229,59 @@ describe('pdfParser font Unicode maps', () => {
     expect(await parseText(pdf)).toBe('B');
     expect(performance.now() - start).toBeLessThan(1000);
   });
+
+  it('keeps the font across the content streams of one page', async () => {
+    const pdf = buildPdf({
+      1: '<< /Type /Catalog /Pages 2 0 R >>',
+      2: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      3: '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents [4 0 R 7 0 R] >>',
+      4: { dict: '', stream: stream(`BT /F1 12 Tf ${hex(shifted('First'))} Tj`) },
+      5: SIMPLE_FONT,
+      6: { dict: '', stream: SHIFTED_CMAP },
+      7: { dict: '', stream: stream(`${hex(shifted('Second'))} Tj ET`) },
+    });
+
+    expect(await parseText(pdf)).toBe('First\nSecond');
+  });
+
+  it('matches codespace ranges byte by byte', async () => {
+    const cmap = toUnicodeCMap(
+      '2 beginbfchar <10> <005A> <8210> <0057> endbfchar',
+      '<00> <7f> <8140> <9ffc>'
+    );
+    const pdf = onePagePdf(`BT /F1 12 Tf <10821010> Tj ET`, '/F1 5 0 R', {
+      5: '<< /Type /Font /Subtype /TrueType /ToUnicode 6 0 R >>',
+      6: { dict: '', stream: cmap },
+    });
+
+    expect(await parseText(pdf)).toBe('Z\u0082ZZ');
+  });
+
+  it('bounds the work for shared and repeated wide CMaps', async () => {
+    const wide = Array.from({ length: 200 }, () => '<0000> <ffff> <0041>').join('\n');
+    const cmap = toUnicodeCMap(`200 beginbfrange\n${wide}\nendbfrange`, '<0000> <ffff>');
+    const fonts: Record<number, PdfObject> = { 6: { dict: '', stream: cmap } };
+    const names: string[] = [];
+    for (let i = 0; i < 200; i += 1) {
+      fonts[100 + i] = '<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >>';
+      names.push(`/F${i} ${100 + i} 0 R`);
+    }
+    const pdf = onePagePdf(`BT /F7 12 Tf <0001> Tj ET`, names.join(' '), fonts);
+
+    const start = performance.now();
+    expect(await parseText(pdf)).toBe('B');
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
+  it('scans long digit runs in linear time', async () => {
+    const digits = '1'.repeat(200_000);
+    const pdf = onePagePdf(`BT /F1 ${digits}x Tf (Plain) Tj ET`, '/F1 5 0 R', {
+      5: `<< /Type /Font /Subtype /Type1 /Widths [${digits}x] >>`,
+      9: `${digits}`,
+    });
+
+    const start = performance.now();
+    expect(await parseText(pdf)).toBe('Plain');
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
 });

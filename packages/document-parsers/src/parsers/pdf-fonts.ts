@@ -9,6 +9,8 @@
  * read leaves the stream to the parser's plain byte decoding.
  */
 
+import { codeKey, MAX_CMAP_ENTRIES, parseToUnicodeCMap } from './pdf-cmap.js';
+import type { CodeRange, ToUnicodeCMap } from './pdf-cmap.js';
 import { decodePdfName, entry, nameOf, PdfObjects } from './pdf-objects.js';
 import type { ObjectHeader, PdfDecodedStream, PdfValue } from './pdf-objects.js';
 
@@ -20,18 +22,14 @@ export interface PdfFont {
 
 export type PdfFontMap = ReadonlyMap<string, PdfFont>;
 
-interface CodeRange {
-  readonly length: number;
-  readonly low: number;
-  readonly high: number;
+/** Fonts a content stream can select, and the page or form whose streams share font state. */
+export interface StreamFonts {
+  readonly fonts: PdfFontMap;
+  readonly group: number;
 }
 
 const MAX_TREE_DEPTH = 32;
-const MAX_CMAP_ENTRIES = 0x40000;
-const MAX_RANGE_ENTRIES = 0x10000;
-const MAX_TARGET_UNITS = 256;
 const MAX_GRAPHICS_STATE_DEPTH = 256;
-const CODE_KEY = 0x1_0000_0000;
 const MAX_UNREADABLE_SHARE = 0.5;
 const MIN_UNREADABLE_CHARS = 20;
 
@@ -44,7 +42,7 @@ export function resolveContentStreamFonts(
   headers: readonly ObjectHeader[],
   streamRanges: readonly (readonly [number, number])[],
   streams: readonly PdfDecodedStream[]
-): Map<number, PdfFontMap> {
+): Map<number, StreamFonts> {
   try {
     const objects = new PdfObjects(raw, headers, streamRanges, streams);
     return new FontResolver(objects).resolve();
@@ -55,19 +53,23 @@ export function resolveContentStreamFonts(
 
 class FontResolver {
   private readonly fonts = new Map<number, PdfFont | null>();
-  private readonly streamFonts = new Map<number, PdfFontMap>();
+  private readonly cmaps = new Map<number, ToUnicodeCMap | null>();
+  private readonly cmapBudget = { entries: MAX_CMAP_ENTRIES };
+  private readonly streamFonts = new Map<number, StreamFonts>();
   private readonly visitedForms = new Set<number>();
 
   constructor(private readonly objects: PdfObjects) {}
 
-  resolve(): Map<number, PdfFontMap> {
+  resolve(): Map<number, StreamFonts> {
     for (const objectNumber of [...this.objects.objectNumbers()]) {
       const page = this.objects.get(objectNumber);
       if (nameOf(entry(page, 'Type')) !== 'Page') continue;
       const resources = this.inheritedResources(page);
       const fonts = this.fontMap(resources);
       for (const stream of this.contentStreams(entry(page, 'Contents'))) {
-        if (!this.streamFonts.has(stream)) this.streamFonts.set(stream, fonts);
+        if (!this.streamFonts.has(stream)) {
+          this.streamFonts.set(stream, { fonts, group: objectNumber });
+        }
       }
       this.visitForms(resources, fonts, 0);
     }
@@ -106,7 +108,7 @@ class FontResolver {
       const own = this.objects.resolve(entry(form, 'Resources'));
       const formFonts = own ? this.fontMap(own) : fonts;
       if (!this.streamFonts.has(ref.objectNumber)) {
-        this.streamFonts.set(ref.objectNumber, formFonts);
+        this.streamFonts.set(ref.objectNumber, { fonts: formFonts, group: ref.objectNumber });
       }
       this.visitForms(own ?? resources, formFonts, depth + 1);
     }
@@ -135,115 +137,26 @@ class FontResolver {
   private buildFont(value: PdfValue | undefined): PdfFont | null {
     const toUnicode = entry(value, 'ToUnicode');
     if (toUnicode?.kind !== 'ref') return null;
-    const cmap = this.objects.streams.get(toUnicode.objectNumber);
-    if (cmap === undefined) return null;
-    const { codespace, unicode } = parseToUnicodeCMap(cmap);
-    if (unicode.size === 0) return null;
-    return { composite: nameOf(entry(value, 'Subtype')) === 'Type0', codespace, unicode };
+    const cmap = this.cmap(toUnicode.objectNumber);
+    if (!cmap) return null;
+    return { composite: nameOf(entry(value, 'Subtype')) === 'Type0', ...cmap };
+  }
+
+  private cmap(objectNumber: number): ToUnicodeCMap | null {
+    const cached = this.cmaps.get(objectNumber);
+    if (cached !== undefined) return cached;
+    const text = this.objects.streams.get(objectNumber);
+    const parsed = text === undefined ? null : parseToUnicodeCMap(text, this.cmapBudget);
+    const cmap = parsed && parsed.unicode.size > 0 ? parsed : null;
+    this.cmaps.set(objectNumber, cmap);
+    return cmap;
   }
 }
 
-/** Parses the codespace ranges and `bfchar`/`bfrange` entries of a ToUnicode CMap. */
-export function parseToUnicodeCMap(text: string): {
-  codespace: CodeRange[];
-  unicode: Map<number, string>;
-} {
-  const codespace: CodeRange[] = [];
-  const unicode = new Map<number, string>();
-  const hexRe = /<([\da-fA-F\s]*)>/g;
-
-  for (const body of sections(text, 'begincodespacerange', 'endcodespacerange')) {
-    const bounds = [...body.matchAll(hexRe)].map((match) => hexDigits(match[1]!));
-    for (let i = 0; i + 1 < bounds.length; i += 2) {
-      const low = bounds[i]!;
-      const high = bounds[i + 1]!;
-      const length = low.length / 2;
-      if (length >= 1 && length <= 4 && high.length === low.length) {
-        codespace.push({ length, low: Number.parseInt(low, 16), high: Number.parseInt(high, 16) });
-      }
-    }
-  }
-
-  const add = (code: string, target: string): void => {
-    const length = code.length / 2;
-    if (length < 1 || length > 4 || unicode.size >= MAX_CMAP_ENTRIES) return;
-    unicode.set(codeKey(length, Number.parseInt(code, 16)), target);
-  };
-
-  for (const body of sections(text, 'beginbfchar', 'endbfchar')) {
-    const pairRe = /<([\da-fA-F\s]*)>\s*<([\da-fA-F\s]*)>/g;
-    for (const match of body.matchAll(pairRe)) {
-      add(hexDigits(match[1]!), utf16(hexDigits(match[2]!)));
-    }
-  }
-
-  for (const body of sections(text, 'beginbfrange', 'endbfrange')) {
-    const rangeRe = /<([\da-fA-F\s]*)>\s*<([\da-fA-F\s]*)>\s*(?:<([\da-fA-F\s]*)>|\[([^\]]*)\])/g;
-    for (const match of body.matchAll(rangeRe)) {
-      const lowHex = hexDigits(match[1]!);
-      const low = Number.parseInt(lowHex, 16);
-      const high = Number.parseInt(hexDigits(match[2]!), 16);
-      const count = Math.min(high - low + 1, MAX_RANGE_ENTRIES);
-      if (!(count > 0)) continue;
-      if (match[3] !== undefined) {
-        const units = utf16Units(hexDigits(match[3]));
-        const base = units.pop();
-        if (base === undefined) continue;
-        const head = String.fromCharCode(...units);
-        for (let offset = 0; offset < count; offset += 1) {
-          const code = (low + offset).toString(16).padStart(lowHex.length, '0');
-          add(code, head + String.fromCharCode((base + offset) & 0xffff));
-        }
-      } else {
-        const targets = [...match[4]!.matchAll(hexRe)].map((item) => utf16(hexDigits(item[1]!)));
-        for (let offset = 0; offset < count && offset < targets.length; offset += 1) {
-          add((low + offset).toString(16).padStart(lowHex.length, '0'), targets[offset]!);
-        }
-      }
-    }
-  }
-
-  return { codespace, unicode };
-}
-
-function sections(text: string, begin: string, end: string): string[] {
-  const out: string[] = [];
-  let from = 0;
-  for (;;) {
-    const start = text.indexOf(begin, from);
-    if (start < 0) return out;
-    const stop = text.indexOf(end, start + begin.length);
-    if (stop < 0) return out;
-    out.push(text.slice(start + begin.length, stop));
-    from = stop + end.length;
-  }
-}
-
-function hexDigits(input: string): string {
-  const digits = input.replace(/\s+/g, '');
-  return digits.length % 2 === 0 ? digits : `${digits}0`;
-}
-
-function utf16Units(hex: string): number[] {
-  if (hex.length === 2) return [Number.parseInt(hex, 16)];
-  const units: number[] = [];
-  const end = Math.min(hex.length, MAX_TARGET_UNITS * 4);
-  for (let i = 0; i + 4 <= end; i += 4) units.push(Number.parseInt(hex.slice(i, i + 4), 16));
-  return units;
-}
-
-function utf16(hex: string): string {
-  return String.fromCharCode(...utf16Units(hex));
-}
-
-function codeKey(length: number, code: number): number {
-  return length * CODE_KEY + code;
-}
-
-/** Decodes the bytes of a shown string through the font's Unicode map. */
-export function decodeWithFont(bytes: Uint8Array, font: PdfFont): string {
+/** Decodes the bytes of a shown string through the font's Unicode map, up to `maxChars`. */
+export function decodeWithFont(bytes: Uint8Array, font: PdfFont, maxChars: number): string {
   let out = '';
-  for (let i = 0; i < bytes.length;) {
+  for (let i = 0; i < bytes.length && out.length <= maxChars;) {
     const length = Math.min(codeLength(bytes, i, font), bytes.length - i);
     let code = 0;
     for (let j = 0; j < length; j += 1) code = code * 256 + bytes[i + j]!;
@@ -257,10 +170,14 @@ export function decodeWithFont(bytes: Uint8Array, font: PdfFont): string {
 
 function codeLength(bytes: Uint8Array, start: number, font: PdfFont): number {
   for (const range of font.codespace) {
-    if (start + range.length > bytes.length) continue;
-    let code = 0;
-    for (let j = 0; j < range.length; j += 1) code = code * 256 + bytes[start + j]!;
-    if (code >= range.low && code <= range.high) return range.length;
+    const length = range.low.length;
+    if (start + length > bytes.length) continue;
+    let inside = true;
+    for (let j = 0; j < length && inside; j += 1) {
+      const byte = bytes[start + j]!;
+      inside = byte >= range.low[j]! && byte <= range.high[j]!;
+    }
+    if (inside) return length;
   }
   return font.composite ? 2 : 1;
 }
@@ -272,15 +189,20 @@ export interface FontSwitch {
 
 /**
  * Positions in a content stream where the current font changes, through `Tf`
- * or by restoring a saved graphics state with `Q`. Strings are skipped so text
- * that looks like an operator does not count.
+ * or by restoring a saved graphics state with `Q`, starting from `initial`
+ * (the font a previous content stream of the same page ended with). Strings
+ * are skipped so text that looks like an operator does not count.
  */
-export function findFontSwitches(content: string, fonts: PdfFontMap): FontSwitch[] {
-  const switches: FontSwitch[] = [];
+export function findFontSwitches(
+  content: string,
+  fonts: PdfFontMap,
+  initial: PdfFont | undefined
+): { switches: FontSwitch[]; last: PdfFont | undefined } {
+  const switches: FontSwitch[] = [{ offset: -1, font: initial }];
   const saved: (PdfFont | undefined)[] = [];
-  let current: PdfFont | undefined;
+  let current = initial;
   const tokenRe =
-    /\((?:\\.|[^\\)])*\)|<<|<[\da-fA-F\s]*>|\/([^\s()<>[\]{}/%]+)\s+[-+]?(?:\d+\.?\d*|\.\d+)\s+Tf\b|(?<!\S)([qQ])(?!\S)/g;
+    /\((?:\\.|[^\\)])*\)|<<|<[\da-fA-F\s]*>|\/([^\s()<>[\]{}/%]+)\s+[-+]?(?:\d{1,32}(?:\.\d{0,32})?|\.\d{1,32})\s+Tf\b|(?<!\S)([qQ])(?!\S)/g;
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(content)) !== null) {
     if (match[1] !== undefined) {
@@ -296,7 +218,7 @@ export function findFontSwitches(content: string, fonts: PdfFontMap): FontSwitch
     }
     switches.push({ offset: match.index, font: current });
   }
-  return switches;
+  return { switches, last: current };
 }
 
 /** The font in effect at `offset`, given switches in stream order. */
@@ -327,4 +249,39 @@ export function mostlyUnreadable(text: string): { chars: number; visible: number
   return chars >= MIN_UNREADABLE_CHARS && chars > visible * MAX_UNREADABLE_SHARE
     ? { chars, visible }
     : undefined;
+}
+
+/** Font state shared by the content streams of one page or form. */
+export interface FontState {
+  readonly fonts: PdfFontMap;
+  current: PdfFont | undefined;
+}
+
+export function fontStateFor(
+  states: Map<number, FontState>,
+  streamFonts: ReadonlyMap<number, StreamFonts>,
+  objectNumber: number | undefined
+): FontState | undefined {
+  const owner = objectNumber === undefined ? undefined : streamFonts.get(objectNumber);
+  if (!owner) return undefined;
+  let state = states.get(owner.group);
+  if (!state) {
+    state = { fonts: owner.fonts, current: undefined };
+    states.set(owner.group, state);
+  }
+  return state;
+}
+
+/**
+ * Returns the font in effect at each offset of `content`, and leaves the font
+ * the stream ends with in `state` for the page's next content stream.
+ */
+export function fontLookup(
+  content: string,
+  state: FontState | undefined
+): (offset: number) => PdfFont | undefined {
+  if (!state || state.fonts.size === 0) return () => undefined;
+  const { switches, last } = findFontSwitches(content, state.fonts, state.current);
+  state.current = last;
+  return (offset) => fontAt(switches, offset);
 }

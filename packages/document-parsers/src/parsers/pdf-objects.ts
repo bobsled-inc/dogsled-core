@@ -20,6 +20,7 @@ export type PdfValue =
 const MAX_INDEXED_OBJECTS = 1_000_000;
 const MAX_NESTING = 32;
 const MAX_REF_CHAIN = 16;
+const MAX_NUMBER_LENGTH = 64;
 const OTHER: PdfValue = { kind: 'other' };
 
 class PdfSyntaxError extends Error {}
@@ -32,7 +33,7 @@ export interface ObjectHeader {
 /** `N G obj` headers in file order; `offset` is the first character after `obj`. */
 export function findObjectHeaders(raw: string): ObjectHeader[] {
   const headers: ObjectHeader[] = [];
-  const headerRe = /(\d+)\s+\d+\s+obj\b/g;
+  const headerRe = /(?<!\d)(\d{1,10})\s+\d{1,5}\s+obj\b/g;
   let match: RegExpExecArray | null;
   while ((match = headerRe.exec(raw)) !== null && headers.length < MAX_INDEXED_OBJECTS) {
     headers.push({ objectNumber: Number(match[1]), offset: headerRe.lastIndex });
@@ -193,7 +194,9 @@ class Lexer {
       return OTHER;
     }
     const token = this.readToken(0);
-    if (!/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(token)) return OTHER;
+    if (token.length > MAX_NUMBER_LENGTH || !/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(token)) {
+      return OTHER;
+    }
     const value = Number(token);
     if (/^\d+$/.test(token)) {
       const save = this.pos;

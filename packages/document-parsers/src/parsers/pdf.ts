@@ -2,13 +2,13 @@ import type { DocumentParser, ParseOptions, ParseResult } from '../types.js';
 
 import { applyPdfFilterChain, parsePdfFilterChain, PdfFilterLimitError } from './pdf-filters.js';
 import {
-  mostlyUnreadable,
   decodeWithFont,
-  findFontSwitches,
-  fontAt,
+  fontLookup,
+  fontStateFor,
+  mostlyUnreadable,
   resolveContentStreamFonts,
 } from './pdf-fonts.js';
-import type { PdfFont, PdfFontMap } from './pdf-fonts.js';
+import type { FontState, PdfFont } from './pdf-fonts.js';
 import { findObjectHeaders, ownerObjectNumber } from './pdf-objects.js';
 import type { ObjectHeader, PdfDecodedStream } from './pdf-objects.js';
 import { normalizeExtractedText } from './xml.js';
@@ -69,10 +69,10 @@ export const pdfParser: DocumentParser = {
       const streamFonts = resolveContentStreamFonts(raw, headers, bodyRanges, streams);
       const textBudget = { chars: 0, blocks: 0 };
       const textBlocks: string[] = [];
+      const fontStates = new Map<number, FontState>();
       for (const stream of streams) {
-        const fonts =
-          stream.objectNumber === undefined ? undefined : streamFonts.get(stream.objectNumber);
-        for (const block of extractTextFromContent(stream.text, textBudget, fonts)) {
+        const fontState = fontStateFor(fontStates, streamFonts, stream.objectNumber);
+        for (const block of extractTextFromContent(stream.text, textBudget, fontState)) {
           textBlocks.push(block);
         }
       }
@@ -242,12 +242,10 @@ function findObjectRef(raw: string, bodyStart: number): string | undefined {
 function extractTextFromContent(
   content: string,
   budget: { chars: number; blocks: number },
-  fonts: PdfFontMap | undefined
+  fontState: FontState | undefined
 ): string[] {
   const out: string[] = [];
-  const switches = fonts && fonts.size > 0 ? findFontSwitches(content, fonts) : [];
-  const fontFor = (offset: number): PdfFont | undefined =>
-    switches.length > 0 ? fontAt(switches, offset) : undefined;
+  const fontFor = fontLookup(content, fontState);
 
   const tjRe = /(\((?:\\.|[^\\)])*\)|<[\da-fA-F\s]+>)\s*Tj\b/g;
   let match: RegExpExecArray | null;
@@ -314,7 +312,9 @@ function appendTextBlock(
 
 function decodePdfStringToken(token: string, font: PdfFont | undefined): string {
   const bytes = token.startsWith('<') ? pdfHexStringBytes(token) : pdfLiteralStringBytes(token);
-  return font ? decodeWithFont(bytes, font) : decodePdfBytes(bytes);
+  return font
+    ? decodeWithFont(bytes, font, PDF_SECURITY_LIMITS.maxExtractedTextChars)
+    : decodePdfBytes(bytes);
 }
 
 function pdfHexStringBytes(token: string): Uint8Array {
