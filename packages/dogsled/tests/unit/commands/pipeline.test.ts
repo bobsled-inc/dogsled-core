@@ -2069,7 +2069,6 @@ describe('runPipeline', () => {
         'archive__',
       ])
     );
-    expect(spawn.mock.calls[0]?.[1]).toContain('--no-state-write');
     expect(spawn.mock.calls[3]?.[1]).toEqual([
       'commit-state',
       '--integration',
@@ -2079,6 +2078,63 @@ describe('runPipeline', () => {
       '--log-format',
       'json',
     ]);
+    const capturePath = (spawn.mock.calls[3]?.[1] as string[])[4]!;
+    expect(spawn.mock.calls[0]?.[1]).toEqual(
+      expect.arrayContaining([
+        '--no-state-write',
+        '--staged-state',
+        path.join(path.dirname(capturePath), 'extractor-state.json'),
+      ])
+    );
+  });
+
+  it('records a failed save of the state a file source kept, and keeps the capture', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const extractStdout = new PassThrough();
+    const extractChild = createMockChild({ stdout: extractStdout });
+    const loadOneChild = createMockChild({ stdin: new PassThrough() });
+    const loadTwoChild = createMockChild({ stdin: new PassThrough() });
+    const commitChild = createMockChild();
+    const spawn = vi
+      .fn()
+      .mockReturnValueOnce(extractChild)
+      .mockReturnValueOnce(loadOneChild)
+      .mockReturnValueOnce(loadTwoChild)
+      .mockReturnValueOnce(commitChild) as Mock;
+    const promise = runPipeline(
+      ['orders'],
+      {
+        ...baseOptions,
+        destinations: [
+          { name: 'warehouse', type: 'local', format: 'csv' },
+          { name: 'archive', type: 'local', format: 'csv' },
+        ],
+      },
+      { metaUrl: 'file:///dogsled/tests/mock.ts', spawn }
+    );
+
+    await waitForSpawns(spawn, 1);
+    const extractArgs = spawn.mock.calls[0]?.[1] as string[];
+    const stagedPath = extractArgs[extractArgs.indexOf('--staged-state') + 1]!;
+    dogsledTempDir(path.dirname(stagedPath));
+    // A file source writes it as it ends; its STATE message lists no files.
+    fs.writeFileSync(stagedPath, '{"streams":{}}', { mode: 0o600 });
+    extractStdout.end('{"_v":1,"type":"STATE","stream":"orders","value":{"record_count":5}}\n');
+    extractChild.emit('close', 0);
+    await waitForSpawns(spawn, 3);
+    loadOneChild.emit('close', 0);
+    loadTwoChild.emit('close', 0);
+    await waitForSpawns(spawn, 4);
+    commitChild.emit('close', 1);
+
+    await expect(promise).resolves.toBe(1);
+    expect(spawn.mock.calls[3]?.[1]).toEqual(
+      expect.arrayContaining(['commit-state', '--staged-state', stagedPath])
+    );
+    expect(getManifestSnapshot().manifest).toMatchObject({
+      commit_state: { status: 'failed', exit_code: 1 },
+    });
+    expect(fs.existsSync(stagedPath)).toBe(true);
   });
 
   it('does not commit truncated state after a bounded multi-destination preview', async () => {

@@ -113,10 +113,9 @@ cursor depends on the number of destinations:
   resource that copies files saves its state only after the loader writes every file,
   and file sources in a run with an embed stage save theirs only after every stage
   succeeds.
-- With several destinations, Dogsled saves API and warehouse cursors only after every
-  destination loads. It doesn't save the list of files that a file resource reads, so
-  the next run reads those files again. A resource that copies files can't run with
-  several destinations.
+- With several destinations, Dogsled saves the state of every resource, including the
+  list of files that a file resource read, only after every destination loads. A
+  resource that copies files can't run with several destinations.
 
 For how to keep state between runs on servers and in CI, see
 [Keep state between runs](guides/run-in-production.md#keep-state-between-runs).

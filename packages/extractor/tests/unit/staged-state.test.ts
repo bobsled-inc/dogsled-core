@@ -269,7 +269,7 @@ describe('staged state with an HTTP backend', () => {
     await stage(state);
     state.change({ streams: { ...after, 'files/other': bookmark(['o.csv']) } });
     await expect(commitStagedState(state.store(), stagedPath)).rejects.toThrow(
-      /^The saved state of "files\/docs" changed while this run was embedding and loading/
+      /^The saved state of "files\/docs" changed during this run, so its new state was not saved\.$/
     );
     expect(state.puts).toEqual([]);
   });
@@ -425,41 +425,51 @@ output:
   const commit = (...args: string[]): Promise<void> =>
     run(registerCommitStateCommand, ['commit-state', '--integration', 'files', ...args]);
 
-  it('keeps the whole bookmark back until commit-state saves it', async () => {
-    await extract('--advance-state', '--staged-state', stagedPath);
-    expect(fs.existsSync(statePath())).toBe(false);
+  // Several destinations run the extractor with --no-state-write.
+  it.each(['--advance-state', '--no-state-write'])(
+    'keeps the whole bookmark back with %s until commit-state saves it',
+    async (flag) => {
+      await extract(flag, '--staged-state', stagedPath);
+      expect(fs.existsSync(statePath())).toBe(false);
 
-    await commit('--staged-state', stagedPath);
-    expect(process.exitCode).toBe(0);
-    const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
-    // One file read: one 11-character token.
-    expect(streams['files/docs']).toMatchObject({ file_state: 2 });
-    expect(streams['files/docs']!.seen).toHaveLength(11);
-  });
+      await commit('--staged-state', stagedPath);
+      expect(process.exitCode).toBe(0);
+      const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
+      // One file read: one 11-character token.
+      expect(streams['files/docs']).toMatchObject({ file_state: 2 });
+      expect(streams['files/docs']!.seen).toHaveLength(11);
+    }
+  );
 
-  it('replaces the state of an earlier release whole, so its map of files is gone', async () => {
-    const earlier = {
-      last_run_at: '2026-11-01T00:00:00.000Z',
-      record_count: 1,
-      files: { 'file:///gone/old.md': { last_modified: '2026-11-01T00:00:00.000Z', size: 4 } },
-    };
-    fs.mkdirSync(path.dirname(statePath()), { recursive: true });
-    fs.writeFileSync(statePath(), JSON.stringify({ streams: { 'files/docs': earlier } }));
+  it.each(['--advance-state', '--no-state-write'])(
+    'replaces the state of an earlier release whole with %s, so its map of files is gone',
+    async (flag) => {
+      const earlier = {
+        last_run_at: '2026-11-01T00:00:00.000Z',
+        record_count: 1,
+        files: { 'file:///gone/old.md': { last_modified: '2026-11-01T00:00:00.000Z', size: 4 } },
+      };
+      fs.mkdirSync(path.dirname(statePath()), { recursive: true });
+      fs.writeFileSync(statePath(), JSON.stringify({ streams: { 'files/docs': earlier } }));
 
-    await extract('--advance-state', '--staged-state', stagedPath);
-    await commit('--staged-state', stagedPath);
-    expect(process.exitCode).toBe(0);
-    const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
-    expect(streams['files/docs']).toMatchObject({ file_state: 2 });
-    expect(streams['files/docs']).not.toHaveProperty('files');
-    expect(streams['files/docs']!.seen).toHaveLength(11);
-  });
+      await extract(flag, '--staged-state', stagedPath);
+      await commit('--staged-state', stagedPath);
+      expect(process.exitCode).toBe(0);
+      const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
+      expect(streams['files/docs']).toMatchObject({ file_state: 2 });
+      expect(streams['files/docs']).not.toHaveProperty('files');
+      expect(streams['files/docs']!.seen).toHaveLength(11);
+    }
+  );
 
-  it('writes no file for a limited run', async () => {
-    await extract('--advance-state', '--limit', '1', '--staged-state', stagedPath);
-    expect(fs.existsSync(stagedPath)).toBe(false);
-    expect(fs.existsSync(statePath())).toBe(false);
-  });
+  it.each(['--advance-state', '--no-state-write'])(
+    'writes no file for a limited run with %s',
+    async (flag) => {
+      await extract(flag, '--limit', '1', '--staged-state', stagedPath);
+      expect(fs.existsSync(stagedPath)).toBe(false);
+      expect(fs.existsSync(statePath())).toBe(false);
+    }
+  );
 
   it('is for one integration', async () => {
     await expect(
@@ -467,7 +477,7 @@ output:
     ).rejects.toThrow('--staged-state needs --integration.');
   });
 
-  it('leaves other sources as they are', async () => {
+  function writeApiSource(): void {
     write(
       'integrations/files.yml',
       `spec_version: '2'
@@ -497,9 +507,21 @@ output:
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       Response.json({ docs: [{ id: 1, updated_at: '2026-01-01T00:00:00Z' }] })
     );
+  }
+
+  it('leaves other sources as they are', async () => {
+    writeApiSource();
     await extract('--advance-state', '--staged-state', path.join(root, 'missing', 'state.json'));
     const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
     expect(streams['files/docs']).toMatchObject({ cursor_value: '2026-01-01T00:00:00Z' });
+  });
+
+  it('saves nothing for other sources under --no-state-write', async () => {
+    writeApiSource();
+    await extract('--no-state-write', '--staged-state', stagedPath);
+    expect(vi.mocked(process.stdout.write).mock.calls.join('')).toContain('"type":"STATE"');
+    expect(fs.existsSync(stagedPath)).toBe(false);
+    expect(fs.existsSync(statePath())).toBe(false);
   });
 
   it('leaves a warehouse as it is', async () => {
