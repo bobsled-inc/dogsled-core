@@ -131,6 +131,7 @@ export async function extractFileCopyResource({
     resourceName: resource.name,
     previous: fullRefresh === true ? undefined : state.streams[key],
     timeBased: sourceType === 's3' || sourceType === 'gcs',
+    sourceType,
     scope: fileScope(sourceType, integration, resource.source.path),
     path: resource.source.path,
     kind: 'copy',

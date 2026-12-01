@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { FileResourceSpecSchema } from '../../src/framework/extractor/index.js';
 import { ControlLogger } from '../../src/runtime/control.js';
 import { extractDocumentResource } from '../../src/runtime/document-extraction.js';
 import { Emitter } from '../../src/runtime/emitter.js';
@@ -33,8 +34,13 @@ afterEach(() => {
 
 type Overrides = Partial<Pick<FileResourceSpec, 'limits' | 'replication'>> & { path?: string };
 
+const compactReplication = {
+  method: 'incremental_append',
+  cursor: { field: 'last_modified', compact_state: true },
+} as const;
+
 const rowsResource = ({ path, ...overrides }: Overrides = {}): FileResourceSpec =>
-  ({
+  FileResourceSpecSchema.parse({
     spec_version: '1',
     type: 'resource',
     name: 'orders',
@@ -50,7 +56,7 @@ const rowsResource = ({ path, ...overrides }: Overrides = {}): FileResourceSpec 
     extract: {},
     output: { id: { type: 'string' } },
     ...overrides,
-  }) as FileResourceSpec;
+  });
 
 /** One structured run at `nowMinutes` after noon: the files it read, sorted, and its warnings. */
 async function rowsRun(
@@ -87,6 +93,26 @@ const tokens = (state: ExtractorState, stream?: string) =>
 const retried = (state: ExtractorState, stream?: string) =>
   (saved(state, stream)?.retry ?? '').length / 11;
 
+describe('structured file state: exact tracking by default', () => {
+  it.each(['s3', 'gcs'] as const)(
+    'reads a late %s file after an older file is removed',
+    async (kind) => {
+      const store = memoryStore(kind, [stored('in/old.csv', 0), stored('in/new.csv', 1)]);
+      const state: ExtractorState = { streams: {} };
+      const resource = rowsResource({ limits: { max_tracked_files: 1 } });
+
+      await rowsRun(store, kind, state, { nowMinutes: 120, resource });
+      expect(tokens(state)).toBe(2);
+      expect(saved(state)).not.toHaveProperty('settled');
+
+      store.files[0] = stored('in/late.csv', -120);
+      const next = await rowsRun(store, kind, state, { nowMinutes: 180, resource });
+      expect(next.read).toEqual(['in/late.csv']);
+      expect(tokens(state)).toBe(2);
+    }
+  );
+});
+
 describe('structured file state: reads that fail', () => {
   // Test 5.
   it('keeps a file that fails to read in retry, past the settled point, and reads it once it can', async () => {
@@ -96,7 +122,10 @@ describe('structured file state: reads that fail', () => {
     );
     store.failing.add('in/1.csv');
     const state: ExtractorState = { streams: {} };
-    const resource = rowsResource({ limits: { max_tracked_files: 1 } });
+    const resource = rowsResource({
+      replication: compactReplication,
+      limits: { max_tracked_files: 1 },
+    });
 
     const first = await rowsRun(store, 's3', state, { nowMinutes: 120, resource });
     expect(first.read).toEqual(['in/0.csv', 'in/2.csv', 'in/3.csv']);
@@ -119,7 +148,7 @@ describe('structured file state: reads that fail', () => {
   });
 
   // Test 6.
-  it('keeps a file over max_file_size_bytes in retry without downloading it, and reads it once the limit is raised', async () => {
+  it('leaves oversized files unread until the size limit is raised', async () => {
     const store = memoryStore('s3', [
       stored('in/small.csv', 0),
       stored('in/big.csv', 1, `id\n${'x'.repeat(200)}\n`),
@@ -132,7 +161,7 @@ describe('structured file state: reads that fail', () => {
     expect(first.warnings).toEqual([
       'Skipping s3://landing/in/big.csv: file size exceeds max_file_size_bytes',
     ]);
-    expect(retried(state)).toBe(1);
+    expect(saved(state)).not.toHaveProperty('retry');
     await rowsRun(store, 's3', state, { nowMinutes: 180, resource: tight });
     expect(store.downloads).toEqual(['in/small.csv']);
 
@@ -180,15 +209,20 @@ describe('structured file state: SFTP and local folders', () => {
 
 describe('structured file state: source.path edits', () => {
   // Test 10.
-  it('reads each newly matched file once when a widened path matches more files than the cap', async () => {
+  it('reads each newly matched file once after widening a compacted path', async () => {
     const store = memoryStore('s3', [
       ...[1, 2, 3, 4, 5, 6].map((minute) => stored(`in/a/${minute}.csv`, minute)),
       ...[1, 2, 3, 4, 5].map((minute) => stored(`in/b/${minute}.csv`, minute - 100)),
     ]);
     const state: ExtractorState = { streams: {} };
-    const narrow = rowsResource({ path: 'in/a/*.csv', limits: { max_tracked_files: 2 } });
-    const wide = rowsResource({
+    const narrow = rowsResource({
+      path: 'in/a/*.csv',
+      replication: compactReplication,
+      limits: { max_tracked_files: 2 },
+    });
+    const tight = rowsResource({
       path: 'in/*/*.csv',
+      replication: compactReplication,
       limits: { max_tracked_files: 2, max_files_per_run: 2 },
     });
 
@@ -196,6 +230,17 @@ describe('structured file state: source.path edits', () => {
     expect(first.read).toHaveLength(6);
     expect(saved(state)?.settled).toEqual([at(5), 'in/a/5.csv']);
 
+    await expect(rowsRun(store, 's3', state, { nowMinutes: 260, resource: tight })).rejects.toThrow(
+      'needs more retry tokens for files before its settled point'
+    );
+    expect(store.downloads).toHaveLength(6);
+    expect(saved(state)?.path).toBe('in/a/*.csv');
+
+    const wide = rowsResource({
+      path: 'in/*/*.csv',
+      replication: compactReplication,
+      limits: { max_tracked_files: 3, max_files_per_run: 2 },
+    });
     const reads: string[] = [];
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const result = await rowsRun(store, 's3', state, {
@@ -208,6 +253,35 @@ describe('structured file state: source.path edits', () => {
     // Every newly matched file once, oldest first; no file of the old path again.
     expect(reads).toEqual([1, 2, 3, 4, 5].map((minute) => `in/b/${minute}.csv`));
     expect(saved(state)).not.toHaveProperty('retry');
+  });
+
+  it('uses the GCS directory-boundary rule when widening a compacted path', async () => {
+    const narrowPath = 'in/part**/records.csv';
+    const store = memoryStore('gcs', [
+      stored('in/partrecords.csv', 0),
+      stored('in/part-a/records.csv', 1),
+      stored('in/part-b/records.csv', 2),
+    ]);
+    const list = store.client.list;
+    store.client.list = (options) =>
+      list({
+        ...options,
+        // GCS requires a slash when **/ follows a literal part of a name.
+        path: options.path === narrowPath ? 'in/part*/records.csv' : options.path,
+      });
+    const state: ExtractorState = { streams: {} };
+    const incremental = { replication: compactReplication, limits: { max_tracked_files: 1 } };
+    const narrow = rowsResource({ ...incremental, path: narrowPath });
+    const wide = rowsResource({ ...incremental, path: 'in/**' });
+
+    const first = await rowsRun(store, 'gcs', state, { nowMinutes: 120, resource: narrow });
+    expect(first.read).toEqual(['in/part-a/records.csv', 'in/part-b/records.csv']);
+    expect(saved(state)?.settled).toEqual([at(2), 'in/part-b/records.csv']);
+    const next = await rowsRun(store, 'gcs', state, { nowMinutes: 180, resource: wide });
+    expect(next.read).toEqual(['in/partrecords.csv']);
+    expect((await rowsRun(store, 'gcs', state, { nowMinutes: 240, resource: wide })).read).toEqual(
+      []
+    );
   });
 });
 
@@ -270,6 +344,7 @@ describe('document file state: upgrade', () => {
         permissions: { capture: false, enforcement: { enabled: false } },
       },
       replication: { method: 'incremental_append', cursor: { field: 'last_modified' } },
+      limits: { max_tracked_files: 1 },
       extract: {},
       output: { document_id: { type: 'string' } },
     }) as unknown as FileResourceSpec;
@@ -313,6 +388,7 @@ describe('document file state: upgrade', () => {
     const stream = state.streams['landing/docs'];
     expect(stream).toMatchObject({ file_state: 2, path: 'docs/*.md' });
     expect(stream).not.toHaveProperty('files');
+    expect(stream).not.toHaveProperty('settled');
     expect(JSON.stringify(stream)).not.toContain('document_version_id');
     expect(tokens(state, 'landing/docs')).toBe(2);
   });

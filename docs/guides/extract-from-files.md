@@ -316,11 +316,10 @@ character, or an empty, `.` or `..` folder, or one that makes an S3 or GCS key o
 1,024 bytes. The run then fails and names the file. S3 and GCS folder placeholders,
 which are keys that end in `/`, are skipped with a warning.
 
-**Which files a run takes.** A run copies each file it has not copied before, and a
-file whose content changed, oldest first. It remembers them as any file Resource does;
-see [Saved state of file Resources](#saved-state-of-file-resources). A file that lands
-late with an older time, such as a slow S3 upload, which S3 dates from its start, is
-still copied. GCS uses the time an object was created, because its modified time also
+**Which files a run takes.** A run considers new and changed files, oldest first.
+A late file such as a slow S3 upload stays eligible until its timestamp is behind
+the saved cutoff. See [Saved state of file Resources](#saved-state-of-file-resources).
+GCS uses the time an object was created, because its modified time also
 moves when only its metadata does, as a storage class change does. A change to the
 source type, endpoint, bucket, host, base directory or `path` starts the copy over,
 since a copy names each file by its path.
@@ -546,54 +545,67 @@ zero byte and its version, as 11 base64url characters. The version is the genera
 or `<etag>|<modified time>|<size>`. A run reads new files oldest first, by time and
 then by key, so a run that stops at `max_files_per_run` leaves only newer files.
 
-**S3 and GCS.** The server sets each file's time, so one settled point, a time and a
-key, can sum up older files: every file listed before it was read, or waits to be
-tried again. A Resource has no settled point until its tokens pass
-`limits.max_tracked_files` (50,000 unless you set it, about 550 KB of state). Then the
-settled point moves just far enough to keep that many tokens. It never comes within
-`replication.cursor.lookback_seconds` (1 hour unless you set it) of the start of a
-run, never passes a file the run has not tried, and never moves back.
+**Exact tracking.** Structured and document Resources track each file version
+by default, so a newly listed file is eligible regardless of its timestamp.
+SFTP and local folders use exact tracking for every file Resource. State grows
+by 11 bytes for each read file still listed in `source.path`, and the run warns
+when the count passes `limits.max_tracked_files` (50,000 by default). A deleted
+file's token drops out when the next run lists the path. If the file reappears
+after that, it is read again.
 
-So below the limit no file is skipped, however late it appears. Above it, a file that
-appears with a time before the settled point is not read. S3 dates a multipart upload
-from its start, and S3 replication keeps the time the source object was created, so a
-very busy path or a replication of old objects can do this. Each run counts the files
-listed before the settled point and warns when the count grows. Files deleted in the
-same span can hide new ones from that count. Raise `limits.max_tracked_files` to move
-the settled point further back.
+**Time-based compaction on S3 and GCS.** Copy Resources use compaction by default.
+Structured and document Resources enable it with `replication.cursor.compact_state: true`.
+When the number of read tokens passes `limits.max_tracked_files`, a settled point
+stores a timestamp and key to summarize earlier files. When it advances, it stops at
+least `replication.cursor.lookback_seconds` (1 hour by default) behind the run's start.
+The tracker keeps enough tokens to identify newer read files, as well as retry
+tokens for unread files the cutoff passes. If the retry budget fills, other
+unread files hold the cutoff back. Recent files and unread backlogs can keep
+state above the target.
 
-**SFTP and local folders.** A client can give a file any time, so these keep no
-settled point. The state keeps a token for each file read that is still in
-`source.path`: 11 bytes per file. A run warns when it holds more than
-`limits.max_tracked_files`; move files that were read out of the folder, or split
-`source.path` over more Resources. A file deleted and put back unchanged is read
-again.
+A file that appears behind an existing settled point can be missed. S3 dates a
+multipart upload from its start, and S3 replication keeps the source object's
+creation time. The run warns when the count before the cutoff increases. Deleting
+files before that cutoff can hide the increase. Raising `limits.max_tracked_files`
+or increasing the lookback slows future compaction. Use `--full-refresh` to
+replay matching files and rebuild state. The file cap still applies. For a
+structured or document Resource, turning off compaction also replays previously
+summarized files while keeping the explicit tokens.
+
+The HTTP state backend limits the whole state document to 8 MiB. A save over
+that limit fails before replacing the previous state. Large exact-tracking paths
+can use a file state backend or move processed files out of the listed path.
 
 **Files that fail.** A file that fails to download, a document that fails to parse
 with `parse.on_error: skip`, and a file over the size limit wait to be tried again on
-each run, and are read once they can be. A file over the size limit is not downloaded,
-and does not count toward `max_files_per_run`. The others count on each run, and as
-the oldest files they come first, so enough of them hold back newer files. A copy
-fails the run on such a file instead.
+each run, and are read once they can be. A file listed over the size limit is
+skipped without a download and does not count toward `max_files_per_run`.
+The other failures count on each run, and enough old failures can hold back
+newer files. A copy fails the run on such a file instead.
 
 **Changes.** A `full_refresh` Resource reads every file on each run, so it saves no
 state per file. A one-off `--full-refresh` reads files oldest first up to the limit
 and saves the state anew. A change to the source type, endpoint, bucket, host, port
 or base directory starts the state over. When the `source.path` of a Resource that
 reads rows changes, it reads the files the new path adds and keeps the rest; a copy
-starts over.
+starts over. For a compacted GCS path, the extractor can reread old files when
+it cannot determine which ones matched the previous glob.
+If a wider path needs more retry tokens than `limits.max_tracked_files`, the run
+fails without replacing its bookmark. Raise the budget or turn off compaction
+before retrying the path change.
 
-State saved by an earlier release is read once with its old meaning, where a file
-missing from it is unread, and saved in the new shape. That shape carries
+The first run uses earlier state as written. A file missing from a per-file map
+is unread. Legacy S3 and GCS copy state still uses its watermark and lookback
+for that run. The new state carries
 `file_state: 2`, which earlier releases refuse, so a run on an earlier release fails
 instead of reading every file again.
 
-| Field           | Meaning                                                                              |
-| --------------- | ------------------------------------------------------------------------------------ |
-| `file_state`    | `2`                                                                                  |
-| `scope`         | The source type, endpoint, bucket, host, port and base directory; a copy adds `path` |
-| `path`          | The `source.path` the state was saved for                                            |
-| `settled`       | `[time, key]` on S3 and GCS, once the tokens pass `max_tracked_files`                |
-| `settled_count` | Files listed before `settled` at the last run                                        |
-| `seen`          | Tokens of files read after `settled`, or still in the folder on SFTP and local       |
-| `retry`         | Tokens of files to try again                                                         |
+| Field           | Meaning                                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------------------------- |
+| `file_state`    | `2`                                                                                                           |
+| `scope`         | The source type, endpoint, bucket, host, port and base directory; a copy adds `path`                          |
+| `path`          | The `source.path` the state was saved for                                                                     |
+| `settled`       | `[time, key]` when time-based compaction runs                                                                 |
+| `settled_count` | Files listed before `settled` at the last run                                                                 |
+| `seen`          | Tokens of read files still listed at or after `settled`, or all read files still listed if there is no cutoff |
+| `retry`         | Tokens of unread files listed before `settled`                                                                |

@@ -103,7 +103,11 @@ export function rowsFileState(args: {
     previous: args.readAll
       ? undefined
       : args.state.streams[streamKey(args.integrationName, resource.name)],
-    timeBased: sourceType === 's3' || sourceType === 'gcs',
+    timeBased:
+      (sourceType === 's3' || sourceType === 'gcs') &&
+      resource.replication.method === 'incremental_append' &&
+      resource.replication.cursor?.compact_state === true,
+    sourceType,
     scope: fileScope(sourceType, integration),
     path: resource.source.path,
     kind: 'rows',

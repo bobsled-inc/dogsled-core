@@ -356,7 +356,7 @@ export async function extractDocumentResource(
           throw new ExtractorDataError(`Parse error: ${result.errorCode} — ${result.message}`);
         }
         if (onError === 'skip') {
-          // Not marked as read: it waits in `retry`, so a later run tries it again.
+          // Leave it eligible so a later run tries it again.
           tracker.failed(entry);
           continue;
         }

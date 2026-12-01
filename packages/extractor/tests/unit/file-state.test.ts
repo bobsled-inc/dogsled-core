@@ -59,6 +59,7 @@ function run(files: ListedFile[], options: RunOptions) {
     resourceName: 'orders',
     previous: options.previous,
     timeBased: options.timeBased ?? true,
+    sourceType: 's3',
     scope: SCOPE,
     path: options.path ?? '**/*.csv',
     kind: options.kind ?? 'rows',
@@ -250,7 +251,7 @@ describe('file state: the settled point on S3 and GCS', () => {
       });
       previous = result.saved;
       expect(tokens(previous)).toBeLessThanOrEqual(3);
-      expect(retried(previous)).toBe(2);
+      expect(retried(previous)).toBe(previous.settled === undefined ? 0 : 2);
     }
     expect(Date.parse(previous!.settled![0])).toBeGreaterThan(T0);
     expect(parseTokens(previous!.retry)).toEqual(new Set([tokenOf(failing), tokenOf(big)]));
@@ -263,6 +264,83 @@ describe('file state: the settled point on S3 and GCS', () => {
     expect(
       run(files, { previous: fixed.saved, nowMs: T0 + 31 * HOUR, maxTrackedFiles: 3 }).read
     ).toEqual([]);
+  });
+
+  it.each([false, true])(
+    'saves no retries without a settled point (compaction %s)',
+    (timeBased) => {
+      const files = Array.from({ length: 10 }, (_, index) =>
+        s3File({ key: `big/${index}.csv`, ms: T0 - 20 * HOUR + index })
+      );
+      const result = run(files, {
+        previous: undefined,
+        nowMs: T0,
+        maxFiles: 2,
+        maxTrackedFiles: 2,
+        timeBased,
+        tooBig: () => true,
+      });
+      expect(result.read).toEqual([]);
+      expect(result.saved.seen).toBe('');
+      expect(result.saved).not.toHaveProperty('settled');
+      expect(result.saved).not.toHaveProperty('retry');
+    }
+  );
+
+  it('keeps excess oversized files eligible without growing the retry budget', () => {
+    const big = [5, 4, 3].map((hours) =>
+      s3File({ key: `big/${hours}.csv`, ms: T0 - hours * HOUR })
+    );
+    const small = [2, 1].map((hours) =>
+      s3File({ key: `small/${hours}.csv`, ms: T0 - hours * HOUR })
+    );
+    const files = [...big, ...small];
+    const options = { nowMs: T0, maxTrackedFiles: 1 };
+    const first = run(files, {
+      ...options,
+      previous: undefined,
+      tooBig: (key) => key.startsWith('big/'),
+    });
+    expect(first.read).toEqual(small.map((file) => file.path));
+    expect(parseTokens(first.saved.retry)).toEqual(new Set([tokenOf(big[0]!)!]));
+    expect(first.saved.settled).toEqual([big[1]!.last_modified, big[1]!.path]);
+
+    const raised = run(files, { ...options, previous: first.saved });
+    expect(raised.read).toEqual(big.map((file) => file.path));
+    expect(raised.saved).not.toHaveProperty('retry');
+    expect(tokens(raised.saved)).toBe(1);
+  });
+
+  it('counts required retries together when a widened path adds older unread files', () => {
+    const big = [5, 4].map((hours) =>
+      s3File({ key: `in/old/big-${hours}.csv`, ms: T0 - hours * HOUR })
+    );
+    const small = [3, 2, 1].map((hours) =>
+      s3File({ key: `in/old/small-${hours}.csv`, ms: T0 - hours * HOUR })
+    );
+    const options = {
+      nowMs: T0,
+      maxTrackedFiles: 2,
+      tooBig: (key: string) => key.includes('/big-'),
+    };
+    const first = run([...big, ...small], {
+      ...options,
+      previous: undefined,
+      path: 'in/old/*.csv',
+    });
+    expect(retried(first.saved)).toBe(2);
+
+    const newlyMatched = s3File({ key: 'in/new/big-6.csv', ms: T0 - 6 * HOUR });
+    const widened = { ...options, previous: first.saved, path: 'in/*/*.csv' };
+    expect(() => run([newlyMatched, ...big, ...small], widened)).toThrow(
+      'needs more retry tokens for files before its settled point'
+    );
+
+    // Only the files still listed consume the retry budget.
+    const pruned = run([newlyMatched, big[1]!, ...small], widened);
+    expect(parseTokens(pruned.saved.retry)).toEqual(
+      new Set([tokenOf(newlyMatched)!, tokenOf(big[1]!)!])
+    );
   });
 
   // Test 11.

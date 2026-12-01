@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { ListedFile } from '../framework/core/index.js';
 import type { IntegrationSpec } from '../types/index.js';
 import { globToRegExp } from './clients/path-glob.js';
+import { ExtractorDataError } from './errors.js';
 import type { StreamBookmark } from './state.js';
 
 /**
@@ -11,11 +12,10 @@ import type { StreamBookmark } from './state.js';
  * A file's position is its time and key. On S3 and GCS, where the server sets file times, one
  * `settled` position sums up the older files: every listed file before it was read, or waits in
  * `retry`. Files at or after it that were read keep an 11-character token each in `seen`. The
- * settled point stays as far back as `limits.max_tracked_files` tokens allow, never within
- * `lookback_seconds` of the run's start, never past a file the run left unread, and never moves
- * back. Below the budget it does not exist, so no file is ever skipped. SFTP and local folders let
- * a client set any time, so they keep no settled point: `seen` holds a token for each read file
- * still in the folder.
+ * settled point advances only when needed to limit `seen` to `limits.max_tracked_files` tokens.
+ * It stays behind the lookback and any unread file without a retry token. It never moves back.
+ * S3 and GCS copies use compaction; structured and document Resources opt in.
+ * Without a settled point, `seen` holds a token for each read file still listed.
  */
 
 /** The `file_state` of the saved state this module writes. Older versions of Dogsled refuse it. */
@@ -125,8 +125,9 @@ export interface FileStateOptions {
   resourceName: string;
   /** The saved state of the stream, or undefined to start over. */
   previous: StreamBookmark | undefined;
-  /** S3 and GCS: the server sets file times, so the state may keep a settled point. */
+  /** Whether this Resource may compact old state into a settled point. */
   timeBased: boolean;
+  sourceType: string;
   scope: string;
   path: string;
   /**
@@ -195,8 +196,10 @@ export class FileStateTracker {
   private low: Tracked[] = [];
   private lowDropped = 0;
   private candidates: FileEntry[] = [];
-  /** Failed, too big, or left in `retry` unread. */
-  private readonly retryNext: Tracked[] = [];
+  /** Required exceptions before the old cutoff and provisional ones it could advance past. */
+  private readonly requiredRetries: Tracked[] = [];
+  private readonly pendingRetries: Tracked[] = [];
+  private hasNewRequiredRetries = false;
   /** The oldest candidate this run did not read that holds the settled point back. */
   private oldestUnread: FilePosition | undefined;
   private unreadCount = 0;
@@ -204,13 +207,13 @@ export class FileStateTracker {
   private readonly outcomes = new Map<FileEntry, 'read' | 'failed'>();
 
   constructor(private readonly options: FileStateOptions) {
-    const { previous, timeBased, scope, kind, lookbackMs, runStartMs } = options;
+    const { previous, timeBased, sourceType, scope, kind, lookbackMs, runStartMs } = options;
     this.bound = timeBased ? { ms: runStartMs - lookbackMs, key: '' } : undefined;
     let storedPath = options.path;
     if (previous?.file_state === FILE_STATE_VERSION) {
       if (previous.scope === scope) {
         this.seen = parseTokens(previous.seen);
-        this.retry = parseTokens(previous.retry);
+        if (timeBased) this.retry = parseTokens(previous.retry);
         storedPath = previous.path ?? options.path;
         if (timeBased && previous.settled !== undefined) {
           this.settled = { ms: Date.parse(previous.settled[0]), key: previous.settled[1] };
@@ -233,7 +236,10 @@ export class FileStateTracker {
       }
     }
     this.samePath = kind === 'copy' || storedPath === options.path;
-    this.matchedBefore = this.samePath ? () => true : pathMatcher(storedPath);
+    this.matchedBefore =
+      this.samePath || this.settled === undefined
+        ? () => true
+        : pathMatcher(storedPath, sourceType);
   }
 
   /** Sorts a listed file: undefined when it was read, else an entry for the run to offer. */
@@ -254,7 +260,7 @@ export class FileStateTracker {
       this.keep({ position, token });
       return undefined;
     }
-    if (beforeSettled) {
+    if (beforeSettled && token !== undefined) {
       if (this.matchedBefore(file)) return undefined;
       return { file, position, token, keepInRetry: true };
     }
@@ -267,11 +273,9 @@ export class FileStateTracker {
     if (this.candidates.length >= 2 * this.options.maxFiles) this.trim(this.options.maxFiles);
   }
 
-  /** A candidate over the size limit waits in `retry` unread. It does not count toward the cap. */
+  /** A candidate over the size limit stays eligible without counting toward the file cap. */
   tooBig(entry: FileEntry): void {
-    if (entry.token !== undefined) {
-      this.retryNext.push({ position: entry.position, token: entry.token });
-    }
+    this.deferUnread(entry);
   }
 
   /** The candidates to try, oldest first, at most the cap. */
@@ -291,7 +295,7 @@ export class FileStateTracker {
     this.outcomes.set(entry, 'read');
   }
 
-  /** A file that failed to read waits in `retry`. */
+  /** A file that failed to read remains eligible for a later run. */
   failed(entry: FileEntry): void {
     this.outcomes.set(entry, 'failed');
   }
@@ -301,17 +305,18 @@ export class FileStateTracker {
     for (const entry of this.selected) {
       const outcome = this.outcomes.get(entry);
       if (outcome === undefined) this.leaveUnread(entry);
-      else if (entry.token === undefined) continue;
-      else if (outcome === 'read') this.keep({ position: entry.position, token: entry.token });
-      else this.retryNext.push({ position: entry.position, token: entry.token });
+      else if (outcome === 'failed') this.deferUnread(entry);
+      else if (entry.token !== undefined) {
+        this.keep({ position: entry.position, token: entry.token });
+      }
     }
     this.selected = [];
 
+    const retries = this.retriesToKeep();
     const read = sortTracked([...this.low, ...this.kept]);
     const settled = this.nextSettled(read);
     const seen =
       settled === undefined ? read : read.filter((item) => this.atOrAfter(item, settled));
-    const retry = new Set(this.retryNext.map((item) => item.token));
     const state: FileStreamState = {
       file_state: FILE_STATE_VERSION,
       scope: this.options.scope,
@@ -319,10 +324,13 @@ export class FileStateTracker {
     };
     if (settled !== undefined) {
       state.settled = [new Date(settled.ms).toISOString(), settled.key];
-      state.settled_count = this.countSettled(read, settled);
+      state.settled_count = this.countSettled(read, retries, settled);
+      const retry = new Set(
+        retries.filter((item) => !this.atOrAfter(item, settled)).map((item) => item.token)
+      );
+      if (retry.size > 0) state.retry = formatTokens(retry);
     }
     state.seen = formatTokens(new Set(seen.map((item) => item.token)));
-    if (retry.size > 0) state.retry = formatTokens(retry);
     return { state, warnings: this.warnings(seen.length) };
   }
 
@@ -350,13 +358,47 @@ export class FileStateTracker {
 
   private leaveUnread(entry: FileEntry): void {
     this.unreadCount += 1;
-    if (entry.keepInRetry) {
-      if (entry.token !== undefined) {
-        this.retryNext.push({ position: entry.position, token: entry.token });
+    if (entry.keepInRetry) this.deferUnread(entry);
+    else this.oldestUnread = minPosition(this.oldestUnread, entry.position);
+  }
+
+  /** Keep exceptions only where a cutoff could hide the file. */
+  private deferUnread({ position, token }: FileEntry): void {
+    if (this.bound === undefined || token === undefined) return;
+    const alreadySettled =
+      this.settled !== undefined && comparePositions(position, this.settled) < 0;
+    if (alreadySettled) {
+      // A widened path can expose unread files behind a cutoff that cannot move back.
+      // Preserve existing exceptions even if the configured budget was lowered.
+      this.hasNewRequiredRetries ||= !this.retry.has(token);
+      if (
+        this.hasNewRequiredRetries &&
+        this.requiredRetries.length >= this.options.maxTrackedFiles
+      ) {
+        throw new ExtractorDataError(
+          `Resource ${this.options.resourceName} needs more retry tokens for files before its settled point. ` +
+            'Raise limits.max_tracked_files or disable replication.cursor.compact_state.'
+        );
       }
+      this.requiredRetries.push({ position, token });
       return;
     }
-    this.oldestUnread = minPosition(this.oldestUnread, entry.position);
+    if (comparePositions(position, this.bound) >= 0) return;
+    if (this.pendingRetries.length >= this.options.maxTrackedFiles) {
+      this.oldestUnread = minPosition(this.oldestUnread, position);
+      return;
+    }
+    this.pendingRetries.push({ position, token });
+  }
+
+  private retriesToKeep(): Tracked[] {
+    const available = Math.max(0, this.options.maxTrackedFiles - this.requiredRetries.length);
+    if (this.pendingRetries.length > available) {
+      sortTracked(this.pendingRetries);
+      this.oldestUnread = minPosition(this.oldestUnread, this.pendingRetries[available]!.position);
+      this.pendingRetries.length = available;
+    }
+    return this.requiredRetries.concat(this.pendingRetries);
   }
 
   private nextSettled(read: Tracked[]): FilePosition | undefined {
@@ -381,7 +423,7 @@ export class FileStateTracker {
   }
 
   /** Listed files before the new settled point: those before the old one, and the ones it passed. */
-  private countSettled(read: Tracked[], settled: FilePosition): number {
+  private countSettled(read: Tracked[], retries: Tracked[], settled: FilePosition): number {
     const passed = (item: Tracked): boolean =>
       !this.atOrAfter(item, settled) &&
       (this.settled === undefined || this.atOrAfter(item, this.settled));
@@ -389,7 +431,7 @@ export class FileStateTracker {
       this.countBefore +
       this.lowDropped +
       read.filter(passed).length +
-      this.retryNext.filter(passed).length
+      retries.filter(passed).length
     );
   }
 
@@ -405,16 +447,15 @@ export class FileStateTracker {
       warnings.push(
         `Resource ${resourceName}: at least ${this.countBefore - this.settledCount} more files sit ` +
           `before the settled point (${new Date(this.settled.ms).toISOString()}) than at the last ` +
-          'run. Files that appear dated before it are not read. Raise limits.max_tracked_files to ' +
-          'move the settled point further back.'
+          'run. A full refresh can recover files that arrived behind the cutoff. Raising ' +
+          'limits.max_tracked_files only slows future compaction.'
       );
     }
     if (this.bound === undefined && tokens > maxTrackedFiles) {
       warnings.push(
         `Resource ${resourceName} remembers ${tokens} files, more than limits.max_tracked_files ` +
-          `(${maxTrackedFiles}). On SFTP and local folders it keeps an entry for each file it has ` +
-          'read that is still in source.path, so its saved state grows with the folder. Move ' +
-          'files that were read out of the folder, or split source.path over more Resources.'
+          `(${maxTrackedFiles}). This resource tracks each file it has read that is still in ` +
+          'source.path. Move processed files out of the path to reduce saved state.'
       );
     }
     return warnings;
@@ -422,9 +463,10 @@ export class FileStateTracker {
 }
 
 /** Whether a file matched the path a state was written for. Unknown patterns match nothing. */
-function pathMatcher(storedPath: string): (file: ListedFile) => boolean {
+function pathMatcher(storedPath: string, sourceType: string): (file: ListedFile) => boolean {
   try {
-    const matcher = globToRegExp(storedPath, 'stored source.path');
+    const dialect = sourceType === 'gcs' ? 'gcs' : 'dogsled';
+    const matcher = globToRegExp(storedPath, 'stored source.path', dialect);
     return (file) => matcher.test(file.path);
   } catch {
     return () => false;

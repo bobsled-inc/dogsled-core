@@ -247,6 +247,7 @@ export const FileReplicationSchema = z
         field: z.enum(['last_modified', 'etag']),
         tie_breaker: z.enum(['path', 'size']).optional(),
         lookback_seconds: FileLookbackSecondsSchema.optional(),
+        compact_state: z.boolean().optional(),
       })
       .strict()
       .optional(),

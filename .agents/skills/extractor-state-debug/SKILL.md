@@ -118,11 +118,11 @@ A file Resource (rows, documents or `source.kind: copy`) keeps its state under `
 - `scope`: where the files come from: the source type, endpoint, bucket, host, port and base directory, and for a copy also `path`. A change to any of them starts the state over.
 - `path`: the `source.path` the state was saved for. When a Resource that reads rows changes it, the run reads the files the new path adds.
 - `seen`: one 11-character token per file read, with no separator. A token is the first 8 bytes of the SHA-256 of `<key>\0<version>`, as base64url, where the version is the GCS generation or `<etag>|<last_modified>|<size>`. To check whether a file was read, compute its token.
-- `retry`: tokens of files that failed to read or were over `max_file_size_bytes`. Each run tries them again.
-- S3 and GCS only, once `seen` passes `limits.max_tracked_files` (50,000 by default):
-  - `settled`: `[time, key]`. Every listed file before it was read, or is in `retry`. It stays at least `replication.cursor.lookback_seconds` (1 hour by default) behind the start of a run, never passes a file a run left unread, and never moves back. `seen` then holds only files at or after it.
-  - `settled_count`: files listed before `settled` at the last run. A run warns when the count grows: files that appear dated before `settled` are not read.
-- SFTP and local folders, where a client can set any time, have no `settled`: `seen` holds every file read that is still listed.
+- `retry`: tokens of unread files before `settled` that must stay eligible. Files at or after `settled` can be found on the next listing without a token.
+- S3 and GCS copies can compact state once `seen` passes `limits.max_tracked_files` (50,000 by default). Structured and document Resources enable compaction with `replication.cursor.compact_state: true`.
+  - `settled`: `[time, key]`. An advance stops at least `replication.cursor.lookback_seconds` (1 hour by default) behind the start of a run. It never moves back or passes a known unread file without a retry token. `seen` holds read files at or after it.
+  - `settled_count`: files listed before `settled` at the last run. The run warns when the count grows. Use `--full-refresh` to recover late arrivals behind the cutoff. The file cap still applies.
+- For exact tracking, including all SFTP and local Resources, `seen` holds every read file still listed. The HTTP backend rejects a save above its 8 MiB read limit.
 
 State from an earlier release (`files`, `watermark`, `recent`) is read once with its old meaning and saved in this shape. Earlier releases refuse `file_state: 2`.
 
