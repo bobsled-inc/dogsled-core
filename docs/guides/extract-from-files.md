@@ -267,7 +267,8 @@ the format differently. To parse, chunk, and embed every file again, run one tim
 
 ### PDF text and limits
 
-Dogsled reads PDF text with Mozilla's pdf.js, in a separate worker thread for each file.
+Dogsled reads PDF text with Mozilla's pdf.js, in a separate, locked-down process for each
+file (see [How a PDF is isolated](#how-a-pdf-is-isolated)).
 Text comes page by page in the order the page draws it, with spaces between words, a line
 break at the end of each line, a blank line where the gap between lines is clearly larger
 than a line, and a blank line between pages. Most producers draw text in reading order.
@@ -297,10 +298,10 @@ file is rejected, not cut short, and the run goes on with the next file.
 | File size                                   | `parse.max_file_size_mb`, and at most half of the memory for one file        |
 | PDFs parsed at the same time in one process | 1                                                                            |
 
-The memory for one file counts the parsing thread's heap and the buffers that hold the
-file and its decoded streams. Dogsled sizes it from the container's memory limit, or
-from the machine's memory when there's no limit. A file that stalls pdf.js costs the
-full time limit even when it's small, so a batch of such files costs 30 seconds each.
+The memory for one file is the resident memory of the process that parses it, including
+Node.js itself (about 70 MB). Dogsled sizes it from the container's memory limit, or from
+the machine's memory when there's no limit. A file that stalls pdf.js costs the full time
+limit even when it's small, so a batch of such files costs 30 seconds each.
 
 Other PDFs go to `__parse_errors` as follows:
 
@@ -315,10 +316,33 @@ In a file that also has readable text, Dogsled drops only the unreadable runs of
 Text in fonts that need a predefined CJK character map is missing from the document, and
 the parse result's metadata carries a warning that names the map.
 
-An application that embeds Dogsled's parsers can set other limits with
-`createDefaultRegistry({ pdfLimits })`, for example a shorter time limit. On a host with 1
-to 3 GB of memory, keep one PDF at a time, the memory for one file at about 35% of the
-memory less the process's usual use (about 400 MB for 1.5 GB, about 700 MB for 2 GB),
+#### How a PDF is isolated
+
+Dogsled starts a new Node.js child process for each PDF, with Node's permission model on and
+no permissions, an empty environment, and the parser program passed on its standard input,
+so no extra file is needed next to Dogsled or a bundle that contains it. The child receives
+the file's bytes and returns the text. It can't read or write files, start processes or
+threads, or load native addons. Inside the child, Dogsled also replaces `fetch`, WebSocket,
+the network modules and process signals before pdf.js loads. When the child passes a limit,
+Dogsled kills it.
+
+The permission model covers the network from Node.js 25. On Node.js 24, the child could
+still open network connections if code ran in it that went around Dogsled's replacements.
+Use Node.js 25 or later for full network isolation.
+
+When the application can't start such a child, Dogsled parses PDFs in a worker thread of
+its own process instead, with the same limits and replacements but without the permission
+model. That happens when the application forbids child processes, runs under Node's
+permission model without `--allow-child-process`, or has no usable `node` executable.
+Dogsled decides this once per process, when it parses the first PDF. A file can't change it.
+If neither a child process nor a worker thread can start, each PDF fails with
+`parser_internal_error`; Dogsled never parses a PDF in the application's own thread.
+
+An application that embeds Dogsled's parsers can set other limits and the isolation with
+`createDefaultRegistry({ pdfLimits, pdfIsolation })`, where `pdfIsolation` is `auto`
+(the default), `child` or `worker`. `pdfParser.isolation()` reports the mode in use. On a
+host with 1 to 3 GB of memory, keep one PDF at a time, the memory for one file at about 35%
+of the memory less the process's usual use (about 400 MB for 1.5 GB, about 700 MB for 2 GB),
 `parse.max_file_size_mb` at most a sixth of the memory, and a time limit of 30 to 60
 seconds.
 

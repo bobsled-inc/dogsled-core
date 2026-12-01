@@ -19,18 +19,20 @@ used by extractor document resources.
   move or reread the hidden element around it. It stays linear with a capped stack.
 - The built-in parser surface extracts text from PDF, DOCX, PPTX, HTML, Markdown,
   text, and email without requiring hosted services.
-- PDF text comes from pdf.js (`unpdf`'s build, a pinned dev dependency) run in a new
-  worker thread per file, one at a time per process by default. `scripts/pdf-worker-bundle.mjs`
-  inlines the worker and pdf.js into the package as one module string started from a
-  `data:` URL, so hosts that bundle the engine need no extra file. Keep it that way: no
-  worker file paths.
-- The worker gets no environment, discards its stdout and stderr, and replaces `fetch`
-  and `process.getBuiltinModule` (non-writable) before pdf.js loads. pdf.js gets bytes
-  only and a data factory that refuses every CMap, font, ICC or WebAssembly request.
-  This keeps pdf.js from reaching out; it is not a sandbox against code execution.
-- The parent validates every worker message and builds every error message itself.
-  Each limit breach terminates the worker and returns `file_too_large`. Memory is read
-  from the worker (`getHeapStatistics`), with a process-wide backstop.
+- PDF text comes from pdf.js (`unpdf`'s build, a pinned dev dependency). Each file is
+  parsed in a new child process started from `process.execPath` with `--permission` and no
+  grants, an empty environment, the program on stdin and the request and result over
+  advanced-serialization IPC; one parse at a time per process by default. When no such
+  child can start, decided once per process and never because of a file, it falls back to
+  a worker thread. `scripts/pdf-worker-bundle.mjs` inlines the entry (`pdf-worker.ts`)
+  and pdf.js into one module string used by both modes. Keep it that way: no file paths.
+- Inside the child or worker, `pdf-sandbox-guards.ts` replaces `fetch`, WebSocket, the
+  network built-ins, `process.binding`, `process.kill` and `process.getBuiltinModule`
+  before pdf.js loads; it is the only network barrier on Node 24. pdf.js gets bytes only
+  and a data factory that refuses every external data request.
+- The parent validates every message and writes every error message. A child is killed
+  on its time limit or when its own resident memory (by pid) passes the limit; a worker
+  is measured with `getHeapStatistics`. Each breach returns `file_too_large`.
 - Changing `unpdf` needs the reviewed entry in the repository's release
   `embedded-notices.json` re-keyed: the bundled file hash, the vendored pdf.js version
   and the embedded licences.

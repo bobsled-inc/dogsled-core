@@ -46,3 +46,9 @@ export function validatePdfWorkerMessage(
     guarded,
   };
 }
+
+/** How one isolated parse ended: the validated result, a passed limit, or a failure. */
+export type PdfRunOutcome =
+  | PdfWorkerResponse
+  | { readonly status: 'limit'; readonly message: string }
+  | { readonly status: 'failed'; readonly message: string };

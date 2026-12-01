@@ -7,6 +7,9 @@ import pdfWorkerSource from 'virtual:pdf-worker-source';
 
 import { createDefaultRegistry, pdfParser } from '../src/index.js';
 import type { ParseError, ParsedDocument } from '../src/index.js';
+import { spawn } from 'node:child_process';
+
+import { pdfChildCommand, probeChildSupport } from '../src/parsers/pdf-child-runner.js';
 import {
   createPdfParser,
   pdfParseConcurrency,
@@ -413,14 +416,14 @@ describe('pdfParser refusals and limits', () => {
     objects[5] = `[${notes.join(' ')}]`;
     const heavy = buildPdf(objects);
 
-    const heap = await createPdfParser({ ...PDF_SECURITY_LIMITS, maxWorkerHeapMb: 1 }).parse(
+    const heap = await createPdfParser({ ...PDF_SECURITY_LIMITS, maxHeapMb: 1 }).parse(
       heavy,
       baseOpts
     );
     expect(heap).toMatchObject({ status: 'error', errorCode: 'file_too_large' });
     expect((heap as ParseError).message).toContain('64 MB memory limit');
 
-    const growth = await createPdfParser({ ...PDF_SECURITY_LIMITS, maxMemoryGrowthMb: 0 }).parse(
+    const growth = await createPdfParser({ ...PDF_SECURITY_LIMITS, maxMemoryMb: 0 }).parse(
       pdf,
       baseOpts
     );
@@ -597,4 +600,89 @@ describe('pdfParser worker isolation', () => {
     ].map((match) => match[1]);
     expect(new Set(bundled)).toEqual(new Set([pdfjs!.version]));
   });
+});
+
+const permissionModel = process.allowedNodeEnvironmentFlags.has('--permission');
+
+/** Runs `program` in a child started exactly as the parser starts one, and returns its report. */
+async function runInLockedChild(program: string): Promise<Record<string, string>> {
+  const { command, args } = pdfChildCommand(64);
+  const child = spawn(command, [...args], {
+    stdio: ['pipe', 'ignore', 'ignore', 'ipc'],
+    serialization: 'advanced',
+    env: {},
+  });
+  child.stdin.end(program);
+  const report = await new Promise<Record<string, string>>((resolve) =>
+    child.once('message', (message) => resolve(message as Record<string, string>))
+  );
+  child.kill('SIGKILL');
+  return report;
+}
+
+describe('pdfParser process isolation', () => {
+  it.skipIf(!permissionModel)('parses in a locked-down child process by default', async () => {
+    expect((await pdfParser.isolation()).mode).toBe('child');
+    expect(flat(await parseText(plainPages(['In a child'])))).toBe('In a child');
+  });
+
+  it.skipIf(!permissionModel)('keeps the child out of files and processes', async () => {
+    const report = await runInLockedChild(`
+        const attempt = (run) => { try { run(); return 'allowed'; } catch (error) { return error.code ?? 'failed'; } };
+        const fs = process.getBuiltinModule('fs');
+        const childProcess = process.getBuiltinModule('child_process');
+        process.send({
+          read: attempt(() => fs.readFileSync(process.execPath)),
+          write: attempt(() => fs.writeFileSync('pdf-child-probe.txt', 'x')),
+          spawn: attempt(() => childProcess.execFileSync(process.execPath, ['--version'])),
+        });
+      `);
+    expect(report).toEqual({
+      read: 'ERR_ACCESS_DENIED',
+      write: 'ERR_ACCESS_DENIED',
+      spawn: 'ERR_ACCESS_DENIED',
+    });
+  });
+
+  it('reads bytes passed as a Buffer view into a larger buffer', async () => {
+    const pdf = Buffer.from(plainPages(['From a view']));
+    const view = Buffer.concat([Buffer.alloc(10), pdf]).subarray(10);
+    expect(flat(await parseText(view))).toBe('From a view');
+  });
+
+  it('falls back to a worker only when a child process cannot start', async () => {
+    expect((await probeChildSupport('/nonexistent/node')).available).toBe(false);
+    if (permissionModel) expect((await probeChildSupport()).available).toBe(true);
+  });
+
+  it('keeps the child after a file passes a limit, and lets a host force the worker', async () => {
+    const stall = layoutPdf(`${'q '.repeat(1_000_000)}BT /F1 12 Tf (x) Tj ET`);
+    const quick = createPdfParser({ ...PDF_SECURITY_LIMITS, timeoutMs: 300, timeoutMsPerMb: 0 });
+    expect(await quick.parse(stall, baseOpts)).toMatchObject({ errorCode: 'file_too_large' });
+    expect((await quick.isolation()).mode).toBe((await pdfParser.isolation()).mode);
+
+    const worker = createPdfParser(PDF_SECURITY_LIMITS, { isolation: 'worker' });
+    expect((await worker.isolation()).mode).toBe('worker');
+    expect(flat(await parseText(plainPages(['In a worker'])))).toBe('In a worker');
+    const result = (await worker.parse(plainPages(['In a worker']), baseOpts)) as ParsedDocument;
+    expect(flat(result.text)).toBe('In a worker');
+  });
+
+  it.skipIf(!permissionModel)(
+    'stops a child that passes the memory limit, and the next file parses',
+    async () => {
+      const objects: Record<number, PdfObject> = {
+        1: '<< /Type /Catalog /Pages 2 0 R >>',
+        2: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        3: `<< /Type /Page /Parent 2 0 R /Resources << /Font << ${HELVETICA} >> >> /Contents 4 0 R >>`,
+        4: { dict: '', stream: Buffer.alloc(256 * 1024 * 1024, 0x20) },
+      };
+      const bomb = buildPdf(objects);
+      const small = createPdfParser({ ...PDF_SECURITY_LIMITS, maxMemoryMb: 200 });
+      const result = (await small.parse(bomb, baseOpts)) as ParseError;
+      expect(result).toMatchObject({ status: 'error', errorCode: 'file_too_large' });
+      expect(result.message).toContain('200 MB memory limit');
+      expect(flat(await parseText(plainPages(['After the limit'])))).toBe('After the limit');
+    }
+  );
 });

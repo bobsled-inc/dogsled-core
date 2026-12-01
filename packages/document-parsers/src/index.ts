@@ -16,7 +16,13 @@ export { textParser } from './parsers/text.js';
 export { markdownParser } from './parsers/markdown.js';
 export { htmlParser } from './parsers/html.js';
 export { createPdfParser, PDF_SECURITY_LIMITS, pdfParser } from './parsers/pdf.js';
-export type { PdfParserLimits } from './parsers/pdf.js';
+export type {
+  PdfIsolation,
+  PdfIsolationMode,
+  PdfParser,
+  PdfParserLimits,
+  PdfParserOptions,
+} from './parsers/pdf.js';
 export { docxParser } from './parsers/docx.js';
 export { pptxParser } from './parsers/pptx.js';
 export { emailParser } from './parsers/email.js';
