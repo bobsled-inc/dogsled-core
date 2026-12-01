@@ -53,6 +53,13 @@ typed SDK query against the seeded DuckDB data.
 
 To run the same flow without the script, follow these steps in this folder:
 
+1. Start from a fresh database. The runner seeds `.tmp/` on first use, and each run of
+   `mentions extract` stores its mentions again:
+
+   ```bash
+   rm -rf .tmp
+   ```
+
 1. Validate the resolution specs:
 
    ```bash
@@ -77,8 +84,11 @@ To run the same flow without the script, follow these steps in this folder:
      > ./review/document_mentions.csv
    ```
 
-1. Extract relationships from the documents, and export the relationship evidence
-   that needs review:
+   The fallback links each of the 20 customer names to its profile by exact match, one
+   per chunk. The review export holds the one span it can't resolve,
+   `Project Atlas data-`.
+
+1. Extract relationships from the documents, and export the relationship evidence:
 
    ```bash
    dogsled entity-graph relationships extract Customer \
@@ -89,16 +99,28 @@ To run the same flow without the script, follow these steps in this folder:
    dogsled entity-graph relationships review export \
      --runner ./runner.js \
      --schema entity_graph \
+     --all \
+     --limit 3 \
      --yaml \
      > ./review/relationship_decisions.yml
    ```
 
-   Relationship extraction reads only the mentions that resolved to an entity. When no
-   mention resolves, it reports `"count": 0`, and the review file has no rows.
+   Relationship extraction reads only the mentions that resolved to an entity. Here it
+   writes 20 `document_mentions_customer` evidence rows, one for each resolved mention.
+   Fallback evidence comes from exact name matches, so each row has confidence 1 and
+   starts as `auto_merge`. Without `--all`, the export lists only rows that still need a
+   decision, so it would be empty. `--limit 3` keeps the file short.
 
-1. If `./review/relationship_decisions.yml` has rows, set the decision for each row to
-   `confirm`, `reject`, `supersede`, or `conflicted`. Then apply the decisions and
-   compact the evidence:
+1. Set the decision for each row to `confirm`, `reject`, `supersede`, or `conflicted`.
+   `review apply` exits with code 2 if a row still says `auto_merge`. To confirm all
+   three rows, run:
+
+   ```bash
+   sed -i.bak 's/decision: "auto_merge"/decision: "confirm"/' ./review/relationship_decisions.yml
+   ```
+
+   Then apply the decisions and compact the evidence. `review apply` reports
+   `"applied": 3`, and `compact` writes 10 relationships to `__entity_relationship`:
 
    ```bash
    dogsled entity-graph relationships review apply ./review/relationship_decisions.yml \
