@@ -29,6 +29,18 @@ export async function buildExtractEnv(
   }
 }
 
+/**
+ * Where a run with several destinations finds the state to save. A file source keeps its state
+ * in the capture folder, because its STATE messages leave out the files it read. Other sources
+ * save the cursors of the STATE messages in the capture.
+ */
+export function capturedStateSource(captureDir: string, capturePath: string): string[] {
+  const stagedPath = stagedStatePath(captureDir);
+  return fs.existsSync(stagedPath)
+    ? ['--staged-state', stagedPath]
+    : ['--capture-file', capturePath];
+}
+
 /** Let the extractor save state it did not save while it ran. `source` says where that is. */
 export async function commitState(
   source: string[],
@@ -85,9 +97,9 @@ export async function commitState(
 }
 
 /**
- * Save the state that a file source kept back for a run with an embed stage. Call it only when
- * every stage has ended well: a bookmark saved earlier would pass files whose rows or vectors
- * never reached the destination.
+ * Save the state that a file source kept back for a run with an embed stage and one destination.
+ * Call it only when every stage has ended well: a bookmark saved earlier would pass files whose
+ * rows or vectors never reached the destination.
  */
 export async function commitStagedState(
   embedTmpDir: string | undefined,
