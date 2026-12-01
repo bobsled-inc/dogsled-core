@@ -42,18 +42,29 @@ INSERT INTO entity_graph.__entity_profile VALUES
   ('Document', 'doc_009', 'cluster_doc_009', 'doc_009', 'Umbrella roadmap', '{"source_uri":"file://docs/umbrella-roadmap.txt","format":"txt"}', 0.99, 10, 1, 1.0, CURRENT_TIMESTAMP, 'seed', 1, NULL, NULL, NULL, NULL, 'file://docs/umbrella-roadmap.txt', 'txt'),
   ('Document', 'doc_010', 'cluster_doc_010', 'doc_010', 'Stark executive brief', '{"source_uri":"file://docs/stark-exec.txt","format":"txt"}', 0.99, 10, 1, 1.0, CURRENT_TIMESTAMP, 'seed', 1, NULL, NULL, NULL, NULL, 'file://docs/stark-exec.txt', 'txt');
 
+-- Per-entity profile tables carry the same columns that `resolve profile` writes.
+-- Mention extraction matches names against them and reads entity_type and profile_attrs.
 CREATE OR REPLACE TABLE entity_graph.Customer__entity_profile AS
-SELECT entity_id, canonical_name
+SELECT
+  entity_type, entity_id, cluster_id, canonical_name, display_name, profile_attrs,
+  confidence, freshness_age_seconds, source_diversity, profile_coverage,
+  last_seen_at, lineage_run_id, version
 FROM entity_graph.__entity_profile
 WHERE entity_type = 'Customer';
 
 CREATE OR REPLACE TABLE entity_graph.Deal__entity_profile AS
-SELECT entity_id, canonical_name
+SELECT
+  entity_type, entity_id, cluster_id, canonical_name, display_name, profile_attrs,
+  confidence, freshness_age_seconds, source_diversity, profile_coverage,
+  last_seen_at, lineage_run_id, version
 FROM entity_graph.__entity_profile
 WHERE entity_type = 'Deal';
 
 CREATE OR REPLACE TABLE entity_graph.Document__entity_profile AS
-SELECT entity_id, canonical_name
+SELECT
+  entity_type, entity_id, cluster_id, canonical_name, display_name, profile_attrs,
+  confidence, freshness_age_seconds, source_diversity, profile_coverage,
+  last_seen_at, lineage_run_id, version
 FROM entity_graph.__entity_profile
 WHERE entity_type = 'Document';
 

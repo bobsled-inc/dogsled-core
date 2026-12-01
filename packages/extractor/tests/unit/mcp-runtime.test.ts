@@ -28,7 +28,7 @@ vi.mock('../../src/runtime/mcp-transport.js', async (importOriginal) => {
 });
 
 import { setNestedValue } from '../../src/commands/extract-utils.js';
-import { ExtractorTransientError } from '../../src/runtime/errors.js';
+import { ExtractorTransientError, isUnreadDataFailure } from '../../src/runtime/errors.js';
 import { lookupResource } from '../../src/runtime/lookup.js';
 import { McpExtractorClient } from '../../src/runtime/mcp-client.js';
 import { paginateMcpTool } from '../../src/runtime/mcp-pagination.js';
@@ -273,6 +273,26 @@ describe('MCP runtime', () => {
         },
       })
     ).resolves.toEqual({ ok: true });
+  });
+
+  it('fails a tool call at once, as a validation error, when an input is invalid', async () => {
+    const client = new McpExtractorClient({ integration: createIntegration() });
+    clients.push(client);
+
+    await client.connect();
+    const failure = await client
+      .callTool({
+        operation: {
+          input: { id: { type: 'string', required: true } },
+          tool: { tool_name: 'get_requires_empty_object' },
+        },
+      })
+      .catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(DogsledRuntimeError);
+    expect(failure).toMatchObject({ kind: 'validation', retryable: false });
+    // A for_each parent with such an input is skipped, not counted as unread.
+    expect(isUnreadDataFailure(failure)).toBe(false);
   });
 
   it('runs lookupResource through MCP tools', async () => {
