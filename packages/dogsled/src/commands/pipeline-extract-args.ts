@@ -20,9 +20,9 @@ export function extractorDeclaredEnvNames(
   );
 }
 
-/** Where the extractor keeps the state of a file source until embed and load have ended well. */
-export function stagedStatePath(embedTmpDir: string): string {
-  return path.join(embedTmpDir, 'extractor-state.json');
+/** Where the extractor keeps the state of a file source until the later stages have ended well. */
+export function stagedStatePath(folder: string): string {
+  return path.join(folder, 'extractor-state.json');
 }
 
 export function buildPipelineExtractArgs(

@@ -479,7 +479,9 @@ dogsled extract commit-state \
 ```
 
 `dogsled pipeline` uses the same step for runs that load into several destinations:
-it commits state after every loader succeeds.
+it commits state after every loader succeeds. This step cannot save the state of a file
+source, whose `STATE` messages leave out the files it read, so for a file source the
+pipeline commits a private file that the extractor writes instead.
 
 ### State backends
 
