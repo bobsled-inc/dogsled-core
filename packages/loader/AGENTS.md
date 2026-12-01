@@ -40,7 +40,7 @@ Condensed checklist:
 - **Two loader paths**: `runFileLoader` (local/gcs/s3) and `runDatabaseLoader` (duckdb/bigquery)
 - **System columns**: `_time_extracted` (set by extractor), `_dogsled_loaded_at` (set by loader at merge time). Constants in `database.ts` as `SYSTEM_COLUMNS`
 - **Load strategies**: append (insert), merge (staging + MERGE by key_properties), full_refresh (truncate-on-first-flush)
-- **Per-stream strategy resolution**: CLI `--load-strategy` overrides all > SCHEMA `load_strategy` per-stream > fallback `append`
+- **Per-stream strategy resolution**: CLI `--stream-load-strategy` for that stream > CLI `--load-strategy` > SCHEMA `load_strategy` per-stream > fallback `append`
 - **Schema evolution**: New columns auto-added via ALTER TABLE; type conflicts error
 - **Staging table pattern**: Prefix `_dogsled_stg_` unified across all destinations
 - **RECORD enrichment**: `_time_extracted` added in `run.ts` before buffering

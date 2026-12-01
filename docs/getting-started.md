@@ -1,21 +1,27 @@
 # Get started
 
-This page takes you from an empty folder to a SQL model you can query. You load a
-small CSV file into a local DuckDB database, build a model on top of it, and then
-add a second source from a public API. It takes about ten minutes and needs no
-account, API key, or warehouse.
+In this tutorial, you install Dogsled Core and load a CSV file into a local DuckDB
+database. You then build a SQL model on the loaded table and add a second source from
+a public API. The tutorial takes about 10 minutes. You don't need an account, an API
+key, or a data warehouse.
 
-To set up your own data with an agent, use the `dogsled-get-started` skill. It
-guides connections, sources, pipelines and models in a new or existing project.
-The `dogsled-tutorials` skill is the separate entry point for example lessons.
+To have a coding agent set up a project with your own data instead, use the
+`dogsled-get-started` skill from the
+[Dogsled Core plugin](../plugins/dogsled-core/README.md). For a guided lesson with a
+coding agent, see [TV Night](guides/tv-night.md) or [Retail](guides/retail.md).
 
-For a guided experience with your coding agent and a local data explorer, try [TV Night](guides/tv-night.md). Connect to TVmaze, build your ETL and models, then improve your TV recommendations together.
+## Before you begin
 
-You need Node.js 24 or later and npm.
+Install [Node.js](https://nodejs.org/) 24 or later, which includes npm. To check your
+version, run `node --version`.
+
+The commands in this tutorial are for a POSIX shell, such as bash or zsh, on macOS or
+Linux.
 
 ## Install Dogsled
 
-Create a folder and install the `@bobsled-inc/dogsled` package into it:
+To create a folder and install the `@bobsled-inc/dogsled` package in it, run the
+following commands:
 
 ```bash
 mkdir dogsled-quickstart
@@ -25,33 +31,50 @@ npm install @bobsled-inc/dogsled
 npx dogsled --version
 ```
 
-Dogsled installs into the folder's `node_modules`, so you run it with `npx dogsled`.
-Installing Dogsled into each project keeps its version and warehouse drivers with
-the project. You can also install it globally with
-`npm install -g @bobsled-inc/dogsled` and run `dogsled` directly; then install any
-warehouse drivers globally too.
-Warehouse drivers are optional: you install them later, next to Dogsled, only for the
-warehouses you use. See [Load data](guides/load-data.md#install-a-warehouse-driver).
+Dogsled installs in the folder's `node_modules` directory, so you run it with
+`npx dogsled`. Installing Dogsled in each project keeps the Dogsled version and any
+warehouse drivers with that project. Warehouse drivers are optional: you install them
+later, only for the warehouses that you use. For more information, see
+[Install a warehouse driver](guides/load-data.md#install-a-warehouse-driver).
 
-`npm install` reports moderate vulnerabilities in a dependency. See
-[What `npm audit` shows](dependency-security.md#what-npm-audit-shows) for what they are
-and why Dogsled does not reach them.
+Run `npx dogsled` in the `dogsled-quickstart` folder or in a folder inside it, as this
+tutorial does. Elsewhere, npx resolves `dogsled` to an unrelated npm package with the same name. To
+make npx use only a local installation, run `npx --no-install dogsled`.
+
+To install Dogsled globally instead, run `npm install -g @bobsled-inc/dogsled`, and
+then run `dogsled` without `npx`. If you install Dogsled globally, install warehouse
+drivers globally too.
+
+> [!NOTE]
+> `npm install` can report moderate-severity advisories in an indirect dependency.
+> [What `npm audit` shows](dependency-security.md#what-npm-audit-shows) lists the
+> results of the latest audit and explains why Dogsled doesn't reach the affected code.
 
 ## Create a project
+
+Create a project named `shop` and change to its folder:
 
 ```bash
 npx dogsled init shop --duckdb
 cd shop
 ```
 
-`init` creates a project folder with a `dogsled.yml`, a `.dogsled/` folder for local
-settings and data, and empty `integrations/` and `sources/` folders. `--duckdb`
-makes a single DuckDB file, `.dogsled/dogsled.duckdb`, the default destination.
-Without the flag, Dogsled uses a [DuckLake](https://ducklake.select/) catalog.
+The `init` command creates the following files and folders:
+
+- `dogsled.yml`: project settings, such as pipelines, destinations, and AI model roles.
+- `.dogsled/`: local settings and data.
+- `integrations/` and `sources/`: empty folders for the files that you add next.
+- `README.md` and `.gitignore`: a short project description and Git ignore rules.
+
+The `--duckdb` flag sets the default destination in `.dogsled/config.yml` to a single
+DuckDB file, `.dogsled/dogsled.duckdb`, instead of a [DuckLake](https://ducklake.select/)
+catalog. `dogsled source-query` stores API-backed sources that use `mode: lazy` in that
+destination. `dogsled load run` and `dogsled query` don't read the setting, so this
+tutorial passes the file to them with `--db-path`.
 
 ## Add some data
 
-Create `data/orders.csv`:
+Create a file named `data/orders.csv` that contains five sample orders:
 
 ```csv
 order_id,customer,amount,ordered_at
@@ -64,286 +87,370 @@ order_id,customer,amount,ordered_at
 
 ## Describe the source
 
-Dogsled reads data through an _integration_ (how to connect) and one or more
-_resources_ (what to read). The built-in `local` source type reads files from a
-folder.
+Dogsled reads data through an _integration_, which describes how to connect to a
+system, and one or more _resources_, which describe what to read. The built-in `local`
+source type reads files from a folder.
 
-Create `integrations/local_files.yml`:
+To describe the CSV file, follow these steps:
 
-```yaml
-spec_version: '1'
-type: integration
-name: local_files
-source_type: local
-connection:
-  base_directory: data
-auth:
-  type: none
-```
+1. Create `integrations/local_files.yml`:
 
-Create `resources/local_files/orders.yml`:
+   ```yaml
+   spec_version: '1'
+   type: integration
+   name: local_files
+   source_type: local
+   connection:
+     base_directory: data
+   auth:
+     type: none
+   ```
 
-```yaml
-spec_version: '1'
-type: resource
-name: orders
-integration: local_files
-source:
-  path: orders.csv
-  format: csv
-  options:
-    header: true
-replication:
-  method: full_refresh
-extract:
-  table:
-    primary_key: [order_id]
-    load_strategy: full_refresh
-output:
-  order_id: { type: integer }
-  customer: { type: string }
-  amount: { type: number }
-  ordered_at: { type: timestamp }
-```
+1. Create `resources/local_files/orders.yml`. The `replication.method` field says how
+   to read the source, here the whole file on every run, and
+   `extract.table.load_strategy` says how the loader writes the table, here by
+   replacing it:
 
-Check both files:
+   ```yaml
+   spec_version: '1'
+   type: resource
+   name: orders
+   integration: local_files
+   source:
+     path: orders.csv
+     format: csv
+     options:
+       header: true
+   replication:
+     method: full_refresh
+   extract:
+     table:
+       primary_key: [order_id]
+       load_strategy: full_refresh
+   output:
+     order_id: { type: integer }
+     customer: { type: string }
+     amount: { type: number }
+     ordered_at: { type: timestamp }
+   ```
 
-```bash
-npx dogsled extract validate local_files
-```
+1. Validate both files:
+
+   ```bash
+   npx dogsled extract validate local_files
+   ```
 
 ## Extract and load
 
-`dogsled extract run` reads the resource and writes records to standard output.
-`dogsled load run` reads those records and writes them to a destination. Pipe one
-into the other:
+The `dogsled extract run` command reads a resource and writes records to standard
+output. The `dogsled load run` command reads those records and writes them to a
+destination.
 
-```bash
-npx dogsled extract run --integration local_files orders --log-format pretty \
-  | npx dogsled load run --dest duckdb --db-path .dogsled/dogsled.duckdb --target-schema raw
-```
+1. To extract the orders and load them into DuckDB, pipe one command into the other:
 
-```text
-ℹ Starting extraction: local_files/orders
-...
-ℹ Extraction complete: 5 total records
-[loader] orders: strategy=full_refresh
-[loader] orders: loaded 5 rows stream=orders batchId=1 rowsAffected=5 loadMs=3
-{"_v":1,"type":"STATE","stream":"orders","value":{"record_count":5,"last_run_at":"2026-10-21T23:04:43.579Z"}}
-```
+   ```bash
+   npx dogsled extract run --integration local_files orders --log-format pretty \
+     | npx dogsled load run --dest duckdb --db-path .dogsled/dogsled.duckdb --target-schema raw
+   ```
 
-Extraction logs go to standard error. They are JSON lines unless you pass
-`--log-format pretty`. The last line is a `STATE` message: the loader passes it on
-to standard output so that a scheduler can store where the extraction stopped. The
-[protocol reference](reference/protocol.md) describes every message type.
+   The output is similar to the following:
 
-Query the new `raw.orders` table:
+   ```text
+   ℹ Starting extraction: local_files/orders
+   ...
+   ℹ Extraction complete: 5 total records
+   [loader] orders: strategy=full_refresh
+   [loader] orders: loaded 5 rows stream=orders batchId=1 rowsAffected=5 loadMs=3
+   {"_v":1,"type":"STATE","stream":"orders","value":{"record_count":5,"last_run_at":"2026-10-21T23:04:43.579Z"}}
+   ```
 
-```bash
-npx dogsled query "SELECT order_id, customer, amount FROM raw.orders ORDER BY order_id" \
-  --db-path .dogsled/dogsled.duckdb
-```
+   Extraction logs go to standard error. They're JSON Lines unless you pass
+   `--log-format pretty`. The last line is a `STATE` message, which the loader passes
+   to standard output so that a scheduler can store where the extraction stopped.
+   For a description of every message type, see the
+   [protocol reference](reference/protocol.md).
 
-```text
-order_id	customer	amount
-1	ada	120.5
-2	grace	80
-3	ada	42.25
-4	linus	300
-5	grace	15.75
-```
+1. Query the new `raw.orders` table:
+
+   ```bash
+   npx dogsled query "SELECT order_id, customer, amount FROM raw.orders ORDER BY order_id" \
+     --db-path .dogsled/dogsled.duckdb
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   order_id	customer	amount
+   1	ada	120.5
+   2	grace	80
+   3	ada	42.25
+   4	linus	300
+   5	grace	15.75
+   ```
 
 Dogsled adds two columns to every loaded table: `_time_extracted` and
 `_dogsled_loaded_at`.
 
 ## Build a model
 
-A model is a YAML file that Dogsled compiles to SQL for your warehouse. Models read
-from _sources_: tables that already exist in the warehouse. To build one, you tell
-Dogsled which database to run in, which table to read, and what to compute.
+A _model_ is a YAML file that Dogsled compiles to SQL for your warehouse. Models read
+from _sources_, which are tables that already exist in the warehouse. To build a
+model, you tell Dogsled which database to run in, which table to read, and what to
+compute.
 
-Create `integrations/warehouse.yml`. It points the models at the DuckDB file and
-puts their output in an `analytics` schema:
+To build a model of revenue per customer, follow these steps:
 
-```yaml
-spec_version: '1'
-type: integration
-name: warehouse
-source_type: duckdb
-connection:
-  schema: analytics
-auth:
-  type: file
-  path: .dogsled/dogsled.duckdb
-```
+1. Create `integrations/warehouse.yml`. This integration points models at the DuckDB
+   file and writes their output to an `analytics` schema. DuckDB needs no credentials,
+   so the integration names the database file in `auth.path`:
 
-Create `sources/orders.yml`. Sources and models use `spec_version: '0.2'`, while
-integrations and resources use `'1'`; each kind of file has its own version.
+   ```yaml
+   spec_version: '1'
+   type: integration
+   name: warehouse
+   source_type: duckdb
+   connection:
+     schema: analytics
+   auth:
+     type: file
+     path: .dogsled/dogsled.duckdb
+   ```
 
-```yaml
-spec_version: '0.2'
-type: source
-name: orders
-source_type: warehouse_table
-connection: warehouse
-table: raw.orders
-schema:
-  columns:
-    - { name: order_id, type: INTEGER }
-    - { name: customer, type: VARCHAR }
-    - { name: amount, type: DOUBLE }
-    - { name: ordered_at, type: TIMESTAMP }
-```
+1. Create `sources/orders.yml`. Each kind of file has its own format version, so
+   sources and models use `spec_version: '0.2'`, while integrations and resources use
+   `'1'`:
 
-Create `models/customer_revenue.yml`:
+   ```yaml
+   spec_version: '0.2'
+   type: source
+   name: orders
+   source_type: warehouse_table
+   connection: warehouse
+   table: raw.orders
+   schema:
+     columns:
+       - { name: order_id, type: INTEGER }
+       - { name: customer, type: VARCHAR }
+       - { name: amount, type: DOUBLE }
+       - { name: ordered_at, type: TIMESTAMP }
+   ```
 
-```yaml
-spec_version: '0.2'
-type: model
-name: customer_revenue
-description: Order count and total amount per customer.
-grain: [customer]
-source:
-  ref: warehouse.orders
-columns:
-  - name: customer
-    expr: customer
-    primary_key: true
-  - name: order_count
-    expr: count(*)
-  - name: total_amount
-    expr: sum(amount)
-group_by: [customer]
-materialization:
-  type: table
-```
+1. Create `models/customer_revenue.yml`. A model refers to a source as
+   `CONNECTION.NAME`, the source's `connection` and `name`, so this model reads
+   `warehouse.orders`:
 
-Validate the model, look at the SQL it compiles to, then run it:
+   ```yaml
+   spec_version: '0.2'
+   type: model
+   name: customer_revenue
+   description: Order count and total amount per customer.
+   grain: [customer]
+   source:
+     ref: warehouse.orders
+   columns:
+     - name: customer
+       expr: customer
+       primary_key: true
+     - name: order_count
+       expr: count(*)
+     - name: total_amount
+       expr: sum(amount)
+   group_by: [customer]
+   materialization:
+     type: table
+   ```
 
-```bash
-npx dogsled model validate --integration warehouse
-npx dogsled model compile --integration warehouse
-npx dogsled model run --integration warehouse
-```
+1. Validate the model:
 
-```text
-✓ customer_revenue (3 columns)
-Validated 1 model(s): 1 passed
-...
-CREATE OR REPLACE TABLE "analytics"."customer_revenue" AS (
-SELECT customer AS customer, COUNT(*) AS order_count, SUM(amount) AS total_amount FROM raw.orders GROUP BY customer
-);
-...
-✓ customer_revenue: executed.
-✓ Executed 1 model operation(s).
-```
+   ```bash
+   npx dogsled model validate --integration warehouse
+   ```
 
-Query the model:
+   The output is similar to the following:
 
-```bash
-npx dogsled query "SELECT * FROM analytics.customer_revenue ORDER BY total_amount DESC" \
-  --db-path .dogsled/dogsled.duckdb
-```
+   ```text
+   ✓ customer_revenue (3 columns)
 
-```text
-customer	order_count	total_amount
-linus	1	300
-ada	2	162.75
-grace	2	95.75
-```
+   Validated 1 model(s): 1 passed
+   ```
+
+1. Review the SQL that Dogsled compiles the model to:
+
+   ```bash
+   npx dogsled model compile --integration warehouse
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   -- Grain: customer
+   -- Trust: bronze
+   -- Refs: warehouse.orders
+   CREATE OR REPLACE TABLE "analytics"."customer_revenue" AS (
+   SELECT customer AS customer, COUNT(*) AS order_count, SUM(amount) AS total_amount FROM raw.orders GROUP BY customer
+   );
+
+   ✔ Compiled 1 model(s).
+   ```
+
+1. Run the model:
+
+   ```bash
+   npx dogsled model run --integration warehouse
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   ℹ Ensuring schema exists: CREATE SCHEMA IF NOT EXISTS "analytics"
+   ℹ Executing customer_revenue...
+   ✓ customer_revenue: executed.
+   ✓ Executed 1 model operation(s).
+   ```
+
+1. Query the model:
+
+   ```bash
+   npx dogsled query "SELECT * FROM analytics.customer_revenue ORDER BY total_amount DESC" \
+     --db-path .dogsled/dogsled.duckdb
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   customer	order_count	total_amount
+   linus	1	300
+   ada	2	162.75
+   grace	2	95.75
+   ```
 
 ## Add a public API
 
-API sources use the same integration and resource files. This one reads the users
-from [JSONPlaceholder](https://jsonplaceholder.typicode.com), a free test API with
-fictional data and no authentication.
+API sources use the same integration and resource files as local files. This example
+reads users from [JSONPlaceholder](https://jsonplaceholder.typicode.com), a free test
+API that serves fictional data and needs no authentication.
 
-Create `integrations/jsonplaceholder.yml`:
+To add the API as a second source, follow these steps:
 
-```yaml
-spec_version: '1'
-type: integration
-name: jsonplaceholder
-transport:
-  type: http
-  base_url: https://jsonplaceholder.typicode.com
-  auth:
-    type: none
-```
+1. Create `integrations/jsonplaceholder.yml`. File integrations, such as
+   `local_files`, use `connection`, and API integrations use `transport`, which holds
+   the base URL and the authentication:
 
-Create `resources/jsonplaceholder/users.yml`. `input` lists the parameters the
-resource accepts (none here), and each `path` is a JSONPath into one item of the
-response:
+   ```yaml
+   spec_version: '1'
+   type: integration
+   name: jsonplaceholder
+   transport:
+     type: http
+     base_url: https://jsonplaceholder.typicode.com
+     auth:
+       type: none
+   ```
 
-```yaml
-spec_version: '1'
-type: resource
-name: users
-description: Fictional users from the JSONPlaceholder test API.
-integration: jsonplaceholder
-input: {}
-api:
-  endpoint: /users
-  method: GET
-output:
-  id: { type: integer, path: $.id }
-  name: { type: string, path: $.name }
-  email: { type: string, path: $.email }
-  city: { type: string, path: $.address.city }
-extract:
-  record_path: $
-  table:
-    primary_key: [id]
-```
+1. Create `resources/jsonplaceholder/users.yml`. The `input` field lists the
+   parameters that the resource accepts, which are none in this case. Each `path` is
+   a JSONPath expression into one item of the response:
 
-Extract, load and query it the same way:
+   ```yaml
+   spec_version: '1'
+   type: resource
+   name: users
+   description: Fictional users from the JSONPlaceholder test API.
+   integration: jsonplaceholder
+   input: {}
+   api:
+     endpoint: /users
+     method: GET
+   output:
+     id: { type: integer, path: $.id }
+     name: { type: string, path: $.name }
+     email: { type: string, path: $.email }
+     city: { type: string, path: $.address.city }
+   extract:
+     record_path: $
+     table:
+       primary_key: [id]
+   ```
 
-```bash
-npx dogsled extract validate jsonplaceholder
-npx dogsled extract run --integration jsonplaceholder users --quiet \
-  | npx dogsled load run --dest duckdb --db-path .dogsled/dogsled.duckdb --target-schema raw
-npx dogsled query "SELECT id, name, city FROM raw.users ORDER BY id LIMIT 3" \
-  --db-path .dogsled/dogsled.duckdb
-```
+1. Validate the files, extract and load the users, and query the result:
 
-```text
-[loader] users: loaded 10 rows stream=users batchId=1 rowsAffected=10 loadMs=6
-...
-id	name	city
-1	Leanne Graham	Gwenborough
-2	Ervin Howell	Wisokyburgh
-3	Clementine Bauch	McKenziehaven
-```
+   ```bash
+   npx dogsled extract validate jsonplaceholder
+   npx dogsled extract run --integration jsonplaceholder users --quiet \
+     | npx dogsled load run --dest duckdb --db-path .dogsled/dogsled.duckdb --target-schema raw
+   npx dogsled query "SELECT id, name, city FROM raw.users ORDER BY id LIMIT 3" \
+     --db-path .dogsled/dogsled.duckdb
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   [loader] users: loaded 10 rows stream=users batchId=1 rowsAffected=10 loadMs=6
+   ...
+   id	name	city
+   1	Leanne Graham	Gwenborough
+   2	Ervin Howell	Wisokyburgh
+   3	Clementine Bauch	McKenziehaven
+   ```
 
 ## Check the project
 
-`dogsled doctor` checks the files in the project and reports problems:
+The `dogsled doctor` command checks that every project file parses, and it checks
+`dogsled.yml`, models, Project Skills, and the Project guide. The
+`dogsled extract validate` command, which you ran earlier, checks integration and
+resource fields. To check the project, run `dogsled doctor`:
 
 ```bash
 npx dogsled doctor
 ```
 
+The output is similar to the following:
+
+```text
+OK platform.models.default_embedding_v1: amazon-bedrock/amazon.titan-embed-text-v2:0 resolved
+OK mcp.unfiltered_in_production: fail-closed MCP default is in effect.
+OK sdk.stale: No generated SDK headers found; skipping stale-SDK check.
+OK project.files: 8 project files recognized
+OK project.models.references: Model source references resolve
+OK project.skills: No Project Skills configured
+OK project.guide: No Project guide configured
+```
+
+The first line is about `default_embedding_v1`, an example AI model role that
+`dogsled init` adds to `dogsled.yml`. `doctor` checks the role's configuration without
+calling the provider.
+
 ## What you built
+
+Your project now contains the following files:
 
 ```text
 shop/
-  dogsled.yml                     project settings
-  .dogsled/dogsled.duckdb         the local warehouse
-  data/orders.csv                 the CSV source data
-  integrations/local_files.yml    file integration
+  dogsled.yml                       project settings
+  .dogsled/dogsled.duckdb           the local warehouse
+  data/orders.csv                   the CSV source data
+  integrations/local_files.yml      file integration
   integrations/jsonplaceholder.yml  HTTP integration
-  integrations/warehouse.yml      where models run
+  integrations/warehouse.yml        where models run
   resources/local_files/orders.yml
   resources/jsonplaceholder/users.yml
-  sources/orders.yml              a warehouse table models can read
-  models/customer_revenue.yml     a SQL model
+  sources/orders.yml                a warehouse table that models can read
+  models/customer_revenue.yml       a SQL model
 ```
 
-## Next steps
+Dogsled itself is installed one level up, in `dogsled-quickstart`. Its `package.json`
+records the Dogsled version range, and `package-lock.json` records the exact version
+that npm installed.
 
-- [Concepts](concepts.md) explains how integrations, resources, sources and models fit together.
-- [Extract from an API](guides/extract-from-an-api.md) covers authentication, pagination and incremental loads.
-- [Use library integrations](guides/use-library-integrations.md) starts from one of 83 ready-made integrations.
-- [Load data](guides/load-data.md) moves the same pipeline to Postgres, Snowflake or BigQuery.
-- [Build models](guides/build-models.md) covers views, incremental models, seeds and tests.
-- [Run pipelines](guides/run-pipelines.md) puts extract and load into `dogsled.yml`.
+## What's next
+
+- [Concepts](concepts.md): learn how integrations, resources, sources, and models fit
+  together.
+- [Extract from an API](guides/extract-from-an-api.md): add authentication,
+  pagination, and incremental loads.
+- [Use library integrations](guides/use-library-integrations.md): start from one of 83
+  ready-made integrations.
+- [Build models](guides/build-models.md): add views, incremental models, seeds, and
+  tests.
+- [Run pipelines](guides/run-pipelines.md): declare extract and load steps in
+  `dogsled.yml`.

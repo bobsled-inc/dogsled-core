@@ -1,23 +1,28 @@
-# SDK Codegen — A Typed SDK Over the Entity Graph
+# SDK generation
 
-<!-- last-reviewed: 2026-05-13 -->
+<!-- last-reviewed: 2026-11-30 -->
 
-`dogsled sdk generate` emits a project-local TypeScript SDK from the compiled entity graph. The generated files are meant to be checked into the consuming app repo, reviewed in Git, and regenerated whenever entity specs change.
+`dogsled sdk generate` writes a typed TypeScript SDK for a project's entity graph. You
+commit the generated files to the application repository that uses them, review them
+in Git, and regenerate them when entity specs change. This page is for developers who
+read resolved entities from application code or agent tools.
 
-The SDK is **executor-backed**: it owns typed filters, includes, and the query builder; the consumer owns warehouse / API / MCP execution through a single `find(request)` function.
+The SDK is executor-backed. It owns the typed filters, the includes, and the query
+builder, and your application runs each request through an executor object whose one
+required method is `find(request)`. The executor reaches your warehouse, API, or Model
+Context Protocol (MCP) server.
 
-## Read This If
+## Before you begin
 
-- If you need app code or an agent tool with typed access to resolved entities, declared relationships, and document mentions.
-- Require compile-time guarantees that callers cannot pass unsupported filter keys or unknown entity types.
-- When setting up CI for an entity graph project with the SDK regen and type-check gate.
+- Create an entity graph project with resolution specs in `entity-graph/`.
+- Build the entity profiles (`__entity_profile`) that your executor reads.
+- Compile the generated files with TypeScript `module` and `moduleResolution` set to
+  `NodeNext` or a compatible setting, because the generated imports use `.js`
+  extensions.
 
-## Prerequisites
+## How generation works
 
-- A working entity graph project: specs in `entity-graph/`, `__entity_profile` materialized.
-- Node ≥ 18 in the consuming app. The generated SDK targets `tsc >= 5.0 < 5.5`.
-
-## What the Generator Does
+The following diagram shows how specs become SDK files:
 
 ```text
    entity-graph/*.yml           Compiled inventory          Generated SDK
@@ -32,27 +37,45 @@ The SDK is **executor-backed**: it owns typed filters, includes, and the query b
                                                        └─────────────────┘
 ```
 
-`inventoryEntityGraph()` in `@bobsled-inc/entity-graph/api` is the bridge. It returns a typed snapshot of entities, relationships, profile attributes and dialect capabilities, which the code generator reads. You can call it directly from an agent or build script to inspect a project without spawning the CLI.
+`inventoryEntityGraph()` reads the project and returns a typed snapshot of its
+entities, relationships, profile attributes, and dialect capabilities. The generator
+validates that snapshot as the SDK intermediate representation (IR) and emits the
+files. Each entity's profile attributes come from the spec's `profile.attributes` list,
+or from its scoring fields when the list is empty. Relationships come from entity
+relationship specs and from relationship ontologies.
 
-## Generate
+`inventoryEntityGraph()` is exported by `@bobsled-inc/entity-graph/api`. The
+`@bobsled-inc/entity-graph` workspace package is bundled inside `@bobsled-inc/dogsled`
+and isn't published on its own, so tooling inside this repository can call it to
+inspect a project without running the CLI.
+
+## Generate the SDK
+
+To generate the SDK, run the following command:
 
 ```bash
 dogsled sdk generate --lang ts --out ./generated/dogsled-sdk
 ```
 
-| Flag                   | Use                                                          |
-| ---------------------- | ------------------------------------------------------------ |
-| `--lang ts`            | TypeScript output (the only language wired into the v1 CLI). |
-| `--out <dir>`          | Output directory (default `./generated`).                    |
-| `--integration <name>` | Build the IR against one configured integration handle.      |
-| `--ir-only`            | Validate the inventory without writing files.                |
-| `--json` / `--yaml`    | Emit a machine-readable manifest.                            |
-| `--verbose`            | Include every emitted file in human output.                  |
-| `--quiet`              | Suppress success output.                                     |
+The command accepts the following flags:
 
-The Python emitter is available as a library export from `@bobsled-inc/sdk-codegen` for tooling that needs it, but it is not wired into the CLI yet. `--lang python` rejects with an actionable error.
+| Flag                   | Use                                                        |
+| ---------------------- | ---------------------------------------------------------- |
+| `--lang ts`            | TypeScript output. `ts` is the only value the CLI accepts. |
+| `--out <dir>`          | Output directory (default `./generated`).                  |
+| `--integration <name>` | Build the IR against one configured integration handle.    |
+| `--ir-only`            | Validate the inventory without writing files.              |
+| `--json` / `--yaml`    | Emit a machine-readable manifest.                          |
+| `--verbose`            | Include every emitted file in human output.                |
+| `--quiet`              | Suppress success output.                                   |
 
-## Generated Files
+The `@bobsled-inc/sdk-codegen` workspace package also exports a Python emitter for
+repository tooling. The CLI doesn't use it: `--lang python` fails with an error that
+says so.
+
+## Generated files
+
+The generator writes the following files:
 
 ```text
 generated/dogsled-sdk/
@@ -66,8 +89,14 @@ generated/dogsled-sdk/
     └── deal.ts       # DealId + DealProfile.
 ```
 
-The header of every file starts with a machine-readable codegen marker, then the human
-generation note:
+File names, client properties, and type names come from each resolution spec's `name`.
+A spec named `customer` produces `entities/customer.ts`, the `dogsled.entity.customer`
+client, and the `CustomerId`, `CustomerProfile`, and `CustomerFindFilter` types. Each
+entity file also exports the entity's relationship names. `client.ts` exports the
+`FindFilter` and entity client types, and `RELATIONSHIPS_BY_ENTITY`.
+
+Every file starts with a machine-readable codegen marker, followed by a note for
+people:
 
 ```ts
 // @bobsled-inc/sdk-codegen codegen_version=0.20.90 ir_version=1.0
@@ -77,9 +106,10 @@ generation note:
 // Generated at: 2026-05-12T17:14:00.000Z
 ```
 
-## Use the Client
+## Use the client
 
-The SDK does not open warehouse connections itself. Give it an executor that knows how to query your Dogsled serving tables, API gateway, or MCP bridge.
+The SDK doesn't open warehouse connections itself. Give it an executor that can query
+your Dogsled serving tables, API gateway, or MCP bridge:
 
 ```ts
 import {
@@ -99,7 +129,7 @@ const dogsled = createDogsledClient(executor);
 const result = await dogsled.entity.customer.findBy({ domain: 'acme.com' }).withDocuments().first();
 ```
 
-The builder methods are:
+`findBy(filter)` returns a query builder with the following methods:
 
 | Method                    | Effect                                                                                                                                |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -107,24 +137,36 @@ The builder methods are:
 | `.withDocuments()`        | Adds `includes.documents = true` on the request.                                                                                      |
 | `.withRelationship(name)` | Appends to `includes.relationships`; `name` is a per-entity literal union generated from entity relationships and ontology relations. |
 | `.limit(n)`               | Positive integer; rejects 0 / negatives / non-integers at runtime.                                                                    |
+| `.after(cursor)`          | Sets `cursor` on the request, for paging. Rejects an empty cursor.                                                                    |
 | `.all()`                  | Returns `EntityFindResult[]`.                                                                                                         |
 | `.first()`                | Returns the first row or `null` (sugar over `.limit(1).all()`).                                                                       |
 
-## The Executor Contract
+Each entity client also has `get(id)`, which calls the executor's `get` method, and
+`match(record, options)`, which calls its `match` method with a `lookup`, `assign`, or
+`stage` mode.
 
-The single function your app code provides:
+## The executor contract
+
+Your application provides the executor. `find` is required. `get` and `match` are
+optional, but `client.get()` and `client.match()` throw an error when the executor
+doesn't implement them:
 
 ```ts
 interface DogsledEntityExecutor {
   find<TProfile, TFilter extends object, TDocument = unknown>(
     request: EntityFindRequest<TFilter>
   ): Promise<Array<EntityFindResult<TProfile, TDocument>>>;
+  get?<TProfile>(request: EntityGetRequest): Promise<TProfile | null>;
+  match?<TRecord extends object>(
+    request: EntityMatchRequest<TRecord>
+  ): Promise<EntityMatchResult | null>;
 }
 ```
 
-`find` always returns an **array** — `.first()` and `.all()` are SDK-side conveniences over the same call. The array is the natural shape for the `LIMIT n` case; an empty array means "no match."
+`find` always returns an array. `.first()` and `.all()` are SDK conveniences over the
+same call. An array fits the `LIMIT n` case, and an empty array means no match.
 
-The request:
+The SDK passes `find` the following request:
 
 ```ts
 interface EntityFindRequest<TFilter extends object> {
@@ -135,10 +177,11 @@ interface EntityFindRequest<TFilter extends object> {
     relationships: string[];
   };
   limit?: number;
+  cursor?: string;
 }
 ```
 
-The generated TypeScript SDK also exports a runtime allowlist:
+The generated SDK also exports the allowed relationship names for each entity:
 
 ```ts
 import { RELATIONSHIPS_BY_ENTITY } from './generated/dogsled-sdk/index.js';
@@ -146,9 +189,11 @@ import { RELATIONSHIPS_BY_ENTITY } from './generated/dogsled-sdk/index.js';
 RELATIONSHIPS_BY_ENTITY.customer; // readonly ['competes_with', ...]
 ```
 
-Calling `.withRelationship('unknown')` is a compile-time error for typed callers and a runtime error if an untyped string crosses the executor boundary.
+Calling `.withRelationship('unknown')` is a compile-time error for typed callers. For
+untyped callers, the builder throws an error at runtime when the name isn't in the
+entity's list.
 
-The result:
+`find` returns results of the following shape:
 
 ```ts
 interface EntityFindResult<TProfile, TDocument = unknown> {
@@ -158,7 +203,7 @@ interface EntityFindResult<TProfile, TDocument = unknown> {
 }
 ```
 
-`profile._quality` is always present and conforms to:
+`profile._quality` is always present and has the following shape:
 
 ```ts
 interface EntityQuality {
@@ -169,9 +214,10 @@ interface EntityQuality {
 }
 ```
 
-## Worked Executor — DuckDB
+## Example executor for DuckDB
 
-A practical executor against the local `entity_graph.__entity_profile` and `__document_mentions` tables:
+The following executor reads the local `entity_graph.__entity_profile` and
+`__document_mentions` tables:
 
 ```ts
 import type {
@@ -232,26 +278,35 @@ export const duckdbExecutor: DogsledEntityExecutor = {
 };
 ```
 
-The key disciplines:
+Follow these rules when you write an executor:
 
-1. **Always populate `_quality`** — every consumer relies on it being there.
-2. **Honor `request.entity` as the discriminator** for `WHERE entity_type = ?`.
-3. **Empty `documents` / `relationships` when not requested** — don't quietly include them.
-4. **Filter by ACL** if your executor is behind an MCP boundary; the SDK trusts you.
+- Always populate `_quality`. Every consumer relies on it.
+- Use `request.entity` to choose the entity type, as in `WHERE entity_type = ?`.
+- Return empty `documents` and `relationships` when the request doesn't ask for them.
+- Filter rows by access control when the executor sits behind an MCP boundary. The SDK
+  doesn't filter for you.
 
-A copy-and-customize reference implementation lives at
+For a reference implementation that you can copy and adapt, see
 [`examples/entity-resolution-sdk/src/executor.ts`](../../../examples/entity-resolution-sdk/src/executor.ts).
-It intentionally stays in the example instead of becoming a published factory so application
-owners keep control over SQL runner choice, permission filtering, and serving-table layout.
+It stays in the example instead of becoming a published factory, so that application
+owners keep control of the SQL runner, permission filtering, and serving-table layout.
 
-## Worked Executor — MCP Bridge
+## Example executor over MCP
 
-If your app already serves an MCP `read_source` surface (see [MCP `read_source`](mcp-read-source.md)), the executor can bridge entity queries through it:
+If your application already serves the MCP `read_source` tool, the executor can send
+entity queries through it. For more information, see
+[MCP read_source](mcp-read-source.md).
+
+`readSource` reads only the tables in `allowedSourceTables`. Unless unfiltered mode is
+on, it also needs a registered permission adapter that applies to the table:
 
 ```ts
 import { DogsledMcpServer, readSource } from '@bobsled-inc/dogsled/mcp';
 
-const server = new DogsledMcpServer();
+const server = new DogsledMcpServer({
+  allowedSourceTables: new Set(['entity_graph.__entity_profile']),
+});
+server.registerPermissionAdapter(profileAclAdapter);
 
 export const mcpExecutor = (principal): DogsledEntityExecutor => ({
   async find(request) {
@@ -269,11 +324,13 @@ export const mcpExecutor = (principal): DogsledEntityExecutor => ({
 });
 ```
 
-This pattern lets a single MCP-fronted backend serve both the typed SDK (for app code) and raw `read_source` (for agents) — same ACL gate, same citation surface.
+With this pattern, one MCP backend serves both the typed SDK for application code and
+raw `read_source` reads for agents, with the same permission checks and citations.
 
-## Per-Entity Filter Shapes
+## Filter shapes
 
-Filters are strict — there is no index signature, so unsupported keys are a compile error:
+Filters are strict. They have no index signature, so unsupported keys are a compile
+error:
 
 ```ts
 export interface CustomerFindFilter {
@@ -283,11 +340,14 @@ export interface CustomerFindFilter {
 }
 ```
 
-If an entity spec has no profile attributes, the filter shape contains only `entity_id?`. Extra keys are not silently dropped; they are a TS2353 at the call site.
+Every key is optional, and every attribute key also accepts `null`. If an entity spec
+has no profile attributes, the filter contains only `entity_id?`. TypeScript reports
+an extra key as error TS2353 at the call site instead of dropping it.
 
-## SDK IR — The Bridge Contract
+## The SDK IR
 
-The codegen reads a Zod-strict IR with `ir_version: '1.0'`:
+The generator reads a strict IR with `ir_version: '1.0'`, which a Zod schema in
+`@bobsled-inc/sdk-codegen` defines:
 
 ```json
 {
@@ -327,11 +387,24 @@ The codegen reads a Zod-strict IR with `ir_version: '1.0'`:
 }
 ```
 
-Identifier strings (`name`, `primary_key`, `branded_id_type`, attribute names, join attrs) must match `/^[A-Za-z_][A-Za-z0-9_]*$/` — both JS and Python accept them without quoting, and the regex prevents a malformed inventory from emitting invalid TS or escaping the output tree via names like `../foo`.
+Each entity can also carry `relationships_as_left` and `relationships_as_right`, which
+list relationship names, and `capabilities.match`. The IR can also include an
+`ontology` object with the default relationship ontology's name, version, relation
+types, and entity types.
 
-Attribute `type` is one of `'string' | 'number' | 'boolean' | 'timestamp' | 'json'`. `timestamp` emits as ISO-8601 strings; `json` emits as `unknown` so callers must narrow.
+Identifier strings (`name`, `primary_key`, `branded_id_type`, attribute names, and join
+attributes) must match `/^[A-Za-z_][A-Za-z0-9_]*$/`. Both TypeScript and Python accept
+these names without quoting, and the pattern keeps a malformed inventory from emitting
+invalid code or escaping the output directory through names like `../foo`.
+
+An attribute's `type` is one of `string`, `number`, `boolean`, `timestamp`, `json`, or
+`vector`. The generator emits `timestamp` as an ISO 8601 string, `json` as `unknown`,
+which callers must narrow, and `vector` as `number[]`. Only `vector` attributes can set
+`dimension` and `embedded_from`.
 
 ### Versioning
+
+The following table shows how IR changes affect consumers:
 
 | Change                                        | Bump  | Consumer effect                                    |
 | --------------------------------------------- | ----- | -------------------------------------------------- |
@@ -339,61 +412,83 @@ Attribute `type` is one of `'string' | 'number' | 'boolean' | 'timestamp' | 'jso
 | Rename an attribute / entity                  | Major | Opt-in only; regenerate after downstream is ready. |
 | Change a type                                 | Major | Same as rename.                                    |
 | Delete an attribute / entity                  | Major | Coordinate downstream migration, then regenerate.  |
-| Populate `polymorphic_groups[]`               | Minor | Reserved slot; future v1.x.                        |
+| Populate `polymorphic_groups[]`               | Minor | The field is reserved.                             |
 
-`polymorphic_groups[]` is reserved — it is always emitted, always empty in v1.0. A future minor bump can populate it without forcing a major. Adding a discriminator field on existing entity types would be major.
+`polymorphic_groups` is reserved: IR 1.0 always emits it as an empty array. Populating
+it counts as a minor change. Adding a discriminator field to existing entity types
+counts as a major change.
 
-The v1 CLI does not ship a deletion-bypass flag. Treat removals as reviewed major-version changes: update the entity graph specs, regenerate the SDK, and commit the generated diff only after downstream callers are ready.
+Treat removing an attribute or an entity as a reviewed major change. Update the entity
+graph specs, regenerate the SDK, and commit the generated diff only after downstream
+callers are ready.
 
-## Regeneration Discipline
+## Regeneration practices
 
-- **Treat the generated tree as build output.** Don't hand-edit. Update entity specs, then regenerate.
-- **Commit the diff.** Reviewers see the type-level contract change in the same PR as the spec change.
-- **Use `--ir-only` in pre-commit.** Cheap validation that catches most spec breakage before the heavy write step.
-- **Pin to the IR major version.** The emitted file headers declare `ir_version=1.0` on the first line — your CI gate should fail on unexpected drift.
+Follow these practices when you maintain a generated SDK:
 
-## CI Pattern
+- **Treat the generated tree as build output.** Don't edit it by hand. Update the
+  entity specs, and then regenerate.
+- **Commit the diff.** Reviewers see the change to the type-level contract in the same
+  pull request as the spec change.
+- **Use `--ir-only` in pre-commit hooks.** It validates the inventory without writing
+  files, which catches most spec errors quickly.
+- **Pin to the IR major version.** The first line of every emitted file declares
+  `ir_version=1.0`, so your CI checks can fail on unexpected drift.
+
+`dogsled doctor` includes an `sdk.stale` check. It reads the first line of each file
+under the project's `generated/` and `sdk/` folders. The check fails when a file's IR
+major version differs from the CLI's, and warns when the file came from a different
+minor version of the generator.
+
+## CI pattern
+
+To regenerate the SDK and type-check it in CI, run the following commands:
 
 ```bash
 dogsled sdk generate --lang ts --out ./generated/dogsled-sdk --json
 pnpm exec tsc --noEmit
 ```
 
-The SDK integration suite validates generated output against the repository's supported TypeScript version. Broader TypeScript-version and Python `pyright` compatibility checks are deferred until the public repository has a dedicated compatibility matrix again.
-
-There's a wall-clock budget on generation: the 10-entity production-shape fixture must complete in **60 seconds** of warm-cache CI runtime. Override with `DOGSLED_SDK_BUDGET_MS` if you run on a slower box; the SDK integration suite gates the unmodified default.
+The repository's SDK tests compile the generated output with the repository's
+TypeScript version, with `strict`, `noUncheckedIndexedAccess`, and `NodeNext` module
+resolution.
 
 ## Distribution
 
-**v1 model:** SDKs are generated **into the consumer repo**. They live alongside your source so you vendor, lint, type-check, and version them like any other code asset. Published packages are out of scope for v1.
+Dogsled generates the SDK into your application's repository, where you lint,
+type-check, and version it like any other source code. Dogsled doesn't publish
+generated SDKs as packages.
 
-`@bobsled-inc/sdk-codegen` is an internal workspace embedded in
-`@bobsled-inc/dogsled`; it is not published or installed independently.
-Repository tooling may import its workspace entrypoints, while external
-consumers should use documented Dogsled APIs and CLI commands.
+`@bobsled-inc/sdk-codegen` is an internal workspace embedded in `@bobsled-inc/dogsled`;
+it isn't published or installed on its own. Repository tooling can import its workspace
+entry points, while external consumers use the documented Dogsled APIs and CLI
+commands.
 
-## What's Net-New vs Programmatic API Parity
+## The SDK and other data products
 
-`@bobsled-inc/sdk-codegen` does not replace the programmatic Python / TypeScript API around Model Spec data products. It complements it:
-
-- **Programmatic API** (existing): typed access to Model Spec data products — tables, models, queries.
-- **SDK codegen** (new): typed access to **resolved entities, relationships, and document mentions** — the entity graph.
-
-Both can be used in the same app. The generated SDK calls `findBy(...).withDocuments()`; the programmatic API answers "give me the verified query named `monthly_pipeline_summary`".
+The generated SDK reads resolved entities, relationships, and document mentions from
+the entity graph. It doesn't replace other ways to read Model Spec data products, such
+as models and verified queries. You can use both in the same application: the generated
+SDK answers `findBy(...).withDocuments()`, and a verified query such as
+`monthly_pipeline_summary` answers a fixed business question.
 
 ## Troubleshooting
 
-| Symptom                                       | Likely cause                                                    | Fix                                                                        |
-| --------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `SDK IR validation failed: ...`               | Spec produced an inventory that violates the Zod IR schema.     | Check the field path in the error. Common: identifier with `-` or `.`.     |
-| `--lang python is not supported in v1`        | CLI wired for TS only.                                          | Use the Python emitter library export, or pass `--lang ts`.                |
-| Generated TS fails `tsc --noEmit` with TS2308 | Older release; `EntityQuality` collided in barrel export.       | Update to the v1 emitter — `_quality.ts` is now imported, not re-exported. |
-| Generated TS fails `tsc --noEmit` with TS2344 | Strict `FindFilter` interfaces under an old runtime constraint. | Update to the v1 emitter — `TFilter extends object`, not `Record<...>`.    |
-| `Failed to write SDK file '<path>': EACCES`   | Output directory not writable.                                  | Change `--out` or fix permissions.                                         |
+The following table lists common errors and how to fix them:
 
-## See Also
+| Symptom                                       | Likely cause                                                        | Fix                                                                           |
+| --------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `SDK IR validation failed: ...`               | Spec produced an inventory that violates the Zod IR schema.         | Check the field path in the error. Common: identifier with `-` or `.`.        |
+| `--lang python is not supported in v1`        | The CLI generates TypeScript only.                                  | Pass `--lang ts`.                                                             |
+| Generated TS fails `tsc --noEmit` with TS2308 | Older generator; `EntityQuality` collided in the barrel export.     | Regenerate. The current generator imports `EntityQuality` from `_quality.ts`. |
+| Generated TS fails `tsc --noEmit` with TS2344 | Older generator; strict `FindFilter` types broke a type constraint. | Regenerate. The current runtime types use `TFilter extends object`.           |
+| `Failed to write SDK file '<path>': EACCES`   | Output directory not writable.                                      | Change `--out` or fix permissions.                                            |
 
-- [Entity graph](../../guides/entity-graph.md) — full workflow context.
-- [Mention Extraction](mention-extraction.md) — what populates `withDocuments()` results.
-- [MCP `read_source`](mcp-read-source.md) — the agent-facing alternative for raw chunks.
-- [Embeddings and AI providers](../../guides/embeddings-and-ai.md) — model roles + budgets that govern any AI calls layered behind the SDK.
+## See also
+
+- [Entity graph](../../guides/entity-graph.md): the full workflow.
+- [Mention extraction](mention-extraction.md): the rows that back `withDocuments()`
+  results.
+- [MCP read_source](mcp-read-source.md): the agent-facing alternative for raw chunks.
+- [Embeddings and AI providers](../../guides/embeddings-and-ai.md): the model roles and
+  budgets that govern any AI calls behind the SDK.

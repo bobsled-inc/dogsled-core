@@ -1,99 +1,137 @@
-# Data Tests And Contracts
+# Data tests and contracts
 
-Dogsled's data quality surface is intentionally split into small contracts that agents can author, validate, and execute independently. Use this guide when adding new pipeline quality gates, migrating assertions from an existing ETL, or deciding which Dogsled command should own a data contract.
+This page describes the data quality contracts that Dogsled checks: field metadata,
+semantic checks, model tests, model expectations, cleaning functions, and the entity
+graph metadata catalog. It's for engineers who add quality gates to a pipeline, or who
+move assertions from another ETL tool to Dogsled.
 
-## Contract Layers
+For a short introduction to tests and expectations, see
+[Build models](../../guides/build-models.md).
 
-| Layer                         | Authoring surface                                                                            | Validation or execution                                                                        | What it protects                                                                     |
-| ----------------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Field metadata contract       | Extractor `output:` fields, Model Spec source/model columns, Entity Graph semantic overrides | Schema parsing plus semantic checks                                                            | Shared names, types, descriptions, semantic roles, PII, ownership, and quality notes |
-| Extractor semantic metadata   | Integration resource YAML                                                                    | `dogsled extract validate --semantic-check` or `--semantic-check=strict`                       | Source fields are understandable before protocol records are emitted                 |
-| Model semantic metadata       | Model Spec model and source YAML                                                             | `dogsled model validate --semantic-check` or `--semantic-check=strict`                         | Model columns preserve or intentionally change source semantics                      |
-| Model test SQL                | Model `tests:` blocks and column constraints                                                 | `dogsled model test --integration <handle>`                                                    | Generates row-returning SQL checks for established model tests                       |
-| Model expectations            | Model `expect:` blocks                                                                       | `dogsled model expect run --integration <handle>` and optionally `--runner ./runner.js --json` | Compiles or executes sentinel SQL with pass, warn, and fail statuses                 |
-| Entity Graph metadata catalog | Resolution specs plus inherited Model Spec metadata and `semantic_overrides`                 | Entity Graph compile tests and dialect-aware SQL rendering                                     | Downstream identity artifacts carry machine-readable semantic context                |
+## Contract layers
 
-For an ETL migration, preserve the old quality gate first, then map it to the nearest Dogsled layer. A dbt `not_null` or `unique` test usually maps to model `tests:` or `expect:`. A row-count threshold maps to `expect: { kind: row_count_between }`. A schema assertion maps to `schema_contains`. Cleaning transforms map to model column expressions using the built-in cleaning primitives (see the Cleaning via Models section below).
+Each layer has its own file, command, and purpose, as the following table shows:
 
-## Field Metadata Contract
+| Layer                         | Where you write it                                                                    | How Dogsled checks or runs it                                                                       | What it protects                                                                     |
+| ----------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Field metadata contract       | Resource `output` fields, source and model columns, entity graph `semantic_overrides` | Schema parsing and semantic checks                                                                  | Shared names, types, descriptions, semantic roles, PII, ownership, and quality notes |
+| Extractor semantic metadata   | Resource YAML                                                                         | `dogsled extract validate --semantic-check` or `--semantic-check=strict`                            | Source fields are understandable before the extractor emits protocol records         |
+| Model semantic metadata       | Model and source YAML                                                                 | `dogsled model validate --semantic-check` or `--semantic-check=strict`                              | Model columns keep source semantics, or change them on purpose                       |
+| Model tests                   | Model `tests` blocks and column constraints                                           | `dogsled model test --integration INTEGRATION`                                                      | SQL checks that return failing rows                                                  |
+| Model expectations            | Model `expect` blocks                                                                 | `dogsled model expect run --integration INTEGRATION`, optionally with `--runner ./runner.js --json` | Compiled or executed queries with pass, warn, and fail statuses                      |
+| Entity graph metadata catalog | Resolution specs, inherited model metadata, and `semantic_overrides`                  | Entity graph compilation and dialect-aware SQL                                                      | Identity tables carry machine-readable semantic context                              |
 
-Field metadata is the shared vocabulary carried through protocol, extraction, modeling, and Entity Graph surfaces. It is defined by `FieldMetadataSchema` in `@bobsled-inc/protocol`.
+Replace `INTEGRATION` with the name of the model integration.
 
-Required fields:
+To move an ETL project to Dogsled, keep each old quality gate first, and then map it to
+the closest Dogsled layer. A dbt `not_null` or `unique` test usually maps to model
+`tests` or `expect`. A row-count threshold maps to `expect: { kind: row_count_between }`.
+A schema assertion maps to `schema_contains`. A cleaning transform maps to a model
+column expression that uses the built-in cleaning functions. For more information, see
+[Cleaning with models](#cleaning-with-models).
 
-| Field  | Meaning                                                                                                             |
-| ------ | ------------------------------------------------------------------------------------------------------------------- |
-| `name` | Field or column name. Extractor output and Model Spec column schemas derive this from the YAML key or column entry. |
-| `type` | Canonical type: `string`, `integer`, `number`, `boolean`, `timestamp`, `date`, `array`, or `object`.                |
+## Field metadata contract
 
-Optional fields:
+Field metadata is the shared vocabulary that protocol messages, resources, models, and
+the entity graph carry. `FieldMetadataSchema` in the `@bobsled-inc/protocol` workspace
+package defines it.
 
-| Field                 | Meaning                                                                                                                                                                                                       |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `description`         | Human and agent-readable field definition. Semantic checks expect this to be present.                                                                                                                         |
-| `semantic_role`       | Canonical role: `entity_id`, `measure`, `event_timestamp`, `extraction_timestamp`, `time_dimension`, `categorical`, `identifier`, `name`, `address`, `email`, `phone`, `url`, `currency`, `count`, or `rate`. |
-| `tags`                | Free-form metadata tags.                                                                                                                                                                                      |
-| `unit`                | Unit for measures, counts, rates, currency, or duration values.                                                                                                                                               |
-| `format`              | Expected field format, such as an external ID pattern or timestamp format.                                                                                                                                    |
-| `pii`                 | Whether the field contains personally identifiable information.                                                                                                                                               |
-| `enum_values`         | Known categorical values.                                                                                                                                                                                     |
-| `examples`            | Representative example values.                                                                                                                                                                                |
-| `references`          | Human-readable pointer to a source system, table, or business definition.                                                                                                                                     |
-| `business_rule`       | Business logic that defines or constrains the field.                                                                                                                                                          |
-| `quality_notes`       | Known data quality caveats.                                                                                                                                                                                   |
-| `owner`               | Owning team or role.                                                                                                                                                                                          |
-| `deprecated`          | Whether the field should be avoided in new work.                                                                                                                                                              |
-| `embedding_candidate` | Whether the field is a good candidate for vector embedding.                                                                                                                                                   |
+Every field has the following required properties:
 
-Entity Graph semantic overrides intentionally cannot change `name` or `type`; they can only refine optional metadata fields. That keeps source and model contracts stable while allowing entity-specific descriptions, roles, ownership, or quality notes.
+| Field  | Meaning                                                                                                       |
+| ------ | ------------------------------------------------------------------------------------------------------------- |
+| `name` | The field or column name. Resource output fields and model columns take it from the YAML key or column entry. |
+| `type` | The canonical type: `string`, `integer`, `number`, `boolean`, `timestamp`, `date`, `array`, or `object`.      |
 
-## Semantic Checks
+A field can also have the following optional properties:
 
-Semantic checks are lightweight contract checks for metadata completeness and drift. They do not query live data.
+| Field                 | Meaning                                                                                                                                                                                                           |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `description`         | A definition of the field for people and coding agents. Semantic checks expect it.                                                                                                                                |
+| `semantic_role`       | The canonical role: `entity_id`, `measure`, `event_timestamp`, `extraction_timestamp`, `time_dimension`, `categorical`, `identifier`, `name`, `address`, `email`, `phone`, `url`, `currency`, `count`, or `rate`. |
+| `tags`                | Free-form tags.                                                                                                                                                                                                   |
+| `unit`                | The unit for measures, counts, rates, currency, or durations.                                                                                                                                                     |
+| `format`              | The expected format, such as an external ID pattern or a timestamp format.                                                                                                                                        |
+| `pii`                 | Whether the field contains personally identifiable information.                                                                                                                                                   |
+| `enum_values`         | Known categorical values.                                                                                                                                                                                         |
+| `examples`            | Representative example values.                                                                                                                                                                                    |
+| `references`          | A pointer, for people, to a source system, table, or business definition.                                                                                                                                         |
+| `business_rule`       | Business logic that defines or constrains the field.                                                                                                                                                              |
+| `quality_notes`       | Known data quality caveats.                                                                                                                                                                                       |
+| `owner`               | The owning team or role.                                                                                                                                                                                          |
+| `deprecated`          | Whether new work should avoid the field.                                                                                                                                                                          |
+| `embedding_candidate` | Whether the field is a good candidate for a vector embedding.                                                                                                                                                     |
+| `embedded_from`       | For an embedding column, the source `column`, the `provider` and `model` that produced the embedding, and an optional `distance_metric`.                                                                          |
 
-Extractor validation:
+Entity graph semantic overrides can't change `name` or `type`; they can only refine
+the optional properties. Source and model contracts stay stable, and an entity can
+still have its own descriptions, roles, owners, or quality notes.
+
+## Semantic checks
+
+Semantic checks look for missing and divergent metadata. They don't query data.
+
+To check the metadata of an integration's resources, run `dogsled extract validate`
+with `--semantic-check`:
 
 ```bash
-dogsled extract validate <integration> --semantic-check
-dogsled extract validate <integration> --semantic-check=strict --format json
+dogsled extract validate INTEGRATION --semantic-check
+dogsled extract validate INTEGRATION --semantic-check=strict --format json
 ```
 
-Extractor semantic checks inspect every resource `output:` field. They warn when `description` or `semantic_role` is missing, and role warnings include an inferred candidate when Dogsled can infer one from the field name and type. In strict mode, semantic findings fail validation with exit code `2`.
+Replace `INTEGRATION` with the name of the integration.
 
-Model validation:
+The extractor checks every resource `output` field. It warns when `description` or
+`semantic_role` is missing, and a `semantic_role` warning names an inferred candidate
+when Dogsled can infer one from the field's name and type. In strict mode, these
+findings fail validation with exit code `2`.
+
+To check the metadata of models, run `dogsled model validate` with `--semantic-check`:
 
 ```bash
-dogsled model validate --integration <handle> --semantic-check
-dogsled model validate --integration <handle> --semantic-check=strict
+dogsled model validate --integration INTEGRATION --semantic-check
+dogsled model validate --integration INTEGRATION --semantic-check=strict
 ```
 
-Model semantic checks inspect source and model columns. They report missing descriptions, missing semantic roles, and direct-projection divergence where a model column's description or semantic role differs from the source column it selects. In warn mode these are warnings; in strict mode they become validation errors.
+Replace `INTEGRATION` with the name of the model integration.
 
-Use strict mode for CI or pre-cutover gates. Use warn mode during early profiling when agents are still filling in metadata.
+The model check covers the columns of each model and of its driving source, the
+`source.ref`. It reports missing descriptions, missing semantic roles, and divergence:
+a model column that selects a source column directly but has a different description
+or semantic role. Without `strict`, the findings are warnings; with `strict`, they're
+validation errors.
 
-## Model `tests:` SQL
+Use strict mode in CI and before a cutover. Use the default warning mode during early
+profiling, while the metadata is still incomplete.
 
-Model `tests:` blocks generate SQL that returns failing rows. A passing test returns zero rows. The command prints SQL only; execution is left to the caller or orchestration layer.
+## Model tests
+
+A model's `tests` block, and its column constraints, generate SQL that returns failing
+rows: a test passes when its query returns no rows. `dogsled model test` prints the
+SQL and doesn't run it, so run the SQL with your own runner or orchestrator:
 
 ```bash
 dogsled model test --integration duckdb
 dogsled model test stg_orders --integration duckdb
 ```
 
-Supported explicit test types:
+The following test types are available:
 
-| Type              | Required fields    | Generated behavior                                                    |
-| ----------------- | ------------------ | --------------------------------------------------------------------- |
-| `not_null`        | `column`           | Rows where the column is null.                                        |
-| `unique`          | `column`           | Duplicate column values with counts greater than one.                 |
-| `accepted_values` | `column`, `values` | Rows where the column is outside the accepted set.                    |
-| `custom`          | `sql`              | User SQL with `{name}` replaced by the dialect-qualified model table. |
+| Type              | Required fields    | Generated behavior                                                     |
+| ----------------- | ------------------ | ---------------------------------------------------------------------- |
+| `not_null`        | `column`           | Returns rows where the column is null.                                 |
+| `unique`          | `column`           | Returns duplicate column values with counts greater than one.          |
+| `accepted_values` | `column`, `values` | Returns rows where the column is outside the accepted set.             |
+| `custom`          | `sql`              | Your SQL, with `{name}` replaced by the dialect-qualified model table. |
 
-Column constraints also generate tests: `primary_key: true` emits `not_null` and `unique`, while `not_null: true` emits `not_null`.
+Column constraints also generate tests: `primary_key: true` generates `not_null` and
+`unique`, and `not_null: true` generates `not_null`. The following excerpt from a model
+file declares a key column and two tests:
 
 ```yaml
 columns:
   - name: order_id
+    expr: order_id
     type: string
     primary_key: true
     description: Stable source order ID.
@@ -107,26 +145,30 @@ tests:
     sql: 'SELECT * FROM {name} WHERE amount < 0'
 ```
 
-Use `tests:` when you want generated SQL that another runner, warehouse worksheet, or external orchestrator will execute.
+Use `tests` when another runner, a warehouse worksheet, or an external orchestrator
+runs the SQL.
 
-## Model `expect:` Sentinels
+## Model expectations
 
-Model expectations compile to sentinel SQL that returns exactly one `violation_count`. They can also execute through a small query runner module. This makes them the best fit for agent-readable pass, warn, and fail quality gates.
+Each expectation compiles to a query that returns one row with a `violation_count`
+column. With a runner module, `dogsled model expect run` also runs the queries and
+reports a status for each expectation. That makes expectations the right choice for
+quality gates that pass, warn, or fail.
 
-Compile without executing:
+To compile the queries without running them, leave out `--runner`:
 
 ```bash
 dogsled model expect run --integration duckdb
 dogsled model expect run --integration duckdb --model stg_customers
 ```
 
-Execute with a runner:
+To run the queries, pass a runner module:
 
 ```bash
 dogsled model expect run --integration duckdb --runner ./runner.js --json
 ```
 
-Runner module contract:
+The runner module exports a `query` function:
 
 ```js
 export async function query(sql) {
@@ -135,32 +177,34 @@ export async function query(sql) {
 }
 ```
 
-Expectation statuses:
+Each expectation that runs gets one of the following statuses:
 
-| Status   | Meaning                                                                                                                                            |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `passed` | Query executed and `violation_count` was `0`.                                                                                                      |
-| `warned` | Query executed, `violation_count` was nonzero, and `severity: warn` was set. The command remains `ok: true`.                                       |
-| `failed` | Query execution failed, did not return `violation_count`, or returned nonzero violations for an error-severity expectation. The command exits `2`. |
+| Status   | Meaning                                                                                                                                              |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `passed` | The query ran, and `violation_count` was `0`.                                                                                                        |
+| `warned` | The query ran, `violation_count` wasn't `0`, and the expectation sets `severity: warn`. The command still reports `ok: true`.                        |
+| `failed` | The query failed, didn't return `violation_count`, or returned violations for an expectation with `error` severity. The command exits with code `2`. |
 
-Default severity is `error`. Set `severity: warn` only for soft thresholds that should be visible but not block a pipeline.
+The default severity is `error`. Set `severity: warn` only for soft thresholds that
+must be visible but must not stop a pipeline.
 
-Supported expectation kinds:
+The following expectation kinds are available. Every kind also accepts an optional
+`description` and `severity`.
 
-| Kind                | Required fields              | Notes                                                                                                                          |
-| ------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `primary_key`       | `columns`                    | Checks nulls across every key column and duplicate grouped key rows.                                                           |
-| `non_null`          | `column`                     | Counts null values.                                                                                                            |
-| `unique`            | `columns`                    | Counts duplicate grouped values.                                                                                               |
-| `in_range`          | `column`, `min` and/or `max` | Counts values below `min` or above `max`.                                                                                      |
-| `regex`             | `column`, `pattern`          | Emits dialect-specific regex SQL for Snowflake, BigQuery, Postgres, DuckDB, Databricks, and MySQL-family targets.              |
-| `schema_contains`   | `columns`                    | Compile-time expectation over the resolved model output schema, including inherited, excluded, projected, and derived columns. |
-| `row_count_between` | `min` and/or `max`           | Counts whether table row count is outside the allowed range.                                                                   |
-| `accepted_values`   | `column`, `values`           | Counts non-null values outside the accepted set.                                                                               |
-| `expression`        | `expression`                 | Counts rows where `NOT (<expression>)`; dangerous SQL constructs are rejected during schema validation.                        |
-| `custom`            | `sql`                        | SQL must select a column aliased as `violation_count`; `{model}` expands to the dialect-qualified model table.                 |
+| Kind                | Required fields                     | Notes                                                                                                                                                    |
+| ------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `primary_key`       | `columns`                           | Counts nulls in any key column and duplicate key rows.                                                                                                   |
+| `non_null`          | `column`                            | Counts null values.                                                                                                                                      |
+| `unique`            | `columns`                           | Counts duplicate values.                                                                                                                                 |
+| `in_range`          | `column`, and `min`, `max`, or both | Counts values less than `min` or greater than `max`.                                                                                                     |
+| `regex`             | `column`, `pattern`                 | Counts non-null values that don't match, with the regex SQL of each dialect: Snowflake, BigQuery, PostgreSQL, DuckDB, Databricks, ClickHouse, and MySQL. |
+| `schema_contains`   | `columns`                           | Checked at compile time against the model's resolved output columns, including inherited, excluded, projected, and derived columns.                      |
+| `row_count_between` | `min`, `max`, or both               | Returns `1` when the table's row count is outside the range, and `0` otherwise.                                                                          |
+| `accepted_values`   | `column`, `values`                  | Counts non-null values outside the accepted set.                                                                                                         |
+| `expression`        | `expression`                        | Counts rows where `NOT (EXPRESSION)` is true. Schema validation rejects dangerous SQL constructs.                                                        |
+| `custom`            | `sql`                               | The SQL must select a column named `violation_count`. `{model}` expands to the dialect-qualified model table.                                            |
 
-Example:
+The following `expect` block uses several kinds:
 
 ```yaml
 expect:
@@ -170,7 +214,7 @@ expect:
     column: email
   - kind: regex
     column: email
-    pattern: '^[^@]+@[^@]+\\.[^@]+$'
+    pattern: '^[^@]+@[^@]+\.[^@]+$'
     severity: warn
   - kind: row_count_between
     min: 1
@@ -183,11 +227,15 @@ expect:
       WHERE lifetime_value < 0
 ```
 
-JSON output includes `command`, `ok`, `executed`, `warnings`, `skipped`, and one entry per expectation with `handle`, `dialect`, `model_name`, `kind`, `target`, `severity`, `executed`, `status`, `violation_count`, `sql`, and `error` when applicable.
+With `--json`, the output has `command`, `ok`, `executed`, `warnings`, `skipped`, and
+an `expectations` list with one entry for each expectation. Each entry has `handle`,
+`dialect`, `model_name`, `kind`, `target`, `severity`, `executed`, `status`,
+`violation_count`, `sql`, and `error` when there is one.
 
-## Cleaning via Models
+## Cleaning with models
 
-Cleaning transforms are expressed as regular Model Spec models using built-in cleaning expression functions. This keeps cleaning within the modeling layer — a staging model is the right abstraction for messy source data.
+To clean messy source data, write a staging model whose column expressions use the
+built-in cleaning functions. The following model cleans raw customer records:
 
 ```yaml
 spec_version: '0.2'
@@ -220,63 +268,88 @@ materialization:
   type: table
 ```
 
-Built-in cleaning functions available in column `expr` fields:
+You can use the following functions in a column `expr`:
 
-| Function                      | Effect                                                                                                          |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `collapse_whitespace(col)`    | Collapse runs of whitespace into one space.                                                                     |
-| `nullif_empty(col)`           | Trim and convert empty strings to `NULL`.                                                                       |
-| `normalize_email(col)`        | Lowercase and trim email values.                                                                                |
-| `extract_email_domain(col)`   | Extract the domain from an email address.                                                                       |
-| `strip_email_subaddress(col)` | Remove plus-addressing before `@`.                                                                              |
-| `strip_accents(col)`          | Remove common accents/diacritics.                                                                               |
-| `strip_legal_suffixes(col)`   | Remove terminal Inc., LLC, Ltd., Corp., Co., etc.                                                               |
-| `strip_trading_as(col)`       | Remove d/b/a, dba, trading as, and t/a aliases.                                                                 |
-| `normalize_company(col)`      | Trim, strip legal suffix, lowercase, and collapse whitespace.                                                   |
-| `strip_www(col)`              | Remove `http://`, `https://`, and `www.` prefixes.                                                              |
-| `extract_domain(col)`         | Extract host/domain from a full URL.                                                                            |
-| `digits_only(col)`            | Keep only `0–9` digits.                                                                                         |
-| `strip_country_code(col)`     | Remove leading US/Canada `1` from 11-digit phone strings.                                                       |
-| `strip_phone_extension(col)`  | Remove phone extension suffixes.                                                                                |
-| `normalize_phone(col)`        | Apply `digits_only` and `strip_country_code`.                                                                   |
-| `normalize_state(col)`        | Normalize US state names/codes to two-letter codes.                                                             |
-| `remove_punctuation(col)`     | Remove punctuation, leaving letters, digits, and spaces.                                                        |
-| `fingerprint(col)`            | Build an OpenRefine-style sorted/deduped token key.                                                             |
-| `parse_number(col)`           | Parse formatted numeric strings such as `$1,234.56`.                                                            |
-| `parse_date(col, 'format')`   | Parse dates/timestamps; supports `iso8601`, `timestamp`, `date`, `unix_seconds`, `unix_millis`, `us`, and `eu`. |
+| Function                           | Effect                                                                                                                       |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `collapse_whitespace(col)`         | Collapse runs of whitespace into one space.                                                                                  |
+| `nullif_empty(col)`                | Trim, and convert empty strings to `NULL`.                                                                                   |
+| `normalize_email(col)`             | Lowercase and trim email addresses.                                                                                          |
+| `normalize_email_uid2(col)`        | Normalize email addresses with UID2-compatible handling of Gmail dots and plus tags.                                         |
+| `extract_email_domain(col)`        | Extract the domain from an email address.                                                                                    |
+| `strip_email_subaddress(col)`      | Remove plus addressing from the user name of an email address.                                                               |
+| `strip_accents(col)`               | Remove common accents and diacritical marks.                                                                                 |
+| `strip_legal_suffixes(col)`        | Remove a legal suffix, such as Inc., LLC, Ltd., Corp., Co., Incorporated, or Limited, from the end of a string.              |
+| `strip_trading_as(col)`            | Remove d/b/a, dba, trading as, and t/a aliases.                                                                              |
+| `normalize_company(col)`           | Trim, remove legal suffixes, lowercase, and collapse whitespace.                                                             |
+| `strip_www(col)`                   | Remove `http://`, `https://`, and `www.` prefixes.                                                                           |
+| `extract_domain(col)`              | Extract the host from a URL by removing the protocol, `www.`, path, query, and fragment.                                     |
+| `digits_only(col)`                 | Keep only the digits `0` through `9`.                                                                                        |
+| `strip_country_code(col)`          | Remove a leading US or Canada `1` from an 11-digit phone string.                                                             |
+| `strip_phone_extension(col)`       | Remove phone extension suffixes, such as `ext 123`, `extension 123`, and `x123`.                                             |
+| `normalize_phone(col)`             | Apply `digits_only` and `strip_country_code`.                                                                                |
+| `normalize_state(col)`             | Convert US state names and abbreviations to two-letter codes.                                                                |
+| `expand_street_abbreviations(col)` | Convert USPS street suffixes, unit designators, and directions to their short forms.                                         |
+| `normalize_street(col)`            | Lowercase, remove punctuation, collapse whitespace, and convert USPS street address words to their standard forms.           |
+| `normalize_postal(col)`            | Trim, uppercase, and compact postal codes, and reduce US ZIP+4 codes to five digits.                                         |
+| `remove_punctuation(col)`          | Remove punctuation, and keep letters, digits, and spaces.                                                                    |
+| `fingerprint(col)`                 | Build an OpenRefine-style clustering key by cleaning, splitting into words, sorting, and removing duplicate words.           |
+| `parse_number(col)`                | Parse formatted numbers such as `$1,234.56`.                                                                                 |
+| `parse_date(col, 'format')`        | Parse dates and timestamps. The format is `iso8601`, `timestamp`, `date`, `unix_seconds`, `unix_millis`, `us`, or `eu`.      |
+| `sha256(col)`                      | Hash a value with SHA-256, and return a lowercase hexadecimal digest.                                                        |
+| `hmac_sha256(col)`                 | A keyed match hash that needs the `DOGSLED_MATCH_KEY_SECRET` environment variable. Every dialect gets the same construction. |
 
-All cleaning functions are compiled to dialect-specific SQL and work across all Model Spec compiler targets (Snowflake, BigQuery, Databricks, Postgres, DuckDB, MySQL).
+Dogsled compiles each function to SQL for every model dialect: Snowflake, BigQuery,
+Databricks, PostgreSQL, DuckDB, MySQL, and ClickHouse.
 
-Model `where:` handles row filtering and `dedupe:` handles deduplication (compiled to `QUALIFY ROW_NUMBER() OVER (...)` on dialects that support it). Column renaming is standard Model Spec column `name` + `expr` mapping.
+A model's `where` filters rows, and `dedupe` removes duplicates. Dogsled compiles
+`dedupe` to `QUALIFY ROW_NUMBER() OVER (...)` on dialects that support `QUALIFY`. To
+rename a column, give it a new `name` and select the raw column in `expr`.
 
-The profiler's suggest cleaning command outputs `model_expr` for each suggestion — a ready-to-use Model Spec column expression that agents can drop directly into a staging model:
+`dogsled model profile suggest cleaning` returns a `model_expr` for each suggestion
+when one applies: a column expression that you can add to a staging model. To get
+suggestions for a table, run the following command:
 
 ```bash
 dogsled model profile suggest cleaning raw.customers --integration duckdb --json
 ```
 
-## Entity Graph Metadata Catalog
+## Entity graph metadata catalog
 
-Entity Graph resolution specs consume the same field metadata contract. When Model Spec source metadata is available, Entity Graph inherits metadata for profile and attribute fields. Resolution specs can add `semantic_overrides` for entity-specific descriptions, roles, tags, owners, and quality notes.
+Entity graph resolution specs use the same field metadata contract. When a source's
+model metadata is available, the entity graph inherits it for profile and attribute
+fields. Resolution specs can add `semantic_overrides` with entity-specific
+descriptions, roles, tags, owners, and quality notes.
 
-The compiler emits metadata catalog SQL with dialect-appropriate JSON storage:
+The compiler writes the metadata catalog with a JSON column type for each dialect, as
+the following table shows:
 
-| Dialect family          | Metadata type |
-| ----------------------- | ------------- |
-| Snowflake               | `VARIANT`     |
-| BigQuery, DuckDB, MySQL | `JSON`        |
-| Postgres and pgvector   | `JSONB`       |
-| Redshift                | `SUPER`       |
-| Databricks              | `STRING`      |
+| Dialect family              | Metadata type |
+| --------------------------- | ------------- |
+| Snowflake                   | `VARIANT`     |
+| BigQuery, DuckDB, and MySQL | `JSON`        |
+| PostgreSQL and pgvector     | `JSONB`       |
+| Redshift                    | `SUPER`       |
+| Databricks                  | `STRING`      |
+| ClickHouse                  | `String`      |
 
-Use this catalog as a downstream contract for review queues, survivorship, and agent task profiles: agents should be able to discover what each entity attribute means without reading the original source YAML.
+Review queues, survivorship rules, and coding agents can read the catalog to learn
+what each entity attribute means, without reading the source files.
 
-## Recommended Agent Workflow
+## Recommended workflow
 
-1. Author or import field metadata at the earliest source boundary.
-2. Run extractor validation with `--semantic-check=strict` before relying on resource output in downstream specs.
-3. Preserve existing ETL quality gates by mapping them to `tests:`, `expect:`, or staging model cleaning expressions.
-4. Run `dogsled model validate --semantic-check=strict` before compiling or executing models.
-5. Use `dogsled model test` for generated SQL review and `dogsled model expect run --runner ./runner.js --json` for executable quality gates.
-6. Use `dogsled model profile suggest cleaning <table> --integration <handle> --json` to get `model_expr` suggestions for noisy source columns — drop these into a staging model.
-7. Keep non-Dogsled assertions external until they have an equivalent Dogsled contract; document that gap in the handoff or PR.
+To add quality gates to a project, follow these steps:
+
+1. Write or import field metadata at the earliest source boundary.
+1. Run `dogsled extract validate` with `--semantic-check=strict` before other specs
+   rely on a resource's output.
+1. Keep existing ETL quality gates by mapping them to `tests`, `expect`, or cleaning
+   expressions in staging models.
+1. Run `dogsled model validate --semantic-check=strict` before you compile or run
+   models.
+1. Use `dogsled model test` to review generated SQL, and
+   `dogsled model expect run --runner ./runner.js --json` for quality gates that run.
+1. Run `dogsled model profile suggest cleaning` on noisy source tables, and add the
+   suggested `model_expr` values to a staging model.
+1. Keep assertions that Dogsled can't express in their original tool until Dogsled has
+   an equivalent contract, and record that gap in the handoff or pull request.

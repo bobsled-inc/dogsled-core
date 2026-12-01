@@ -1,233 +1,253 @@
 # Dogsled Explorer
 
-A local-first web UI for exploring, configuring, and demoing the [Dogsled](../../README.md) data engineering toolkit. Browse integrations, model bundles, journeys, runs, docs, pipelines, data previews, and the Entity Graph demo surface from your browser. The user guide is [docs/guides/explorer.md](../../docs/guides/explorer.md); this README describes the app for contributors.
+Dogsled Explorer is a local web app for exploring, configuring, and demonstrating the
+[Dogsled](../../README.md) toolkit. You can browse integrations and model packages,
+build pipelines, run `dogsled` commands, preview local data, and work through the
+entity graph demo. This page describes the app for contributors. For how to start
+Explorer and what each page does, see the [Explorer guide](../../docs/guides/explorer.md).
 
-Explorer is local-only, has no authentication, and must not be exposed to a network.
+Explorer runs from a source checkout of this repository and isn't part of the npm
+package. It listens only on a loopback address and has no sign-in, so don't expose it
+to a network.
 
-## Quick Start
+## Before you begin
+
+Install the following tools:
+
+- Node.js 24 or later.
+- pnpm.
+- Optional: the `claude` command-line tool, which only the Agent page needs.
+
+## Run Explorer from source
+
+To install dependencies, build every package, and start Explorer, run the following
+commands from the repository root:
 
 ```bash
 # From the monorepo root
 pnpm run setup          # Install deps + build all packages
-pnpm --filter @bobsled-inc/explorer dev   # Prefers http://localhost:3333
+pnpm --filter @bobsled-inc/explorer dev   # Prefers http://127.0.0.1:3333
 ```
 
-The explorer reads integration and model data directly from the monorepo packages at build time. No database, no cloud services, no API keys required.
+Explorer reads integration and model data from the workspace packages. It needs no
+database, cloud service, or API key.
 
-## Pages
-
-### Dashboard (`/`)
-
-Your launchpad. Shows:
-
-- **Stats at a glance** — integration count, total API resources, model bundles, analytics marts, destinations, categories
-- **Dogsled Capabilities** — five cards covering Extract, Load, Model, Pipeline, and Entity Graph with feature highlights
-- **Quick actions** — colored cards linking to Guided Setup, Pipeline Builder, Terminal, and Data Query
-- **Integrations by category** — clickable list filtered by category (CRM, payments, marketing, etc.)
-- **Load destinations** — all 9 supported destinations (DuckDB, BigQuery, Snowflake, PostgreSQL, ClickHouse, Turbopuffer, Local Files, S3, GCS)
-- **Model bundles** — all pre-built analytics models with mart counts
-- **Popular integrations** — top 12 by resource count with direct links
-
-### Journeys (`/journeys`, `/journeys/[id]`)
-
-Guided product tours that connect the main explorer surfaces into a runnable workflow:
-
-- Scenario-based walkthroughs like the SaaS pipeline and customer resolution demos
-- Per-step instructions, page links, and terminal command previews
-- Direct jumps into Terminal, Data Preview, the pipeline builder, and the Entity Graph surface
-
-### Runs (`/runs`)
-
-Local run history for Terminal sessions:
-
-- Filter by status, integration, and date range
-- Re-run saved commands or multi-command pipeline batches
-- Jump straight into DuckDB results when a run wrote to a local database
-
-### Agent (`/agent`)
-
-Conversational AI assistant powered by your local Claude Code installation. Ask freeform questions about Dogsled:
-
-- "What integrations are available for CRM data?"
-- "How do I build a Stripe analytics pipeline?"
-- "Explain the source → staging → mart pattern"
-- "What destinations can I load data into?"
-
-The agent's system prompt is dynamically built from the actual integration and model catalogs, so it always has up-to-date knowledge of every connector, model bundle, destination, and CLI command.
-
-**Requires** `claude` CLI available in your PATH. Install via `npm install -g @anthropic-ai/claude-code` if needed.
-
-### Integrations (`/integrations`)
-
-Browse all 81+ API connectors with:
-
-- **Search** by name or tag
-- **Filter** by category (CRM, payments, marketing, support, etc.) or type (API, Database, MCP)
-- **Model bundle badges** on integrations that have pre-built analytics models
-- **Click through** to full detail pages
-
-### Integration Detail (`/integrations/[name]`)
-
-Open one integration:
-
-- **Authentication setup** — environment variables needed, with docs links
-- **Transport** — base URL, auth type
-- **Model bundle link** — banner linking to the pre-built model bundle when available
-- **Expandable resource cards** for each API endpoint showing:
-  - HTTP method and endpoint URL
-  - MCP tool references
-  - Input parameters (name, type, required, description)
-  - Output schema (field, type, path, primary key)
-  - Pagination type, incremental cursor field, trust tier
-  - Billable and lookup badges
-
-### Models (`/models`)
-
-Browse all 21 pre-built analytics model bundles. Each card shows:
-
-- Display name and description
-- Source, staging, and mart counts
-- Tags
-
-### Model Detail (`/models/[name]`)
-
-Full model bundle exploration with tabs:
-
-- **Overview** — tags, total specs, file count, bundle name
-- **Sources / Staging / Marts** — expandable spec cards showing column details (name, type, PK, semantic role, expression)
-- **Files** — side-by-side file browser with syntax-highlighted content
-- **DAG summary** — visual source → staging → mart flow with counts and individual model names
-- **Integration link** — banner linking to the data source integration when one exists
-
-### Pipeline Builder (`/pipelines/new`)
-
-6-step wizard to configure an extract + load pipeline:
-
-1. **Preset** — choose SaaS Analytics, Customer Ops, Revenue Ops, Product Delivery, or Custom
-2. **Integrations** — select from all available connectors (pre-filled from preset)
-3. **Resources** — pick specific API resources per integration (with Select All toggle, incremental indicators)
-4. **Destination** — choose DuckDB, BigQuery, Snowflake, PostgreSQL, ClickHouse, Turbopuffer, Local Files, S3, or GCS with destination-specific config fields
-5. **Schedule** — hourly, every 4h, daily, weekly, or custom
-6. **Review** — see generated `dogsled.yml`, copy to clipboard, link to Export Options or Run in Terminal
-
-### Export (`/pipelines/new/export`)
-
-Export your pipeline configuration as YAML or CLI commands:
-
-- **dogsled.yml** — ready-to-use pipeline configuration file
-- **CLI Commands** — copy-paste commands for manual execution
-
-The main terminal CTA also runs every selected integration in sequence, instead of only the first integration in the config.
-
-When reached from the Pipeline Builder, shows your actual config. Otherwise shows a demo configuration with a link back to the builder.
-
-### Data Preview (`/data`)
-
-Query local DuckDB databases:
-
-- Configurable database file path
-- **Quick queries** — "Show tables" and "Table sizes" one-click buttons
-- SQL editor with **Ctrl+Enter** to execute
-- Results table with column headers, null handling, and row count
-- Error display for failed queries
-
-### Terminal (`/terminal`)
-
-Interactive Dogsled CLI runner with:
-
-- **8 quick commands** — list integrations, show Stripe, extract help, etc.
-- **Streaming output** via Server-Sent Events with Dogsled protocol parsing
-- Color-coded messages: LOG (by level), METRIC (green), PROGRESS (primary), SCHEMA (yellow), RECORD (muted)
-- **Command history** with up/down arrow navigation
-- **Stop** button and Ctrl+C support
-- Clear button
-
-Commands are prefixed with `dogsled` automatically — just type `integrations list --type api`.
-
-### Docs (`/docs`)
-
-In-app documentation for the explorer surface, API routes, and high-value Dogsled commands.
-
-### Entity Graph (`/entity-graph`, `/entity-graph/design`, `/entity-graph/resolve`, `/entity-graph/resolve/clusters/[id]`)
-
-The Entity Graph demo is split across a hub, a design flow, and a resolve workspace:
-
-- `/entity-graph` — hub page with overview, saved specs, and recent run context
-- `/entity-graph/design` — author entity, inputs, standardize, blocking, scoring, thresholds, and review YAML
-- `/entity-graph/resolve` — run the demo pipeline, inspect the review queue, and browse clusters
-- `/entity-graph/resolve/clusters/[id]` — inspect one resolved cluster in detail
-
-### Setup Wizard (`/setup`)
-
-Chat-style guided pipeline configuration:
-
-- Connects to Dogsled's setup APIs (`dogsled setup describe` and `dogsled setup recommend`) when available
-- Falls back to built-in presets if CLI is unavailable
-- Flow: describe your goal → get preset recommendation → choose destination → set schedule → review summary with next steps
-
-## Architecture
-
-The explorer is a Next.js 15 app that reads integration and model data from workspace packages at build time and spawns `dogsled` CLI subprocesses for command execution.
-
-```
-Browser ──→ Next.js App ──→ @bobsled-inc/integrations (YAML catalog)
-                         ──→ @bobsled-inc/models (model bundles)
-                         ──→ dogsled CLI subprocess (commands, queries, setup)
-                         ──→ claude CLI subprocess (agent chat)
-```
-
-### API Routes
-
-| Route                             | Method  | Purpose                                                       |
-| --------------------------------- | ------- | ------------------------------------------------------------- |
-| `/api/integrations`               | GET     | List integrations with search/category/type filters           |
-| `/api/integrations/[name]`        | GET     | Integration detail with all resources + model bundle link     |
-| `/api/models`                     | GET     | List model packages                                           |
-| `/api/models/[name]`              | GET     | Model package detail + integration link                       |
-| `/api/command`                    | POST    | Execute dogsled CLI command, returns SSE stream               |
-| `/api/query`                      | POST    | SQL query against local DuckDB                                |
-| `/api/setup/describe`             | GET     | Setup catalog from dogsled CLI                                |
-| `/api/setup/recommend`            | POST    | Goal-based pipeline recommendation                            |
-| `/api/agent`                      | POST    | Chat with Claude Code agent, returns SSE stream               |
-| `/api/entity-graph/specs`         | GET     | List available Entity Graph demo specs                        |
-| `/api/entity-graph/specs/[name]`  | GET/PUT | Read or update an Entity Graph YAML spec                      |
-| `/api/entity-graph/run`           | POST    | Seed + run the demo Entity Graph pipeline, returns SSE stream |
-| `/api/entity-graph/runs`          | GET     | Read recent Entity Graph run history                          |
-| `/api/entity-graph/queue`         | GET     | Load the live review queue                                    |
-| `/api/entity-graph/clusters`      | GET     | Summarize resolved clusters                                   |
-| `/api/entity-graph/clusters/[id]` | GET     | Load one cluster detail view                                  |
-| `/api/entity-graph/decide`        | POST    | Persist a review decision via Dogsled Entity Graph            |
-| `/api/entity-graph/agent-review`  | POST    | Run the bounded agent-review flow                             |
-| `/api/entity-graph/assistant`     | POST    | Chat with the Entity Graph assistant rail                     |
-
-### Key Design Decisions
-
-- **No database** — all data comes from YAML specs in the monorepo or dogsled CLI subprocesses
-- **Server-Sent Events** — command execution and agent chat stream results incrementally
-- **YAML cache clearing** — integration and model libraries cache parsed YAML; every server-side call clears the cache to prevent memory leaks in the long-running dev server
-- **Command whitelist** — only allowed dogsled subcommands can be executed via the API
-- **Dynamic system prompt** — the agent's system prompt is built from actual catalog data on every request
-- **Sequential terminal batches** — the explorer can stream multiple Dogsled commands back-to-back for multi-source pipeline runs
-
-## Configuration
-
-The app prefers port 3333 by default. If that port is already in use, the dev launcher automatically starts on the next open port and prints the URL it chose. To pin a specific port:
+The dev server listens on `127.0.0.1` and prefers port 3333. If that port is in use,
+it starts on the next open port and prints the address. It refuses a hostname that
+isn't a loopback address. To choose a port, pass it after `--`:
 
 ```bash
 pnpm --filter @bobsled-inc/explorer dev -- --port 4000
 ```
 
+## Pages
+
+The sidebar groups the pages into Explore, Operate, Entity graph, and demo sections.
+When you add a page, add a section for it here.
+
+### Dashboard (`/`)
+
+The dashboard is the launchpad. It shows counts from the catalogs, quick actions that
+open Integrations, Learn, the pipeline builder, Terminal, and Data, Dogsled's
+capabilities, the integrations by category, the nine load destinations, and popular
+integrations.
+
+### Integrations (`/integrations`)
+
+This page lists the integration library, with search by name or tag, a category
+filter, a type filter for API, database, and Model Context Protocol (MCP) integrations,
+and badges on integrations that have a model package.
+
+### Integration detail (`/integrations/[name]`)
+
+This page shows one integration: its authentication setup, transport, model package
+link, and a card for each resource with its endpoint or MCP tool, inputs, output
+fields, pagination, incremental cursor, and badges. `/integrations/[name]/setup` shows
+the integration's setup guide.
+
+### Models (`/models`)
+
+This page lists the prebuilt model packages. Each card shows a package's description,
+its counts of sources, staging models, and marts, and its tags.
+
+### Model detail (`/models/[name]`)
+
+This page shows one model package, with Overview, Sources, Staging, Marts, Lineage,
+and Files tabs, and a link to the integration that feeds it.
+
+### Modeling (`/modeling`)
+
+This page is a guide to the model file format and `model-spec.yml`.
+
+### Learn (`/learn`, `/learn/[module]`)
+
+These pages hold lessons about Dogsled concepts, with commands to run and SQL to
+inspect.
+
+### Guides (`/journeys`, `/journeys/[id]`)
+
+These pages hold guided product tours that connect the pages into one workflow, with
+steps, page links, and command previews.
+
+### Pipeline builder (`/pipelines/new`)
+
+This page is a six-step wizard that configures an extract and load pipeline:
+
+1. **Preset:** SaaS Analytics, Customer Ops, Revenue Ops, Product Delivery, or Custom.
+1. **Sources:** the integrations, prefilled from the preset.
+1. **Resources:** the resources of each integration.
+1. **Destination:** DuckDB, BigQuery, Snowflake, PostgreSQL, ClickHouse, Turbopuffer,
+   local files, S3, or GCS, with the settings for each.
+1. **Schedule:** hourly, every 4 hours, daily, weekly, or a custom value.
+1. **Review:** the generated `dogsled.yml`, with links to the export page and the
+   terminal.
+
+### Export (`/pipelines/new/export`)
+
+This page shows the pipeline as a `dogsled.yml` file or as CLI commands. When you open
+it from the pipeline builder, it shows that configuration; otherwise it shows a demo
+configuration. Its terminal action runs every selected integration in sequence.
+
+### Connections (`/operate/connections`)
+
+This page holds destination connections that the pipeline builder can reuse. Explorer
+keeps their settings in the browser's local storage and their secrets in session
+storage, so secrets last only for the browser session.
+
+### Data (`/operate/data`)
+
+This page previews local DuckDB files. It has a configurable database path,
+**Show tables** and **Table sizes** queries, a SQL editor that runs with Ctrl+Enter,
+and a results table. `/data` redirects here.
+
+### Terminal (`/terminal`)
+
+This page runs `dogsled` commands and streams their output with Server-Sent Events. It
+has eight quick commands, colors log lines by level, formats `METRIC` messages, keeps
+a command history that the up and down arrows recall, and can stop a command. Its
+**History** tab lists earlier runs, re-runs them, and opens the DuckDB file that a run
+wrote; `/runs` opens this tab. Explorer adds the `dogsled` prefix, so you type, for
+example, `integrations list --type api`.
+
+### Agent (`/agent`)
+
+This page is a chat assistant for questions about Dogsled. It runs your local `claude`
+command-line tool, which must be on your `PATH`; to install it, run
+`npm install -g @anthropic-ai/claude-code`. Explorer builds the assistant's system
+prompt from the integration and model catalogs the first time it's needed and reuses
+it until the server restarts.
+
+### Entity graph (`/entity-graph`)
+
+The entity graph demo has four views:
+
+- `/entity-graph`: the overview, with saved specs and recent runs.
+- `/entity-graph/design`: write the entity, inputs, standardization, blocking,
+  scoring, thresholds, and review YAML.
+- `/entity-graph/resolve`: run the demo pipeline, work through the review queue, and
+  browse clusters. `/entity-graph/resolve/clusters/[id]` shows one cluster.
+- `/entity-graph/data`: query the entity graph tables.
+
+### Demos (`/demo/shop`, `/demo/entity-resolution-sdk`)
+
+These pages hold a demo shop project, with its data, models, lineage, metrics,
+verified queries, and relationships, and a demo of entity resolution across sources
+with the typed SDK.
+
+### Setup wizard (`/setup`)
+
+This page sets up a pipeline through a chat. It calls `dogsled setup describe` and
+`dogsled setup recommend` when the CLI is available and falls back to built-in
+presets otherwise. You describe a goal, get a preset, choose a destination and a
+schedule, and review a summary with next steps.
+
+### Docs (`/docs`)
+
+This page has in-app help for Explorer's pages, its API routes, and common `dogsled`
+commands.
+
+## Architecture
+
+Explorer is a Next.js 15 app. It reads integration and model data from workspace
+packages and runs `dogsled` CLI subprocesses for commands. The following diagram shows
+what the app calls:
+
+```mermaid
+flowchart LR
+    B["Browser"] --> A["Next.js app"]
+    A --> I["@bobsled-inc/integrations<br/>YAML catalog"]
+    A --> M["@bobsled-inc/models<br/>model packages"]
+    A --> D["dogsled CLI subprocess<br/>commands, queries, setup"]
+    A --> C["claude CLI subprocess<br/>agent chat"]
+```
+
+The app reads the integration catalog and the model packages from the workspace
+packages. It runs the `dogsled` CLI for commands, queries, and setup, and the `claude`
+CLI for the agent chat.
+
+### API routes
+
+The following table lists the API routes:
+
+| Route                             | Method  | Purpose                                                      |
+| --------------------------------- | ------- | ------------------------------------------------------------ |
+| `/api/integrations`               | GET     | List integrations with search, category, and type filters    |
+| `/api/integrations/[name]`        | GET     | Integration detail with all resources and model package link |
+| `/api/models`                     | GET     | List model packages                                          |
+| `/api/models/[name]`              | GET     | Model package detail and integration link                    |
+| `/api/command`                    | POST    | Run an allowed `dogsled` command and stream the output       |
+| `/api/query`                      | POST    | Run SQL against a local DuckDB file                          |
+| `/api/connections/test`           | POST    | Test a destination connection                                |
+| `/api/pipelines/validate`         | POST    | Validate a pipeline configuration from the builder           |
+| `/api/setup/describe`             | GET     | Setup catalog from the `dogsled` CLI                         |
+| `/api/setup/recommend`            | POST    | Recommend a pipeline for a goal                              |
+| `/api/agent`                      | POST    | Chat with the Claude Code agent and stream the reply         |
+| `/api/learn/credentials`          | GET     | Credentials that a lesson needs                              |
+| `/api/learn/entity-graph/table`   | GET     | Read an entity graph table for a lesson                      |
+| `/api/entity-graph/specs`         | GET     | List the entity graph demo specs                             |
+| `/api/entity-graph/specs/[name]`  | GET/PUT | Read or update an entity graph YAML spec                     |
+| `/api/entity-graph/run`           | POST    | Seed and run the demo entity graph pipeline, and stream it   |
+| `/api/entity-graph/runs`          | GET     | Read recent entity graph runs                                |
+| `/api/entity-graph/workspace`     | GET     | Report whether the entity graph workspace is ready           |
+| `/api/entity-graph/queue`         | GET     | Load the live review queue                                   |
+| `/api/entity-graph/clusters`      | GET     | Summarize resolved clusters                                  |
+| `/api/entity-graph/clusters/[id]` | GET     | Load one cluster's detail view                               |
+| `/api/entity-graph/decide`        | POST    | Save a review decision through the entity graph              |
+| `/api/entity-graph/agent-review`  | POST    | Run the bounded agent review flow                            |
+| `/api/entity-graph/assistant`     | POST    | Chat with the entity graph assistant                         |
+| `/api/entity-graph/insights`      | GET     | Load entity graph insight cards                              |
+| `/api/entity-graph/query`         | POST    | Run a query against the entity graph tables                  |
+
+### Design decisions
+
+Explorer follows these design decisions:
+
+- **No database:** All data comes from the YAML specs in the repository or from
+  `dogsled` CLI subprocesses.
+- **Server-Sent Events:** Command runs and agent chat stream their results.
+- **Warm caches:** The integration and model libraries cache parsed YAML until the
+  server restarts. To pick up edited YAML, restart the server.
+- **Command allowlist:** The API runs only allowed `dogsled` subcommands.
+- **Catalog-based system prompt:** The agent's system prompt comes from the catalog
+  data, built once per server process.
+- **Sequential terminal batches:** Explorer can stream several `dogsled` commands one
+  after another for pipelines with several sources.
+
 ## Development
+
+To develop Explorer, run the following commands from the repository root. Build the
+workspace packages first in a fresh worktree.
 
 ```bash
 pnpm --filter @bobsled-inc/explorer dev        # Dev server with hot reload, prefers 3333
 pnpm --filter @bobsled-inc/explorer build      # Production build
 pnpm --filter @bobsled-inc/explorer typecheck   # Type checking
 pnpm --filter @bobsled-inc/explorer lint        # Linting
+pnpm --filter @bobsled-inc/explorer test:unit   # Unit tests
 ```
 
-## Requirements
+## Related documentation
 
-- Node.js 24 or later
-- pnpm (workspace-aware)
-- `claude` CLI for the Agent page (optional — everything else works without it)
+- [Explorer](../../docs/guides/explorer.md): start Explorer and use each page.
+- [Set up a project and check its health](../../docs/guides/setup-and-doctor.md): the
+  commands behind the setup wizard.
