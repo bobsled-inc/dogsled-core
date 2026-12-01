@@ -88,8 +88,9 @@ overrides:
   thrift>ws: 5.2.5
   uuid@<11.1.1: 11.1.1
   uuid@13: 13.0.1
-  # GHSA-ghv9-86vm-4v8m: fixed Windows batch-file argument escaping.
-  cross-spawn: 7.1.0
+  # GHSA-ghv9-86vm-4v8m and GHSA-w3gc-668g-rf8f.
+  # 7.1.2 also restores PATH-resolved Windows batch files.
+  cross-spawn: 7.1.2
 
 allowBuilds:
   # Native addons that require build/postinstall hooks; keep in sync with
@@ -164,4 +165,4 @@ minimumReleaseAge: 10080
 # its removal date in docs/dependency-security.md. Remove an entry once that
 # version meets the release age above.
 minimumReleaseAgeExclude:
-  - cross-spawn@7.1.0
+  - cross-spawn@7.1.2

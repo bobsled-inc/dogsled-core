@@ -128,9 +128,9 @@ the run quickly.
 
 The following table lists the active exemption:
 
-| Package@version     | Advisories fixed    | Published            | Remove after         | Evidence                                                                                                                                                                                                                                          |
-| ------------------- | ------------------- | -------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cross-spawn@7.1.0` | GHSA-ghv9-86vm-4v8m | 2026-11-28T18:48:48Z | 2026-12-05T18:48:48Z | Same sole maintainer (satazor) as earlier releases; npm registry signature verified (SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U); 7.0.6 and 7.1.0 have no provenance; no install scripts; the 7.0.6 diff matches the v7.1.0 release notes |
+| Package@version     | Advisories fixed                                              | Published                | Remove after             | Evidence                                                                                                                                                                                                                                              |
+| ------------------- | ------------------------------------------------------------- | ------------------------ | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cross-spawn@7.1.2` | GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f | 2026-11-29T03:57:00.653Z | 2026-12-06T03:57:00.653Z | Owner approved on 2026-12-01. Same npm publisher as 7.0.6. `npm audit signatures` verified the registry signature. The release has no registry install hooks. Published runtime files match the upstream tag and the changes match the release notes. |
 
 The three previous entries (`body-parser@2.4.0`, `fast-uri@3.1.9`, and
 `follow-redirects@1.16.2`) met the 7-day release age, and maintainers removed them on
