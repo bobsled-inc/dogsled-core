@@ -7,7 +7,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 import type { ListedFile } from '../framework/core/index.js';
-import { COPY_DEFAULT_LOOKBACK_SECONDS } from '../framework/extractor/file-copy-resource.js';
+import {
+  FILE_DEFAULT_LOOKBACK_SECONDS,
+  FILE_DEFAULT_MAX_TRACKED_FILES,
+} from '../framework/extractor/file-resource.js';
 import type { FileCopyResourceSpec } from '../framework/extractor/index.js';
 import type { ExtractorState, IntegrationSpec } from '../types/index.js';
 import { fixedFolder } from './clients/path-glob.js';
@@ -15,12 +18,8 @@ import type { ControlLogger } from './control.js';
 import type { Emitter } from './emitter.js';
 import { ExtractorConfigError, ExtractorDataError } from './errors.js';
 import { createFileStorageClient } from './file-storage-client.js';
-import {
-  bookmarkFor,
-  getFileStorageSourceType,
-  shouldProcessFile,
-  streamKey,
-} from './file-storage-extractor.js';
+import { FileStateTracker, fileScope } from './file-state.js';
+import { getFileStorageSourceType, streamKey } from './file-storage-extractor.js';
 import type { StateStore, StreamBookmark } from './state.js';
 
 /** Downloads that run at once. SFTP reads one file at a time: its downloads share one connection. */
@@ -58,7 +57,7 @@ export interface FileCopyOptions {
   pollMs?: number;
   /** How often to write an empty line while waiting. */
   pingMs?: number;
-  /** The present, in milliseconds. The watermark never moves past it. */
+  /** The run's clock. On S3 and GCS the settled point stays `lookback_seconds` behind it. */
   nowMs?: () => number;
 }
 
@@ -67,32 +66,12 @@ export interface FileCopyResult {
   bytesCopied: number;
 }
 
-/** Decides which listed files a run copies, and what state the run leaves behind. */
-interface Tracker {
-  wants(file: ListedFile): boolean;
-  next(copied: ListedFile[]): Partial<StreamBookmark>;
-}
-
 /** A name from the source, made safe to print: control and format characters become \uXXXX. */
 const printable = (text: string): string =>
   text.replace(
     /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
     (char) => `\\u${char.codePointAt(0)!.toString(16).padStart(4, '0')}`
   );
-
-/** When this version of a file was written, if the store says; else its modified time. */
-const timeOf = (file: ListedFile): string | Date | undefined => file.created ?? file.last_modified;
-
-function modifiedMs(file: ListedFile): number {
-  const stamp = timeOf(file);
-  const time = stamp === undefined ? Number.NaN : new Date(stamp).getTime();
-  if (Number.isNaN(time)) {
-    throw new ExtractorDataError(
-      `${printable(file.uri)} has no usable last_modified time, so a copy cannot tell whether it is new.`
-    );
-  }
-  return time;
-}
 
 /**
  * A time as an ISO 8601 date-time, or undefined if the source gave none, it is not a time, or FILE
@@ -105,91 +84,6 @@ function isoTime(value: string | Date | undefined): string | undefined {
   if (Number.isNaN(time)) return undefined;
   const iso = new Date(time).toISOString();
   return iso.length === 24 ? iso : undefined;
-}
-
-/** A file's version. GCS gives each content version a generation, and its ETag also moves when only metadata does. */
-const versionOf = (file: ListedFile): string => file.generation ?? file.etag ?? '';
-
-/**
- * S3 and GCS set `last_modified` on the server, so it only moves forward. A run takes files at
- * or after the watermark minus the lookback, except those it already copied unchanged (`recent`).
- * The lookback catches a file that lands late with an older time, such as a slow upload.
- * `scope` is where the copy reads from: a run for another scope starts over, because the files
- * it now reads may be older than the watermark.
- */
-function watermarkTracker(
-  previous: StreamBookmark | undefined,
-  lookbackMs: number,
-  scope: string,
-  nowMs: () => number
-): Tracker {
-  const prior = previous?.scope === scope ? previous : undefined;
-  const recent = new Map(Object.entries(prior?.recent ?? {}));
-  const oldWatermark = prior?.watermark === undefined ? undefined : Date.parse(prior.watermark);
-  const cutoff = oldWatermark === undefined ? Number.NEGATIVE_INFINITY : oldWatermark - lookbackMs;
-  const modifiedOfRecent = new Map<string, number>();
-
-  return {
-    wants(file) {
-      const modified = modifiedMs(file);
-      if (recent.has(file.path)) modifiedOfRecent.set(file.path, modified);
-      return modified >= cutoff && recent.get(file.path) !== versionOf(file);
-    },
-    next(copied) {
-      // The watermark never moves back: a late file inside the window would pull it behind
-      // files already copied. It never moves past the present either: a store whose clock runs
-      // ahead would otherwise carry it beyond files that arrive later, and skip them for good.
-      const now = nowMs();
-      let watermark = oldWatermark ?? Number.NEGATIVE_INFINITY;
-      for (const file of copied) watermark = Math.max(watermark, Math.min(modifiedMs(file), now));
-      if (watermark === Number.NEGATIVE_INFINITY) return {};
-      const windowStart = watermark - lookbackMs;
-      const inWindow = new Map<string, string>();
-      // An old entry stays only while its file is still listed and inside the window.
-      for (const [key, version] of recent) {
-        if ((modifiedOfRecent.get(key) ?? Number.NEGATIVE_INFINITY) >= windowStart) {
-          inWindow.set(key, version);
-        }
-      }
-      for (const file of copied) {
-        if (modifiedMs(file) >= windowStart) inWindow.set(file.path, versionOf(file));
-      }
-      return {
-        scope,
-        watermark: new Date(watermark).toISOString(),
-        recent: Object.fromEntries(inWindow),
-      };
-    },
-  };
-}
-
-/**
- * SFTP and local folders let a client set any time, so each file keeps its own bookmark. State
- * from another `scope`, or from a structured Resource of the same name, which has none, says
- * nothing about which files a copy took, so it is not used.
- */
-function bookmarkTracker(previous: StreamBookmark | undefined, scope: string): Tracker {
-  const files = previous?.scope === scope ? (previous.files ?? {}) : {};
-  return {
-    wants: (file) => shouldProcessFile(file, files[file.uri]),
-    next: (copied) => ({
-      scope,
-      files: {
-        ...files,
-        ...Object.fromEntries(copied.map((file) => [file.uri, bookmarkFor(file)])),
-      },
-    }),
-  };
-}
-
-function oldestFirst(files: ListedFile[]): ListedFile[] {
-  const time = (file: ListedFile): number => {
-    const stamp = timeOf(file);
-    return stamp === undefined ? 0 : new Date(stamp).getTime();
-  };
-  return files.sort(
-    (a, b) => time(a) - time(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
-  );
 }
 
 /** Whether the file is still there. Any other failure is not a sign the loader wrote it. */
@@ -230,25 +124,23 @@ export async function extractFileCopyResource({
       `Resource "${resource.name}" copies files, which needs an s3, gcs, sftp or local integration.`
     );
   }
-  const timeBased = sourceType === 's3' || sourceType === 'gcs';
   const key = streamKey(integrationName, resource.name);
-  const lookbackMs =
-    (resource.replication.cursor.lookback_seconds ?? COPY_DEFAULT_LOOKBACK_SECONDS) * 1000;
-  const readAll = fullRefresh === true;
-  const connection = (integration as { connection?: Record<string, unknown> | undefined })
-    .connection;
-  // A copy starts over when any part of where it reads from changes.
-  const scope = JSON.stringify([
-    sourceType,
-    ...['endpoint', 'bucket', 'host', 'port', 'base_directory'].map((name) =>
-      String(connection?.[name] ?? '')
-    ),
-    resource.source.path,
-  ]);
-  const tracker = timeBased
-    ? watermarkTracker(readAll ? undefined : state.streams[key], lookbackMs, scope, nowMs)
-    : bookmarkTracker(readAll ? undefined : state.streams[key], scope);
   const maxFiles = Math.min(resource.limits?.max_files_per_run ?? 10_000, limit ?? Infinity);
+  // A copy names each file by its path, so a change to the path starts it over too.
+  const tracker = new FileStateTracker({
+    resourceName: resource.name,
+    previous: fullRefresh === true ? undefined : state.streams[key],
+    timeBased: sourceType === 's3' || sourceType === 'gcs',
+    sourceType,
+    scope: fileScope(sourceType, integration, resource.source.path),
+    path: resource.source.path,
+    kind: 'copy',
+    maxFiles,
+    maxTrackedFiles: resource.limits?.max_tracked_files ?? FILE_DEFAULT_MAX_TRACKED_FILES,
+    lookbackMs:
+      (resource.replication.cursor.lookback_seconds ?? FILE_DEFAULT_LOOKBACK_SECONDS) * 1000,
+    runStartMs: nowMs(),
+  });
   const maxFileSize = resource.limits?.max_file_size_bytes ?? 5_368_709_120;
   const maxDownloads = sourceType === 'sftp' ? 1 : MAX_DOWNLOADS;
   const folder = fixedFolder(resource.source.path);
@@ -262,7 +154,6 @@ export async function extractFileCopyResource({
     // List everything: a client's `maxFiles` counts files from the start of the listing,
     // including ones an earlier run already copied.
     let listed = 0;
-    let candidates: ListedFile[] = [];
     for await (const file of client.list({ path: resource.source.path, signal })) {
       signal?.throwIfAborted();
       listed += 1;
@@ -271,16 +162,13 @@ export async function extractFileCopyResource({
         await logger.warn(`Skipping ${printable(file.uri)}: it is a folder, not a file`);
         continue;
       }
-      if (!tracker.wants(file)) continue;
-      candidates.push(file);
-      // Keep memory bounded on a long backlog: only the oldest `maxFiles` can be taken.
-      if (candidates.length >= 2 * maxFiles) {
-        candidates = oldestFirst(candidates).slice(0, maxFiles);
-      }
+      const entry = tracker.classify(file);
+      // The tracker keeps the oldest `maxFiles` in memory: only they can be taken.
+      if (entry) tracker.offer(entry);
     }
-    const selected = oldestFirst(candidates).slice(0, maxFiles);
+    const selected = tracker.select();
 
-    for (const file of selected) {
+    for (const { file } of selected) {
       if (!file.path.startsWith(folder)) {
         throw new ExtractorDataError(
           `${printable(file.uri)} is not under "${folder}", the folder ${resource.source.path} ` +
@@ -378,7 +266,7 @@ export async function extractFileCopyResource({
       bytesCopied += bytes;
     };
 
-    for (const file of selected) {
+    for (const { file } of selected) {
       // A file with no listed size could be as large as a file may be, so it is reserved that much.
       const bytes = file.size ?? maxFileSize;
       await admit(bytes);
@@ -408,10 +296,13 @@ export async function extractFileCopyResource({
     }
     if (failure !== undefined) throw failure.error;
 
+    for (const entry of selected) tracker.read(entry);
+    const next = tracker.next();
+    for (const warning of next.warnings) await logger.warn(warning);
     const bookmark: StreamBookmark = {
       last_run_at: new Date().toISOString(),
       record_count: 0,
-      ...tracker.next(selected),
+      ...next.state,
     };
     if (advanceState && limit == null) {
       state.streams[key] = bookmark;

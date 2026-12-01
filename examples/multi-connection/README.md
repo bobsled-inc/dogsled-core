@@ -1,21 +1,26 @@
-# multi-connection
+# Snowflake and BigQuery in one project
 
-End-to-end test project for `dogsled model` with two live warehouses (Snowflake + BigQuery) in one Model Spec project. Committed to the repo so we can contribute to it as new Model Spec features land.
+This example is a model project with two warehouse integrations, Snowflake and
+BigQuery. It compiles and runs models in both warehouses from one `model-spec.yml`
+file, and you can scope any command to one warehouse.
 
-## What it exercises
+## What the example shows
 
-- Multi-integration compile/run fan-out (one `model-spec.yml`, two integrations).
-- `--integration <handle>` filter to scope work to one warehouse.
-- Per-model `target_schema` override (both warehouses).
-- Per-model `target_database` override (Snowflake only — BigQuery cross-project is a larger topic we're deferring).
-- RSA-key Snowflake auth via `integrations/snowflake.yml`.
-- ADC BigQuery auth via `integrations/bigquery.yml`.
-- Secrets overlay via `--secrets secrets.yml`.
-- Metadata entities: 4 metrics, 4 relationships, 3 VQs spanning both warehouses, emitted as JSON under `--include-metadata`.
+- Compiling and running models for two integrations from one project.
+- The `--integration` option, which limits a command to one warehouse.
+- A `target_schema` override on individual models in both warehouses.
+- A `target_database` override on a Snowflake model. BigQuery models in this example
+  don't override the project.
+- Snowflake authentication with an RSA key, in `integrations/snowflake.yml`.
+- BigQuery authentication with Application Default Credentials (ADC), in
+  `integrations/bigquery.yml`.
+- Secrets loaded from a file with `--secrets secrets.yml`.
+- Four metrics, four relationships, and three verified queries across both
+  warehouses, which `--include-metadata` writes as JSON.
 
-## Directory layout
+The project contains the following files:
 
-```
+```text
 ├── model-spec.yml
 ├── secrets.example.yml        → copy to secrets.yml, fill in
 ├── integrations/
@@ -40,32 +45,43 @@ End-to-end test project for `dogsled model` with two live warehouses (Snowflake 
 └── vqs/                                # 3 verified queries pinned via `connection: <handle>`
 ```
 
-Models are prefixed `sf_` / `bq_` because Model Spec model refs are bare names — without the prefix `stg_customers` collides. Metrics, relationships, and VQs reference models by the same bare name.
+Model references use bare names, so every model name must be unique across both
+warehouses. The `sf_` and `bq_` prefixes keep the two staging models for customers
+apart. Metrics, relationships, and verified queries refer to models by the same bare
+names. Each verified query names its warehouse with a `connection` field.
 
-## Warehouse setup
+## Before you begin
 
-Already provisioned. Re-running the setup scripts is idempotent.
+The example needs the following warehouse resources.
 
-### Snowflake
+In your Snowflake account, such as `MYORG-MYACCOUNT`:
 
-Isolated resources in account `MYORG-MYACCOUNT`:
+- A warehouse named `DOGSLED_MULTI_CONN_WH`. An extra-small warehouse with a
+  60-second auto-suspend is enough.
+- A role named `DOGSLED_MULTI_CONN_ROLE`.
+- A database named `DOGSLED_MULTI_CONN_DB` with the schemas `RAW`, `STAGING`, and
+  `ANALYTICS`, and seed tables in `DOGSLED_MULTI_CONN_DB.RAW.{CUSTOMERS, ORDERS, LINEITEMS}`.
+- A database named `DOGSLED_MULTI_CONN_DB_OVERRIDE` with the schema `MART`.
+- A user, such as `"analytics@example.com"`. The `@` character requires double
+  quotation marks in DDL.
+- An RSA key for that user, such as `/Users/you/.ssh/snowflake/dogsled_multi_conn.p8`.
 
-- Warehouse: `DOGSLED_MULTI_CONN_WH` (x-small, auto-suspend 60s)
-- Role: `DOGSLED_MULTI_CONN_ROLE`
-- Database: `DOGSLED_MULTI_CONN_DB` — schemas `RAW`, `STAGING`, `ANALYTICS`
-- Database: `DOGSLED_MULTI_CONN_DB_OVERRIDE` — schema `MART`
-- User: `"analytics@example.com"` (the `@` requires double-quoting in DDL)
-- Auth: RSA key at `/Users/you/.ssh/snowflake/dogsled_multi_conn.p8`
+In BigQuery:
 
-Seed tables live in `DOGSLED_MULTI_CONN_DB.RAW.{CUSTOMERS, ORDERS, LINEITEMS}`.
+- A project, such as `my-gcp-project`, in the `US` location.
+- The datasets `dogsled_multi_conn_raw`, `dogsled_multi_conn_staging`,
+  `dogsled_multi_conn_analytics`, and `dogsled_multi_conn_mart`.
+- Application Default Credentials. To set them up, run
+  `gcloud auth application-default login` and
+  `gcloud auth application-default set-quota-project my-gcp-project`.
 
-### BigQuery
+Install the Snowflake and BigQuery drivers in the project. For more information, see
+[Install a warehouse driver](../../docs/guides/load-data.md#install-a-warehouse-driver).
 
-- Project: `my-gcp-project` (location `US`)
-- Datasets: `dogsled_multi_conn_raw`, `dogsled_multi_conn_staging`, `dogsled_multi_conn_analytics`, `dogsled_multi_conn_mart`
-- Auth: Application Default Credentials (`gcloud auth application-default login` + `gcloud auth application-default set-quota-project my-gcp-project`)
+## Run the example
 
-## Running it
+The validate and compile steps don't connect to a warehouse. To run the example,
+run the following commands:
 
 ```bash
 # 1. Copy + fill in secrets.
@@ -99,7 +115,14 @@ dogsled model run --secrets secrets.yml
 dogsled model run --full-refresh --secrets secrets.yml
 ```
 
-All 10 models are `materialization: view`, so a run is idempotent — it always `CREATE OR REPLACE`s the view against the current source data. After a run the views land at:
+The compile step with `--include-metadata` also writes
+`target/entity-relationships.json`.
+
+## Where the views land
+
+All 10 models use `materialization: view`, so a run is idempotent: it always runs
+`CREATE OR REPLACE` for each view against the current source data. After a run, the
+views are in the following locations:
 
 | Warehouse | Model                      | Location                                                          |
 | --------- | -------------------------- | ----------------------------------------------------------------- |
@@ -111,3 +134,9 @@ All 10 models are `materialization: view`, so a run is idempotent — it always 
 | BigQuery  | `bq_stg_*`                 | `my-gcp-project.dogsled_multi_conn_staging.*`                     |
 | BigQuery  | `bq_fct_orders`            | `my-gcp-project.dogsled_multi_conn_analytics.bq_fct_orders`       |
 | BigQuery  | `bq_mart_customer_revenue` | `my-gcp-project.dogsled_multi_conn_mart.bq_mart_customer_revenue` |
+
+## What's next
+
+- [Build models](../../docs/guides/build-models.md): connect models to a warehouse.
+- [Semantic model](../../docs/guides/semantic-model.md): describe metrics,
+  relationships, and verified queries.

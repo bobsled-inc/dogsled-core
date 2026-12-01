@@ -5,7 +5,11 @@ import * as path from 'node:path';
 
 import { DogsledRuntimeError } from '@bobsled-inc/protocol';
 
-import type { FileResourceSpec } from '../framework/extractor/index.js';
+import {
+  FILE_DEFAULT_LOOKBACK_SECONDS,
+  FILE_DEFAULT_MAX_TRACKED_FILES,
+  type FileResourceSpec,
+} from '../framework/extractor/index.js';
 import { FileStorageSourceTypeValues } from '../framework/core/index.js';
 import type { ListedFile } from '../framework/core/index.js';
 import type { ExtractorState, IntegrationSpec } from '../types/index.js';
@@ -15,6 +19,7 @@ import type { Emitter } from './emitter.js';
 import { ExtractorConfigError, ExtractorDataError } from './errors.js';
 import { createFileStorageClient } from './file-storage-client.js';
 import { readFileRecords } from './file-format-reader.js';
+import { FileStateTracker, fileScope } from './file-state.js';
 import type { StateStore, StreamBookmark } from './state.js';
 
 export interface FileStorageExtractOptions {
@@ -29,23 +34,14 @@ export interface FileStorageExtractOptions {
   fullRefresh?: boolean;
   limit?: number;
   signal?: AbortSignal;
+  /** The run's clock. On S3 and GCS the settled point stays `lookback_seconds` behind it. */
+  nowMs?: () => number;
 }
 
 export interface FileStorageExtractResult {
   recordCount: number;
   bookmark: StreamBookmark;
   durableBookmark?: StreamBookmark;
-}
-
-export interface FileBookmark {
-  last_modified?: string;
-  etag?: string;
-  size?: number;
-  document_version_id?: string;
-}
-
-interface FileStreamState {
-  files?: Record<string, FileBookmark>;
 }
 
 interface FileStorageResources {
@@ -88,36 +84,39 @@ export function streamKey(integrationName: string, resourceName: string): string
   return `${integrationName}/${resourceName}`;
 }
 
-export function getFileState(
-  state: ExtractorState,
-  integrationName: string,
-  resourceName: string
-): FileStreamState {
-  const value = state.streams[streamKey(integrationName, resourceName)];
-  if (value && typeof value === 'object' && 'files' in value) {
-    return value as FileStreamState;
-  }
-  return {};
-}
-
-export function shouldProcessFile(file: ListedFile, existing: FileBookmark | undefined): boolean {
-  const lastModified =
-    file.last_modified instanceof Date ? file.last_modified.toISOString() : file.last_modified;
-  if (!existing) return true;
-  return (
-    existing.last_modified !== lastModified ||
-    existing.etag !== file.etag ||
-    existing.size !== file.size
-  );
-}
-
-export function bookmarkFor(file: ListedFile): FileBookmark {
-  return {
-    last_modified:
-      file.last_modified instanceof Date ? file.last_modified.toISOString() : file.last_modified,
-    etag: file.etag,
-    size: file.size,
-  };
+/**
+ * Which files a structured or document run reads, oldest first. A `full_refresh` run starts over:
+ * its load replaces the table, so skipping unchanged files would empty it.
+ */
+export function rowsFileState(args: {
+  integration: IntegrationSpec;
+  resource: FileResourceSpec;
+  integrationName: string;
+  state: ExtractorState;
+  readAll: boolean;
+  nowMs: () => number;
+}): FileStateTracker {
+  const { integration, resource } = args;
+  const sourceType = getFileStorageSourceType(integration) ?? String(integration.source_type);
+  return new FileStateTracker({
+    resourceName: resource.name,
+    previous: args.readAll
+      ? undefined
+      : args.state.streams[streamKey(args.integrationName, resource.name)],
+    timeBased:
+      (sourceType === 's3' || sourceType === 'gcs') &&
+      resource.replication.method === 'incremental_append' &&
+      resource.replication.cursor?.compact_state === true,
+    sourceType,
+    scope: fileScope(sourceType, integration),
+    path: resource.source.path,
+    kind: 'rows',
+    maxFiles: resource.limits?.max_files_per_run ?? 10_000,
+    maxTrackedFiles: resource.limits?.max_tracked_files ?? FILE_DEFAULT_MAX_TRACKED_FILES,
+    lookbackMs:
+      (resource.replication.cursor?.lookback_seconds ?? FILE_DEFAULT_LOOKBACK_SECONDS) * 1000,
+    runStartMs: args.nowMs(),
+  });
 }
 
 export function maxFilesReachedMessage(
@@ -126,7 +125,7 @@ export function maxFilesReachedMessage(
   alwaysStartsOver: boolean
 ): string {
   const advice = alwaysStartsOver
-    ? 'Every run of this resource reads the first files again, so the rest are never read. Raise limits.max_files_per_run or narrow source.path.'
+    ? 'Every run of this resource reads the oldest files again, so the rest are never read. Raise limits.max_files_per_run or narrow source.path.'
     : 'The next run continues with them, unless files that fail to read use up the limit again. Raise limits.max_files_per_run to read more files in one run.';
   return `Resource ${resourceName} stopped at limits.max_files_per_run (${maxFiles}) with more files to read. ${advice}`;
 }
@@ -161,6 +160,7 @@ export async function extractFileStorageResource({
   fullRefresh,
   limit,
   signal,
+  nowMs = Date.now,
 }: FileStorageExtractOptions): Promise<FileStorageExtractResult> {
   const client = await createFileStorageClient(integration);
   let resources: FileStorageResources;
@@ -171,17 +171,20 @@ export async function extractFileStorageResource({
     throw error;
   }
   const { engine, tempDir } = resources;
-  // A full_refresh resource rereads every file: its load replaces the table, so
-  // skipping unchanged files would replace the table with an empty stream.
-  const readAllFiles = fullRefresh === true || resource.replication.method === 'full_refresh';
-  const existingState = readAllFiles ? {} : getFileState(state, integrationName, resource.name);
-  const nextFiles: Record<string, FileBookmark> = { ...(existingState.files ?? {}) };
+  const alwaysStartsOver = resource.replication.method === 'full_refresh';
+  const tracker = rowsFileState({
+    integration,
+    resource,
+    integrationName,
+    state,
+    readAll: fullRefresh === true || alwaysStartsOver,
+    nowMs,
+  });
   const maxFiles = resource.limits?.max_files_per_run ?? 10_000;
   const maxFileSize = resource.limits?.max_file_size_bytes ?? 5_368_709_120;
 
   let filesListed = 0;
   let filesSkipped = 0;
-  let filesAttempted = 0;
   let filesProcessed = 0;
   let bytesDownloaded = 0;
   let recordCount = 0;
@@ -193,29 +196,30 @@ export async function extractFileStorageResource({
     for await (const file of client.list({ path: resource.source.path, signal })) {
       signal?.throwIfAborted();
       filesListed += 1;
-      if (file.size !== undefined && file.size > maxFileSize) {
+      const entry = tracker.classify(file);
+      const oversize = file.size !== undefined && file.size > maxFileSize;
+      if (entry === undefined || oversize) {
         filesSkipped += 1;
-        await logger.warn(`Skipping ${file.uri}: file size exceeds max_file_size_bytes`);
+        // An oversize file is reported on every run. Unread, it waits until the limit is
+        // raised, and does not count toward the cap.
+        if (oversize) {
+          if (entry !== undefined) tracker.tooBig(entry);
+          await logger.warn(`Skipping ${file.uri}: file size exceeds max_file_size_bytes`);
+        }
         continue;
       }
-      if (!readAllFiles && !shouldProcessFile(file, existingState.files?.[file.uri])) {
-        filesSkipped += 1;
-        continue;
-      }
-      // Failed reads count too, so a path full of unreadable files cannot make one
-      // run download without bound.
-      if (filesAttempted >= maxFiles) {
-        await logger.warn(
-          maxFilesReachedMessage(
-            resource.name,
-            maxFiles,
-            resource.replication.method === 'full_refresh'
-          )
-        );
-        break;
-      }
-      filesAttempted += 1;
+      tracker.offer(entry);
+    }
+    // Oldest first, so a capped run leaves only newer files for the next. Failed reads count
+    // too, so a path full of unreadable files cannot make one run download without bound.
+    const selected = tracker.select();
+    if (tracker.leftUnread > 0) {
+      await logger.warn(maxFilesReachedMessage(resource.name, maxFiles, alwaysStartsOver));
+    }
 
+    for (const entry of selected) {
+      const { file } = entry;
+      signal?.throwIfAborted();
       const stagedPath = safeStagePath(tempDir, file);
       let downloadedBytes = 0;
       let read: Awaited<ReturnType<typeof readFileRecords>>;
@@ -244,6 +248,7 @@ export async function extractFileStorageResource({
         // successful empty load, so fail the entire extraction attempt.
         if (integration.source_type === 'vercel_blob') throw error;
         filesSkipped += 1;
+        tracker.failed(entry);
         await logger.warn(
           `Skipping ${file.uri}: ${error instanceof Error ? error.message : String(error)}`
         );
@@ -270,9 +275,9 @@ export async function extractFileStorageResource({
       } finally {
         await read.close();
       }
-      // Only bookmark files we fully consumed; a mid-file limit stop would permanently skip the tail
+      // Only mark files we fully consumed; a mid-file limit stop would permanently skip the tail
       if (!limitHitMidFile) {
-        nextFiles[file.uri] = bookmarkFor(file);
+        tracker.read(entry);
         filesProcessed += 1;
       }
       if (limit !== undefined && recordCount >= limit) break;
@@ -292,11 +297,13 @@ export async function extractFileStorageResource({
     } as Parameters<ControlLogger['metric']>[1]);
 
     const runAt = new Date().toISOString();
-    const bookmark: StreamBookmark = {
-      last_run_at: runAt,
-      record_count: recordCount,
-      files: nextFiles,
-    };
+    const bookmark: StreamBookmark = { last_run_at: runAt, record_count: recordCount };
+    // A full_refresh Resource reads every file on each run, so it keeps no state per file.
+    if (!alwaysStartsOver) {
+      const next = tracker.next();
+      for (const warning of next.warnings) await logger.warn(warning);
+      Object.assign(bookmark, next.state);
+    }
     // Persist durable state before emitting the STATE protocol message so a save failure
     // does not leave the consumer with a bookmark that the on-disk state doesn't reflect.
     let durableBookmark: StreamBookmark | undefined;
@@ -306,8 +313,8 @@ export async function extractFileStorageResource({
       await stateStore.save(state);
     }
 
-    // The STATE message leaves out the per-file map. The loader ignores it, and it grows with
-    // the path until the message passes the loader's line limit. The state file keeps it.
+    // The STATE message leaves out which files were read. The loader ignores it, and the state
+    // file keeps it.
     await emitter.emitState(resource.name, {
       last_run_at: bookmark.last_run_at,
       record_count: bookmark.record_count,

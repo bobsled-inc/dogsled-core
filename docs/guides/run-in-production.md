@@ -1,14 +1,21 @@
 # Run Dogsled in production
 
-Dogsled Core is a command-line tool. It has no server and no scheduler. In
-production, a scheduler that you already use starts `dogsled` on a schedule: a
-GitHub Actions workflow, cron, a systemd timer, Airflow or a Kubernetes CronJob.
-This guide shows how to set that up so that runs are repeatable, keep their
-credentials out of your files, and pick up where the last run stopped.
+This guide is for teams that run Dogsled on a schedule. Dogsled Core is a command-line
+tool with no server and no scheduler, so a scheduler that you already use starts it: a
+GitHub Actions workflow, cron, a systemd timer, Airflow, or a Kubernetes CronJob. The
+guide shows how to make runs repeatable, keep credentials out of your files, and
+continue each run from where the last one stopped.
+
+## Before you begin
+
+- A Dogsled project in a Git repository, such as `example-org/my-dogsled-project`, with
+  at least one extract pipeline in `dogsled.yml`. For more information about pipelines,
+  see [Run pipelines](run-pipelines.md).
+- Node.js 24 or later on the machine or in the image that runs Dogsled.
 
 ## How Dogsled runs
 
-Each scheduled run is one or more commands, for example:
+Each scheduled run is a short sequence of commands, for example:
 
 ```bash
 npx --no-install dogsled runner validate --strict
@@ -16,51 +23,55 @@ npx --no-install dogsled runner run helpdesk_tickets
 npx --no-install dogsled model run --integration warehouse --json
 ```
 
-`runner run` runs one extract pipeline from `dogsled.yml` and exits.
-`model run` builds the models on one model integration and exits. Run Dogsled with
-`npx --no-install dogsled` in production. Without `--no-install`, npx downloads
-and runs a package from the npm registry when Dogsled is not installed in the
-folder, and an unrelated npm package is called `dogsled`. A run needs three
-things:
+`runner run` runs one extract pipeline from `dogsled.yml` and exits. `model run` builds
+the models of one model integration and exits. A run needs three things:
 
-- **The project files.** Keep them in a Git repository, for example
-  `example-org/my-dogsled-project`, together with a `package.json` and
-  `package-lock.json` that pin the Dogsled version.
-- **Credentials**, as environment variables. Project files name the variables;
-  the scheduler sets their values.
-- **Somewhere to keep state** between runs. Incremental resources save a cursor
-  after each run, and `model run` records what it built. A fresh CI runner starts
-  with no files, so both have to be stored outside the runner. See
-  [Keep state between runs](#keep-state-between-runs).
+- **The project files**, with a `package.json` and `package-lock.json` that pin the
+  Dogsled version.
+- **Credentials**, as environment variables. Project files name the variables, and the
+  scheduler sets their values.
+- **Storage for state** between runs, because a fresh CI runner starts with no files.
+  For more information, see [Keep state between runs](#keep-state-between-runs).
 
-The examples below use the help-desk API integration from
-[Extract from an API](extract-from-an-api.md), a BigQuery destination, and a
-BigQuery model integration named `warehouse`. `runner run` loads each resource into
-a table named `<pipeline>__<stream>`, here `helpdesk_tickets__tickets`, unless the
-pipeline sets `table_prefix`; see [Run pipelines](run-pipelines.md#run-it).
+Run Dogsled with `npx --no-install dogsled`. Without `--no-install`, npx installs a
+package from the npm registry when Dogsled isn't installed in the folder, and an
+unrelated npm package is named `dogsled`.
+
+The examples in this guide use the help-desk API integration from
+[Extract from an API](extract-from-an-api.md), a BigQuery destination, and a BigQuery
+model integration named `warehouse`. `runner run` loads each resource into a table
+named after the pipeline and the stream, here `helpdesk_tickets__tickets`, unless the
+pipeline sets `table_prefix`. For more information, see
+[Run pipelines](run-pipelines.md#run-a-pipeline).
 
 ### Pin the version
 
-Install Dogsled into the project repository with an exact version, together with
-the driver for your warehouse, and commit both npm files:
+Install Dogsled into the project repository with an exact version, together with the
+driver for your warehouse, and commit both npm files:
 
 ```bash
-npm install --save-exact @bobsled-inc/dogsled@<version> @google-cloud/bigquery@<version>
+npm install --save-exact @bobsled-inc/dogsled@DOGSLED_VERSION @google-cloud/bigquery@DRIVER_VERSION
 git add package.json package-lock.json
 ```
 
-`npm ci` then installs exactly what the lockfile lists on every run. Upgrade
-Dogsled with a pull request that changes the version, so that the validation job
-below checks the project against the new version before it reaches production.
-Do not use an unpinned `npx @bobsled-inc/dogsled` in production. Other warehouses
-need other drivers, for example `snowflake-sdk` for Snowflake; see the
-[driver table](load-data.md#install-a-warehouse-driver).
+Replace the following:
+
+- `DOGSLED_VERSION`: the Dogsled version to run.
+- `DRIVER_VERSION`: the driver version, no older than the minimum in
+  [Driver security minimums](../dependency-security.md#driver-security-minimums).
+
+`npm ci` then installs exactly what the lockfile lists on every run. To upgrade
+Dogsled, open a pull request that changes the version, so that the validation job checks
+the project against the new version before it reaches production. Don't run an unpinned
+`npx @bobsled-inc/dogsled` in production. Other warehouses need other drivers, for
+example `snowflake-sdk` for Snowflake. For more information, see
+[Install a warehouse driver](load-data.md#install-a-warehouse-driver).
 
 ### Declare the secrets
 
 Dogsled reads a credential only from an environment variable that a project file
-declares. An integration lists the names it uses in `auth_env_vars`, and a
-destination in `dogsled.yml` does the same:
+declares. An integration lists the names that it uses in `auth_env_vars`, and so does
+each destination in `dogsled.yml`:
 
 ```yaml
 spec_version: '1'
@@ -75,27 +86,34 @@ transport:
     token: ${{ env.HELPDESK_TOKEN }}
 ```
 
-The scheduler maps each secret to a variable with the same name. A name that is
-not declared is refused. `runner validate --strict` fails on an undeclared name in
-an integration. It does not check the names that destinations in `dogsled.yml`
-use: `runner run` refuses an undeclared destination name when it starts, with exit
-code `2`. Dogsled keeps the values out of its output, logs and state files.
-[Environment variables](../reference/environment-variables.md#state-and-credentials)
-has the full rules.
+The scheduler maps each secret to a variable with the same name. Dogsled refuses a name
+that isn't declared, and it keeps the values out of its output, its logs, and
+`state.json`. A rotated OAuth refresh token is different: Dogsled saves it in
+`.extractor/auth-state.json`. For more information, see
+[OAuth refresh tokens](#oauth-refresh-tokens). The checks find an undeclared name at
+different times:
 
-An API's `base_url` must use HTTPS. Dogsled refuses loopback and private
-addresses, such as an API inside your own network, unless the run sets
-`DOGSLED_EXTRACTOR_ALLOW_PRIVATE_HOSTS=1`; see
+- `runner validate --strict` and `extract validate` fail on an undeclared name in an
+  integration.
+- `runner validate` doesn't check the names that destinations use. `runner run`
+  refuses an undeclared destination name when it starts, with exit code `2`.
+
+For the complete rules, including reserved names, see
+[Environment variables](../reference/environment-variables.md).
+
+An API's `base_url` must use HTTPS. Dogsled refuses loopback and private addresses, such
+as an API inside your own network, unless the run sets
+`DOGSLED_EXTRACTOR_ALLOW_PRIVATE_HOSTS=1`. For more information, see
 [Network safety](../reference/environment-variables.md#network-safety).
 
-## GitHub Actions
+## Run Dogsled with GitHub Actions
 
-This workflow lives in the project repository at `.github/workflows/dogsled.yml`.
-It has two jobs:
+The following workflow lives in the project repository at
+`.github/workflows/dogsled.yml`. It has two jobs:
 
-- `run` extracts, loads and builds the models every day, and when you start it by
-  hand. It is the only job that can read production credentials.
 - `validate` checks every pull request. It has no secrets and no cloud access.
+- `run` extracts, loads, and builds the models every day, and when you start it by
+  hand. It's the only job that can read production credentials.
 
 ```yaml
 name: Dogsled
@@ -183,56 +201,52 @@ jobs:
             --data "{\"text\":\"Dogsled run failed: $run_url\"}" "$ALERT_WEBHOOK_URL"
 ```
 
-What each part does:
+The workflow uses the following practices:
 
 - **Pinned actions.** Every `uses:` names a full commit SHA, with the release in a
-  comment. A tag can be moved; a commit cannot. Update the SHAs on purpose, for
-  example with Dependabot.
-- **Least privilege.** `permissions: {}` removes the default token permissions,
-  and each job asks only for what it needs. `id-token: write` lets the `run` job
-  request a short-lived token from GitHub to sign in to Google Cloud.
-  `persist-credentials: false` keeps the checkout token off the disk.
-- **Secrets in one environment.** Create a `production` environment in the
-  repository settings, store `HELPDESK_TOKEN` and `ALERT_WEBHOOK_URL` as its
-  secrets, and the two Google Cloud names as its variables. Allow only the default
-  branch to deploy to it, so a workflow changed in a pull request cannot use it.
-  Only the `run` job names the environment, so only it can read them, and each
-  secret is given only to the step that uses it.
-- **Validation in pull requests.** The `validate` job names no environment and no
-  secrets. Validation does not need them: it reads the files and checks the
-  declarations, but not the values. Pull requests from forks never receive
-  secrets. Never run Dogsled on `pull_request_target`.
+  comment. A tag can move; a commit can't. Update the SHAs on purpose, for example with
+  Dependabot.
+- **Least privilege.** `permissions: {}` removes the default token permissions, and
+  each job asks only for what it needs. `id-token: write` lets the `run` job request a
+  short-lived token from GitHub to sign in to Google Cloud. `persist-credentials: false`
+  keeps the checkout token off the disk.
+- **Secrets in one environment.** Create a `production` environment in the repository
+  settings. Store `HELPDESK_TOKEN` and `ALERT_WEBHOOK_URL` as its secrets, and the two
+  Google Cloud names as its variables. Allow only the default branch to deploy to it, so
+  that a workflow changed in a pull request can't use it. Only the `run` job names the
+  environment, and each secret goes only to the step that uses it.
+- **Validation without secrets.** The `validate` job names no environment and no
+  secrets. Validation reads the files and checks the declarations, not the values. Pull
+  requests from forks never receive secrets. Never run Dogsled on `pull_request_target`.
 - **The installed version.** `npm ci` installs the locked packages, and
   `npx --no-install` runs that copy. It fails instead of downloading another one.
-- **No overlapping runs.** The `concurrency` group lets one `run` job work at a
-  time. A run that starts while another is working waits; if a third one starts,
-  GitHub cancels the one that was waiting. Use the same group in every workflow
-  that runs pipelines or models of this project, because they share the state
-  files.
-- **A time limit.** `timeout-minutes` stops a stuck run. Set it above your
-  longest normal run.
+- **No overlapping runs.** The `concurrency` group lets one `run` job work at a time. A
+  run that starts while another one is working waits. If a third one starts, GitHub
+  cancels the one that was waiting. Use the same group in every workflow that runs
+  pipelines or models of this project, because they share the state files.
+- **A time limit.** `timeout-minutes` stops a stuck run. Set it higher than your longest
+  normal run.
 - **Validate, then run.** `runner validate --strict` fails on warnings as well as
-  errors, before anything is extracted. `runner run` then runs the extract
-  pipeline, and `model run` builds the models. `--json` makes `model run` print
-  each model's result, including the reason a model failed.
+  errors, before anything is extracted. `runner run` then runs the extract pipeline, and
+  `model run` builds the models. With `--json`, `model run` prints each model's result,
+  including the reason that a model failed.
 
-Models pipelines (`type: models`) in `dogsled.yml` are instructions for an
-orchestrator. `runner run` does not build them; it exits with code `2` and prints
-the `dogsled model run` command to use instead. See
+`runner run` doesn't build a models pipeline (`type: models`): it exits with code `2` and
+prints the `dogsled model run` command to use instead. For more information, see
 [Run pipelines](run-pipelines.md#models-and-entity-graph-pipelines).
 
-GitHub runs scheduled workflows on the default branch, in UTC, and can start them
-late when it is busy. Avoid the start of the hour. In a public repository, GitHub
-turns off scheduled workflows after 60 days without activity.
+GitHub runs scheduled workflows on the default branch, in UTC, and can start them late
+when it's busy, especially at the start of an hour, so schedule runs at another minute.
+In a public repository, GitHub turns off scheduled workflows after 60 days without
+activity.
 
 ### Short-lived credentials for BigQuery
 
-The `run` job signs in to Google Cloud with Workload Identity Federation, so no
-service-account key is stored in GitHub. `google-github-actions/auth` exchanges
-GitHub's token for short-lived Google credentials and points Application Default
-Credentials at them. Dogsled's BigQuery destination uses Application Default
-Credentials when it has no credential fields, and the model integration asks for
-them with `auth.type: adc`:
+The `run` job signs in to Google Cloud with Workload Identity Federation, so GitHub
+stores no service account key. `google-github-actions/auth` exchanges GitHub's token for
+short-lived Google credentials and points Application Default Credentials at them.
+Dogsled's BigQuery destination uses Application Default Credentials when it has no
+credential fields, as in the following `dogsled.yml`:
 
 ```yaml
 destinations:
@@ -250,6 +264,9 @@ pipelines:
     resources: [tickets]
 ```
 
+The model integration, `integrations/warehouse.yml`, asks for the same credentials with
+`auth.type: adc`:
+
 ```yaml
 spec_version: '1'
 type: integration
@@ -263,19 +280,17 @@ auth:
   type: adc
 ```
 
-In Google Cloud, create a workload identity pool and a provider for GitHub, limit
-it to your repository with an attribute condition, and let it act as a service
-account that can run BigQuery jobs, write the `raw` and `analytics` datasets, and
-read and write the state object. The
-[`google-github-actions/auth` documentation](https://github.com/google-github-actions/auth#workload-identity-federation-through-a-service-account)
-lists the steps.
+In Google Cloud, create a workload identity pool and a provider for GitHub, and limit
+the provider to your repository with an attribute condition. Let it act as a service
+account that can run BigQuery jobs, write the `raw` and `analytics` datasets, and read
+and write the state objects. For the steps, see the
+[`google-github-actions/auth` documentation](https://github.com/google-github-actions/auth#workload-identity-federation-through-a-service-account).
 
 ### Snowflake with a key pair
 
-For Snowflake, use key-pair authentication instead of a password: store the
-private key as a secret, write it to a file that only the runner user can read,
-and pass the file's path. The destination and the model integration declare the
-names they use:
+For Snowflake, use key-pair authentication instead of a password. Store the private key
+as a secret, write it to a file that only the runner user can read, and pass the file's
+path. The destination in `dogsled.yml` declares the names that it uses:
 
 ```yaml
 destinations:
@@ -290,6 +305,8 @@ destinations:
     schema: RAW
     auth_env_vars: [SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_PRIVATE_KEY_PATH]
 ```
+
+The model integration, `integrations/warehouse.yml`, declares the same names:
 
 ```yaml
 spec_version: '1'
@@ -309,8 +326,8 @@ auth:
   private_key_path: ${{ env.SNOWFLAKE_PRIVATE_KEY_PATH }}
 ```
 
-In the `run` job, replace the Google Cloud sign-in with a step that writes the key,
-and set the non-secret names for the whole job:
+In the `run` job, replace the Google Cloud sign-in with a step that writes the key, and
+set the names that aren't secret for the whole job:
 
 ```yaml
 env:
@@ -328,30 +345,34 @@ steps:
       echo "SNOWFLAKE_PRIVATE_KEY_PATH=$key_path" >> "$GITHUB_ENV"
 ```
 
-The key file sits in the runner's temporary folder, outside the checkout, so it
-cannot be committed by mistake. GitHub empties that folder at the end of the job.
-If the key is encrypted, add `private_key_passphrase` to both files and declare its
-variable too. Install the `snowflake-sdk` driver next to Dogsled, as in
-[Pin the version](#pin-the-version). Keep the state files somewhere your runner
-can reach, for example S3 with `aws s3 cp` in the same steps as above.
+The key file is in the runner's temporary folder, outside the checkout, so nobody can
+commit it by mistake. GitHub empties that folder at the end of the job. If the key is
+encrypted, add `private_key_passphrase` to both files and declare its variable too.
+Install the `snowflake-sdk` driver next to Dogsled, as in
+[Pin the version](#pin-the-version). Keep the state files in storage that your runner
+can reach, for example S3 with `aws s3 cp` in the same steps as the workflow.
 
 ## Keep state between runs
 
-Dogsled keeps two state files in the project folder:
+Dogsled keeps its state in the project folder:
 
 - `.extractor/state.json` holds the extraction cursors.
 - `.dogsled/model-spec/run-state.json` records what `model run` built.
+- `.dogsled/sync-state/` holds a folder for each sync, if you run syncs.
 
-A fresh CI runner or container starts without either file, so keep both between
-runs.
+A fresh CI runner or container starts without this state, so keep it between runs.
+
+State doesn't belong in the project repository. `dogsled init` adds `.dogsled/` (except
+`.dogsled/config.yml`) and `output/` to `.gitignore`. Also add `node_modules/` and
+`.extractor/`.
 
 ### Extraction cursors
 
-An incremental resource saves a cursor, such as the highest `updated_at` it has
-seen, so the next run asks the source only for changes. By default, `runner run`
-saves the cursors of every integration in one file in the project:
-`.extractor/state.json`. Set `state_dir` in `extractor.yml` to move it. The file
-holds one entry per `<integration>/<stream>`:
+An incremental resource saves a cursor, such as the highest `updated_at` value that it
+has seen, so that the next run asks the source only for changes. By default, `runner run`
+saves the cursors of every integration in one file in the project,
+`.extractor/state.json`. To move the file, set `state_dir` in `extractor.yml`. The file
+holds one entry for each integration and stream:
 
 ```json
 {
@@ -372,30 +393,36 @@ again, and an `append` resource loads duplicate rows.
 
 ### Model state
 
-`model run` records each model it builds in `.dogsled/model-spec/run-state.json`:
-its materialization, its columns and when it last ran. Without this file, every
-model counts as never built:
+`model run` records each model that it builds in `.dogsled/model-spec/run-state.json`:
+its materialization, its columns, and when it last ran. Without this file, every model
+counts as never built:
 
-- an incremental model is rebuilt with `CREATE OR REPLACE` instead of merging new
-  rows;
-- a snapshot model is rebuilt, so the history it kept is lost;
-- a change to a model's columns or materialization is no longer caught, so the
-  table is rebuilt instead of the run stopping with exit code `3`.
+- An incremental model is rebuilt with `CREATE OR REPLACE` instead of merging new rows.
+- A snapshot model is rebuilt, so the history that it kept is lost.
+- A change to a model's columns or materialization isn't caught. The table is rebuilt
+  instead of the run stopping with exit code `3`.
 
-Agentic models on DuckDB also keep their checkpoints under `.dogsled/model-spec/`.
-On a warehouse they keep them in warehouse tables. See
-[Agentic models](agentic-models.md#run-and-resume).
+Agentic models also keep their checkpoints in `.dogsled/model-spec/` by default, whatever
+the warehouse. To keep them in warehouse tables instead, set `checkpoint_store` in
+`model-spec.yml`. For more information, see
+[Operate agentic models](../reference/advanced/agentic-model-operations.md).
 
-Add `node_modules/`, `.extractor/` and `.dogsled/` to `.gitignore`. State does not
-belong in the project repository; keep it as described below.
+### Sync checkpoints
 
-### Recommended: copy the files to object storage
+`dogsled sync run` keeps each sync's checkpoint and row receipts in a folder named after
+the sync under `.dogsled/sync-state/`. Without that folder, the sync starts again from
+its initial cursor value and calls the action again for every eligible row, because
+Dogsled doesn't check earlier receipts before it calls an action. If you run syncs on a
+fresh runner, copy this folder with the other state files or mount it from storage that
+outlives the run. For more information, see [Syncs and actions](syncs-and-actions.md#syncs).
 
-The workflow above restores both files from Cloud Storage before the run. It saves
-`state.json` after `runner run` succeeds, and `run-state.json` after `model run`,
-whether or not `model run` succeeds. Use any storage that your runner can reach and
-that keeps old versions, such as a bucket with object versioning turned on. Create
-the objects once, before the first scheduled run:
+### Copy the state files to object storage
+
+The workflow restores both files from Cloud Storage before the run. It saves `state.json`
+after `runner run` succeeds, and `run-state.json` after `model run`, whether or not
+`model run` succeeds. Use any storage that your runner can reach and that keeps old
+versions, such as a bucket with object versioning turned on. To create the objects once,
+before the first scheduled run, run the following commands:
 
 ```bash
 echo '{"streams":{}}' > state.json
@@ -404,31 +431,32 @@ gcloud storage cp state.json run-state.json gs://example-dogsled-state/my-dogsle
 ```
 
 The restore step fails if an object is missing, so a run never starts from the
-beginning by accident. To start the extraction again on purpose, upload the empty
-`state.json` again, or run `runner run --full-refresh` once. To rebuild the
-models, run `model run --full-refresh` once.
+beginning by accident. To extract everything again on purpose, upload the empty
+`state.json` again, or run `runner run --full-refresh` once. To rebuild the models, run
+`model run --full-refresh` once.
 
-`model run` writes `run-state.json` for every model that it built, even when
-another model fails, and those tables have changed in the warehouse. So the
-workflow saves it whenever the restore step worked. It saves `state.json` only when
-`runner run` succeeds. That matters for two reasons:
+The workflow saves `run-state.json` whenever the restore step worked, because
+`model run` records every model that it built, even when another model fails, and those
+tables have changed in the warehouse. It saves `state.json` only when `runner run`
+succeeds, for two reasons:
 
-- With one destination, the extractor saves the cursor when extraction finishes,
-  even if the load that follows fails. A state file from a failed run can be ahead
-  of the data in the warehouse. With several destinations, Dogsled saves the
-  cursor only after every destination has loaded.
+- With one destination, the extractor saves each resource's cursor when its extraction
+  finishes, even if the load that follows fails. A state file from a failed run can be
+  ahead of the data in the warehouse. With several destinations, Dogsled saves API and
+  warehouse cursors only after every destination loads. It doesn't save the list of
+  files that a file resource reads, so the next run reads those files again.
 - If one resource fails, `runner run` fails, but the cursors of the resources that
-  succeeded have already moved. Not saving them means the next run reads those
+  succeeded have already moved. If you don't save them, the next run reads those
   changes again.
 
-Reading changes again is harmless when the resource has a primary key and loads
-with `merge`, the default when `primary_key` is set. Use that for incremental
-resources that run on a schedule.
+Reading changes again is harmless when the resource has a primary key and loads with
+`merge`, the default for an incremental resource with a `primary_key`. Use that for
+incremental resources that run on a schedule.
 
-### Alternative: an HTTPS state backend
+### Use an HTTPS state backend
 
-Dogsled can also read and write the state over HTTPS instead of a local file. Set
-two variables on the `runner run` step:
+Dogsled can also read and write the extraction state over HTTPS instead of a local
+file. To use a state server, set two variables on the `runner run` step:
 
 ```yaml
 - name: Extract and load
@@ -440,146 +468,166 @@ two variables on the `runner run` step:
   run: npx --no-install dogsled runner run helpdesk_tickets
 ```
 
-Dogsled sends `GET` to that URL before extracting and `PUT` with the whole state
-after it, with `Authorization: Bearer` and the value of the variable named in
-`DOGSLED_STATE_AUTH_ENV`. The server returns the state as JSON, or `404` if there is
-none yet. Dogsled treats `404` as empty state, so a wrong URL makes the run read
-everything again rather than fail. It returns an `ETag` header; Dogsled sends it back in `If-Match`, and the
-server answers `412` if another run wrote in between. The URL must be a public
-HTTPS address unless you set `DOGSLED_EXTRACTOR_ALLOW_PRIVATE_HOSTS=1`. Dogsled
-Core does not include such a server: you run it yourself. With this backend,
-Dogsled saves the cursor itself as described above, so you cannot hold it back
-after a failed run. The backend holds only the extraction cursors: keep
-`run-state.json` with the copy steps above. Use it when you already have a service
-that stores state for your jobs. Dogsled cannot load a state document over
-8 MiB, so every resource that shares one fails at the start of a run. Each file
-that a file resource has read adds a few hundred bytes to the document, so a few
-tens of thousands of files fill it.
+The backend works as follows:
+
+- Before it extracts, Dogsled sends `GET` to the URL. The server returns the state as
+  JSON, or `404` if it has none. Dogsled treats `404` as empty state, so a wrong URL
+  makes the run read everything again instead of failing.
+- To save the cursors, Dogsled sends `PUT` with the whole state. It sends the `ETag`
+  header from the server's last response in `If-Match`, and the server answers `412` if
+  another run wrote in between.
+- Both requests carry `Authorization: Bearer` with the value of the variable that
+  `DOGSLED_STATE_AUTH_ENV` names. Dogsled never sends the token over plain HTTP to a
+  public address, and it refuses a private or loopback address unless the run sets
+  `DOGSLED_EXTRACTOR_ALLOW_PRIVATE_HOSTS=1`.
+- Dogsled can't load a state document larger than 8 MiB. All resources share one
+  document, so when it's too large, every resource fails at the start of a run. Each
+  file that a file resource has read adds a few hundred bytes, so a few tens of
+  thousands of files fill it.
+
+Dogsled Core doesn't include a state server. Use this backend when you already run a
+service that stores state for your jobs. Dogsled saves the cursors to the server itself,
+so you can't hold them back after a failed run as the copy steps do. The backend holds
+only the extraction cursors: keep `run-state.json` with the copy steps.
 
 ### OAuth refresh tokens
 
-Some OAuth providers issue a new refresh token each time Dogsled uses the old one.
-For `oauth2` integrations with `grant_type: authorization_code`, Dogsled saves the
-new token in `auth-state.json` next to the state file. It does not send it to an
-HTTPS state backend. On a fresh runner that file is missing, and Dogsled uses the
-refresh token from your secret again. If the provider has already invalidated that
-token, the run fails. Run such integrations on a machine that keeps its files, or
-check that the provider accepts a refresh token more than once. Never cache, upload
-or commit `auth-state.json`: it contains a credential.
+Some OAuth providers issue a new refresh token each time Dogsled uses the old one. For
+`oauth2` integrations with `grant_type: authorization_code`, Dogsled saves the new token
+in `auth-state.json` in the state folder, `.extractor/` by default, readable only by its
+owner (mode `0600`). It never sends that file to an HTTPS state backend. On a fresh
+runner that file is missing, so Dogsled uses the refresh token from your secret again.
+If the provider has already invalidated that token, the run fails. Run such integrations
+on a machine that keeps its files, or check that the provider accepts a refresh token
+more than once.
 
-## Failures and alerts
+> [!WARNING]
+> `auth-state.json` contains a credential. Never cache, upload, or commit it.
 
-A step fails when its command exits with a code other than `0`, and the job stops
-there. The `runner` and `model` commands use these exit codes:
+## Handle failures and alerts
 
-| Code | Meaning                                                                                                                  |
-| ---- | ------------------------------------------------------------------------------------------------------------------------ |
-| `0`  | Success.                                                                                                                 |
-| `1`  | Runtime failure, such as a rejected credential, an API error or a failed load.                                           |
-| `2`  | Validation failure, such as an invalid file, an undeclared variable or an unknown pipeline.                              |
-| `3`  | Drift. `model run` uses it when a model's columns or materialization changed in a way that it will not apply on its own. |
+A step fails when its command exits with a code other than `0`, and the job stops there.
+The `runner` and `model` commands use the following exit codes:
 
-Other commands differ: `extract validate`, for example, exits with `1` when a file
-is invalid. A process stopped by a signal exits with 128 plus the signal number,
-such as `143` for `SIGTERM`, and `runner run` can also exit with `143` when a load
-fails and it stops the extractor. Treat any non-zero code as a failure. If any
-resource in a pipeline fails, `runner run` exits with a non-zero code, after
-running the other resources. A `3` from `model run` needs a person. With `--json`,
-the failed model's `error` lists the change and the statements that apply it; the
-plain-text output only says that the model failed.
+| Code | Meaning                                                                                                                                                                             |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | Success.                                                                                                                                                                            |
+| `1`  | Runtime failure, such as a rejected credential or an API error.                                                                                                                     |
+| `2`  | Validation failure, such as an invalid file, an undeclared variable, or an unknown pipeline.                                                                                        |
+| `3`  | Drift: `model run` found a change to a model's columns or materialization that it doesn't apply without your action, or `model seed diff` found rows that differ from the CSV file. |
 
-Outside a terminal, `runner validate` and `runner run` write JSON lines. The last
-line of `runner run` is a `PIPELINE_SUMMARY` with the records extracted and rows
-loaded per stream, and an error message for each failed stream:
+Treat any non-zero code as a failure, and note the following:
+
+- Not every command follows this table. `extract validate`, for example, exits with `1`
+  for some invalid files.
+- A process stopped by a signal exits with 128 plus the signal number, such as `143` for
+  `SIGTERM`.
+- When a load fails, `runner run` exits with the loader's code. If the extractor is still
+  running, `runner run` stops it and exits with the extractor's code instead, such as
+  `143`.
+- If a resource fails, `runner run` still runs the pipeline's other resources, and then
+  exits with a non-zero code.
+- A `3` from `model run` needs a person. With `--json`, the failed model's `error` lists
+  the change and the statements that apply it. The plain-text output says only that the
+  model failed.
+
+Outside a terminal, `runner validate` writes JSON and `runner run` writes JSON Lines. The
+last line that `runner run` writes to standard error is a `PIPELINE_SUMMARY` message
+with the records extracted and rows loaded for each stream, and an error message for
+each failed stream. The output is similar to the following:
 
 ```text
 {"_v":1,"type":"PIPELINE_SUMMARY","integration":"helpdesk","elapsed_seconds":0.5,"total_streams":1,"succeeded":1,"failed":0,"skipped":0,"total_records_extracted":7,"total_rows_loaded":7,...}
 ```
 
-The logs contain counts, names and error messages, not the rows themselves.
-Dogsled does not print credential values, and GitHub also masks the values of the
-secrets it passes to a step. Do not add `set -x` or print the environment in a
-step that has secrets.
+The logs contain counts, names, and error messages, not the rows themselves. Dogsled
+doesn't print credential values, and GitHub also masks the values of the secrets that it
+passes to a step. Don't add `set -x` or print the environment in a step that has
+secrets.
 
-Dogsled Core has no built-in alerts. Use your scheduler's: GitHub notifies the
-user who last changed the `schedule` when a scheduled run fails, depending on
-their notification settings. The last step of the workflow posts the run's link to
-a chat or incident webhook when an earlier step fails. Store the webhook URL as a
-secret, because it usually works as a password.
+Dogsled Core has no built-in alerts, so use your scheduler's. GitHub notifies the user
+who last changed the `schedule` when a scheduled run fails, depending on their
+notification settings. The last step of the workflow posts the run's link to a chat or
+incident webhook when an earlier step fails. Store the webhook URL as a secret, because
+anyone who has it can post to the channel.
 
-## Other schedulers
+## Run Dogsled with other schedulers
 
-The same commands work from any scheduler. Keep the steps in the same order:
-validate, restore both state files, run the pipeline, save `state.json` after
-success, build the models, save `run-state.json`.
+The same commands work with any scheduler. Keep the steps in the same order: validate,
+restore both state files, run the pipeline, save `state.json` after success, build the
+models, and save `run-state.json`.
 
-### A server with systemd
+### Run on a server with systemd
 
-On a server that keeps its files between runs, `.extractor/state.json` and
-`.dogsled/model-spec/run-state.json` stay on disk, and you do not need to copy
-them. Back them up with the rest of the server.
+On a server that keeps its files between runs, the state files stay on disk, and you
+don't need to copy them. Back them up with the rest of the server.
 
-Put the commands in a script in the project, `run-dogsled.sh`:
+To run the pipelines from a systemd timer, follow these steps:
 
-```sh
-#!/bin/sh
-set -eu
-npx --no-install dogsled runner validate --strict
-npx --no-install dogsled runner run helpdesk_tickets
-npx --no-install dogsled model run --integration warehouse --json
-```
+1. Put the commands in a script in the project, `run-dogsled.sh`:
 
-Run it from a systemd service and timer. The credentials live in an environment
-file that only the service user can read (`chmod 600`):
+   ```sh
+   #!/bin/sh
+   set -eu
+   npx --no-install dogsled runner validate --strict
+   npx --no-install dogsled runner run helpdesk_tickets
+   npx --no-install dogsled model run --integration warehouse --json
+   ```
 
-```ini
-# /etc/systemd/system/dogsled.service
-[Unit]
-Description=Dogsled pipelines
+1. Create a service that runs the script. Keep the credentials in an environment file
+   that only the service user can read (`chmod 600`):
 
-[Service]
-Type=oneshot
-User=dogsled
-WorkingDirectory=/srv/my-dogsled-project
-EnvironmentFile=/etc/dogsled/production.env
-ExecStart=/bin/sh run-dogsled.sh
-TimeoutStartSec=2h
-```
+   ```ini
+   # /etc/systemd/system/dogsled.service
+   [Unit]
+   Description=Dogsled pipelines
 
-```ini
-# /etc/systemd/system/dogsled.timer
-[Unit]
-Description=Run Dogsled pipelines daily
+   [Service]
+   Type=oneshot
+   User=dogsled
+   WorkingDirectory=/srv/my-dogsled-project
+   EnvironmentFile=/etc/dogsled/production.env
+   ExecStart=/bin/sh run-dogsled.sh
+   TimeoutStartSec=2h
+   ```
 
-[Timer]
-OnCalendar=*-*-* 06:17:00
-Persistent=true
+1. Create a timer for the service:
 
-[Install]
-WantedBy=timers.target
-```
+   ```ini
+   # /etc/systemd/system/dogsled.timer
+   [Unit]
+   Description=Run Dogsled pipelines daily
 
-```bash
-sudo systemctl enable --now dogsled.timer
-```
+   [Timer]
+   OnCalendar=*-*-* 06:17:00
+   Persistent=true
 
-A timer does not start the service again while the previous run is still active,
-so runs do not overlap. `journalctl -u dogsled` shows the logs.
+   [Install]
+   WantedBy=timers.target
+   ```
 
-With cron instead, set `PATH` to include the folder with `node` and `npx`, because
-cron starts commands with a short `PATH`. Load the environment file inside the
-command, and wrap it in `flock -n` so that a slow run and the next one cannot
-overlap:
+1. Turn on the timer:
+
+   ```bash
+   sudo systemctl enable --now dogsled.timer
+   ```
+
+A timer doesn't start the service again while the previous run is still active, so runs
+don't overlap. To read the logs, run `journalctl -u dogsled`.
+
+To use cron instead, set `PATH` to include the folder with `node` and `npx`, because cron
+starts commands with a short `PATH`. Load the environment file inside the command, and
+wrap the command in `flock -n` so that a slow run and the next one can't overlap:
 
 ```text
 PATH=/usr/local/bin:/usr/bin:/bin
 17 6 * * * cd /srv/my-dogsled-project && flock -n /run/lock/dogsled.lock sh -c 'set -a; . /etc/dogsled/production.env; set +a; exec sh run-dogsled.sh'
 ```
 
-### A container
+### Run in a container
 
-For Airflow, Kubernetes or another platform that runs containers, build an image
-with the project and its pinned packages:
+For Airflow, Kubernetes, or another platform that runs containers, build an image with
+the project and its pinned packages:
 
 ```dockerfile
 FROM node:24-bookworm-slim
@@ -593,7 +641,7 @@ RUN mkdir -p .extractor .dogsled/model-spec
 ENTRYPOINT ["npx", "--no-install", "dogsled"]
 ```
 
-Add a `.dockerignore` so that local data, state and credentials never enter the
+Add a `.dockerignore` file so that local data, state, and credentials never enter the
 image:
 
 ```text
@@ -605,9 +653,9 @@ output
 **/*.env
 ```
 
-Pin the base image by digest (`node:24-bookworm-slim@sha256:...`) for repeatable
-builds. Each container run is one command, with the credentials passed as
-environment variables by the platform:
+Pin the base image by digest, such as `node:24-bookworm-slim@sha256:...`, for repeatable
+builds. Each container run is one command, and the platform passes the credentials as
+environment variables:
 
 ```bash
 docker run --rm -e HELPDESK_TOKEN \
@@ -620,31 +668,41 @@ docker run --rm \
   my-dogsled-project model run --integration warehouse --json
 ```
 
-A container starts with no state. Mount both state folders from storage that
-outlives the container, as above, or copy the two files in and out around the run;
-see [Keep state between runs](#keep-state-between-runs). The image runs as the
-`node` user (uid 1000), so the storage must be writable by that user. A new Docker
-named volume takes its owner from the folders that the image creates. In
-Kubernetes, set `securityContext.fsGroup: 1000` on the pod, and run the image from
-a CronJob with `concurrencyPolicy: Forbid`. In Airflow, run it from a task in a
-DAG with `max_active_runs=1`. Both keep runs from overlapping.
+A container starts with no state. Mount both state folders from storage that outlives
+the container, as in the example, or copy the two files in and out around the run. A
+container that runs syncs also needs `.dogsled/sync-state` mounted the same way. For
+more information, see [Keep state between runs](#keep-state-between-runs). The image runs
+as the `node` user (UID 1000), so that user must be able to write to the storage. A new
+Docker named volume takes its owner from the folders that the image creates. In
+Kubernetes, set `securityContext.fsGroup: 1000` on the pod, and run the image from a
+CronJob with `concurrencyPolicy: Forbid`. In Airflow, run it from a task in a DAG with
+`max_active_runs=1`. Both settings keep runs from overlapping.
 
-## Checklist
+## Production checklist
 
-- Pin Dogsled and the warehouse drivers in `package.json` and `package-lock.json`,
-  and install them with `npm ci`.
-- Declare every credential variable in `auth_env_vars`, and give secrets only to
-  the steps that need them.
-- Prefer short-lived credentials: Workload Identity Federation for BigQuery, and a
-  key pair rather than a password for Snowflake.
-- Keep `.extractor/state.json` between runs, and save it only after a successful
-  run.
-- Keep `.dogsled/model-spec/run-state.json` between runs, and save it after every
+Before you rely on a scheduled run, check that the following are true:
+
+- `package-lock.json` pins Dogsled and the warehouse drivers, and `npm ci` installs them.
+- Every command runs as `npx --no-install dogsled`.
+- Every credential variable is declared in `auth_env_vars`, and each secret goes only to
+  the step that needs it.
+- Credentials are short-lived where possible: Workload Identity Federation for BigQuery,
+  and a key pair instead of a password for Snowflake.
+- Pull requests run `runner validate --strict` without secrets.
+- `.extractor/state.json` survives between runs. With the copy steps, it's saved only
+  after `runner run` succeeds.
+- `.dogsled/model-spec/run-state.json` survives between runs and is saved after every
   `model run`.
-- Keep `node_modules/`, `.extractor/` and `.dogsled/` out of Git. Never commit or
-  cache `auth-state.json`.
-- Run Dogsled with `npx --no-install dogsled`.
-- Run `runner validate --strict` in pull requests, without secrets.
-- Allow one run at a time, and set a time limit.
-- Pin CI actions and base images to a commit or digest.
-- Send failures somewhere a person will see them.
+- If you run syncs, `.dogsled/sync-state/` survives between runs.
+- `node_modules/`, `.extractor/`, and the state in `.dogsled/` stay out of Git, and
+  `auth-state.json` is never committed, cached, or uploaded.
+- One run works at a time, and every run has a time limit.
+- CI actions and base images are pinned to a commit SHA or an image digest.
+- Failures reach a person.
+
+## What's next
+
+- [Run pipelines](run-pipelines.md): pipelines, destinations, and schedules.
+- [Load data](load-data.md): destination flags, load strategies, and data checks.
+- [Build models](build-models.md): materializations, seeds, and tests.
+- [Environment variables](../reference/environment-variables.md): settings for runs.

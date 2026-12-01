@@ -232,12 +232,12 @@ describe('copy extractor: S3 and GCS time-based state', () => {
     expect(first.loader.copies.find((copy) => copy.key === 'a.csv')?.bytes.toString()).toBe(
       'a.csv'
     );
-    expect(state.streams['landing/drops']).toMatchObject({ watermark: at(10) });
-    // Hosts and the file store validate saved state against this schema.
-    expect(ExtractorStateSchema.parse(state).streams['landing/drops']?.recent).toEqual({
-      'incoming/a.csv': 'etag-a.csv-a.csv',
-      'incoming/2026/b.csv': expect.any(String),
-    });
+    // Hosts and the file store validate saved state against this schema. Under the budget
+    // there is no settled point, and each copied file keeps an 11-character token.
+    const saved = ExtractorStateSchema.parse(state).streams['landing/drops'];
+    expect(saved).toMatchObject({ file_state: 2, path: 'incoming/**/*' });
+    expect(saved?.seen).toHaveLength(22);
+    expect(saved).not.toHaveProperty('settled');
 
     const second = await run(fakeStore(files).client, state);
     expect(second.loader.copies).toEqual([]);
@@ -247,49 +247,63 @@ describe('copy extractor: S3 and GCS time-based state', () => {
     expect(third.loader.copies.map((copy) => [copy.key, copy.bytes.toString()])).toEqual([
       ['2026/b.csv', 'new content'],
     ]);
-    expect(state.streams['landing/drops']).toMatchObject({ watermark: at(20) });
+    // The old version of b.csv is no longer listed, so its token is gone.
+    expect(state.streams['landing/drops']?.seen).toHaveLength(22);
   });
 
-  it('takes a late file inside the lookback, never one outside it, and keeps the watermark', async () => {
+  it('takes a late file of any age while the path is under the budget', async () => {
     const files = [file('a.csv', 100)];
     const state: ExtractorState = { streams: {} };
     await run(fakeStore(files).client, state);
 
-    files.push(file('late.csv', 100 - 30), file('too-late.csv', 100 - 90));
+    files.push(file('late.csv', 100 - 30), file('much-later.csv', 100 - 90 * 24));
     const second = await run(fakeStore(files).client, state);
 
-    expect(keys(second.loader)).toEqual(['late.csv']);
-    expect(state.streams['landing/drops']).toMatchObject({ watermark: at(100) });
+    expect(keys(second.loader)).toEqual(['late.csv', 'much-later.csv']);
   });
 
-  it('honours a configured lookback', async () => {
-    const files = [file('a.csv', 100)];
-    const state: ExtractorState = { streams: {} };
-    const spec = resource({
+  it('keeps the settled point a configured lookback behind the run', async () => {
+    const files = [file('a.csv', 0), file('b.csv', 90)];
+    const tight = resource({
       replication: {
         method: 'incremental_append',
         cursor: { field: 'last_modified', lookback_seconds: 0 },
       },
+      limits: { max_tracked_files: 1 },
     });
-    await run(fakeStore(files).client, state, { spec });
+    const loose = resource({ limits: { max_tracked_files: 1 } });
+    const now = () => Date.parse(at(100));
+    const tightState: ExtractorState = { streams: {} };
+    const looseState: ExtractorState = { streams: {} };
+    await run(fakeStore(files).client, tightState, { spec: tight, nowMs: now });
+    await run(fakeStore(files).client, looseState, { spec: loose, nowMs: now });
+    expect(tightState.streams['landing/drops']?.settled).toEqual([at(90), 'incoming/b.csv']);
+    // The default lookback of an hour keeps it at 11:40.
+    expect(looseState.streams['landing/drops']?.settled).toEqual([at(40), '']);
 
-    files.push(file('late.csv', 99));
-    const second = await run(fakeStore(files).client, state, { spec });
-
-    expect(second.loader.copies).toEqual([]);
+    files.push(file('late.csv', 50));
+    const tightRun = await run(fakeStore(files).client, tightState, { spec: tight, nowMs: now });
+    const looseRun = await run(fakeStore(files).client, looseState, { spec: loose, nowMs: now });
+    expect(keys(tightRun.loader)).toEqual([]);
+    expect(keys(looseRun.loader)).toEqual(['late.csv']);
   });
 
-  it('keeps the watermark at the present, so a file dated in the future cannot hide later ones', async () => {
+  it('keeps the settled point behind the run, so a file dated in the future cannot hide later ones', async () => {
     const state: ExtractorState = { streams: {} };
     const ahead = file('clock.csv', 60 * 24); // a store whose clock runs a day ahead
+    const spec = resource({ limits: { max_tracked_files: 1 } });
 
     await run(fakeStore([file('a.csv', 0), ahead]).client, state, {
-      nowMs: () => Date.parse(at(60)),
+      spec,
+      nowMs: () => Date.parse(at(120)),
     });
-    expect(state.streams['landing/drops']).toMatchObject({ watermark: at(60) });
+    expect(state.streams['landing/drops']?.settled).toEqual([at(60), '']);
 
     const files = [file('a.csv', 0), ahead, file('late.csv', 100)];
-    const second = await run(fakeStore(files).client, state, { nowMs: () => Date.parse(at(120)) });
+    const second = await run(fakeStore(files).client, state, {
+      spec,
+      nowMs: () => Date.parse(at(180)),
+    });
 
     expect(keys(second.loader)).toEqual(['late.csv']);
   });
@@ -708,15 +722,18 @@ describe('copy extractor: GCS creation time', () => {
 });
 
 describe('copy extractor: SFTP', () => {
-  it('keeps a record of each file instead of a watermark, since a client can set any time', async () => {
+  it('keeps a token for each file instead of a settled point, since a client can set any time', async () => {
     const files = [file('a.csv', 0), file('b.csv', 1)];
     const state: ExtractorState = { streams: {} };
     const source = integration('sftp');
 
-    const first = await run(fakeStore(files).client, state, { source });
+    const first = await run(fakeStore(files).client, state, {
+      source,
+      spec: resource({ limits: { max_tracked_files: 1 } }),
+    });
     expect(keys(first.loader)).toEqual(['a.csv', 'b.csv']);
-    expect(Object.keys(state.streams['landing/drops']?.files ?? {})).toHaveLength(2);
-    expect(state.streams['landing/drops']).not.toHaveProperty('watermark');
+    expect(state.streams['landing/drops']?.seen).toHaveLength(22);
+    expect(state.streams['landing/drops']).not.toHaveProperty('settled');
 
     files[0] = file('a.csv', 0, 'changed');
     const second = await run(fakeStore(files).client, state, { source });

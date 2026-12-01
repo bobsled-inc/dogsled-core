@@ -1,56 +1,98 @@
 # Materializations reference
 
-## Introduction
+The `materialization` block of a model says how Dogsled builds the model in the warehouse.
+Model Spec has seven materialization types: `view`, `table`, `incremental`, `ephemeral`,
+`snapshot`, `dynamic_table`, and `materialized_view`. The compiler maps each type to DDL
+for the dialect of the target integration. When the dialect doesn't support a type, the
+compiler fails with exit code 2 instead of falling back to another type.
 
-Model Spec supports seven materialization types — `view`, `table`, `incremental`, `ephemeral`, `snapshot`, `dynamic_table`, and `materialized_view` — mapped to per-dialect DDL by the compiler in `src/compiler/materializer.ts`. The compiler is multi-dialect by design: when a materialization is unsupported on the target dialect, Model Spec fails loud at compile time with a `CommandError(2)` rather than silently falling back. This document is sourced from production code; see citations to file paths and line ranges throughout.
+Every model needs a `materialization` block. Hooks and the target location are fields of
+the model, so put `pre_hook`, `post_hook`, `target_schema`, and `target_database` next to
+`materialization`, not inside it.
 
-## Type catalog
+## Types
 
-- `view` — `CREATE OR REPLACE VIEW`. Lightweight, always fresh, no storage. Default if not specified.
-- `table` — `CREATE OR REPLACE TABLE` (Snowflake / BigQuery / Databricks / DuckDB), a swap-rename pattern that builds `<name>__dogsled_new`, renames the live table aside as `<name>__dogsled_old`, then drops the old table with `CASCADE` (Postgres / pgvector / Redshift), or `DROP TABLE IF EXISTS` + `CREATE TABLE` (MySQL). Full refresh on every run. The Postgres swap-rename keeps the live table available while the new copy is being built and avoids `cannot drop table because other objects depend on it` errors when a downstream `materialized_view` references this table; `CASCADE` on the renamed-aside copy intentionally drops the dependent MV so Model Spec can re-create it from the model that owns it later in the same DAG run.
-- `incremental` — `MERGE`, `DELETE+INSERT`, or `APPEND` strategy. Requires `strategy` + (typically) `unique_key` + `incremental_filter`. First run creates the table; subsequent runs apply the strategy.
-- `ephemeral` — Inlined as a CTE in downstream models. No DDL emitted; not a database object.
-- `snapshot` — Slowly-Changing Dimension Type 2 (SCD-2). Tracks changes to `tracked_columns` for each `unique_key` over time via `valid_from` / `valid_to` / `is_current` columns.
-- `dynamic_table` — Snowflake-managed dynamic table with `target_lag` and `warehouse`. Snowflake-only.
-- `materialized_view` — Warehouse-managed materialized view. Snowflake / BigQuery / Postgres / Databricks / Redshift; not MySQL / DuckDB.
+- `view`: runs `CREATE OR REPLACE VIEW`. A view stores no data and is always fresh.
+- `table`: rebuilds the whole table on every run. The DDL depends on the dialect:
+  - Snowflake, BigQuery, Databricks, and DuckDB run `CREATE OR REPLACE TABLE`.
+  - ClickHouse runs `CREATE OR REPLACE TABLE ... ENGINE = MergeTree() ORDER BY tuple()`.
+  - PostgreSQL, pgvector, and Redshift build `NAME__dogsled_new`, rename the live table to
+    `NAME__dogsled_old`, rename the new table into place, and drop the old table with
+    `CASCADE`. The live table stays available while the new copy builds, and the rename
+    avoids the error `cannot drop table because other objects depend on it` when a
+    `materialized_view` reads the table. `CASCADE` drops that dependent view. Dogsled
+    re-creates it later in the same run, because the model that owns it runs after this
+    table.
+  - MySQL runs `DROP TABLE IF EXISTS`, and then `CREATE TABLE`.
+- `incremental`: creates the table on the first run and applies a strategy on later runs.
+  For more information, see [Incremental strategies](#incremental-strategies).
+- `ephemeral`: inlines the model as a CTE in the models that read it. Dogsled runs no DDL,
+  so the model isn't a database object.
+- `snapshot`: keeps the history of changes to the tracked columns of each key as
+  slowly changing dimension type 2 (SCD-2) rows. For more information, see
+  [Snapshots](#snapshots).
+- `dynamic_table`: creates a Snowflake dynamic table with a `target_lag` and a
+  `warehouse`. It works on Snowflake only.
+- `materialized_view`: creates a materialized view that the warehouse manages.
 
-## Dialect capability matrix
+## Dialect support
 
-| Materialization                                | Snowflake | BigQuery | Postgres | Databricks | MySQL | DuckDB | Redshift |
-| ---------------------------------------------- | :-------: | :------: | :------: | :--------: | :---: | :----: | :------: |
-| `view`                                         |    Yes    |   Yes    |   Yes    |    Yes     |  Yes  |  Yes   |   Yes    |
-| `table`                                        |    Yes    |   Yes    |   Yes    |    Yes     |  Yes  |  Yes   |   Yes    |
-| `incremental` (merge / delete_insert / append) |    Yes    |   Yes    |   Yes    |    Yes     |  Yes  |  Yes   |   Yes    |
-| `ephemeral`                                    |    Yes    |   Yes    |   Yes    |    Yes     |  Yes  |  Yes   |   Yes    |
-| `snapshot`                                     |    Yes    |   Yes    |   Yes    |    Yes     |  Yes  |  Yes   |   Yes    |
-| `dynamic_table`                                |    Yes    |    No    |    No    |     No     |  No   |   No   |    No    |
-| `materialized_view`                            |    Yes    |   Yes    |   Yes    |    Yes     |  No   |   No   |   Yes    |
+The following table shows which types the compiler supports for each dialect.
+`dogsled model run` runs models only on the warehouses that
+[Compatibility and support](../../../docs/reference/compatibility.md) lists, so the
+MySQL and Redshift columns describe only the SQL that the compiler generates:
 
-Capability flags live on `DialectProfile.capabilities` in `src/compiler/dialect.ts:99-208` (`materializedView`, `dynamicTable`).
+| Type                | Snowflake | BigQuery | PostgreSQL | Databricks | MySQL | DuckDB | Redshift |    ClickHouse     |
+| ------------------- | :-------: | :------: | :--------: | :--------: | :---: | :----: | :------: | :---------------: |
+| `view`              |    Yes    |   Yes    |    Yes     |    Yes     |  Yes  |  Yes   |   Yes    |        Yes        |
+| `table`             |    Yes    |   Yes    |    Yes     |    Yes     |  Yes  |  Yes   |   Yes    |        Yes        |
+| `incremental`       |    Yes    |   Yes    |    Yes     |    Yes     |  Yes  |  Yes   |   Yes    | `append` strategy |
+| `ephemeral`         |    Yes    |   Yes    |    Yes     |    Yes     |  Yes  |  Yes   |   Yes    |        Yes        |
+| `snapshot`          |    Yes    |   Yes    |    Yes     |    Yes     |  Yes  |  Yes   |   Yes    |        No         |
+| `dynamic_table`     |    Yes    |    No    |     No     |     No     |  No   |   No   |    No    |        No         |
+| `materialized_view` |    Yes    |   Yes    |    Yes     |    Yes     |  No   |   No   |   Yes    |        No         |
 
-Choosing a materialization unsupported on the target dialect throws `CommandError(2)` at compile time (`src/compiler/materializer.ts:307-393`). The error message includes a `bestMaterializationAlternative` suggestion: `materialized_view` is suggested as the fallback when `dynamic_table` is requested on a non-Snowflake dialect, and `table` is suggested when `materialized_view` is requested on MySQL or DuckDB.
+pgvector uses the PostgreSQL column. The flags `materializedView`, `dynamicTable`,
+`incrementalMerge`, and `snapshot` on `DialectProfile.capabilities` record this table,
+and `supportsDialectCapability(dialect, capability)` reads them.
 
-## Choosing a type
+An unsupported type fails at compile time with exit code 2. The error suggests another
+type: `materialized_view` for a `dynamic_table` when the dialect supports materialized
+views, and `table` in every other case.
 
-| Need                                                                          | Type                                                 |
-| ----------------------------------------------------------------------------- | ---------------------------------------------------- |
-| Always-fresh exploratory queries                                              | `view`                                               |
-| Curated outputs read by many consumers                                        | `table`                                              |
-| Source data appends fast, you want incremental refresh                        | `incremental` (`merge` / `append` / `delete_insert`) |
-| Internal staging logic that doesn't need persistence                          | `ephemeral`                                          |
-| Slowly-changing dimensions where you need history                             | `snapshot`                                           |
-| Snowflake-managed always-fresh outputs                                        | `dynamic_table`                                      |
-| Warehouse-managed cached query (BigQuery / Postgres / Snowflake / Databricks) | `materialized_view`                                  |
+ClickHouse has no `MERGE` statement, so the compiler treats incremental merge as
+unsupported there. It doesn't reject the `merge` strategy at compile time. Use the
+`append` strategy on ClickHouse.
 
-For `incremental`, pick the strategy: `merge` for upserts, `append` for pure-insert sources, `delete_insert` for batched updates that should fully replace a slice of the target.
+## Choose a type
 
-## on_schema_change
+| Need                                                                                    | Type                                                  |
+| --------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Always-fresh exploratory queries                                                        | `view`                                                |
+| Curated outputs that many consumers read                                                | `table`                                               |
+| Source data that grows fast, and you want an incremental refresh                        | `incremental` (`merge`, `append`, or `delete_insert`) |
+| Internal staging logic that doesn't need storage                                        | `ephemeral`                                           |
+| Slowly changing dimensions where you need history                                       | `snapshot`                                            |
+| Snowflake-managed outputs that stay fresh                                               | `dynamic_table`                                       |
+| A cached query that the warehouse manages (Snowflake, BigQuery, PostgreSQL, Databricks) | `materialized_view`                                   |
 
-Validated on `incremental` and `snapshot` materializations.
+For `incremental`, use `merge` for upserts, `append` for sources that only insert, and
+`delete_insert` for batched updates that must fully replace a slice of the target.
 
-- **Default**: `fail` — schema drift between runs raises `CommandError(3)` and aborts. State is preserved (no advance); the user can rebuild with `--full-refresh` or update the spec.
-- **`full_refresh`** — drift triggers an automatic table rebuild. Prior data is discarded. The integration log surfaces a warning so the rebuild is visible in CI / logs (`src/api/run-project.ts:411-428`).
-- **Snapshot constraint**: `on_schema_change` must be `fail` for snapshots. The schema parser rejects `full_refresh` because rebuilding a snapshot loses history. Snapshots use `z.literal('fail').default('fail')` (`src/compiler/schemas.ts:816`); incremental uses `OnSchemaChangeSchema.default('fail')` over the union `z.enum(['fail', 'full_refresh'])` (`src/compiler/schemas.ts:239,802`).
+## Schema changes
+
+The `on_schema_change` setting applies to `incremental` and `snapshot` models. Dogsled
+compares the columns of the model, with their names, types, keys, and nullability, to the
+columns of the last successful run:
+
+- `fail` is the default. When the columns change, the model fails with exit code 3, and
+  Dogsled doesn't advance the run state. Rebuild the table with `--full-refresh`, or
+  change the spec back.
+- `full_refresh` rebuilds the table automatically when the columns change. Dogsled
+  discards the prior data and reports a warning, so the rebuild is visible in logs.
+
+Snapshots accept only `fail`, because a rebuild loses the history. The schema rejects
+`full_refresh` for a snapshot.
 
 ```yaml
 materialization:
@@ -61,15 +103,22 @@ materialization:
   on_schema_change: full_refresh
 ```
 
-## Transitions between materialization types
+## Change a materialization
 
-Source: `materializer.ts:planTransition` (L100-130).
+Dogsled records the materialization type of each model in the run state. When you change
+the type of a model that has run before, Dogsled handles the change as follows:
 
-- **Same → same**: no-op.
-- **`view` ↔ `table`**: Model Spec auto-recreates by emitting `DROP VIEW IF EXISTS` (or `DROP TABLE IF EXISTS`) followed by the new `CREATE`. On Snowflake, `CREATE OR REPLACE` includes `COPY GRANTS` to preserve privileges. Caveat: `COPY GRANTS` preserves only privileges, not future grants, masking policies, row-access policies, or ownership.
-- **All other transitions** (e.g. `incremental → table`, `snapshot → table`): hard fail with `CommandError(3)` and a remediation message containing the exact `DROP` statement to run before re-running. This guards against accidental data / history loss.
+- The same type: nothing changes.
+- `view` to `table`, or `table` to `view`: Dogsled drops the old object with
+  `DROP VIEW IF EXISTS` or `DROP TABLE IF EXISTS`, and then creates the new one. On
+  Snowflake, `CREATE OR REPLACE` includes `COPY GRANTS`, which preserves privileges only.
+  It doesn't preserve future grants, masking policies, row access policies, or ownership.
+- Any other change, such as `incremental` to `table` or `snapshot` to `table`: the model
+  fails with exit code 3, and the message contains the exact `DROP` statement to run
+  before you rerun the model. This guard prevents an accidental loss of data or history.
+  To drop the old object and rebuild in one step, run the model with `--full-refresh`.
 
-Failure-message structure:
+The failure message has the following form:
 
 ```text
 Materialization type for model `fct_orders` changed from `incremental` to `table`.
@@ -82,31 +131,62 @@ To migrate:
 Dialect: snowflake
 ```
 
+A change to `strategy`, `unique_key`, `incremental_filter`, `on_schema_change`,
+`target_schema`, or `target_database` also triggers a rebuild. Dogsled drops the table at
+its previous location, creates it again, and reports the change as a warning.
+Whitespace-only edits to `incremental_filter` don't count as a change.
+
+> [!CAUTION]
+> A configuration change rebuilds the table from the current source rows. History that
+> the source no longer has is lost.
+
 ## Hooks
 
-- `pre_hook` and `post_hook` are arrays of SQL strings on the materialization spec.
-- Template substitution: `{schema}` resolves to the effective target schema; `{name}` resolves to the model name (`materializer.ts:540-542`, `expandHookTemplate`).
-- Pre-hooks execute before the materialization DDL; post-hooks execute after. Both are part of the same execution batch.
-- Validation: a `dangerousHookRegex` rejects semicolons and any hook whose first non-whitespace token is `DROP` / `ALTER` / `TRUNCATE` / `DELETE` / `GRANT` / `REVOKE` (`schemas.ts:43`). Use stored procedures (`CALL`) or admin tooling outside hooks for those operations.
+The model fields `pre_hook` and `post_hook` are lists of SQL statements. Dogsled runs the
+pre-hooks before the DDL of the materialization and the post-hooks after it, in the same
+execution batch. An `ephemeral` model runs no hooks.
+
+In a hook, `{schema}` becomes the effective target schema, and `{name}` becomes the model
+name:
 
 ```yaml
 materialization:
   type: table
-  pre_hook:
-    - "CALL ops.set_session_tag('build:{name}')"
-  post_hook:
-    - 'ANALYZE {schema}.{name}'
+pre_hook:
+  - "CALL ops.set_session_tag('build:{name}')"
+post_hook:
+  - 'ANALYZE {schema}.{name}'
 ```
 
-## Snapshot SCD-2
+Validation rejects a hook that contains a semicolon, or that starts with `DROP`, `ALTER`,
+`TRUNCATE`, `DELETE`, `GRANT`, or `REVOKE`. Use a stored procedure with `CALL`, or admin
+tooling outside the hooks, for those operations.
 
-- Required: `unique_key` (string or array). Optional: `tracked_columns` (defaults to all non-key columns), `valid_from_column` (default `valid_from`), `valid_to_column` (default `valid_to`).
-- Model Spec emits an additional `is_current` column automatically (boolean).
-- First run: creates the table with all source rows as `is_current = TRUE`, `valid_from = CURRENT_TIMESTAMP`, `valid_to = NULL` (`materializer.ts:576-609`, `generateSnapshotFirstRunDdl`).
-- Subsequent runs (`generateSnapshotMergeDdl` for non-MySQL, `generateSnapshotMysqlDdl` for MySQL):
-  1. **Close changed rows** — `MERGE` / `UPDATE` sets `valid_to = CURRENT_TIMESTAMP, is_current = FALSE` for keys whose `tracked_columns` changed. Change detection uses `IS DISTINCT FROM`; MySQL uses `<=>` (`buildChangeDetectionClause`, L628-637).
-  2. **Insert new versions** — single `INSERT` using `NOT EXISTS` to find source rows that no longer have an `is_current = TRUE` row in the target. Covers both new keys (never seen before) and changed keys (just closed). Timestamp-independent; safe across dialects with non-deterministic `CURRENT_TIMESTAMP` across statements.
-- `on_schema_change` must be `fail` for snapshots (schema changes lose history).
+## Snapshots
+
+A snapshot keeps one row for each version of a key. A snapshot has the following
+settings:
+
+- `unique_key`: required. A column name, or a list of column names.
+- `tracked_columns`: optional. The columns whose changes create a new version. The
+  default is every column that isn't a key. The list can't include a key column.
+- `valid_from_column` and `valid_to_column`: optional. The default names are `valid_from`
+  and `valid_to`.
+- `on_schema_change`: must be `fail`.
+
+Dogsled adds a boolean column named `is_current` to every snapshot.
+
+On the first run, Dogsled creates the table with every source row as a current row:
+`is_current` is `TRUE`, `valid_from` is `CURRENT_TIMESTAMP`, and `valid_to` is `NULL`. On
+each later run, Dogsled runs two steps:
+
+1. Close the changed rows. A `MERGE` (an `UPDATE` on MySQL) sets
+   `valid_to = CURRENT_TIMESTAMP` and `is_current = FALSE` for the keys whose tracked
+   columns changed. Change detection uses `IS DISTINCT FROM`, and MySQL uses `<=>`.
+1. Insert the new versions. One `INSERT` with a `NOT EXISTS` condition adds a current row
+   for each source key that has no current row in the target. That covers new keys and
+   the keys that step 1 closed. The condition doesn't compare timestamps, so it's
+   safe on dialects where `CURRENT_TIMESTAMP` differs between statements.
 
 ```yaml
 spec_version: '0.2'
@@ -132,13 +212,16 @@ materialization:
   tracked_columns: [name, email, tier]
 ```
 
-## dynamic_table options (Snowflake-only)
+## Dynamic table options
 
-Source: `materializer.ts:209-244`, schema validation at `schemas.ts:271-294`.
+These options apply to `dynamic_table` on Snowflake only. Using `dynamic_table` on
+another dialect fails with exit code 2.
 
-- `target_lag`: required (or default `'DOWNSTREAM'`). Either the bare keyword `DOWNSTREAM` or a duration string like `'1 hour'`. Numeric durations must be at least 60 seconds. Validated by `snowflakeTargetLagRegex` (`schemas.ts:242`) plus `superRefine` at `schemas.ts:284-294`.
-- `warehouse`: required if not set on the integration. Must be a valid Snowflake identifier (`snowflakeWarehouseRegex`, `schemas.ts:243`). Inherited from `connection.warehouse` if set on the integration.
-- Throws `CommandError(2)` if `target_lag` or `warehouse` is set on a non-Snowflake model (`materializer.ts:329-355`).
+- `target_lag`: optional. The default is `DOWNSTREAM`. Use `DOWNSTREAM`, or a duration
+  string such as `'1 hour'` with the unit `second`, `minute`, `hour`, or `day`. A
+  duration must be at least 60 seconds.
+- `warehouse`: required, unless the Snowflake integration sets `connection.warehouse`,
+  which the model then inherits. It must be a valid Snowflake identifier.
 
 ```yaml
 materialization:
@@ -147,13 +230,16 @@ materialization:
   warehouse: TRANSFORMING_WH
 ```
 
+To refresh whenever a downstream consumer needs fresh data, use `DOWNSTREAM`:
+
 ```yaml
 materialization:
   type: dynamic_table
-  target_lag: DOWNSTREAM # refresh whenever a downstream consumer needs fresh data
+  target_lag: DOWNSTREAM
 ```
 
-Generated DDL (Snowflake):
+The compiler generates the following DDL for Snowflake. The `...` stands for the SELECT
+statement of the model.
 
 ```sql
 CREATE OR REPLACE DYNAMIC TABLE "ANALYTICS"."FCT_ORDERS"
@@ -164,12 +250,15 @@ AS (
 );
 ```
 
-## materialized_view options
+## Materialized view options
 
-Supported on Snowflake / BigQuery / Postgres / Databricks / Redshift. Not supported on MySQL / DuckDB.
+Materialized views work on Snowflake, BigQuery, PostgreSQL, and Databricks. The compiler
+also generates them for Redshift. They don't work on MySQL, DuckDB, or ClickHouse.
 
-- BigQuery `max_staleness`: optional. Format: `"30 minute"`, `"1 hour"`, `"3 day"`, or BigQuery `INTERVAL "N" UNIT` form. Range: 30 minutes to 3 days inclusive (`bigQueryMaxStalenessRegex` + `superRefine` at `schemas.ts:296-318`).
-- Throws `CommandError(2)` if `max_staleness` is set on a non-BigQuery dialect (`materializer.ts:357-369`).
+BigQuery accepts the optional setting `max_staleness`. Write it as `"30 minute"`,
+`"1 hour"`, or `"3 day"`, or as a BigQuery `INTERVAL "N" UNIT` value. The value must be
+between 30 minutes and 3 days, inclusive. Setting `max_staleness` on another dialect
+fails with exit code 2.
 
 ```yaml
 # BigQuery with max_staleness
@@ -179,12 +268,13 @@ materialization:
 ```
 
 ```yaml
-# Plain materialized view on Postgres
+# A plain materialized view on PostgreSQL
 materialization:
   type: materialized_view
 ```
 
-Generated DDL (Postgres):
+The compiler generates the following DDL for PostgreSQL. The `...` stands for the SELECT
+statement of the model.
 
 ```sql
 DROP MATERIALIZED VIEW IF EXISTS "analytics"."fct_orders";
@@ -195,14 +285,29 @@ CREATE MATERIALIZED VIEW "analytics"."fct_orders" AS (
 
 ## Incremental strategies
 
-Three strategies, dispatched in `materializer.ts:287-305`.
+The `strategy` setting of an `incremental` model has three values. The default is
+`merge`. Dogsled creates the table on the first run and ignores `incremental_filter`
+then. On later runs, it applies the strategy, and it adds `incremental_filter` to the
+`WHERE` clause of the SELECT statement.
 
-- `merge` (default) — emits `MERGE INTO` with `WHEN MATCHED THEN UPDATE` / `WHEN NOT MATCHED THEN INSERT`. Requires `unique_key`. On MySQL, Model Spec emits `INSERT ... ON DUPLICATE KEY UPDATE` instead since MySQL has no `MERGE` (`generateMergeDdl` L506-511).
-- `delete_insert` — `DELETE FROM ... WHERE unique_key IN (...)` followed by `INSERT INTO`, wrapped in a `BEGIN` / `COMMIT` (`START TRANSACTION` / `COMMIT` on MySQL). Snowflake gets the transaction as one `EXECUTE IMMEDIATE` Snowflake Scripting block that rolls back on any error, so it holds on runners that give each statement its own session, such as the Snowflake SQL API. Requires `unique_key`. Useful when the source emits "batches" you want to fully replace.
-- `append` — `INSERT INTO` only. Requires `incremental_filter` (without it, every row duplicates each run). Use the `self` keyword in `incremental_filter` to reference the model's own table — it is substituted to the fully-qualified table name at run time.
+- `merge` runs `MERGE INTO` with `WHEN MATCHED THEN UPDATE` and
+  `WHEN NOT MATCHED THEN INSERT`. It requires `unique_key`. MySQL has no `MERGE`, so
+  Dogsled runs `INSERT ... ON DUPLICATE KEY UPDATE` instead.
+- `delete_insert` runs `DELETE FROM ... WHERE unique_key IN (...)`, and then
+  `INSERT INTO`, inside a transaction (`BEGIN` and `COMMIT`, or `START TRANSACTION` and
+  `COMMIT` on MySQL). On Snowflake, the transaction is one `EXECUTE IMMEDIATE` block of
+  Snowflake Scripting that rolls back on any error, so it also works on runners that
+  give each statement its own session, such as the Snowflake SQL API. It requires
+  `unique_key`. Use it when the source emits batches that must fully replace earlier
+  rows.
+- `append` runs `INSERT INTO` only. It requires `incremental_filter`, because without it
+  every run duplicates every row.
+
+In `incremental_filter`, the keyword `self` stands for the table of the model. Dogsled
+replaces it with the fully qualified table name.
 
 ```yaml
-# merge — upsert on unique_key
+# merge: upsert on unique_key
 materialization:
   type: incremental
   strategy: merge
@@ -211,7 +316,7 @@ materialization:
 ```
 
 ```yaml
-# delete_insert — replace a batched slice
+# delete_insert: replace a batched slice
 materialization:
   type: incremental
   strategy: delete_insert
@@ -220,29 +325,47 @@ materialization:
 ```
 
 ```yaml
-# append — pure-insert source (e.g. event stream)
+# append: a source that only inserts, such as an event stream
 materialization:
   type: incremental
   strategy: append
   incremental_filter: "event_ts > (SELECT COALESCE(MAX(event_ts), TIMESTAMP '1970-01-01') FROM self)"
 ```
 
-## State and run semantics
+## Run state
 
-Model Spec persists per-model materialization metadata in `.dogsled-model-spec-state/state.json` (or `.dogsled/model-spec/run-state.json` for multi-integration projects, scoped under `<handle>.<model>` keys). State tracks `materialization`, `selectSignature`, `columns`, and `lastRunAt` (`src/compiler/state.ts:37-53`). The compiler uses prior state to detect transitions (`planTransition`) and schema changes (`planSchemaChange`).
+Dogsled saves metadata for each model in `.dogsled/model-spec/run-state.json`, under the
+key `INTEGRATION_HANDLE.MODEL_NAME`. An entry records the materialization type, the time
+of the last run, a checksum of the spec, the columns of the model, and the settings whose
+changes trigger a rebuild. Dogsled compares the saved state with the current spec to find
+materialization changes, configuration changes, and schema changes.
 
-On error, state does not advance — the user can fix and re-run safely. `--full-refresh` clears state for the run; on re-run, all models behave as first-run.
+When a model fails, its state doesn't advance, so you can fix the problem and rerun
+safely. The `--full-refresh` flag treats each selected model as if it were on its first
+run. Models outside the selection keep their state.
+
+A library host can pass the prior state to `runProject` with the `state` option, so that
+Dogsled doesn't read or write the file. For more information, see
+[Model Spec programmatic API](programmatic-api.md).
 
 ## Errors and exit codes
 
-- `CommandError(2)` — validation: unsupported dialect / option combo, malformed config, missing required option (e.g. `unique_key` for `merge`).
-- `CommandError(3)` — schema drift in `fail` mode, unsupported materialization transition, materialization-history violation. Means "user action required to proceed".
-- `CommandError(1)` — runtime / connection error.
+- Exit code 2 means a validation failure: an unsupported dialect or option combination,
+  malformed configuration, or a missing required option, such as `unique_key` for
+  `merge`.
+- Exit code 3 means that you must act before the run can continue: schema drift in `fail`
+  mode, or an unsupported change of materialization type.
+- Exit code 1 means a runtime or connection error.
 
-Aside: at the API layer (`runProject`), schema-drift `fail` and unsupported transitions currently throw `CommandError(3)` rather than returning `{ ok: false }` with a per-integration error. CLI exit codes match the thrown `CommandError` code. This is current behavior; future work may align the API and CLI behavior.
+The library function `runProject` doesn't throw for exit code 3. It returns `ok: false`,
+and the failed model appears in `byIntegration[].executionResults` with `status: 'failed'`
+and `exitCode: 3`. The `dogsled model run` command exits with code 3.
 
-## Cross-references
+## Related pages
 
-- `AGENTS.md` and `README.md` cover the YAML schema overview.
-- `docs/tutorials/snowflake-materializations.md` provides a multi-step tutorial.
-- `.agents/skills/dogsled-model-spec/SKILL.md` contains the agent-facing skill.
+- [Model Spec README](../README.md): the YAML schema overview.
+- [Build models](../../../docs/guides/build-models.md): a guide to authoring and running
+  models.
+- [Snowflake materializations tutorial](tutorials/snowflake-materializations.md): a
+  multi-step tutorial.
+- The `dogsled-model-spec` Built-in Skill: the authoring guide for coding agents.

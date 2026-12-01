@@ -1,19 +1,25 @@
 # @bobsled-inc/models
 
-This workspace is bundled inside `@bobsled-inc/dogsled` and is not published on its own. User documentation is in [`docs/`](../../docs/README.md); this README describes the package for contributors.
+The `@bobsled-inc/models` package holds installable model bundles for Dogsled
+integrations. Each bundle turns an integration's resources into source definitions,
+staging models, curated marts, named metrics, and declared relationships that you
+review and commit with the rest of a Dogsled project. This page describes the package
+for contributors.
 
-Installable semantic bundles for Dogsled integrations. Each bundle turns integration
-resources into generated source definitions, staging models, curated marts,
-named metrics, and declared relationships that can be reviewed and committed
-with the rest of a Dogsled project.
+This package is bundled into `@bobsled-inc/dogsled` and isn't published to npm on its
+own; you install bundles with the `dogsled model models` commands.
 
-## Install
+## Where it fits
 
-Install `@bobsled-inc/dogsled`; this code ships inside it.
+Each bundle lives in `marts/<bundle>/`, with a `package.yml` file, a YAML file for
+each mart, and optional `metrics/` and `relationships/` folders. Installation writes
+those definitions to the project's matching Model Spec folders. It also generates the
+source and staging models from the integration's resources in
+`@bobsled-inc/integrations`.
 
 ## Usage
 
-Install a complete bundle through the Dogsled CLI:
+To list the bundles, inspect one, and install it, run the following commands:
 
 ```bash
 dogsled model models list
@@ -21,10 +27,10 @@ dogsled model models info stripe
 dogsled model models install stripe
 ```
 
-Use `--metrics-dir` or `--relationships-dir` with `models install` when the
-project config places semantic metadata outside the default directories.
+When the project keeps metrics or relationships outside the default folders, pass
+`--metrics-dir` or `--relationships-dir` to `models install`.
 
-You can also install bundles programmatically:
+Code in this repository can also install bundles with the library functions:
 
 ```typescript
 import { getModelPackage, installModelPackage, listModelPackages } from '@bobsled-inc/models';
@@ -38,14 +44,22 @@ installModelPackage(github.name, {
 });
 ```
 
-The package includes bundled model definitions under `marts/`. A bundle can
-also include `metrics/` and `relationships/` subdirectories. Installation writes
-those definitions to the project's corresponding Model Spec directories.
+`installModelPackage` is synchronous. With `overwrite: false`, it throws if a target
+file already exists.
 
 ## Development
+
+To build and test the package, run the following commands from the repository root:
 
 ```bash
 pnpm --filter @bobsled-inc/models build
 pnpm --filter @bobsled-inc/models typecheck
 pnpm --filter @bobsled-inc/models test:unit
 ```
+
+## Related documentation
+
+- [Build models](../../docs/guides/build-models.md): SQL models, materializations,
+  seeds, and tests.
+- [Semantic model](../../docs/guides/semantic-model.md): metrics, relationships, and
+  verified queries.
