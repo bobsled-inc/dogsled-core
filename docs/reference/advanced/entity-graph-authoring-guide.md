@@ -1,77 +1,72 @@
-# Entity Graph Authoring Guide
+# Entity graph authoring guide
 
-Dogsled's OSS entity graph workflow is broad enough that operators and coding agents need one place that explains which command to use when. This guide covers the shipped CLI, the recommended authoring loop, and the current simplification roadmap. For the stable ID model used by clustering, crosswalks, clean views, profiles, and survivorship, see [Entity Graph Stable Entity IDs](entity-graph-stable-entity-ids.md).
+This guide maps each entity graph task to the command that does it, and walks through
+the authoring loop from a new resolution spec to served entities. It's for operators
+and coding agents that build and maintain entity graph specs. For an introduction with
+a worked example, see [Entity graph](../../guides/entity-graph.md). For the stable ID
+model that clustering, crosswalks, clean views, profiles, and survivorship share, see
+[Entity graph stable entity IDs](entity-graph-stable-entity-ids.md).
 
-## Status
+In this guide, commands that don't start with `dogsled` are subcommands of
+`dogsled entity-graph`. For every flag, see the
+[CLI reference](../cli.md#dogsled-entity-graph).
 
-### Shipped
+## Command map
 
-| Area                   | Commands                                                                                                                                                                                                                                                                             |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Resolution authoring   | `resolve init`, `resolve validate`, `resolve compile`, `resolve run`, `resolve run --incremental`, `resolve cluster`, `resolve profile`, `resolve report`, `resolve status`, `resolve estimate`, `resolve estimate --incremental`, `resolve inspect pair`, `resolve inspect cluster` |
-| Review workflow        | `review export`, `review list`, `review show`, `review decide`, `review apply`                                                                                                                                                                                                       |
-| Reference data         | `seed validate`, `seed load`, `seed diff`                                                                                                                                                                                                                                            |
-| Survivorship           | `survivorship init`, `survivorship validate`, `survivorship compile`, `survivorship run`, `survivorship inspect`                                                                                                                                                                     |
-| Threshold regression   | `truthset init`, `truthset validate`, `truthset score`, `truthset tune`, `truthset train`                                                                                                                                                                                            |
-| Bounded agent routines | `agent triage`, `agent review-batch`, `agent survivorship-refresh`, `agent truthset-regress`, `agent init-profile`                                                                                                                                                                   |
-| Contract surfaces      | `build`, `status`, `audit list`, `audit verify`                                                                                                                                                                                                                                      |
-| Column-level lineage   | `lineage compile`, `lineage --entity <name> --attribute <attr>`                                                                                                                                                                                                                      |
-| Provenance explain     | `explain --subject entity`                                                                                                                                                                                                                                                           |
-| Mentions + Typed SDK   | `mentions review export`, `dogsled sdk generate`                                                                                                                                                                                                                                     |
-| Privacy and governance | `pii scan`, `forget`, `policy`                                                                                                                                                                                                                                                       |
-| Live access plane      | `get`, `match`, `serve`                                                                                                                                                                                                                                                              |
+The following table lists common tasks and the commands for them:
 
-### Roadmap only
+| Task                                     | Command                                                                | Notes                                                                                                                                                                           |
+| ---------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Start a project from a starter           | `quickstart [ENTITY]`, `scaffold ENTITY`, `fixtures copy NAME`         | `quickstart` inspects and bootstraps a local project. `scaffold` writes resolution, ontology, mention, and relationship specs. `fixtures list` shows the bundled fixtures.      |
+| Start a new resolution spec              | `resolve init ENTITY`                                                  | Scaffolds a baseline YAML in the current spec directory (`entity-graph/` by default).                                                                                           |
+| Validate spec structure                  | `resolve validate [entity...] --json`                                  | Use `--json` for agent consumption.                                                                                                                                             |
+| Inspect compiled SQL before execution    | `resolve compile [entity...] -o ./sql`                                 | Use this before changing warehouse state.                                                                                                                                       |
+| Run standardize, block, score, and route | `resolve run [entity...] --runner ./runner.js --json`                  | Populates `__standardized`, `__candidate_pairs`, `__pair_scores`, and `__review_queue`. With a colocated survivorship spec, also clusters and profiles; see the authoring loop. |
+| Run a delta after a baseline             | `resolve run [entity...] --runner ./runner.js --incremental --json`    | Requires `query(sql)` to read `__resolve_state`; falls back to full on state/spec/watermark mismatch.                                                                           |
+| Check runtime state                      | `resolve status`, `resolve estimate`                                   | `status` gives row counts; `estimate` shows threshold-band volumes.                                                                                                             |
+| Estimate the next delta                  | `resolve estimate --incremental --runner ./runner.js --json`           | Uses resolve-state watermarks to show delta row/pair volume before a run.                                                                                                       |
+| Debug a specific pair or entity cluster  | `resolve inspect pair`, `resolve inspect cluster`, `review show`       | Use these before changing thresholds, review decisions, or stable ID expectations.                                                                                              |
+| Export review work                       | `review export ENTITY --template`                                      | Without `--runner`, the command writes the export SQL. Add a `--runner` with `query(sql)` to get CSV, JSON, or YAML rows.                                                       |
+| Apply one decision programmatically      | `review decide --entity NAME --pair-id ID --decision VALUE`            | `VALUE` is one of `merge`, `not_match`, or `defer`. Prefer for one-off agent actions.                                                                                           |
+| Apply a reviewed file or bundle          | `review apply --input PATH --entity NAME`                              | Accepts CSV, JSON, YAML, or `entity_graph_decision_bundle.v1`. Pass `-` as the path to read from standard input. `--batch-id` sets a stable batch ID for the decisions.         |
+| Split records out of a cluster           | `review unmerge --entity NAME --cluster-id ID --keep RECORD_IDS`       | Keeps the listed records together and splits the rest out. `--dry-run` shows the SQL.                                                                                           |
+| Agent-review the unreviewed gray zone    | `resolve review [entity...] --runner ./runner.js`                      | Model judge from `agent_policy.model` or external reviewer from `agent_policy.reviewer`; `--dry-run` returns the bundle without writing. See [Agent review](#agent-review).     |
+| Rebuild identity outputs after review    | `resolve cluster`, then `resolve profile`                              | `cluster` rebuilds `__golden_record` and `__golden`. `profile` builds `__entity_profile`, `__entity_quality`, and activation projections.                                       |
+| Export document mention review rows      | `mentions review export --runner ./runner.js --json`                   | Run `mentions extract` first. Each row starts with `review_id`, `decision`, and `confidence`, followed by the mention columns.                                                  |
+| Generate a typed SDK                     | `dogsled sdk generate --lang ts --out ./generated/dogsled-sdk`         | Run after profiles are fresh; generated SDK keys match entity spec names.                                                                                                       |
+| Read one golden entity                   | `get --entity NAME --id ENTITY_ID --runner ./runner.js --json`         | Returns the golden profile plus quality and crosswalk context.                                                                                                                  |
+| Lookup/stage/assign one source record    | `match --entity NAME --input ./record.json --mode MODE`                | `lookup` is read-only; `stage`/`assign` mutate `__match_inbox`/identity tables and require valid IDs.                                                                           |
+| Serve the access API locally             | `serve --port 8765 --runner ./runner.js --json`                        | Loopback/read-only by default. Add `--allow-writes` only for trusted local write flows.                                                                                         |
+| Scan source fields for PII               | `pii scan --entity NAME --runner ./runner.js --json`                   | `--apply` writes reviewable Model Spec `pii: true` patches.                                                                                                                     |
+| Erase a source record from graph outputs | `forget --entity NAME --source-ref REF --pk 'JSON' --json`             | Writes a tombstone, purges derived surfaces, and prevents resurrection on future runs.                                                                                          |
+| Start survivorship and truthset specs    | `survivorship init ENTITY`, `truthset init ENTITY`                     | Check them with `survivorship validate` and `truthset validate`.                                                                                                                |
+| Record survivorship decisions            | `survivorship run`, then `survivorship inspect`                        | Run after clustering. `survivorship run` writes the chosen value, source, and strategy for each attribute to `__survivorship_audit`.                                            |
+| Measure or train threshold quality       | `truthset score`, `truthset tune`, then `truthset train`               | `train` emits Fellegi-Sunter `prior`/`m`/`u` estimates from labeled truthsets. `suggest thresholds` proposes thresholds from the same labels.                                   |
+| Ask one agent task what to do next       | `agent triage --json`                                                  | Best entry point for unattended routines.                                                                                                                                       |
+| Propose batch review decisions           | `agent review-batch --entity NAME --mode propose --runner ./runner.js` | Writes a proposal bundle for later `review apply`.                                                                                                                              |
+| Apply batch review decisions             | `agent review-batch --entity NAME --mode apply --runner ./runner.js`   | Only when the task explicitly allows writes.                                                                                                                                    |
+| Refresh downstream golden record outputs | `agent survivorship-refresh`                                           | Uses the current cluster state.                                                                                                                                                 |
+| Regress thresholds against labels        | `agent truthset-regress`                                               | Wrapper around truthset scoring and recommendation flow.                                                                                                                        |
+| Compile attribute lineage to warehouse   | `lineage compile --runner ./runner.js --json`                          | Writes schema-level provenance to `entity_graph.lineage`. Idempotent DELETE+INSERT per entity type.                                                                             |
+| Query lineage for one attribute          | `lineage --entity NAME --attribute ATTR --runner ./runner.js --json`   | Returns the attribute's source tables. `is_complete=false` means a source alias doesn't resolve to a resolution input.                                                          |
+| Explain entity with provenance           | `explain --subject entity --id ENTITY_ID --runner ./runner.js --json`  | Returns rows by section. The `lineage_provenance` section reads `entity_graph.lineage`; see [Entity graph column-level lineage](entity-graph-lineage-guide.md).                 |
+| Compare specs with a Git ref             | `diff [ENTITY...] --base REF`                                          | Shows spec and compiled-output drift. The default base is `origin/main`.                                                                                                        |
 
-The old roadmap references to `quickstart`, `fixtures`, `suggest`, `scaffold`, and `diff` are no longer placeholders; those commands are registered. Before writing docs or prompts for a newer command, verify the registration in `packages/entity-graph/src/index.ts` and the corresponding command file.
+## Authoring loop
 
-See the Recommended Authoring Loop below for end-to-end examples.
+The authoring loop has the following stages. The examples use the `company` entity from
+the example project.
 
-If you are writing docs, prompts, or skills for agents, do not describe those commands as available until they exist in the registered CLI commands.
+### Start from the example project
 
-## Command Map
+Use the
+[B2B company master example](../../../packages/model-spec/examples/entity-graph-b2b-company-master/README.md)
+as the concrete reference. It exercises resolution, review, survivorship, truthsets,
+and agent tasks against one entity.
 
-| Task                                     | Use now                                                                  | Notes                                                                                                                                               |
-| ---------------------------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Start a new resolution spec              | `resolve init <entity>`                                                  | Scaffolds a baseline YAML in the current spec directory (`entity-graph/` by default).                                                               |
-| Validate spec structure                  | `resolve validate [entity...] --json`                                    | Use `--json` for agent consumption.                                                                                                                 |
-| Inspect compiled SQL before execution    | `resolve compile [entity...] -o ./sql`                                   | Use this before changing warehouse state.                                                                                                           |
-| Run stages 1-4                           | `resolve run [entity...] --runner ./runner.js --json`                    | Populates `__standardized`, `__candidate_pairs`, `__pair_scores`, and `__review_queue`.                                                             |
-| Run a delta after a baseline             | `resolve run [entity...] --runner ./runner.js --incremental --json`      | Requires `query(sql)` to read `__resolve_state`; falls back to full on state/spec/watermark mismatch.                                               |
-| Check runtime state                      | `resolve status`, `resolve estimate`                                     | `status` gives row counts; `estimate` shows threshold-band volumes.                                                                                 |
-| Estimate the next delta                  | `resolve estimate --incremental --runner ./runner.js --json`             | Uses resolve-state watermarks to show delta row/pair volume before a run.                                                                           |
-| Debug a specific pair or entity cluster  | `resolve inspect pair`, `resolve inspect cluster`, `review show`         | Use these before changing thresholds, review decisions, or stable ID expectations.                                                                  |
-| Export review work                       | `review export ... --template`                                           | Add `--runner` plus `query(sql)` when you want materialized CSV, JSON, or YAML.                                                                     |
-| Apply one decision programmatically      | `review decide --entity <name> --pair-id <id> --decision <value>`        | `<value>` is one of `merge`, `not_match`, `defer`, or `escalate`. Prefer for one-off agent actions.                                                 |
-| Apply a reviewed file or bundle          | `review apply --input <path> --entity <name>`                            | Accepts CSV, JSON, YAML, or `entity_graph_decision_bundle.v1`. Pass `-` as the path to read from stdin.                                             |
-| Apply a previously imported batch        | `review apply --batch-id <batch> --entity <name>`                        | Re-apply a batch already loaded into `__review_decisions` without re-uploading the file.                                                            |
-| Agent-review the unreviewed gray zone    | `resolve review [entity...] --runner ./runner.js`                        | Model judge from `agent_policy.model` or external reviewer from `agent_policy.reviewer`; `--dry-run` returns the bundle without writing. See below. |
-| Rebuild identity outputs after review    | `resolve cluster`, then `resolve profile`                                | `profile` materializes `__entity_profile` and `__entity_quality`.                                                                                   |
-| Export document mention review rows      | `mentions review export --runner ./runner.js --json`                     | Run `mentions extract` first; then emits the model-review envelope plus mention columns.                                                            |
-| Generate a typed SDK                     | `dogsled sdk generate --lang ts --out ./generated/dogsled-sdk`           | Run after profiles are fresh; generated SDK keys match entity spec names.                                                                           |
-| Read one golden entity                   | `get --entity <name> --id <entity_id> --runner ./runner.js --json`       | Returns the golden profile plus quality and crosswalk context.                                                                                      |
-| Lookup/stage/assign one source record    | `match --entity <name> --input ./record.json --mode <mode>`              | `lookup` is read-only; `stage`/`assign` mutate `__match_inbox`/identity tables and require valid IDs.                                               |
-| Serve the access API locally             | `serve --port 8765 --runner ./runner.js --json`                          | Loopback/read-only by default. Add `--allow-writes` only for trusted local write flows.                                                             |
-| Scan source fields for PII               | `pii scan --entity <name> --runner ./runner.js --json`                   | `--apply` writes reviewable Model Spec `pii: true` patches.                                                                                         |
-| Erase a source record from graph outputs | `forget --entity <name> --source-ref <ref> --pk '<json>' --json`         | Writes a tombstone, purges derived surfaces, and prevents resurrection on future runs.                                                              |
-| Build golden records                     | `survivorship run`, then `survivorship inspect`                          | Run after clustering.                                                                                                                               |
-| Measure or train threshold quality       | `truthset score`, `truthset tune`, then `truthset train`                 | `train` emits Fellegi-Sunter `prior`/`m`/`u` estimates from labeled truthsets.                                                                      |
-| Ask one agent task what to do next       | `agent triage --json`                                                    | Best entry point for unattended routines.                                                                                                           |
-| Propose batch review decisions           | `agent review-batch --entity <name> --mode propose --runner ./runner.js` | Default mode. Writes a proposal bundle for later `review apply`.                                                                                    |
-| Apply batch review decisions             | `agent review-batch --entity <name> --mode apply --runner ./runner.js`   | Only when the task explicitly allows writes.                                                                                                        |
-| Refresh downstream golden record outputs | `agent survivorship-refresh`                                             | Uses the current cluster state.                                                                                                                     |
-| Regress thresholds against labels        | `agent truthset-regress`                                                 | Wrapper around truthset scoring and recommendation flow.                                                                                            |
-| Compile attribute lineage to warehouse   | `lineage compile --runner ./runner.js --json`                            | Writes schema-level provenance to `entity_graph.lineage`. Idempotent DELETE+INSERT per entity type.                                                 |
-| Query lineage for one attribute          | `lineage --entity <name> --attribute <attr> --runner ./runner.js --json` | Returns upstream source columns. `is_complete=false` means source is opaque (raw SQL).                                                              |
-| Explain entity with provenance           | `explain --subject entity --entity-id <id> --runner ./runner.js --json`  | Includes a `lineage_provenance` block per attribute when lineage rows exist.                                                                        |
+### Author and validate
 
-## Recommended Authoring Loop
-
-### 1. Start from the example project
-
-Use [`packages/model-spec/examples/entity-graph-b2b-company-master/README.md`](../../../packages/model-spec/examples/entity-graph-b2b-company-master/README.md) as the concrete reference. It exercises resolution, review, survivorship, truthsets, and agent tasks against one entity.
-
-### 2. Author and validate
+To create, validate, and compile a resolution spec, run the following commands:
 
 ```bash
 dogsled entity-graph resolve init company
@@ -79,35 +74,51 @@ dogsled entity-graph resolve validate company --json
 dogsled entity-graph resolve compile company -o ./sql
 ```
 
-If you are iterating on seeds too, validate them before the first warehouse run:
+If you're changing seeds too, validate them before the first warehouse run:
 
 ```bash
 dogsled model seed validate --json
-dogsled model seed load --runner ./runner.js --json
+dogsled model seed load --runner ./runner.js --dialect DIALECT --json
 ```
 
-### 3. Run and inspect
+Replace `DIALECT` with the SQL dialect of the warehouse that the runner connects to,
+such as `duckdb` or `snowflake`.
+
+### Run and inspect
+
+To run resolution and inspect the results, run the following commands:
 
 ```bash
 dogsled entity-graph resolve run company --runner ./runner.js --json
 dogsled entity-graph resolve status company --runner ./runner.js --json
 dogsled entity-graph resolve estimate company --runner ./runner.js --json
-dogsled entity-graph resolve inspect pair --entity company --pair-id <pair_id> --runner ./runner.js --json
-dogsled entity-graph resolve inspect cluster --entity company --entity-id <entity_id> --runner ./runner.js --json
+dogsled entity-graph resolve inspect pair --entity company --pair-id PAIR_ID --runner ./runner.js --json
+dogsled entity-graph resolve inspect cluster --entity company --entity-id ENTITY_ID --runner ./runner.js --json
 ```
 
-Use `resolve inspect pair` when you need pair-level context and `review show` when you want the review-facing rendering of that same pair.
+When a survivorship spec for the entity sits in the spec directory, as in the example
+project, `resolve run` also runs clustering, profiling, and survivorship after
+threshold routing. To stop after routing, pass `--without-survivorship`.
 
-After the first full run has written `<entity>__resolve_state`, use incremental mode for ordinary refreshes:
+Use `resolve inspect pair` for pair-level context and `review show` for the
+review-facing view of the same pair.
+
+After the first full run writes `ENTITY__resolve_state`, use incremental mode for
+ordinary refreshes:
 
 ```bash
 dogsled entity-graph resolve estimate company --runner ./runner.js --incremental --json
 dogsled entity-graph resolve run company --runner ./runner.js --incremental --json
 ```
 
-Read the returned `mode` and `mode_reason` fields. A requested incremental run legitimately compiles as full when the baseline state is missing, the spec fingerprint changed, or an input cannot produce a safe delta watermark.
+Read the returned `mode` and `mode_reason` fields. A run that you request as
+incremental runs in full when the baseline state is missing, the spec fingerprint
+changed, or an input can't produce a safe delta watermark.
 
-### 4. Review and cluster
+### Review and cluster
+
+To review pairs, cluster, build profiles, extract mentions, and generate the SDK, run
+the following commands:
 
 ```bash
 dogsled entity-graph review export company --template --format csv --runner ./runner.js --output ./review/company_queue.csv
@@ -119,31 +130,45 @@ dogsled entity-graph mentions review export --runner ./runner.js --schema entity
 dogsled sdk generate --lang ts --out ./generated/dogsled-sdk --json
 ```
 
-Use `review list` or `review decide` when an agent should make a few explicit decisions instead of producing a whole file.
+Use `review list` or `review decide` when an agent should make a few explicit
+decisions instead of producing a whole file.
 
-### 4.5. Use the access plane for live reads and record intake
+### Read and match live records
+
+To read entities and match incoming records, run the following commands:
 
 ```bash
-dogsled entity-graph get --entity company --id <entity_id> --runner ./runner.js --json
+dogsled entity-graph get --entity company --id ENTITY_ID --runner ./runner.js --json
 dogsled entity-graph match --entity company --input ./record.json --mode lookup --runner ./runner.js --json
 dogsled entity-graph match --entity company --input ./record.json --mode stage --runner ./runner.js --json
 dogsled entity-graph serve --port 8765 --runner ./runner.js --json
 ```
 
-`match` records must include the selected input's `id_fields` as non-null scalar values. Use `source_ref` or `_source_ref` in the record when multiple inputs could match the same field shape. `serve` is loopback and read-only by default; `assign`/`stage` over HTTP require `--allow-writes`, and remote binds require both `--allow-remote` and `DOGSLED_ENTITY_GRAPH_ALLOW_REMOTE=1`.
+A `match` record must include the selected input's `id_fields` as non-null scalar
+values. When several inputs could match the same field shape, add `source_ref` or
+`_source_ref` to the record. `serve` binds to loopback and is read-only by default.
+`assign` and `stage` over HTTP need `--allow-writes`, and a non-loopback bind needs both
+`--allow-remote` and `DOGSLED_ENTITY_GRAPH_ALLOW_REMOTE=1`.
 
-### 5. Inspect stable IDs
+### Inspect stable IDs
 
-After `resolve cluster`, the serving ID is `entity_id`. `cluster_id` remains as a compatibility alias for current outputs, and `component_id` is the current connected-component topology ID for debugging.
+After `resolve cluster`, the serving ID is `entity_id`. `cluster_id` is a compatibility
+alias for `entity_id`, and `component_id` identifies the connected component, which
+helps with debugging.
 
 ```bash
 dogsled entity-graph resolve cluster company --runner ./runner.js --json
-dogsled entity-graph resolve inspect cluster --entity company --entity-id <entity_id> --runner ./runner.js --json
+dogsled entity-graph resolve inspect cluster --entity company --entity-id ENTITY_ID --runner ./runner.js --json
 ```
 
-The cluster JSON includes `entity_id_summary` counts for new, reused, merged, split, and reactivated IDs. Use the dedicated [stable entity ID reference](entity-graph-stable-entity-ids.md) when you need to explain merge aliases, reviewed splits, reactivation, or clean-view metadata columns such as `ENTITY_GRAPH_ENTITY_ID`.
+The cluster JSON includes `entity_id_summary` counts for new, reused, merged, split,
+and reactivated IDs. To explain merge aliases, reviewed splits, reactivation, or
+clean-view metadata columns such as `ENTITY_GRAPH_ENTITY_ID`, see
+[Entity graph stable entity IDs](entity-graph-stable-entity-ids.md).
 
-### 6. Build serving surfaces
+### Build serving tables
+
+To build the serving tables and check them, run the following commands:
 
 ```bash
 dogsled entity-graph build company --runner ./runner.js --json
@@ -153,15 +178,17 @@ dogsled entity-graph survivorship run company --runner ./runner.js --json
 dogsled entity-graph survivorship inspect company --runner ./runner.js --json
 ```
 
-`build` refreshes the per-entity identity tables, colocated survivorship specs, and the shared `entity_graph.*` contract surfaces. Use `audit list --cluster-id <id>` when you need the mutation chain for a cluster.
+`build` refreshes the identity tables for each entity, runs colocated survivorship
+specs, and refreshes the shared `entity_graph.*` contract tables. To see the mutation
+history of a cluster, run `audit list --cluster-id ID`.
 
-The runtime overview report is intentionally the only packaged report in Drop 1:
+The overview report is the only built-in report:
 
 ```bash
 dogsled entity-graph resolve report overview --entity company --runner ./runner.js --format markdown
 ```
 
-Other report shapes can be queried directly from the contract surfaces:
+For other reports, query the contract tables directly:
 
 ```sql
 -- Quality distribution
@@ -185,7 +212,13 @@ WHERE rd.pair_id IS NULL
 GROUP BY threshold_band;
 ```
 
-### 7. Regress thresholds with labels
+The contract tables prefix `entity_type` with the name of the spec directory, such as
+`entity-graph.company`, so the queries match on the suffix.
+
+### Regress thresholds with labels
+
+To score, tune, and train thresholds against labeled pairs, run the following
+commands:
 
 ```bash
 dogsled entity-graph truthset score company --runner ./runner.js --json
@@ -193,11 +226,13 @@ dogsled entity-graph truthset tune company --runner ./runner.js --json
 dogsled entity-graph truthset train company --runner ./runner.js --json
 ```
 
-Truthset output is advisory. Treat tuned thresholds and trained Fellegi-Sunter weights as inputs to a reviewed spec change.
+Truthset output is advisory. Treat tuned thresholds and trained Fellegi-Sunter weights
+as inputs to a reviewed spec change.
 
-## Agent Workflow
+## Agent workflow
 
-Use the `agent` command group when the task is intentionally bounded and you want one invocation to return a next action or artifact bundle.
+Use the `agent` command group when a task is bounded and you want one command to return
+a next action or a bundle of outputs:
 
 ```bash
 dogsled entity-graph agent triage company --runner ./runner.js --json
@@ -206,29 +241,35 @@ dogsled entity-graph agent survivorship-refresh company --runner ./runner.js --j
 dogsled entity-graph agent truthset-regress company --runner ./runner.js --json
 ```
 
-Rules for agents:
+Follow these rules when an agent runs these commands:
 
-- Prefer `--json` on every entity graph command that feeds another agent or script.
-- Default `agent review-batch` to `--mode propose`.
-- Use repo-native profiles under `entity-graph/agent/*.yml` when a repo already carries policy, limits, or output paths.
-- Keep low-level primitives as the source of truth. The `agent` commands are wrappers, not a replacement API.
+- Pass `--json` to every entity graph command whose output feeds another agent or
+  script.
+- Run `agent review-batch` with `--mode propose` unless the task allows writes.
+- When a repository already defines policy, limits, or output paths, use its profiles
+  under `entity-graph/agent/*.yml`.
+- Treat the low-level commands as the source of truth. The `agent` commands wrap them;
+  they don't replace them.
 
-## Agent Review (model judge)
+## Agent review
 
-`resolve review` is the separately callable review phase between `resolve run`
-(threshold routing fills `__review_queue`) and `resolve cluster` (applied
-merges fold into golden records). It fetches the unreviewed gray-zone pairs,
-has an LLM judge adjudicate each one (`merge` / `not_match` / `defer`), and
-writes the decisions through the same confidence gate as `review apply`:
-confidence at/above `agent_policy.auto_apply_threshold` lands as `applied`,
-below it as `proposed` (human confirmation), and `defer` as `deferred`.
-`resolve run`'s default behavior never changes — review only happens when you
-invoke it.
+`resolve review` is a separate review step between `resolve run`, whose threshold
+routing fills `__review_queue`, and `resolve cluster`, which folds applied merges into
+golden records. It fetches the unreviewed pairs in the review band, asks a model judge
+to decide each one (`merge`, `not_match`, or `defer`), and writes the decisions through
+the same confidence gate as `review apply`:
 
-Configuration lives in the resolution spec plus a `dogsled.yml` model role:
+- A decision whose confidence reaches `agent_policy.auto_apply_threshold` (default
+  0.75) lands as `applied`.
+- A decision with lower confidence lands as `proposed`, for a person to confirm.
+- A `defer` decision lands as `deferred`.
+
+`resolve run` doesn't review pairs; review happens only when you run `resolve review`.
+
+You configure review in the resolution spec and a model role in `dogsled.yml`:
 
 ```yaml
-# entity-graph/<entity>_resolution.yml
+# entity-graph/ENTITY_resolution.yml
 agent_policy:
   enabled: true # required for resolve review to run
   model: reviewer # role name resolved against platform.models
@@ -253,30 +294,33 @@ platform:
       api_key: $ANTHROPIC_API_KEY # env indirection — never a literal
 ```
 
+To run the judge without writing, then write the decisions, then fold applied merges
+into the clusters, run the following commands:
+
 ```bash
 dogsled entity-graph resolve review company --runner ./runner.js --dry-run --json  # judge runs, nothing written
 dogsled entity-graph resolve review company --runner ./runner.js                   # gated decisions written
 dogsled entity-graph resolve cluster company --runner ./runner.js                  # applied merges fold in
 ```
 
-Semantics worth knowing:
+The review step behaves as follows:
 
-- **Fail-soft.** Judge problems (provider errors, schema violations, budget
-  stops) never fail the run: affected pairs come back as `defer` with a
-  warning, and pairs never reached stay in the queue for the next run.
-- **Deterministic.** Temperature 0, structured output schema, stable batch
-  ordering; pairs with any existing decision are skipped.
-- **Panel-aware.** When `agent_policy.panel` is enabled, panel roles are
-  resolved against `platform.models` and reviewed through the existing
-  multi-model consensus machinery.
-- **Programmatic.** `reviewResolveProject(...)` in
-  `@bobsled-inc/entity-graph/api` is the same phase for hosts, with an
-  injectable `llmClient` override that bypasses `agent_policy` entirely.
+- **Fail-soft.** Judge problems, such as provider errors, schema violations, and
+  budget stops, never fail the run. The affected pairs come back as `defer` with a
+  warning, and pairs that the run didn't reach stay in the queue for the next run.
+- **Deterministic.** The judge uses temperature 0, a structured output schema, and a
+  stable batch order. The step skips pairs that already have a decision.
+- **Panel-aware.** When `agent_policy.panel` is enabled, a panel of model roles from
+  `platform.models` reviews the pairs and decides by consensus.
+- **Programmatic.** `reviewResolveProject(...)` in `@bobsled-inc/entity-graph/api`
+  runs the same step for host applications. It accepts an `llmClient` override that
+  bypasses `agent_policy` entirely. `@bobsled-inc/entity-graph` is a workspace package
+  that's bundled inside `@bobsled-inc/dogsled` and isn't published on its own.
 
-### External reviewer (bring your own agent)
+### External reviewer
 
-Instead of the in-dogsled model judge, `agent_policy.reviewer` ships each batch
-of pairs to an agent you host (`kind: http`) or run locally (`kind: command`):
+Instead of the built-in model judge, `agent_policy.reviewer` sends each batch of pairs
+to an agent that you host (`kind: http`) or run locally (`kind: command`):
 
 ```yaml
 agent_policy:
@@ -292,17 +336,18 @@ agent_policy:
     # command: 'node my-reviewer.mjs'
 ```
 
-When `reviewer` is set it wins over `model`/`panel`; its decisions land with
-`decision_source: 'agent'` (the model judge writes `'agent_auto'`) and flow
-through the same confidence gate. A reviewer that times out, crashes, or
-returns garbage never fails the run — undecided pairs stay queued and the run
-finishes with warnings. The full wire contract (request/response JSON, both
-transports, failure semantics) lives in
-[`docs/reference/advanced/entity-graph-reviewer-contract.md`](entity-graph-reviewer-contract.md).
+When you set `reviewer`, it takes precedence over `model` and `panel`. Its decisions
+land with `decision_source: 'agent'`, and the model judge's decisions land with
+`'agent_auto'`. Both go through the same confidence gate. A reviewer that times out,
+crashes, or returns invalid output never fails the run: undecided pairs stay in the
+queue, and the run finishes with warnings. For the request and response JSON, both
+transports, and failure behavior, see the
+[Entity graph external reviewer contract](entity-graph-reviewer-contract.md).
 
-### Judge tier (`agent_policy.judge`)
+### Judge tier
 
-`agent_policy.judge` pins which lane serves the review phase, per entity:
+`agent_policy.judge` chooses which kind of judge serves the review step for each
+entity:
 
 ```yaml
 agent_policy:
@@ -313,45 +358,50 @@ agent_policy:
     command: 'node my-reviewer.mjs'
 ```
 
-- **absent (default → model)** — today's precedence, unchanged: an external
-  reviewer still wins when configured, otherwise the model judge / panel serves.
-  Every existing spec keeps working.
-- **`model`** — pin the in-dogsled model judge; an external `reviewer` or
-  `reviewerOverride` is ignored and the ignore is warned about (a host-injected
-  `llmClient` remains the explicit exception). Use it to guarantee an entity is
-  never routed to a managed agent tier.
-- **`agent`** — require an external/tool-using reviewer. With no `reviewer`
-  configured (and no host override) the phase skips with
-  `skipped_reason: 'no_judge_configured'` and a warning naming the missing piece
-  — it never silently falls back to the model judge.
+The `judge` field takes the following values:
 
-A host-injected `llmClient` still wins over any tier (the programmatic escape
-hatch). Skips are fail-soft: the queue is left intact and the run stays green.
+- **Omitted (the default, `model`).** An external reviewer serves the step when one is
+  configured. Otherwise, the model judge or panel serves it.
+- **`model`.** Always use the built-in model judge. Dogsled ignores an external
+  `reviewer` or `reviewerOverride` and warns about it, but a host-injected `llmClient`
+  still applies. Use this value to keep an entity away from external agents.
+- **`agent`.** Require an external reviewer. With no `reviewer` and no host override,
+  the step skips with `skipped_reason: 'no_judge_configured'` and a warning that names
+  the missing setting. It never falls back to the model judge.
 
-## Runner Requirements
+A host-injected `llmClient` takes precedence over every tier. Skips are fail-soft: the
+queue stays as it was and the run succeeds.
 
-| Capability                       | Needed for                                                                                                                                                                                                                                                                                                                                                                                  |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run(sql)`                       | `resolve run`, `resolve cluster`, `resolve profile`, `review apply`, `review decide`, `seed load`, `survivorship run`, `agent review-batch --mode apply`, `agent survivorship-refresh`                                                                                                                                                                                                      |
-| `query(sql)`                     | `review export --runner`, `review list`, `review show`, `resolve status`, `resolve estimate`, `resolve estimate --incremental`, `resolve run --incremental`, `resolve inspect pair`, `resolve inspect cluster`, `get`, `match --mode lookup`, `serve` read endpoints, `survivorship inspect`, `truthset score`, `truthset tune`, `truthset train`, `agent triage`, `agent truthset-regress` |
-| `run(sql)` and `query(sql)`      | `resolve review`, `match --mode stage`, `match --mode assign`, `forget`, `serve --allow-writes`, PII scan with warehouse samples                                                                                                                                                                                                                                                            |
-| Both `run(sql)` and `query(sql)` | Best default for any shared `runner.js` used across the full entity graph loop                                                                                                                                                                                                                                                                                                              |
+## Runner requirements
 
-## Related Docs and Skills
+Commands that take `--runner` need a SQL runner module that exports `run(sql)`,
+`query(sql)`, or both. The following table shows which commands need which function:
 
-- External reviewer contract: [`docs/reference/advanced/entity-graph-reviewer-contract.md`](entity-graph-reviewer-contract.md)
-- Column lineage guide: [`docs/reference/advanced/entity-graph-lineage-guide.md`](entity-graph-lineage-guide.md)
-- Entity graph overview: [`docs/guides/entity-graph.md`](../../guides/entity-graph.md)
-- Mention extraction guide: [`docs/reference/advanced/mention-extraction.md`](mention-extraction.md)
-- SDK codegen guide: [`docs/reference/advanced/sdk-codegen.md`](sdk-codegen.md)
-- MCP `read_source` guide: [`docs/reference/advanced/mcp-read-source.md`](mcp-read-source.md)
-- Package docs: [`packages/model-spec/README.md`](../../../packages/model-spec/README.md)
-- Model profiler quick start: [`packages/model-spec/docs/profiler-quickstart.md`](../../../packages/model-spec/docs/profiler-quickstart.md)
-- Model profiler user guide: [`packages/model-spec/docs/profiler-user-guide.md`](../../../packages/model-spec/docs/profiler-user-guide.md)
-- Package agent manual: [`packages/model-spec/AGENTS.md`](../../../packages/model-spec/AGENTS.md)
-- Stable ID reference: [`docs/reference/advanced/entity-graph-stable-entity-ids.md`](entity-graph-stable-entity-ids.md)
-- host agent skills package: [`packages/skills/README.md`](../../../packages/skills/README.md)
-- Example project: [`packages/model-spec/examples/entity-graph-b2b-company-master/README.md`](../../../packages/model-spec/examples/entity-graph-b2b-company-master/README.md)
-- Profiler skill: [`.agents/skills/model-profiler/SKILL.md`](../../../.agents/skills/model-profiler/SKILL.md)
-- Operational skill: [`.agents/skills/entity-graph-resolve/SKILL.md`](../../../.agents/skills/entity-graph-resolve/SKILL.md)
-- Authoring skill: [`.agents/skills/entity-graph-authoring/SKILL.md`](../../../.agents/skills/entity-graph-authoring/SKILL.md)
+| Capability                  | Needed for                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run(sql)`                  | `resolve run`, `resolve cluster`, `resolve profile`, `review apply`, `review decide`, `dogsled model seed load`, `survivorship run`, `forget`, `lineage compile`                                                                                                                                                                                                                |
+| `query(sql)`                | `review export` (for rows instead of SQL), `review list`, `review show`, `resolve status`, `resolve estimate`, `resolve inspect pair`, `resolve inspect cluster`, `get`, `match --mode lookup`, `serve` read endpoints, `survivorship inspect`, `truthset score`, `truthset tune`, `truthset train`, `agent triage`, `agent truthset-regress`, `pii scan`, `lineage`, `explain` |
+| `run(sql)` and `query(sql)` | `resolve run --incremental`, `resolve review`, `match --mode stage`, `match --mode assign`, `serve --allow-writes`, `agent review-batch`, `agent survivorship-refresh`, `review feedback`                                                                                                                                                                                       |
+
+A shared runner module that exports both functions works for every command in the loop.
+
+## Related pages
+
+- [Entity graph](../../guides/entity-graph.md): an introduction with a worked example.
+- [Entity graph external reviewer contract](entity-graph-reviewer-contract.md): bring
+  your own review agent.
+- [Entity graph column-level lineage](entity-graph-lineage-guide.md): compile and query
+  attribute lineage.
+- [Entity graph stable entity IDs](entity-graph-stable-entity-ids.md): how IDs survive
+  merges and splits.
+- [Mention extraction](mention-extraction.md), [SDK generation](sdk-codegen.md), and
+  [MCP read_source](mcp-read-source.md): link documents to entities and serve them.
+- [Model Spec package](../../../packages/model-spec/README.md) and its
+  [agent guide](../../../packages/model-spec/AGENTS.md).
+- [Model profiler quick start](../../../packages/model-spec/docs/profiler-quickstart.md)
+  and [Model profiler user guide](../../../packages/model-spec/docs/profiler-user-guide.md).
+- [Skills package](../../../packages/skills/README.md) and the
+  [model profiler](../../../.agents/skills/model-profiler/SKILL.md),
+  [entity graph resolve](../../../.agents/skills/entity-graph-resolve/SKILL.md), and
+  [entity graph authoring](../../../.agents/skills/entity-graph-authoring/SKILL.md)
+  skills.

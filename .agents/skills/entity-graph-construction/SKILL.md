@@ -27,9 +27,11 @@ and **`relationship_extraction`**.
 > **Hard prerequisites — construction runs LAST, in strict order.** Each phase
 > consumes the prior phase's materialized output:
 >
-> 1. **Documents chunked** — `<resource>__chunks` exist. Author this with
->    **`add-file-storage-source`** (parse + token-chunk + embed). Mention
->    candidate retrieval needs the chunk embeddings.
+> 1. **Documents chunked** — a `__chunks` table exists in the schema that you pass with
+>    `--schema`, with `chunk_id`, `chunk_text` (or `text`), `document_id`, and
+>    `document_version_id` columns. File ingest with **`add-file-storage-source`**
+>    (parse + token-chunk) writes `<resource>__chunks`; create `__chunks` as a view over
+>    it. Mention candidate retrieval uses string similarity, so it needs no embeddings.
 > 2. **Entities resolved** — `__entity_profile` materialized. Author + run this
 >    with **`entity-resolution`** (`resolve → cluster → profile`). Mentions
 >    resolve a surface form to an `entity_id` against this table.
@@ -192,6 +194,9 @@ platform:
     per_source_rpm: 60
 ```
 
+Dogsled accepts `per_source_rpm` but doesn't apply it: mention extraction allows 60
+requests per minute for each source.
+
 Roles are swappable (`provider: anthropic` / `openai` / `bedrock`) with no spec
 changes — `moonshotai/kimi-k2` via OpenRouter is the documented default for
 extraction. Secrets are env-var indirection (`$OPENROUTER_API_KEY`), never raw.
@@ -230,7 +235,8 @@ evidence). Read public edges from `__entity_relationship`, never the internal
 
 ## Quality checklist
 
-- Prerequisites met: `<resource>__chunks` exist (with embeddings) and
+- Prerequisites met: `SCHEMA.__chunks` exists (for example, a view over
+  `<resource>__chunks`) and
   `__entity_profile` is materialized **before** running construction.
 - Every spec is `spec_version: '0.2'`, flat under `entity-graph/`, with the
   right `type:` discriminant.
@@ -249,7 +255,8 @@ evidence). Read public edges from `__entity_relationship`, never the internal
 ## Related skills
 
 - **`add-file-storage-source`** — upstream: parse, token-chunk, and embed
-  documents into `<resource>__chunks`, the input for mention extraction.
+  documents into `<resource>__chunks`, which feeds the `__chunks` table that mention
+  extraction reads.
 - **`entity-resolution`** — upstream: resolve entities into `__entity_profile`,
   the table mentions resolve against. Construction runs only after this.
 - **`dogsled-model-spec`** — the broader data-model reference for the tables involved.

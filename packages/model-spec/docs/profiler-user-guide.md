@@ -1,73 +1,96 @@
-# Model Profiler User Guide
+# Model profiler user guide
 
-The model profiler is a read-only diagnostic command for Dogsled/Model Spec projects. It samples warehouse data, infers likely column meaning, and returns confidence-scored evidence that agents and humans can review before changing specs.
+The model profiler is a read-only diagnostic command for Dogsled projects. It samples
+warehouse data, infers what each column probably means, and returns confidence-scored
+evidence that people and coding agents can review before they change specs. For a
+tutorial, see [Profile a table](profiler-quickstart.md).
 
-## Command Surface
+## Command syntax
+
+The profiler has two forms:
 
 ```bash
-dogsled model profile <table> [options]
-dogsled model profile suggest cleaning <table> [options]
+dogsled model profile TABLE [options]
+dogsled model profile suggest cleaning TABLE [options]
 ```
 
-Options:
+Replace `TABLE` with a source reference, a model name, or a table identifier. For more
+information, see [Table resolution](#table-resolution).
 
-| Option                      | Description                                                                                                                    |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `--integration <handle>`    | Select one integration. Required when the project has multiple integrations.                                                   |
-| `--runner <path>`           | Use a custom query-capable runner module instead of constructing one from the integration.                                     |
-| `--secrets <path>`          | YAML secret overlay used when constructing the integration runner.                                                             |
-| `--sample-size <rows>`      | Number of rows to sample. Defaults to `500`; maximum is `100000`.                                                              |
-| `--confidence-min <number>` | Keep only inferences, candidates, and suggestions at or above this confidence. Accepts values from `0` to `1`, including `.5`. |
-| `--json`                    | Emit one JSONL-compatible payload. Auto-activates in CI, non-TTY output, or `DOGSLED_OUTPUT_FORMAT=json`.                      |
-| `--quiet`                   | Suppress human status logs. JSON mode also suppresses human logs.                                                              |
+The command accepts the following options:
 
-## What The Profiler Queries
+| Option                    | Description                                                                                                                                                  |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--integration HANDLE`    | Selects one integration. Required when the project has more than one integration.                                                                            |
+| `--runner PATH`           | Uses a custom runner module instead of a runner that Dogsled builds from the integration.                                                                    |
+| `--secrets PATH`          | A YAML file that overlays environment values when Dogsled builds the integration runner.                                                                     |
+| `--sample-size ROWS`      | The number of rows to sample. The default is `500`, and the maximum is `100000`.                                                                             |
+| `--confidence-min NUMBER` | Keeps only the inferences, candidates, and suggestions that have at least this confidence. Accepts a number from `0` to `1`, such as `.5`.                   |
+| `--json`                  | Prints one JSON line. JSON is also the default when standard output isn't a terminal, when `CI` is `1` or `true`, or when `DOGSLED_OUTPUT_FORMAT` is `json`. |
+| `-q`, `--quiet`           | Suppresses human status logs. JSON output also suppresses them.                                                                                              |
 
-For each profiled table, the command issues:
+## Queries that the profiler runs
+
+For each profiled table, the command runs the following statements:
 
 ```sql
-SELECT COUNT(*) AS row_count FROM <resolved_table>;
-SELECT * FROM <resolved_table> LIMIT <sample_size>;
+SELECT COUNT(*) AS row_count FROM RESOLVED_TABLE;
+SELECT * FROM RESOLVED_TABLE LIMIT SAMPLE_SIZE;
 ```
 
-When profiling a Model Spec model that has `columns[].references`, the command also samples referenced target models so FK inference can compare observed values.
+Replace the following:
 
-All table identifiers are quoted per dialect. Profiler v1 accepts simple one-, two-, or three-part identifiers. It rejects unsafe table identifier text instead of passing raw SQL through.
+- `RESOLVED_TABLE`: the table that the profiler resolved, quoted for the dialect.
+- `SAMPLE_SIZE`: the value of `--sample-size`.
 
-## Table Resolution
+The sample is the first rows that the warehouse returns, not a random sample. When you
+profile a model that has `columns[].references`, the command also samples the referenced
+models, so that foreign key inference can compare the observed values.
 
-The `<table>` argument is resolved in this order:
+The profiler accepts one-, two-, or three-part identifiers whose parts are simple names.
+It rejects any other text instead of passing raw SQL to the warehouse.
 
-1. Exact Model Spec source ref, such as `ecom.raw_customers`.
-2. Model Spec model name, such as `fct_orders`.
-3. Fuzzy source match by source name or physical table leaf, such as `raw_customers`.
-4. Direct physical table ref, such as `RAW.RAW_CUSTOMERS`.
+## Table resolution
 
-Prefer source refs or model names when they exist. They carry column metadata from YAML and let the profiler reuse model `references` for FK target sampling.
+The profiler resolves the `TABLE` argument in the following order:
 
-## Runner Requirements
+1. An exact source reference, such as `ecom.raw_customers`.
+1. A model name, such as `fct_orders`.
+1. A source name or a physical table name that matches, such as `raw_customers`. If more
+   than one source matches, the command fails and asks for the full source reference.
+1. A physical table reference, such as `RAW.RAW_CUSTOMERS`.
 
-The profiler needs a runner with:
+Prefer a source reference or a model name. They carry the column metadata from your YAML
+and let the profiler use a model's `references` to sample foreign key targets.
+
+## Runner requirements
+
+If you omit `--runner`, the command resolves the active integration through
+`@bobsled-inc/connections`. Use `--secrets` when the integration uses environment
+placeholders and you want a local YAML file to supply the values.
+
+A custom runner module exports a `run` function, which every runner module needs, and a
+`query` function that the profiler calls. It can also export a `close` function:
 
 ```ts
 query(sql: string): Promise<Array<Record<string, unknown>>>;
 close?(): Promise<void> | void;
 ```
 
-If `--runner` is omitted, the command resolves the active integration through `@bobsled-inc/connections`. Use `--secrets` when the integration uses env-var placeholders and you want a local YAML overlay.
-
 Custom runner modules are useful for tests, demos, and adapter development:
 
 ```js
+export async function run() {}
+
 export async function query(sql) {
   if (/COUNT\(\*\)/i.test(sql)) return [{ row_count: 100 }];
   return [{ id: 'c1', email: 'ops@example.com' }];
 }
 ```
 
-## Output Shape
+## Output shape
 
-`model profile` JSON output:
+The `model profile` command prints the following JSON:
 
 ```json
 {
@@ -85,7 +108,7 @@ export async function query(sql) {
 }
 ```
 
-`model profile suggest cleaning` JSON output:
+The `model profile suggest cleaning` command prints the following JSON:
 
 ```json
 {
@@ -96,69 +119,95 @@ export async function query(sql) {
 }
 ```
 
-YAML output contains the same report or suggestion payload without the JSON wrapper.
+YAML output has the same report or suggestion payload without the JSON wrapper.
 
-## Column Inferences
+## Column inferences
 
-Each column includes:
+Each column has the following fields:
 
-- `dataType`: declared type from YAML when available, otherwise inferred from sample values.
-- `nullRate`, `distinctCount`, `distinctRate`: sample-derived shape signals.
-- `valueDistribution`: top sampled values and rates.
-- `typeInference`: scalar kind such as `string`, `integer`, `number`, `boolean`, `timestamp`, `date`, `array`, `object`, `null`, or `mixed`.
-- `formatInference`: supported string format such as `email`, `phone`, `url`, `iso8601`, `uuid`, `mixed`, or `null`.
-- `semanticRoleInference`: likely semantic role such as `entity_id`, `identifier`, `name`, `email`, `phone`, `url`, `measure`, `currency`, `count`, `rate`, or timestamp roles.
-- `anomalies`: detected quality signals.
+- `dataType`: the type that your YAML declares, or a type that the profiler infers from
+  the sample values.
+- `nullRate`, `distinctCount`, and `distinctRate`: shape signals from the sample.
+- `valueDistribution`: the most common sampled values and their rates.
+- `typeInference`: the scalar kind, which is one of `string`, `integer`, `number`,
+  `boolean`, `timestamp`, `date`, `array`, `object`, `null`, or `mixed`.
+- `formatInference`: the string format, which is one of `email`, `phone`, `url`,
+  `iso8601`, `uuid`, `mixed`, or `null`.
+- `semanticRoleInference`: the likely semantic role, such as `entity_id`, `identifier`,
+  `name`, `email`, `phone`, `url`, `measure`, `currency`, `count`, `rate`, or a timestamp
+  role.
+- `anomalies`: the quality signals that the profiler detected.
 
-Every inference has `confidence` and `evidence`. Treat confidence as a review prioritization score, not an automatic truth label.
+Every inference has `confidence` and `evidence` fields. Use confidence to order your
+review. It isn't proof that an inference is correct.
 
-## Key Candidates
+## Key candidates
 
-Primary-key candidates use sample uniqueness, non-nullness, and name signals.
+Primary key candidates use the uniqueness, the non-null rate, and the name of the
+columns in the sample. Each candidate has a `recommendation` of `primary_key`, `review`,
+or `not_recommended`.
 
-Foreign-key candidates use two modes:
+Foreign key candidates use one of two modes:
 
-- **Name-only mode**: for `_id` columns when no target samples are available. This produces lower-confidence review candidates.
-- **Target-backed mode**: for Model Spec model columns with `references`. The profiler samples the referenced model key column and reports hit rate, target uniqueness, and name-score evidence.
+- **Name-only mode** applies to `_id` columns when no target samples are available. It
+  produces lower-confidence candidates for review.
+- **Target-backed mode** applies to model columns that have `references`. The profiler
+  samples the key column of the referenced model, and it reports the hit rate, the
+  uniqueness of the target, and the name score as evidence.
 
-Empty or null-only target key samples are ignored so an empty target table cannot produce a false FK suggestion.
+The profiler ignores empty or null-only target samples, so an empty target table can't
+produce a false foreign key suggestion.
 
-## Cleaning Suggestions
+## Cleaning suggestions
 
-The profiler emits suggestions for columns whose sample data shows a high rate of improvable values. Each suggestion includes `column`, `transforms`, `model_expr`, `confidence`, `evidence`, and `rationale`.
+The profiler suggests cleaning for the columns whose sample has a high rate of values
+that need it. Each suggestion has the fields `column`, `transforms`, `model_expr`,
+`confidence`, `evidence`, and `rationale`.
 
-Confidence for cleaning suggestions ranges from **0.50** (10 % trigger rate) to **0.95** (100 % trigger rate) — the formula is `clamp(0.45 + rate × 0.5)`. Use `--confidence-min 0.7` to require a 50 %+ trigger rate before a suggestion surfaces.
+The confidence of a suggestion is `0.45 + rate × 0.5`, where `rate` is the share of
+sampled values that trigger the rule, rounded to four decimal places. A rule that
+triggers at 10 percent has a confidence of `0.5`, and a rule that triggers at 100 percent
+has a confidence of `0.95`. To require a trigger rate of at least 50 percent, use
+`--confidence-min 0.7`. For the `normalize_company` rule and the URL prefix rule, `rate`
+is the highest of the related rates in the evidence.
 
-### Detection triggers
+### Detection rules
 
-Column names are normalised before matching (lowercased, separators unified). The table below shows normalised forms.
+The profiler normalizes column names before it matches them: it splits camelCase words,
+lowercases the name, and replaces every run of other characters with an underscore. The
+table lists the normalized forms.
 
-| Pattern                           | Trigger column (normalised)                                                    | Trigger rate | Transforms emitted                                                     |
-| --------------------------------- | ------------------------------------------------------------------------------ | ------------ | ---------------------------------------------------------------------- |
-| Empty strings                     | any                                                                            | ≥ 10 %       | `nullif_empty`                                                         |
-| Leading/trailing whitespace       | any                                                                            | ≥ 10 %       | `trim`                                                                 |
-| Repeated internal whitespace      | any                                                                            | ≥ 10 %       | `collapse_whitespace`                                                  |
-| Mixed email casing                | contains `email`                                                               | ≥ 10 %       | `normalize_email`                                                      |
-| Email address                     | contains `email`                                                               | ≥ 60 %       | `extract_email_domain`                                                 |
-| Email plus-addressing             | contains `email`                                                               | ≥ 10 %       | `strip_email_subaddress`, `normalize_email`                            |
-| Mixed casing                      | contains `domain` or `name`                                                    | ≥ 10 %       | `lowercase`                                                            |
-| Lowercase short codes             | `state` or ends with `_state`, and values are ≤ 3 chars with lowercase letters | ≥ 10 %       | `uppercase`                                                            |
-| Legal entity suffix               | contains `company` or `account`, or equals `name`                              | ≥ 10 %       | `normalize_company`                                                    |
-| Trading-as marker                 | contains `company` or `account`, or equals `name`                              | ≥ 10 %       | `strip_trading_as`, `normalize_company`                                |
-| Full URL with path/query/fragment | contains `domain`, `website`, or `url`                                         | ≥ 10 %       | `extract_domain`                                                       |
-| URL/protocol prefix               | contains `domain`, `website`, or `url`                                         | ≥ 10 %       | `strip_protocol`, `strip_www`, `lowercase`                             |
-| Non-digit phone                   | contains `phone` or `mobile`                                                   | ≥ 10 %       | `normalize_phone`; adds `strip_phone_extension` when extensions appear |
-| Accented characters               | any                                                                            | ≥ 10 %       | `strip_accents`                                                        |
-| Formatted number                  | any                                                                            | ≥ 60 %       | `parse_number`                                                         |
-| ISO 8601-parseable string         | does not end with `_at` or `_date`                                             | ≥ 80 %       | `parse_dates`                                                          |
-| US or EU slash date               | does not end with `_at` or `_date`                                             | ≥ 80 %       | `parse_date_us` or `parse_date_eu`                                     |
-| US state name or code             | `state` or ends with `_state`                                                  | ≥ 60 %       | `normalize_state`                                                      |
+| Pattern                                | Column (normalized)                                                                       | Trigger rate | Transforms                                                                    |
+| -------------------------------------- | ----------------------------------------------------------------------------------------- | ------------ | ----------------------------------------------------------------------------- |
+| Empty strings                          | any                                                                                       | 10% or more  | `nullif_empty`                                                                |
+| Leading or trailing whitespace         | any                                                                                       | 10% or more  | `trim`                                                                        |
+| Repeated internal whitespace           | any                                                                                       | 10% or more  | `collapse_whitespace`                                                         |
+| Mixed email casing                     | contains `email`                                                                          | 10% or more  | `normalize_email`                                                             |
+| Email address                          | contains `email`                                                                          | 60% or more  | `extract_email_domain`                                                        |
+| Email plus-addressing                  | contains `email`                                                                          | 10% or more  | `strip_email_subaddress`, `normalize_email`                                   |
+| Mixed casing                           | contains `domain` or `name`                                                               | 10% or more  | `lowercase`                                                                   |
+| Lowercase short codes                  | `state` or ends with `_state`, and values of 3 characters or fewer with lowercase letters | 10% or more  | `uppercase`                                                                   |
+| Legal entity suffix                    | contains `company` or `account`, or equals `name`                                         | 10% or more  | `normalize_company`                                                           |
+| Trading-as marker                      | contains `company` or `account`, or equals `name`                                         | 10% or more  | `strip_trading_as`, `normalize_company`                                       |
+| Full URL with path, query, or fragment | contains `domain`, `website`, or `url`                                                    | 10% or more  | `extract_domain`                                                              |
+| URL or protocol prefix                 | contains `domain`, `website`, or `url`                                                    | 10% or more  | `strip_protocol`, `strip_www`, `lowercase`                                    |
+| Phone number with non-digits           | contains `phone` or `mobile`                                                              | 10% or more  | `normalize_phone`, preceded by `strip_phone_extension` when extensions appear |
+| Accented characters                    | any                                                                                       | 10% or more  | `strip_accents`                                                               |
+| Formatted number                       | any                                                                                       | 60% or more  | `parse_number`                                                                |
+| ISO 8601 date string                   | doesn't end with `_at` or `_date`                                                         | 80% or more  | `parse_dates`                                                                 |
+| US or EU slash date                    | doesn't end with `_at` or `_date`                                                         | 80% or more  | `parse_date_us` or `parse_date_eu`                                            |
+| US state name or code                  | `state` or ends with `_state`                                                             | 60% or more  | `normalize_state`                                                             |
 
-These are proposals. The command does not mutate source data or apply transforms. Review suggestions before turning them into model expressions or entity graph standardize rules.
+Suggestions are proposals. The command doesn't change source data or apply transforms.
+Review a suggestion before you turn it into a model expression or an entity graph
+standardize rule.
 
-## Model Expressions (`model_expr`)
+### Model expressions
 
-Each suggestion includes a `model_expr` field: a Model Spec column expression string ready to paste into a model's `columns[].expr`. All profiler-emitted transforms now have direct Model Spec SQL mappings.
+Every transform that the profiler emits has a Model Spec function, so each suggestion
+has a `model_expr` that you can paste into the `expr` of a model column. When a
+suggestion lists several transforms, `model_expr` applies them in order, starting with the
+innermost.
 
 | Transform                         | Model Spec function                               |
 | --------------------------------- | ------------------------------------------------- |
@@ -182,78 +231,95 @@ Each suggestion includes a `model_expr` field: a Model Spec column expression st
 | `parse_dates`                     | `parse_date(col, 'iso8601')`                      |
 | `parse_date_us` / `parse_date_eu` | `parse_date(col, 'us')` / `parse_date(col, 'eu')` |
 
-### Using suggestions
+### Use a suggestion
 
-Copy a non-null `model_expr` directly into a Model Spec staging model column:
+To use a suggestion, copy its `model_expr` into a column of a model:
 
 ```json
 {
-  "column": "company_name",
-  "transforms": ["strip_legal_suffixes", "lowercase", "collapse_whitespace"],
-  "model_expr": "collapse_whitespace(lower(strip_legal_suffixes(company_name)))",
-  "confidence": 0.9,
-  "rationale": "Remove legal suffix and normalize company names",
+  "column": "NAME",
+  "transforms": ["normalize_company"],
+  "model_expr": "normalize_company(NAME)",
+  "confidence": 0.95,
   "evidence": {
-    "sampleSize": 500,
-    "examples": ["Acme Inc.", "Example LLC", "Test Corp."],
-    "legalSuffixRate": 0.72,
-    "casingChangedRate": 0.33
-  }
+    "sampleSize": 3,
+    "examples": ["Acme Inc.", "Example LLC", "Test Corporation"],
+    "legalSuffixRate": 1,
+    "casingChangedRate": 1
+  },
+  "rationale": "Remove legal suffix and normalize company names"
 }
 ```
 
 ```yaml
-# Model Spec staging model column
+# A column of a Model Spec model
 columns:
-  - name: company_name_clean
-    expr: 'collapse_whitespace(lower(strip_legal_suffixes(company_name)))'
+  - name: name_clean
+    expr: normalize_company(NAME)
 ```
+
+To use a suggestion in an entity graph `standardize` rule, copy its `transforms` list:
 
 ```yaml
-# Entity graph standardize rule (drop parse_dates — not valid in standardize)
 standardize:
-  - field: company_name
-    transforms: [strip_legal_suffixes, lowercase, collapse_whitespace]
+  - field: NAME
+    transforms: [normalize_company]
 ```
 
-> **`parse_dates` in entity graph specs**: `parse_dates` is a profiler-only name and is **not** a valid value in the entity graph `standardize.transforms` enum. Drop it when writing standardize rules; handle date parsing in a Model Spec staging model instead using `parse_date(col, 'iso8601')`.
+> [!NOTE]
+> The profiler can suggest `parse_dates`, `parse_date_us`, and `parse_date_eu`. Those
+> names aren't valid in `standardize.transforms`. Parse dates in a model instead, with
+> `parse_date(col, 'iso8601')`, `parse_date(col, 'us')`, or `parse_date(col, 'eu')`.
 
 ## Anomalies
 
-The profiler detects:
+The profiler detects the following anomalies:
 
 - `mixed_types`: incompatible scalar kinds in one column.
-- `inconsistent_casing`: alphabetic strings with mixed lower/upper/title-like casing.
-- `parseable_subfields`: valid JSON objects or arrays stored as strings.
+- `inconsistent_casing`: alphabetic strings with mixed lowercase, uppercase, and
+  title-like casing.
+- `parseable_subfields`: valid JSON objects or arrays that are stored as strings.
 
-The JSON subfield detector performs real `JSON.parse`; strings that merely look bracketed are ignored when invalid.
+The subfield detector parses the value with `JSON.parse`. It ignores strings that only
+look like JSON.
 
-## Confidence Filtering
+## Confidence filtering
 
 Use `--confidence-min` to reduce noise:
 
 ```bash
-dogsled model profile fct_orders --integration ecom --confidence-min 0.9 --json
+dogsled model profile customer_revenue --integration warehouse --confidence-min 0.9 --json
 ```
 
-Filtering happens after the scan. It removes low-confidence nested inferences, candidates, and suggestions without changing `rowCount`, `sampleSize`, or the underlying sampled evidence.
+Filtering happens after the scan. It removes the low-confidence inferences, candidates,
+and suggestions. It doesn't change `rowCount`, `sampleSize`, or the sampled evidence.
 
-## Agent Workflow
+## Workflow for coding agents
 
-For agent-authored modeling or entity graph onboarding:
+To use the profiler when a coding agent writes models or entity graph configuration,
+follow these steps:
 
-1. Run `dogsled model validate --integration <handle>`.
-2. Profile candidate sources or models with `--json`.
-3. Inspect high-confidence `cleaningSuggestions` before drafting standardization or model expressions.
-4. Inspect `pkCandidates` and `fkCandidates` before setting `primary_key`, `grain`, or `references`.
-5. Keep profiler output as evidence in the PR summary when it drove spec changes.
+1. Run `dogsled model validate --integration HANDLE`.
+1. Profile the candidate sources or models with `--json`.
+1. Inspect the high-confidence `cleaningSuggestions` before you draft standardization
+   rules or model expressions.
+1. Inspect `pkCandidates` and `fkCandidates` before you set `primary_key`, `grain`, or
+   `references`.
+1. Keep the profiler output as evidence in the pull request description when it drove a
+   change to a spec.
 
-The dedicated skill is `.agents/skills/model-profiler/SKILL.md`.
+The `model-profiler` Built-in Skill describes the same workflow. Its source is in
+[`.agents/skills/model-profiler/SKILL.md`](../../../.agents/skills/model-profiler/SKILL.md).
 
 ## Limitations
 
-- V1 is sample-based; distinctness, distributions, anomalies, and hit rates describe the sample.
-- `COUNT(*)` is exact and can be expensive on very large tables.
-- Direct physical table refs are limited to simple identifiers.
-- Source/direct table profiling has no CLI flag to provide arbitrary FK targets; target-backed FK scoring currently comes from Model Spec model `references`.
-- Cleaning proposals are not executable specs yet. Applying and auditing cleaning is Drop 3 scope.
+- The profiler describes the sample. Distinct counts, distributions, anomalies, and hit
+  rates come from the sample only, and the sample is the first rows that the warehouse
+  returns.
+- `COUNT(*)` is exact, and it can be expensive on very large tables.
+- A physical table reference must be a simple one-, two-, or three-part identifier.
+- Target-backed foreign key scoring uses only the `references` of model columns. When
+  you profile a source or a physical table, you get name-only candidates, and you can't
+  supply a target.
+- Cleaning suggestions don't change data, and Dogsled doesn't apply them. To apply a
+  suggestion, add its expression to a model or a rule to an entity graph.

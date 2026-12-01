@@ -1,27 +1,59 @@
-# OSI import and export
+# Migrate a raw Ossie document
 
-Dogsled supports importing and exporting semantic models in the Open Semantic
-Interchange (OSI) format. Dogsled converts OSI documents to native source, model,
-metric, and relationship YAML, and verified queries (with `0.2.0.dev0`), for
-editing, validation, compilation, and execution.
+Apache Ossie (incubating) is an interchange format for semantic models. This guide shows
+how to replace a raw Ossie document in a Dogsled project with the native source, model,
+metric, and relationship files that Dogsled Core generates from it. For the supported
+versions, every option, and the conversion limits, see
+[Import and export Ossie semantic models](ossie-interchange.md).
 
-Read the [OSI import and export guide](ossie-interchange.md) for the supported
-OSI versions, CLI and SDK commands, DOGSLED extensions, connection mapping,
-diagnostics, metadata preservation, and export limitations.
+Dogsled Core still reads a raw Ossie document that sits in a project folder, but only as
+a compatibility path for existing projects. The direct reader accepts only Ossie
+`0.2.0.dev0` documents, and it reads only DOGSLED extension version `1`. Don't use it to
+author new work.
 
-## Move an older raw OSI project file
+## Before you begin
 
-1. Import the raw document into a new directory:
+You need a Dogsled project that contains a raw Ossie document, such as `sales.yml`, and
+the `dogsled` command. The following steps run from the project folder.
 
-   ```sh
+## Convert the document
+
+To replace the raw document with native files, follow these steps:
+
+1. Import the document into a new directory that's outside the project:
+
+   ```bash
    dogsled model ossie import sales.yml --out ../imported-sales --yaml
    ```
 
-2. Review the import result and fix any fields reported as incomplete.
-3. Replace the raw document with the generated native files.
-4. Run the project's normal validation, compilation, and execution checks.
+   The command writes the generated files to `../imported-sales`, which must not exist
+   yet, and prints a report. The report has the fields `ok`, `ready`, `files`, and
+   `diagnostics`. Conversion never merges into or overwrites an existing project.
 
-Do not keep the raw OSI document and its converted native files in the same
-project. They describe the same objects. Dogsled still has a direct reader for
-existing projects, but this is a legacy compatibility path. Do not use it for new
-authoring.
+1. Review the report. When `ready` is `false`, the files are editable drafts that are
+   missing native settings, such as a connection or an exact column type. Each entry in
+   `diagnostics` names the object and the remedy. Edit the generated files until every
+   error is resolved.
+
+1. Copy the generated files into the project, and delete the raw Ossie document.
+
+1. Validate and compile the project, and then run the models:
+
+   ```bash
+   dogsled model validate
+   dogsled model compile
+   dogsled model run
+   ```
+
+   If the project has more than one integration, add `--integration HANDLE` to each
+   command. Replace `HANDLE` with the name of an integration file.
+
+> [!CAUTION]
+> Don't keep the raw Ossie document and its converted native files in the same project.
+> They describe the same objects.
+
+## What's next
+
+- [Import and export Ossie semantic models](ossie-interchange.md): the CLI options, the
+  library API, the diagnostics, and what a conversion preserves.
+- [Build models](../../../docs/guides/build-models.md): author and run native models.

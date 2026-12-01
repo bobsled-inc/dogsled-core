@@ -1,57 +1,71 @@
 # Model Spec
 
-This workspace is bundled inside `@bobsled-inc/dogsled` and is not published on its own. User documentation is in [`docs/`](../../docs/README.md); this README describes the package for contributors.
+Model Spec is the Dogsled Core compiler for declarative data models. It compiles YAML
+sources, models, and entity resolution pipelines to warehouse SQL and runs the SQL in
+dependency order. This page is the reference for Model Spec files and `dogsled model`
+commands, for people who write model files or build tools on the compiler. For a guided
+introduction, see [Build models](../../docs/guides/build-models.md).
 
-Declarative data modeling and entity resolution that compiles to warehouse SQL.
+Model Spec ships inside `@bobsled-inc/dogsled` and isn't published on its own. Run it
+with `dogsled model` and, for entity resolution, `dogsled entity-graph`.
 
-Define your sources, transformations, joins, materializations, and entity resolution pipelines in YAML. Model Spec compiles them into deterministic, target-aware DDL for Snowflake, BigQuery, Postgres, pgvector, Redshift, Databricks, MySQL, or DuckDB.
-
-```text
-YAML specs  ──>  Model Spec compiler  ──>  CREATE VIEW / TABLE / MERGE SQL
-```
-
-> **CLI:** Use `dogsled model <command>` / `dogsled model <command>` for data modeling and `dogsled entity-graph <command>` / `dogsled entity-graph <command>` for entity graph workflows. The standalone package binary here is `model` for modeling only. Standalone Entity Graph commands now live in the `@bobsled-inc/entity-graph` package and its `entity-graph` binary.
->
-> **Install note:** The `dogsled entity-graph` examples below use the unified CLI from `@bobsled-inc/dogsled`. The standalone compiler package does not install a separate Entity Graph command.
-
-## Why Model Spec?
-
-Data warehouses accumulate complexity. Hundreds of tables, thousands of relationships, scattered SQL files. Model Spec gives you a single declarative layer to manage it:
-
-- **Several warehouses.** Model Spec compiles one model to SQL for Snowflake, BigQuery, PostgreSQL, Databricks, ClickHouse and DuckDB, and runs it there. It also compiles, without running, for MySQL, Redshift and pgvector. Expressions use ANSI SQL; the compiler handles target-specific quoting, function mapping and DDL differences.
-- **Agent-authored, human-reviewed.** The YAML format is designed for AI agents to read, generate, and modify programmatically. Each spec is self-contained and easy for humans to review — one file per model, plain YAML, no hidden state.
-- **Dependency-aware.** Models reference other models. The compiler builds a DAG, resolves refs, and compiles in topological order.
-- **Entity resolution built in.** Match and merge duplicate records across data sources with a declarative pipeline — standardize, block, score, threshold, review, cluster — all from YAML.
-
-## Install
-
-Install `@bobsled-inc/dogsled`; this code ships inside it.
+A model compiles to SQL for Snowflake, BigQuery, PostgreSQL, Databricks, ClickHouse,
+and DuckDB, and runs there. Model Spec also generates SQL for MySQL, Redshift, and
+pgvector, which have no built-in runner. Expressions use ANSI SQL, and the compiler
+handles each target's quoting, functions, and DDL. Each model is one self-contained
+YAML file with no hidden state, which coding agents can write and people can review.
 
 ## Quick Start
 
-### 1. Scaffold a project
+In this quick start, you create a project, compile its model for DuckDB and BigQuery,
+run the model in a local DuckDB file, and profile the result. You don't need a
+warehouse account.
 
-```sh
-dogsled model init my-project
-cd my-project
-```
+### Create a project
 
-This creates:
+To create a project, follow these steps:
 
-```text
-my-project/
-├── model-spec.yml                                      # Project directories and checkpoint storage
-├── integrations/example.yml                     # DuckDB integration (credentials-free, local)
-├── sources/example/raw_users.yml                # Source definition
-├── models/stg_users.yml                         # Model definition
-├── metrics/users_total.yml                      # First-class metric (JSON-emitted)
-├── relationships/README.md                      # Relationship spec template (markdown)
-└── vqs/users_created_this_month.yml             # Verified query (NLQ → SQL)
-```
+1. Scaffold a project and change to its folder:
 
-### 2. Look at the source spec
+   ```bash
+   dogsled model init my-project
+   cd my-project
+   ```
 
-`sources/example/raw_users.yml` registers a warehouse table:
+   The command creates the following files and a `.gitignore` file:
+
+   ```text
+   my-project/
+   ├── model-spec.yml                                      # Project directories and checkpoint storage
+   ├── integrations/example.yml                     # DuckDB integration (credentials-free, local)
+   ├── sources/example/raw_users.yml                # Source definition
+   ├── models/stg_users.yml                         # Model definition
+   ├── metrics/users_total.yml                      # First-class metric (JSON-emitted)
+   ├── relationships/README.md                      # Relationship spec template (markdown)
+   └── vqs/users_created_this_month.yml             # Verified query (NLQ → SQL)
+   ```
+
+1. Point the example integration at a DuckDB file. Replace the contents of
+   `integrations/example.yml` with the following:
+
+   ```yaml
+   spec_version: '1'
+   type: integration
+   name: example
+   source_type: duckdb
+   connection:
+     schema: analytics
+   auth:
+     type: file
+     path: .dogsled/model-spec/warehouse.duckdb
+   ```
+
+   Models run in the DuckDB file at `auth.path`, in the `connection.schema` schema.
+
+### Read the source and model
+
+`sources/example/raw_users.yml` tells the compiler that a warehouse table exists and
+lists its columns. Its main fields are the following:
 
 ```yaml
 spec_version: '0.2'
@@ -70,11 +84,9 @@ schema:
       type: TIMESTAMP
 ```
 
-A source tells the compiler: "this table exists in the warehouse, and here are its columns."
-
-### 3. Look at the model spec
-
-`models/stg_users.yml` defines a transformation:
+`models/stg_users.yml` reads from the source, defines output columns as SQL
+expressions, and sets how to materialize the result. Without comments, it contains the
+following:
 
 ```yaml
 spec_version: '0.2'
@@ -86,73 +98,150 @@ source:
   ref: example.raw_users
 columns:
   - name: user_id
-    expr: id
+    expr: t0.id
     primary_key: true
   - name: email
-    expr: LOWER(email)
+    expr: LOWER(t0.email)
   - name: created_at
-    expr: created_at
+    expr: t0.created_at
 materialization:
   type: view
 ```
 
-A model reads from a source (or another model), defines output columns as expressions, and specifies how to materialize the result.
+In expressions, `t0` is the alias of the model's source table.
 
-### 4. Compile to SQL
+### Compile the model
 
-```sh
+To compile the model to SQL, run the following command:
+
+```bash
 dogsled model compile --integration example
 ```
 
-Output:
+The output is similar to the following:
 
-```sql
-CREATE OR REPLACE VIEW PUBLIC.stg_users AS
-SELECT
-  t0."id" AS "user_id",
-  LOWER(t0."email") AS "email",
-  t0."created_at" AS "created_at"
-FROM raw.raw_users AS t0;
+```text
+-- Model: stg_users
+-- Description: Staged users with cleaned fields
+-- Grain: user_id
+-- Trust: bronze
+-- Refs: example.raw_users
+CREATE OR REPLACE VIEW "analytics"."stg_users" AS (
+SELECT t0.id AS user_id, LOWER(t0.email) AS email, t0.created_at AS created_at FROM raw.raw_users AS t0
+);
+
+✔ Compiled 1 model(s).
 ```
 
-`--integration` is always optional. Omit it to fan the command out over **every** integration declared under `integrations/` — Model Spec emits a per-integration block (or writes under `target/<handle>/`) and skips integrations that no model references. Pass `--integration <handle>` to narrow the run to one integration.
+Without `--integration`, the command compiles for every integration that a model uses
+and labels each one's output, or writes it to `target/HANDLE/` with `--output`.
 
-### 5. Target a different dialect via a second integration
+### Compile for another warehouse
 
-Drop a second file under `integrations/`:
+To compile the same YAML for BigQuery, follow these steps:
 
-```yaml
-# integrations/bigquery_dev.yml
-spec_version: '1'
-type: integration
-name: bigquery_dev
-source_type: bigquery
-connection:
-  project_id: my-dev-project
-auth:
-  type: adc
+1. Create a second integration file, `integrations/bigquery_dev.yml`:
+
+   ```yaml
+   # integrations/bigquery_dev.yml
+   spec_version: '1'
+   type: integration
+   name: bigquery_dev
+   source_type: bigquery
+   connection:
+     project_id: my-dev-project
+   auth:
+     type: adc
+   ```
+
+1. Compile the model for the new integration:
+
+   ```bash
+   dogsled model compile --integration bigquery_dev
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   ...
+   CREATE OR REPLACE VIEW `public`.`stg_users` AS (
+   SELECT t0.id AS user_id, LOWER(t0.email) AS email, t0.created_at AS created_at FROM raw.raw_users AS t0
+   );
+   ...
+   ```
+
+The compiler adapts quoting, identifier case, and function calls to each dialect. This
+integration sets no `connection.dataset`, so the view goes to the `public` dataset.
+
+### Run the model
+
+`dogsled model run` builds its runner from the integration file. To run the model in the
+local DuckDB file, follow these steps:
+
+1. Create the DuckDB file with the source table that the model reads:
+
+   ```bash
+   mkdir -p .dogsled/model-spec
+   dogsled query "CREATE SCHEMA raw; CREATE TABLE raw.raw_users AS SELECT 1 AS id, 'Ada@Example.com' AS email, TIMESTAMP '2026-01-03 10:00:00' AS created_at" \
+     --db-path .dogsled/model-spec/warehouse.duckdb
+   ```
+
+1. Preview the execution plan:
+
+   ```bash
+   dogsled model run --integration example --dry-run
+   ```
+
+1. Run the model:
+
+   ```bash
+   dogsled model run --integration example
+   ```
+
+   The output is similar to the following:
+
+   ```text
+   ℹ Ensuring schema exists: CREATE SCHEMA IF NOT EXISTS "analytics"
+   ℹ Executing stg_users...
+   ✓ stg_users: executed.
+   ✓ Executed 1 model operation(s).
+   ```
+
+Integration files read credentials from `${{ env.VAR }}` placeholders or legacy `_env`
+fields. To supply values from a file instead of the environment, pass a flat YAML map
+of variable names, such as `SNOWFLAKE_TOKEN`, to values with `--secrets`:
+
+```bash
+dogsled model run --integration example --secrets secrets.env.yml
 ```
 
-```sh
-dogsled model compile --integration bigquery_dev
+### Profile a table or model
+
+Profile a table before you write model metadata, cleaning expressions, or entity graph
+specs. `dogsled model profile` samples a table or model and reports confidence-scored
+types, formats, semantic roles, anomalies, key candidates, and cleaning suggestions:
+
+```bash
+dogsled model profile example.raw_users --integration example --json
+dogsled model profile stg_users --integration example --sample-size 1000 --json
+dogsled model profile suggest cleaning example.raw_users --integration example --confidence-min 0.9 --json
 ```
 
-```sql
-CREATE OR REPLACE VIEW PUBLIC.stg_users AS
-SELECT
-  t0.`id` AS `user_id`,
-  LOWER(t0.`email`) AS `email`,
-  t0.`created_at` AS `created_at`
-FROM raw.raw_users AS t0;
-```
+For a walkthrough, see [Model profiler quick start](docs/profiler-quickstart.md).
 
-Same YAML specs, different SQL dialect. Quoting, casing, and function calls adapt automatically.
+## Models across warehouses
 
-When a project declares multiple integrations, each source pins itself to one via `connection: <handle>` (matching the `name` of a `type: integration` file, wherever it lives). Running `dogsled model compile` without `--integration` fans out: every declared integration compiles its own subgraph in the correct dialect, and integrations that no model references are skipped with a warning. A model that joins or unions sources from two different handles is rejected by default; add `publish: <target-handle>` when the model should be staged by Dogsled and landed in a specific warehouse. `dogsled model run` keeps per-integration state under `<handle>.<model>` keys in `.dogsled/model-spec/run-state.json`.
+Each source names its integration in `connection`, the `name` of a `type: integration`
+file, and each integration compiles the models that read its sources in its own
+dialect. `dogsled model run` keeps state under `HANDLE.MODEL` keys in
+`.dogsled/model-spec/run-state.json`. A model that joins or unions sources from two
+integrations fails validation unless it sets `publish` or `execution.engine`.
 
-### Cross-Warehouse Publish
+### Cross-warehouse publish
 
-Use `publish:` when one model needs to read warehouse-table sources from multiple integrations and land the result in one target warehouse:
+Use `publish` when a model reads warehouse tables from several integrations and writes
+the result to one warehouse. Set it to the target integration's handle, or to an object
+with `target` and optional `target_schema` and `target_database`:
 
 ```yaml
 spec_version: '0.2'
@@ -178,33 +267,50 @@ materialization:
   type: table
 ```
 
-`dogsled model run --integration databricks` stages the referenced source columns into destination-side temporary tables, evaluates the model SELECT in the destination warehouse, and applies the requested destination materialization.
+`dogsled model run --integration databricks` copies the columns that the model reads
+into temporary tables in the target, runs the model's SELECT there, and applies the
+materialization. Publishing has the following rules and limits:
 
-Current scope:
+- The materialization must be `table`, `incremental`, or `snapshot`, because `view`,
+  `materialized_view`, `dynamic_table`, and `ephemeral` don't move data.
+- If the target integration sets `cross_warehouse_staging.uri`, sources with native
+  `UNLOAD` write Parquet files there for the target to load. Other sources, including
+  PostgreSQL, and failed `UNLOAD` attempts stream rows instead.
+- An incremental published model can set `cursor_field` to read only new rows from the
+  driving source after its first run. Incremental and snapshot published models apply
+  `materialization.on_schema_change` before they write.
+- Warehouse sources need long-lived credentials: Snowflake `rsa_key` or `pat`,
+  Databricks `pat`, or PostgreSQL `password` or `iam`. Validation rejects `oauth` and
+  `oauth_m2m`, whose tokens can expire during a long publish (after one hour by default
+  on Snowflake). API resource sources can use OAuth.
+- A model publishes to one target, with no row caps, minimum rerun intervals, restart
+  or resume, or cost estimates.
 
-- `materialization.type: table`, `incremental`, and `snapshot` are supported. `view`, `materialized_view`, `dynamic_table`, and `ephemeral` are rejected because they imply zero data movement.
-- If the destination integration sets `cross_warehouse_staging.uri`, sources with native UNLOAD support write Parquet to that shared URI and the destination loads from it. Sources without UNLOAD, Postgres sources, and failed UNLOAD attempts fall back to streaming.
-- Incremental published models can set `cursor_field` to prune the driving source after the first successful run.
-- Incremental and snapshot published models honor `materialization.on_schema_change` before writing.
-- Sources for published models must use long-lived credentials (Snowflake `rsa_key` or `pat`, Databricks `pat`, Postgres `password` / `iam`). `oauth` / `oauth_m2m` are rejected at validation time because token TTLs (default 1h on Snowflake) cannot cover multi-hour publishes.
-- Single publish target per model. Multi-target fan-out and per-environment publish targets are roadmap items.
-- Publish-specific row caps, minimum rerun intervals, restart/resume, and cost estimation are intentionally deferred.
+For an example, see [`examples/cross-warehouse`](../../examples/cross-warehouse/). For
+a production walkthrough, see the
+[Cross-warehouse model publishing cookbook](../../docs/reference/advanced/cross-warehouse-cookbook.md).
 
-See `../../examples/cross-warehouse/` for a Snowflake + Databricks fixture and `../../docs/reference/advanced/cross-warehouse-cookbook.md` for the full production walkthrough including the Postgres + Snowflake → Databricks scenario at scale.
+### Mixed models and API sources
 
-### Mixed Models: `execution.engine` and live/lazy API sources
+`execution.engine` names the integration that a model runs in and marks a model that
+mixes integrations as intentional; for a warehouse engine, `publish: HANDLE` is an
+alias. The engine's `source_type` selects one of two paths:
 
-`execution.engine: <handle>` names the integration the model runs in, and is what relaxes the "no two-handle joins" rule for a model that intentionally mixes sources from different integrations. `publish: <handle>` is the equivalent alias when the engine is a warehouse. The engine's `source_type` selects one of two paths:
+- **Warehouse engine** (Snowflake, BigQuery, PostgreSQL, Databricks, or DuckDB as a
+  warehouse) with `table`, `incremental`, or `snapshot`: the publish path. Dogsled
+  stages foreign sources into the engine, and the model materializes there.
+- **DuckDB engine** with a `view`: the live recompute path. Dogsled stages foreign
+  warehouse sources into that DuckDB file, and the view recomputes on every run.
 
-- **Warehouse engine** (Snowflake/BigQuery/Postgres/Databricks/DuckDB-as-warehouse) with a **persisted** materialization (`table` / `incremental` / `snapshot`) → the cross-warehouse publish path above: foreign leaves stage into the engine, then the model materializes there.
-- **DuckDB engine** with a **`view`** → the live recompute path: foreign warehouse leaves are staged into that DuckDB and the view recomputes on every run.
-
-A mixed model can also join a **live/lazy API source** (an `api_resource` with `mode: live` or `lazy`) with warehouse tables — e.g. live API issues enriched with a warehouse `teams` table:
+A mixed model can also join a live or lazy API source (an `api_resource` source with
+`mode: live` or `mode: lazy`) to warehouse tables. The following model enriches live
+API issues with a warehouse `teams` table:
 
 ```yaml
 spec_version: '0.2'
 name: team_issues_live
 type: model
+description: Live API issues enriched with warehouse team names.
 grain: issue_id
 execution:
   engine: lake # a DuckDB integration: stage crm.teams into it, recompute the view
@@ -221,81 +327,24 @@ materialization:
   type: view
 ```
 
-Rules that keep the two axes (source freshness vs. where the model runs) from colliding:
+Mixed models follow these rules:
 
-- **API leaves always stream** into the engine — there is no source warehouse to `UNLOAD` from, so the GCS/Parquet substrate applies only to warehouse leaves.
-- **A persisted model cannot root on a `live` source** (it must be a `view`). A live source has no persistent home, so freezing it into a table would contradict "live"; use a `lazy` source if you want to materialize a snapshot.
-- **A published model's engine must not be the live source cache's own DuckDB file.** Publishing into the cache file corrupts it (the live orchestrator and the publisher open it as two uncoordinated handles); point persisted mixed models at a separate warehouse / DuckDB file.
+- **API sources always stream into the engine.** They have no warehouse to `UNLOAD`
+  from, so Parquet staging applies only to warehouse sources.
+- **A persisted model can't depend on a `live` source**, directly or through other
+  models; it must be a `view`, because a live source has no stored copy. To materialize
+  a snapshot, use a `lazy` source.
+- **A published model's engine can't be the live source cache's DuckDB file.** The
+  live orchestrator and the publisher open it as two uncoordinated connections, which
+  corrupts it. Use a separate warehouse or DuckDB file.
 
-See `../../examples/mixed-models/` for a runnable API + Snowflake + BigQuery fixture.
+For a runnable API, Snowflake, and BigQuery example, see
+[`examples/mixed-models`](../../examples/mixed-models/).
 
-### 6. Run models against the warehouse
+## Programmatic edit API
 
-`dogsled model run` constructs the runner itself from the active integration file — no hand-written runner module required for the supported dialects. Credentials flow in via `${{ env.VAR }}` tokens (or legacy `_env` suffix fields) that Model Spec resolves through an `EnvSecretResolver` at runtime.
-
-Preview the execution plan (dry run):
-
-```sh
-dogsled model run --integration example --dry-run
-```
-
-Execute for real:
-
-```sh
-dogsled model run --integration example --secrets secrets.env.yml
-```
-
-The `--secrets <path>` file is an optional flat YAML map of env-var names to values, layered on top of `process.env` (so test overrides don't require exporting vars). For a Snowflake integration you might set `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_PASSWORD`, etc.
-
-Real built-in runners ship for all five V0 dialects — **DuckDB**, **Snowflake** (`pat` / `rsa_key` / `oauth`), **BigQuery** (`adc` / `wif` / `service_account`), **Postgres** (`password` / `iam`), and **Databricks** (`pat` / `oauth_m2m`). Drivers are dynamically imported and declared as optional peer deps so the package compiles without them installed. The only built-in gap is `(snowflake, sledhouse_oidc)` — hosts (e.g. the host application) plug that in through `@bobsled-inc/connections`'s `CustomRunnerRegistry`.
-
-Model Spec handles compilation, dependency ordering, and incremental state tracking. The runner just executes SQL.
-
-On BigQuery, `model run` checks every model before it runs. Source tables are
-checked against `INFORMATION_SCHEMA` up front, and a missing source table fails
-the run with its name. Each model's SQL is then dry-run. A model whose inputs
-already exist is dry-run before anything executes. A model that reads a table or
-view built earlier in the same run is dry-run just before it executes, once that
-upstream exists. A failed dry run stops that model and skips its dependents. An
-upstream model that the run does not build, for example one outside a `--select`
-subset, must already exist. `model validate` never contacts the warehouse.
-`model run --json` lists the models whose dry run waited in each integration's
-`deferred_models`.
-
-A model whose upstream already exists is checked against that existing upstream.
-If one change adds a column to an upstream model and reads it in a downstream
-model, the up-front dry run fails because the old upstream has no such column.
-Run the upstream first, then the rest:
-
-```sh
-dogsled model run stg_orders --integration warehouse
-dogsled model run stg_orders+ --integration warehouse
-```
-
-A source whose table is built by a model in the same run is ordered after that
-model only when the model already runs first. Otherwise Dogsled warns; use
-`ref: <model>` instead of the source so the DAG orders them.
-
-### 7. Profile a table or model
-
-Use `model profile` before authoring model metadata, cleaning expressions, or entity graph specs. It samples a warehouse table or Model Spec model and emits confidence-scored type, format, semantic-role, anomaly, primary-key, foreign-key, and cleaning-suggestion evidence.
-
-```sh
-dogsled model profile ecom.raw_customers --integration ecom --json
-dogsled model profile fct_orders --integration ecom --sample-size 1000 --json
-dogsled model profile suggest cleaning ecom.raw_customers --integration ecom --confidence-min 0.9 --json
-```
-
-The command resolves Model Spec source refs, Model Spec model names, fuzzy source names, and direct physical table refs. When profiling a model with column `references`, it samples the referenced target model so FK candidates can include observed hit-rate evidence.
-
-For the full workflow, see:
-
-- [Model Profiler Quick Start](docs/profiler-quickstart.md)
-- [Model Profiler User Guide](docs/profiler-user-guide.md)
-
-## Programmatic Edit API
-
-Agents and web UIs can make granular, validation-backed edits to Model Spec YAML specs through the package subpath:
+Coding agents and web UIs can make small, validated edits to Model Spec YAML through the
+`@bobsled-inc/model-spec/edit` subpath, which code in this repository can import:
 
 ```ts
 import { addModelColumn, updateModel, updateSourceColumn } from '@bobsled-inc/model-spec/edit';
@@ -315,9 +364,10 @@ const result = updateSourceColumn({
 if (!result.ok) throw new Error(result.error);
 ```
 
-The edit API reads the current YAML file, applies one targeted mutation, validates the serialized result with the same schemas used by the compiler, and writes atomically. Successful edits return `{ filePath, content }` so callers can display diffs without re-reading.
-
-Use `dryRun: true` to preview content without writing:
+Each function reads the file, applies one change, validates it with the compiler's
+schemas, and writes the file atomically. It returns `{ ok: false, error }`, or
+`{ ok: true, data: { filePath, content } }` so that callers can show a diff without
+reading the file again. To preview an edit without writing it, pass `dryRun: true`:
 
 ```ts
 const preview = addModelColumn({
@@ -332,13 +382,16 @@ const preview = addModelColumn({
 });
 ```
 
-Supported edit functions cover source columns, model columns, model/source metadata, metrics, relationships, and verified queries. See [Programmatic Edit API](docs/programmatic-edit-api.md) for the full reference and the `dogsled-model-spec-edit` skill for agent usage.
+The functions cover source and model columns, model and source metadata, metrics,
+relationships, and verified queries. For the full reference, see
+[Programmatic edit API](docs/programmatic-edit-api.md); coding agents can use the
+`dogsled-model-spec-edit` skill.
 
-## Concepts
+## Sources
 
-### Sources
-
-A **source** registers an existing warehouse table so models can reference it. Sources live in `sources/` organized by connection name.
+A source registers an existing warehouse table so that models can reference it.
+Dogsled finds sources by `type: source` anywhere in the project; by convention, they
+live in `sources/CONNECTION/`:
 
 ```yaml
 spec_version: '0.2'
@@ -361,9 +414,35 @@ schema:
       type: TIMESTAMP
 ```
 
-### Models
+### Source fields
 
-A **model** defines a derived relation. It reads from a source or another model, applies column expressions, and materializes as a view, table, or other strategy.
+A source takes the following fields:
+
+| Field                           | Required | Description                                                                    |
+| ------------------------------- | -------- | ------------------------------------------------------------------------------ |
+| `spec_version`                  | Yes      | Must be `"0.2"`                                                                |
+| `name`                          | Yes      | Identifier for this source, such as `raw_orders`                               |
+| `type`                          | Yes      | Must be `source`                                                               |
+| `source_type`                   | Yes      | `warehouse_table`, or `api_resource` for an API resource                       |
+| `connection`                    | Yes      | Integration handle, and the prefix in model refs, such as `ecom.raw_orders`    |
+| `table`                         | Yes      | Qualified table name, such as `RAW.RAW_ORDERS`. `warehouse_table` sources only |
+| `schema.columns`                | Yes      | Columns, each with `name` and `type`                                           |
+| `description`                   | No       | Description of the source                                                      |
+| `trust_tier`                    | No       | Data quality tier: `bronze` (default), `silver`, or `gold`                     |
+| `quality.freshness.max_age`     | No       | Maximum acceptable data age, such as `24h`                                     |
+| `quality.row_count.min`, `.max` | No       | Expected row count bounds                                                      |
+| `ai_context`, `synonyms`        | No       | Context and other names for AI tools                                           |
+
+Source columns also take `primary_key` and the metadata fields in
+[Column fields](#column-fields). An `api_resource` source replaces `table` with
+`integration` and `resource`, the extractor integration and resource to read, and takes
+`mode` (`extract`, `lazy`, or `live`), `max_age` (such as `15m`), `filter`, `refresh`,
+and `destination.schema`.
+
+## Models
+
+A model defines a derived table or view. It reads from a source or another model,
+computes output columns with SQL expressions, and sets a materialization:
 
 ```yaml
 spec_version: '0.2'
@@ -377,91 +456,77 @@ columns:
   - name: ORDER_ID
     expr: ID
     primary_key: true
-  - name: SUBTOTAL
-    expr: 'CAST(SUBTOTAL / 100.0 AS NUMERIC(16, 2))'
+  - name: TOTAL
+    expr: 'CAST(TOTAL / 100.0 AS NUMERIC(16, 2))'
   - name: ORDER_DATE
     expr: "DATE_TRUNC('day', ORDERED_AT)"
 materialization:
   type: view
 ```
 
-### Source Spec Fields
+### Model fields
 
-| Field                            | Required | Description                                                          |
-| -------------------------------- | -------- | -------------------------------------------------------------------- |
-| `spec_version`                   | Yes      | Must be `"0.2"`                                                      |
-| `name`                           | Yes      | Identifier for this source (e.g. `raw_orders`)                       |
-| `type`                           | Yes      | Must be `source`                                                     |
-| `source_type`                    | Yes      | Must be `warehouse_table`                                            |
-| `connection`                     | Yes      | Namespace used in model refs (e.g. `ecom` enables `ecom.raw_orders`) |
-| `table`                          | Yes      | Fully-qualified warehouse table name (e.g. `RAW.RAW_ORDERS`)         |
-| `schema.columns`                 | Yes      | Array of columns, each with `name` and `type`                        |
-| `description`                    | No       | Human-readable description of the source                             |
-| `trust_tier`                     | No       | Data quality tier: `bronze`, `silver`, or `gold`                     |
-| `quality.freshness.max_age`      | No       | Maximum acceptable data age (e.g. `24h`)                             |
-| `quality.row_count.min` / `.max` | No       | Expected row count bounds                                            |
+A model takes the following fields:
 
-### Model Spec Fields
+| Field                    | Required | Description                                                                            |
+| ------------------------ | -------- | -------------------------------------------------------------------------------------- |
+| `spec_version`           | Yes      | Must be `"0.2"`                                                                        |
+| `name`                   | Yes      | Identifier for this model, such as `fct_orders`                                        |
+| `type`                   | Yes      | Must be `model`                                                                        |
+| `description`            | Yes      | Summary of what the model represents                                                   |
+| `grain`                  | Yes      | Unique key of the output: a column name, or a list for a composite key                 |
+| `source.ref`             | Yes      | Base relation: `CONNECTION.NAME` for a source, or a model name                         |
+| `source.filter`          | No       | WHERE condition applied to the base relation before joins                              |
+| `columns`                | Yes      | Output columns, each with `name` and `expr`. Optional with `include_all_columns: true` |
+| `materialization`        | Yes      | How the model is stored. See [Materializations](#materializations)                     |
+| `joins`                  | No       | Joins to other sources or models. See [Joins](#joins)                                  |
+| `group_by`               | No       | Columns to group by, so that `expr` can use aggregate functions                        |
+| `where`                  | No       | WHERE clause applied after joins                                                       |
+| `having`                 | No       | HAVING clause that filters aggregated rows. Use it with `group_by`                     |
+| `qualify`, `dedupe`      | No       | Filters on window results. See [Filter on window results](#filter-on-window-results)   |
+| `order_by`               | No       | List of `{ column, direction, nulls }`: `asc` or `desc`, and `first` or `last`         |
+| `limit`, `offset`        | No       | Maximum number of output rows, and rows to skip. `offset` requires `limit`             |
+| `distinct`               | No       | When `true`, emits `SELECT DISTINCT`                                                   |
+| `include_all_columns`    | No       | When `true`, selects every source column (`SELECT *`), except any `exclude_columns`    |
+| `windows`                | No       | Named windows for column expressions. See [Expressions](#expressions)                  |
+| `flatten_json`           | No       | Expand a JSON array column into rows. See [Flatten JSON](#flatten-json)                |
+| `pivot`, `unpivot`       | No       | Turn values into columns, or columns into rows. A model can't use both                 |
+| `union`                  | No       | Branches to combine: `union_all` (default), `union`, `intersect`, `except`, or `minus` |
+| `hierarchy`, `recurse`   | No       | Recursive walks. See [Recursion](#recursion)                                           |
+| `derived_columns`        | No       | Columns computed in an outer SELECT, which can reference other computed columns        |
+| `variables`              | No       | Key-value map. Write `$NAME` in an expression to substitute a value                    |
+| `tests`, `expect`        | No       | Data tests and expectations. See [Test](#test) and [Expect](#expect)                   |
+| `pre_hook`, `post_hook`  | No       | SQL statements to run before or after materialization                                  |
+| `publish`, `execution`   | No       | Where a model runs. See [Models across warehouses](#models-across-warehouses)          |
+| `tags`, `owner`          | No       | String tags, and the person or team that owns the model                                |
+| `trust_tier`             | No       | Data quality tier: `bronze` (default), `silver`, or `gold`                             |
+| `target_schema`          | No       | Schema override. Set it at the top level, not inside `materialization`                 |
+| `target_database`        | No       | Database override. Not allowed on PostgreSQL, pgvector, or Redshift                    |
+| `ai_context`, `synonyms` | No       | Context and other names for AI tools                                                   |
 
-| Field                    | Required | Description                                                                              |
-| ------------------------ | -------- | ---------------------------------------------------------------------------------------- |
-| `spec_version`           | Yes      | Must be `"0.2"`                                                                          |
-| `name`                   | Yes      | Identifier for this model (e.g. `fct_orders`)                                            |
-| `type`                   | Yes      | Must be `model`                                                                          |
-| `description`            | Yes      | Human-readable summary of what this model represents                                     |
-| `grain`                  | Yes      | Unique key of the output — a single column name or array for composite keys              |
-| `source.ref`             | Yes      | Base relation. `connection.name` for sources, just `name` for model refs                 |
-| `source.filter`          | No       | WHERE condition applied to the base relation before joins                                |
-| `columns`                | Yes      | Output columns, each with `name` and `expr`. Required unless `include_all_columns: true` |
-| `materialization`        | Yes      | How the model is persisted. See [Materializations](#materializations)                    |
-| `joins`                  | No       | Array of joins to other sources or models                                                |
-| `group_by`               | No       | Column names to GROUP BY — enables aggregate functions in `expr`                         |
-| `where`                  | No       | WHERE clause applied after joins                                                         |
-| `having`                 | No       | HAVING clause for filtering aggregates. Requires `group_by`                              |
-| `qualify`                | No       | Filter on window results. Emulated with a subquery on targets without the clause         |
-| `order_by`               | No       | Array of `{ column, direction }` for sorting. Direction: `asc` or `desc`                 |
-| `limit`                  | No       | Maximum number of output rows                                                            |
-| `offset`                 | No       | Rows to skip. Requires `limit`                                                           |
-| `distinct`               | No       | When `true`, emits `SELECT DISTINCT`                                                     |
-| `include_all_columns`    | No       | When `true`, selects all source columns (`SELECT *`)                                     |
-| `exclude_columns`        | No       | Columns to omit when using `include_all_columns`                                         |
-| `flatten_json`           | No       | Flatten a JSON array column into rows. See [Flatten JSON](#flatten-json)                 |
-| `hierarchy`              | No       | Walk a parent/child edge. See [Recursion](#recursion)                                    |
-| `recurse`                | No       | Bounded fixpoint. See [Recursion](#recursion)                                            |
-| `derived_columns`        | No       | Columns computed in an outer SELECT, can reference other computed columns                |
-| `variables`              | No       | Key-value map. Use `$var_name` in expressions for substitution                           |
-| `tests`                  | No       | Data quality assertions: `not_null`, `unique`, `accepted_values`, `custom`               |
-| `pre_hook` / `post_hook` | No       | SQL statements to run before/after materialization                                       |
-| `tags`                   | No       | Array of string tags for categorization                                                  |
-| `owner`                  | No       | Owner of this model (person or team)                                                     |
-| `trust_tier`             | No       | Data quality tier: `bronze`, `silver`, or `gold`                                         |
-| `target_schema`          | No       | Override the integration's default schema for this model                                 |
-| `target_database`        | No       | Override the integration's default database for this model (non-Postgres only)           |
+An agentic model sets `model_kind: agentic` and takes its own fields; see
+[Agentic models](#agentic-models).
 
-### Column Fields
+### Column fields
 
-| Field           | Required | Description                                                                                                |
-| --------------- | -------- | ---------------------------------------------------------------------------------------------------------- |
-| `name`          | Yes      | Output column name (valid SQL identifier)                                                                  |
-| `expr`          | Yes      | SQL expression that computes this column's value                                                           |
-| `description`   | No       | Human-readable description                                                                                 |
-| `type`          | No       | Data type hint (e.g. `NUMBER`, `VARCHAR`)                                                                  |
-| `primary_key`   | No       | Marks this column as part of the primary key                                                               |
-| `not_null`      | No       | Asserts the column must not contain NULLs                                                                  |
-| `semantic_role` | No       | One of: `entity_id`, `measure`, `event_timestamp`, `extraction_timestamp`, `time_dimension`, `categorical` |
-| `references`    | No       | Foreign key reference (e.g. `stg_customers.CUSTOMER_ID`)                                                   |
-| `tags`          | No       | Array of string tags                                                                                       |
-| `business_rule` | No       | Documents the business logic behind this column                                                            |
+Each entry in `columns` takes the following fields:
 
-### Join Fields
+| Field           | Required | Description                                                                                                                                                                                  |
+| --------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`          | Yes      | Output column name, a valid SQL identifier                                                                                                                                                   |
+| `expr`          | Yes      | SQL expression that computes the value                                                                                                                                                       |
+| `description`   | No       | Description of the column                                                                                                                                                                    |
+| `type`          | No       | Data type hint, such as `NUMBER`. A `VECTOR` column also needs `dimension`                                                                                                                   |
+| `primary_key`   | No       | Marks the column as part of the primary key                                                                                                                                                  |
+| `not_null`      | No       | Asserts that the column has no NULL values                                                                                                                                                   |
+| `semantic_role` | No       | `entity_id`, `measure`, `event_timestamp`, `extraction_timestamp`, `time_dimension`, `categorical`, `identifier`, `name`, `address`, `email`, `phone`, `url`, `currency`, `count`, or `rate` |
+| `references`    | No       | Foreign key reference, such as `stg_customers.CUSTOMER_ID`                                                                                                                                   |
+| `tags`          | No       | String tags                                                                                                                                                                                  |
+| `business_rule` | No       | The business logic behind the column                                                                                                                                                         |
+| Other metadata  | No       | `unit`, `format`, `pii`, `enum_values`, `examples`, `quality_notes`, `owner`, `deprecated`, `embedding_candidate`, `embedded_from`, `ai_context`, and `synonyms`                             |
 
-| Field           | Required | Description                                                                |
-| --------------- | -------- | -------------------------------------------------------------------------- |
-| `ref`           | Yes      | Source or model to join (e.g. `stg_customers`)                             |
-| `type`          | Yes      | Join type: `left`, `inner`, `cross`, or `full`                             |
-| `on`            | Yes      | Join condition expression                                                  |
-| `description`   | No       | Human-readable description of the join                                     |
-| `pre_aggregate` | No       | Aggregate the joined relation before joining. Has `group_by` and `columns` |
+For the metadata fields, see
+[Data tests and contracts](../../docs/reference/advanced/data-tests-and-contracts.md).
 
 ### Joins
 
@@ -481,11 +546,20 @@ columns:
     expr: stg_customers.CUSTOMER_NAME
 ```
 
-Join types: `left`, `inner`, `cross`, `full`.
+Each join takes the following fields:
+
+| Field           | Required | Description                                                        |
+| --------------- | -------- | ------------------------------------------------------------------ |
+| `ref`           | Yes      | Source or model to join, such as `stg_customers`                   |
+| `type`          | Yes      | `left`, `inner`, `cross`, or `full`                                |
+| `on`            | Yes      | Join condition                                                     |
+| `description`   | No       | Description of the join                                            |
+| `pre_aggregate` | No       | Aggregate the joined relation first, with `group_by` and `columns` |
 
 ### Expressions
 
-Column `expr` fields are SQL expressions. The compiler parses them into an AST and transpiles to the target dialect:
+Column `expr` fields are SQL expressions. The compiler parses each one and transpiles
+it to the target dialect:
 
 ```yaml
 # Column references
@@ -508,44 +582,56 @@ expr: 'ROW_NUMBER() OVER (PARTITION BY CUSTOMER_ID ORDER BY CREATED_AT DESC NULL
 expr: 'SUM(AMOUNT) OVER (PARTITION BY CUSTOMER_ID ORDER BY ORDER_DATE ROWS UNBOUNDED PRECEDING)'
 ```
 
-The canonical argument order stays the same across warehouses:
+The following functions keep one argument order on every warehouse:
 
-| Function                             | Dialect mapping                                                                                                                                            |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timestamp_diff('unit', start, end)` | SF/DB: `TIMESTAMPDIFF(UNIT, start, end)`; BQ: `TIMESTAMP_DIFF(end, start, UNIT)`; PG: integer interval arithmetic; DuckDB: `date_diff('unit', start, end)` |
-| `position(needle, haystack)`         | SF: `CHARINDEX(needle, haystack)`; BQ: `STRPOS(haystack, needle)`; PG/DuckDB: `POSITION(needle IN haystack)`; DB: `LOCATE(needle, haystack)`               |
+| Function                             | Dialect mapping                                                                                                                                                                                                             |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timestamp_diff('unit', start, end)` | Snowflake and Databricks: `TIMESTAMPDIFF(UNIT, start, end)`; BigQuery: `TIMESTAMP_DIFF(end, start, UNIT)`; PostgreSQL: integer interval arithmetic; DuckDB: `date_diff('unit', start, end)`                                 |
+| `position(needle, haystack)`         | Snowflake: `CHARINDEX(needle, haystack)`; BigQuery: `STRPOS(haystack, needle)`; PostgreSQL and DuckDB: `POSITION(needle IN haystack)`; Databricks: `LOCATE(needle, haystack)`; ClickHouse: `positionUTF8(haystack, needle)` |
 
-`position` returns the first character's 1-based index, or `0` when absent.
-For PostgreSQL and DuckDB, `timestamp_diff` supports `microsecond`, `millisecond`,
-`second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, and `year`.
-Use typed timestamp inputs, for example `CAST('1970-01-01' AS TIMESTAMP)`.
-PostgreSQL truncates elapsed fixed-length units toward zero and returns `BIGINT`;
-month, quarter, and year use completed calendar months from `age(end, start)`.
-Unsupported PostgreSQL units fail during compilation. DuckDB returns `BIGINT`
-from `date_diff`, which counts unit boundaries: crossing from `00:59:59` to
-`01:00:00` is one hour, and January 31 to February 1 is one month. These can differ
-from PostgreSQL's elapsed units. Snowflake, BigQuery, and Databricks retain their
-native unit limits and semantics. Redshift retains its previous epoch/divisor
-emulation: month/year use approximate durations, and microsecond, millisecond,
-and quarter use day scaling.
+`position` returns the 1-based index of the first character, or `0` when the needle is
+absent. On PostgreSQL and
+DuckDB, `timestamp_diff` takes `microsecond`, `millisecond`, `second`, `minute`,
+`hour`, `day`, `week`, `month`, `quarter`, or `year`, with typed timestamps such as
+`CAST('1970-01-01' AS TIMESTAMP)`. PostgreSQL truncates elapsed fixed-length units
+toward zero and returns `BIGINT`, counts month, quarter, and year as completed calendar
+months from `age(end, start)`, and rejects other units at compile time. DuckDB's
+`date_diff` returns `BIGINT` and counts unit boundaries: `00:59:59` to `01:00:00` is
+one hour, and January 31 to February 1 is one month. Snowflake, BigQuery, and
+Databricks keep their native behavior. Redshift divides elapsed epoch seconds by 30
+days for a month, 365 days for a year, and a day for microsecond, millisecond, and
+quarter.
 
-The whole window grammar is native: `PARTITION BY`, `ORDER BY` with `NULLS FIRST`/`NULLS LAST`, `ROWS`/`RANGE`/`GROUPS` frames including `INTERVAL` offsets, the frame `EXCLUDE` clause, and model-level named windows. Do not wrap a window expression in `raw_sql()` — that costs cross-dialect mapping and blanks the column's lineage. Constructs a target does not support are rejected at compile time with `[unsupported_feature:<capability>]`; see the [window support table](../../.agents/skills/dogsled-model-spec-expressions/references/model-spec.md#per-dialect-support).
+The compiler supports the full window grammar: `PARTITION BY`, `ORDER BY` with
+`NULLS FIRST` or `NULLS LAST`, `ROWS`, `RANGE`, and `GROUPS` frames with `INTERVAL`
+offsets, the frame `EXCLUDE` clause, and named windows. Don't wrap a window expression
+in `raw_sql()`, which loses the mapping between dialects and blanks the column's
+lineage. A construct that a target lacks fails with `[unsupported_feature:CAPABILITY]`;
+see the
+[window support table](../../.agents/skills/dogsled-model-spec-expressions/references/model-spec.md#per-dialect-support).
+The following frame is bounded by time, not by row count:
 
 ```yaml
 # Trailing seven days, bounded by time rather than by row count
 expr: "SUM(AMOUNT) OVER (ORDER BY ORDER_DATE RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW)"
 ```
 
-`INTERVAL <n> <unit>` is a literal usable anywhere an expression is. Both `INTERVAL 7 DAY` and `INTERVAL '7' DAY` parse, and each target gets the spelling it expects.
+`INTERVAL N UNIT` is a literal that works anywhere an expression does. Both
+`INTERVAL 7 DAY` and `INTERVAL '7' DAY` parse, and each target gets its own spelling.
 
-When the parser cannot handle an expression, it falls back to raw SQL passthrough. Use `raw_sql(...)` to explicitly opt into passthrough. A function with no catalog entry does not need it — an unrecognised function passes through as a function call — so this is for dialect-specific operators and syntax the DSL has no form for:
+When the parser can't handle an expression, it passes the SQL through as written, which
+[`dogsled model validate`](#validate) rejects by default. To opt into passthrough, use
+`raw_sql(...)`. An unknown function doesn't need it, because it passes through as a
+function call. Use `raw_sql()` for dialect-specific operators and syntax that have no
+other form:
 
 ```yaml
 # A dialect-specific operator
 expr: "raw_sql(payload ->> 'id')"
 ```
 
-Declare a named window once and reference it by name; targets with no `WINDOW` clause get it inlined at each use site:
+Declare a named window in `windows` and reference it by name. For targets without a
+`WINDOW` clause, the compiler inlines the window at each use:
 
 ```yaml
 windows:
@@ -561,19 +647,21 @@ columns:
     expr: SUM(AMOUNT) OVER by_customer
 ```
 
-> **QUALIFY** is a query-level clause, not a column expression. Use the model-level `qualify:` field instead:
->
-> ```yaml
-> qualify: 'ROW_NUMBER() OVER (PARTITION BY USER_ID ORDER BY CREATED_AT DESC) = 1'
-> ```
+`QUALIFY` is a query-level clause, not a column expression. Use the model-level
+`qualify` field instead:
 
-> **Do not use `raw_sql()` for LATERAL FLATTEN, UNNEST, EXPLODE, or JSON_TABLE.** These are FROM-clause constructs, not column expressions. Use the [`flatten_json`](#flatten-json) feature instead.
+```yaml
+qualify: 'ROW_NUMBER() OVER (PARTITION BY USER_ID ORDER BY CREATED_AT DESC) = 1'
+```
+
+Don't use `raw_sql()` for `LATERAL FLATTEN`, `UNNEST`, `EXPLODE`, or `JSON_TABLE`.
+These are FROM-clause constructs, not column expressions; use
+[`flatten_json`](#flatten-json) instead.
 
 ### Flatten JSON
 
-The `flatten_json` field expands a JSON array column into multiple rows using dialect-appropriate LATERAL/UNNEST syntax. This is the correct way to handle LATERAL FLATTEN — it cannot be expressed as a column expression.
-
-#### Basic flatten
+The `flatten_json` field expands a JSON array column into rows with each dialect's
+`LATERAL`, `UNNEST`, or `EXPLODE` syntax, which a column expression can't express:
 
 ```yaml
 spec_version: '0.2'
@@ -589,14 +677,12 @@ columns:
   - name: event_id
     expr: ID
   - name: item_value
-    expr: 'raw_sql(FLATTENED.VALUE::STRING)'
+    expr: 'FLATTENED.VALUE::STRING'
 materialization:
   type: view
 ```
 
-#### Flatten with path
-
-Drill into a nested JSON path before flattening:
+To flatten an array inside the JSON, set `path`:
 
 ```yaml
 flatten_json:
@@ -605,12 +691,11 @@ flatten_json:
   alias: f
 columns:
   - name: platform
-    expr: 'raw_sql(F.VALUE:databricks_cloud_platform::STRING)'
+    expr: 'F.VALUE:databricks_cloud_platform::STRING'
 ```
 
-#### Outer flatten (LEFT JOIN semantics)
-
-Use `outer: true` to preserve parent rows when the JSON array is empty or NULL (LEFT JOIN semantics instead of INNER):
+To keep parent rows whose array is empty or NULL, as a LEFT JOIN does, set
+`outer: true`:
 
 ```yaml
 flatten_json:
@@ -619,31 +704,44 @@ flatten_json:
   outer: true
 ```
 
-Supported on Snowflake (`OUTER => TRUE`), BigQuery (`LEFT JOIN UNNEST`), Postgres (`LEFT JOIN LATERAL`), and Databricks (`EXPLODE_OUTER`). DuckDB and MySQL do not support outer flattens and will throw an error.
+Snowflake (`OUTER => TRUE`), BigQuery (`LEFT JOIN UNNEST`), PostgreSQL
+(`LEFT JOIN LATERAL`), and Databricks (`EXPLODE_OUTER`) support outer flattens. DuckDB
+and MySQL reject them at compile time. Redshift and ClickHouse don't support
+`flatten_json`. To flatten arrays inside an array, set `flatten_json` to a list of
+steps; a later step reads an earlier step's output through `input`, such as
+`input: 'f.VALUE:regional'`.
 
-#### Flatten fields
+Each flatten step takes the following fields:
 
-| Field    | Required | Description                                                    |
-| -------- | -------- | -------------------------------------------------------------- |
-| `column` | Yes      | Source column containing the JSON array                        |
-| `path`   | No       | Dot-separated path into the JSON (e.g. `data.items`)           |
-| `alias`  | No       | Alias for the flatten output (default: `flattened`)            |
-| `outer`  | No       | Use LEFT JOIN semantics to keep parent rows (default: `false`) |
+| Field    | Required | Description                                                                 |
+| -------- | -------- | --------------------------------------------------------------------------- |
+| `column` | One of   | Source column that holds the JSON array. Set `column` or `input`, not both  |
+| `input`  | One of   | Expression that returns the JSON array, such as an earlier step's output    |
+| `path`   | No       | Dot-separated path into the JSON, such as `data.items`                      |
+| `alias`  | No       | Alias for the output (default: `flattened`). Can't be `t0`, `t1`, and so on |
+| `outer`  | No       | Keep parent rows that have an empty or NULL array (default: `false`)        |
 
-#### Dialect-specific output
+For `column: col` and `path: items`, the compiler adds the following to the FROM
+clause:
 
-| Dialect    | Generated SQL                                                            |
-| ---------- | ------------------------------------------------------------------------ |
-| Snowflake  | `, LATERAL FLATTEN(INPUT => T0.COL, PATH => 'items') AS FLATTENED`       |
-| BigQuery   | `, UNNEST(JSON_EXTRACT_ARRAY(T0.col, '$.items')) AS flattened`           |
-| Postgres   | `, json_array_elements(t0.col -> 'items') AS flattened`                  |
-| Databricks | `LATERAL VIEW EXPLODE(T0.col) AS flattened`                              |
-| MySQL      | `, JSON_TABLE(T0.col, '$[*]' COLUMNS(value JSON PATH '$')) AS flattened` |
-| DuckDB     | `, UNNEST(t0.col) AS flattened`                                          |
+| Dialect    | Generated SQL                                                                                          |
+| ---------- | ------------------------------------------------------------------------------------------------------ |
+| Snowflake  | `, LATERAL FLATTEN(INPUT => T0.COL, PATH => 'items') AS FLATTENED(SEQ, KEY, PATH, INDEX, VALUE, THIS)` |
+| BigQuery   | `CROSS JOIN UNNEST(JSON_EXTRACT_ARRAY(t0.col, '$.items')) AS flattened`                                |
+| PostgreSQL | `, JSON_ARRAY_ELEMENTS(t0.col -> 'items') AS flattened`                                                |
+| Databricks | `LATERAL VIEW EXPLODE(t0.col.items) AS flattened`                                                      |
+| MySQL      | `, JSON_TABLE(t0.col, '$.items[*]' COLUMNS(value JSON PATH '$')) AS flattened`                         |
+| DuckDB     | `JOIN UNNEST(t0.col -> '$.items') AS flattened ON TRUE`                                                |
 
-#### Referencing flatten output in columns
+To read flatten output, use the colon-path syntax in a column expression. The compiler
+rewrites it to each dialect's JSON accessor:
 
-Flatten output is accessed via dialect-specific JSON accessors. Use `raw_sql()` in column expressions:
+```yaml
+expr: 'FLATTENED.VALUE:workspace:id::STRING'
+```
+
+For an accessor that the syntax can't express, use `raw_sql()` with the dialect's own
+syntax:
 
 ```yaml
 # Snowflake: semi-structured access with type cast
@@ -656,11 +754,11 @@ expr: 'raw_sql(JSON_VALUE(flattened))'
 expr: "raw_sql(flattened ->> 'name')"
 ```
 
-### Filtering on window results (`qualify`, `dedupe`)
+### Filter on window results
 
-`qualify` filters on window function results, after `WHERE` and `GROUP BY` but
-before `ORDER BY` and `LIMIT`. `dedupe` is the common case stated directly, and
-compiles to `QUALIFY ROW_NUMBER() ... = 1`.
+`qualify` filters on window function results, after `WHERE` and `GROUP BY` and before
+`ORDER BY` and `LIMIT`. `dedupe` states the common case, one row for each key, and
+compiles to `QUALIFY ROW_NUMBER() ... = 1`:
 
 ```yaml
 dedupe:
@@ -672,33 +770,25 @@ dedupe:
       nulls: last
 ```
 
-Snowflake, BigQuery, Databricks, Redshift and DuckDB have the clause and get it
-verbatim. Postgres and MySQL do not, so the predicate's window expressions are
-hoisted into the SELECT list and filtered from a wrapping subquery, which makes
-both operators work there rather than failing to compile.
-
-The window expression stays in the original SELECT, so it still reads columns the
-model does not project: ordering a dedupe by a timestamp you do not output works
-the same on every target. One restriction does come with the rewrite. It adds a
-helper column, and neither target has a `SELECT * EXCEPT` to remove it again, so
-`include_all_columns` together with `qualify` or `dedupe` is refused there. List
-the columns explicitly.
+`dedupe.strategy` is `keep_first` (default) or `keep_last`, which requires `order_by`.
+Snowflake, BigQuery, Databricks, Redshift, ClickHouse, and DuckDB get `QUALIFY` as
+written. PostgreSQL and MySQL lack it, so the compiler moves the window expressions into
+the SELECT list and filters a wrapping subquery. The expressions can still read columns
+that the model doesn't output, but the rewrite adds a helper column that these targets
+can't drop without `SELECT * EXCEPT`, so they reject `include_all_columns` with
+`qualify` or `dedupe`. List the columns explicitly instead.
 
 ### Recursion
 
-Some transformations are fixpoints: a hierarchy walk, a reachability closure, a
-cycle audit. SQL expresses these with `WITH RECURSIVE`, and Model Spec expresses them
-with two operators rather than a raw SQL body, so the output schema stays
-declared, column lineage still resolves, and the same YAML compiles for every
-target.
+Some transformations are fixpoints, such as a hierarchy walk, a reachability closure, or
+a cycle audit, which SQL writes with `WITH RECURSIVE`. Model Spec expresses them with
+two fields instead of raw SQL, so the output schema stays declared, column lineage
+resolves, and the YAML compiles for every target. Recursion stays inside one model:
+`prior` names the previous iteration, not a model, so the DAG stays acyclic.
 
-Recursion lives inside one model. `prior` names the previous iteration, which is
-not a model, so the model DAG stays acyclic and a recursive model is still an
-ordinary node with ordinary upstream refs.
+#### Hierarchy walks
 
-#### hierarchy
-
-Most recursive SQL walks a parent/child edge. `hierarchy` says that directly:
+Most recursive SQL walks a parent and child edge, which `hierarchy` states directly:
 
 ```yaml
 spec_version: '0.2'
@@ -724,15 +814,14 @@ materialization:
   type: table
 ```
 
-Each declared column travels with the row it belongs to. `emit` adds the walk's
-own facts under names you choose: the row the walk started from, how many hops
-in it is, and the delimited chain of keys that got there.
+Each column travels with its row. `emit` adds facts about the walk under names that you
+choose: the starting row (`root`), the number of hops (`depth`), the delimited chain of
+keys (`path`), and whether the row revisits a key (`cycle`).
 
-**Seeding decides what you can find.** `seed: roots` starts at rows with no
-parent, which is what an ordinary hierarchy wants. A cycle has no parentless
-row, so a root-seeded walk never reaches an isolated one and reports only the
-entry row of a reachable one. A cycle audit therefore needs `seed: all_nodes`,
-which starts a walk at every row and costs proportionally more:
+`seed: roots`, the default, starts at rows with no parent. A cycle has no parentless
+row, so a walk from the roots never reaches an isolated cycle and reports only the
+entry row of a reachable one. A cycle audit needs `seed: all_nodes`, which starts at
+every row, costs more, and requires `emit.cycle`:
 
 ```yaml
 hierarchy:
@@ -743,17 +832,15 @@ hierarchy:
   emit: { path: id_path, cycle: is_cycle }
 ```
 
-Cycle detection carries the visited keys as delimited text and flags the row
-that revisits a key. Both sides of every key are delimited, so `/5/` cannot
-match inside `/51/`. Keys must not contain the delimiter; change it with
-`path_delimiter` if `/` occurs in yours.
+Cycle detection carries the visited keys as delimited text and flags the row that
+revisits one. The delimiter surrounds every key, so `/5/` can't match inside `/51/`. If
+`/` occurs in your keys, set `path_delimiter` to another character.
 
-#### recurse
+#### General recursion
 
-`hierarchy` compiles to `recurse`, the general bounded fixpoint, the same way
-`dedupe` compiles to `QUALIFY ROW_NUMBER()`. Reach for it when the step is not a
-parent/child walk — accumulating a running value down a chain, or expanding a
-graph over an edge table:
+`hierarchy` compiles to `recurse`, the general bounded fixpoint. Use `recurse` when the
+step isn't a parent and child walk, such as a running value down a chain or a graph
+expanded over an edge table:
 
 ```yaml
 columns:
@@ -770,57 +857,56 @@ recurse:
       - { name: level, expr: prior.level + 1 }
 ```
 
-The model's own clauses are the anchor that seeds the walk: `columns` is the
-output schema and `where` filters the seed rows. The step names an expression
-for every one of those columns, so both halves of the union line up.
+The model's own `columns` and `where` are the anchor: the output schema and the seed
+rows. The step gives an expression for each column, so both halves of the union line
+up. In a step expression, `prior.` reads the previous iteration, and an unqualified
+column reads the row that the step joins in. `step.source.ref` defaults to the model's
+own source; another source adds an ordinary dependency. `step.source.where` filters the
+joined rows, and `recurse.cycle` adds a cycle guard with `on` (the key column), `emit`
+(a flag column), and `delimiter` (default `/`).
 
-In a step expression `prior.` reads the previous iteration and an unqualified
-column reads the row being joined in, which is why a step column can often be
-the same expression as the anchor's. `step.source.ref` defaults to the model's
-own source; naming a different one turns it into an ordinary dependency edge.
+#### Recursion rules
 
-#### Rules
+The following rules apply to `hierarchy` and `recurse`:
 
-- `max_depth` is required. BigQuery aborts a recursive CTE at 500 iterations and
-  asks for an explicit guard, an unbounded walk over a cyclic graph does not
-  terminate, and a future dataframe backend can only run the step as a bounded
-  loop. It is a real predicate in the emitted SQL, not a hint.
-- Materialization is `view` or `table`. Ephemeral is excluded because a folded
-  CTE cannot carry `WITH RECURSIVE` into every dialect, and incremental because
-  a fixpoint over changed rows has no defined semantics yet.
-- Clauses that reshape the FROM clause or run after aggregation — `group_by`,
-  `having`, `qualify`, `dedupe`, `distinct`, `pivot`, `unpivot`, `union`,
-  `flatten_json`, `derived_columns` — belong in a downstream model that reads
-  the closure. `order_by`, `limit` and `offset` apply to the closure and are
-  allowed.
-- The anchor and the step are combined with `UNION ALL`, not `UNION`: Snowflake
-  rejects the distinct form between the two clauses. Termination comes from the
-  depth bound and the cycle guard.
-- The `__bms_` prefix is reserved for columns the compiler generates. A declared
-  column, emitted name, named window or derived column in that namespace is
-  rejected, because it would otherwise become a duplicate alias.
+- `max_depth` is required, from 1 to 100, and it's a real predicate in the emitted SQL.
+  BigQuery stops a recursive CTE at 500 iterations, and an unbounded walk over a cyclic
+  graph never ends.
+- The materialization is `view` or `table`. A folded `ephemeral` CTE can't carry
+  `WITH RECURSIVE` into every dialect, and an `incremental` fixpoint has no defined
+  meaning.
+- Clauses that reshape the FROM clause or run after aggregation belong in a downstream
+  model: `group_by`, `having`, `qualify`, `dedupe`, `distinct`, `pivot`, `unpivot`,
+  `union`, `flatten_json`, `derived_columns`, and `include_all_columns`. `order_by`,
+  `limit`, and `offset` apply to the result.
+- The anchor and step combine with `UNION ALL`, because Snowflake rejects `UNION` there;
+  the depth bound and cycle guard end the recursion.
+- The `__bms_` prefix is reserved for compiler columns. The compiler rejects a declared
+  column, emitted name, named window, or derived column that uses it.
 
-#### Dialect support
+The following table shows which targets support `WITH RECURSIVE`:
 
-| Target     | `WITH RECURSIVE`                     |
-| ---------- | ------------------------------------ |
-| Snowflake  | yes                                  |
-| BigQuery   | yes, 500-iteration cap               |
-| Postgres   | yes                                  |
-| Redshift   | yes                                  |
-| DuckDB     | yes                                  |
-| MySQL      | yes                                  |
-| Databricks | rejected at compile time — see below |
+| Target     | `WITH RECURSIVE`          |
+| ---------- | ------------------------- |
+| Snowflake  | Yes                       |
+| BigQuery   | Yes, up to 500 iterations |
+| PostgreSQL | Yes                       |
+| Redshift   | Yes                       |
+| DuckDB     | Yes                       |
+| MySQL      | Yes                       |
+| Databricks | Rejected at compile time  |
+| ClickHouse | Rejected at compile time  |
 
-Databricks gained recursive CTEs in DBSQL 2025.20 and Runtime 17.0, still in
-preview, and the compiler cannot see a connection's runtime version. That target
-fails closed with `[unsupported_feature:recursiveCte]` rather than emitting SQL
-an older workspace rejects.
+Databricks added recursive CTEs in Databricks SQL 2025.20 and Runtime 17.0, and
+ClickHouse in version 24.3, but the compiler can't see a server's version, so both
+targets fail with `[unsupported_feature:recursiveCte]`.
 
 ### Materializations
 
+Every model sets `materialization.type`; there's no default:
+
 ```yaml
-# View (default) — lightweight, always fresh
+# View — lightweight, always fresh
 materialization:
   type: view
 
@@ -857,464 +943,118 @@ materialization:
   max_staleness: '1 hour' # BigQuery only — 30 min to 3 day range
 ```
 
-See `docs/materializations-reference.md` for the dialect capability matrix, transition rules, `on_schema_change` semantics, hooks, and snapshot SCD-2 details.
+An incremental `strategy` is `merge` (default), `delete_insert`, or `append`. The first
+two need `unique_key`; `append` needs `incremental_filter`, or each run adds all rows
+again. A snapshot needs `unique_key` and takes `valid_from_column` and
+`valid_to_column`. For dialect support, transitions, `on_schema_change`, hooks, and
+snapshots, see [Materializations reference](docs/materializations-reference.md).
 
-### DAG Resolution
+### Dependency graph
 
-Models reference other models via `source.ref` and `joins[].ref`. The compiler builds a directed acyclic graph, topologically sorts it, and compiles in dependency order. Circular references are rejected.
+Models reference other models through `source.ref` and `joins[].ref`. The compiler
+builds a DAG, sorts it topologically, compiles in dependency order, and rejects circular
+references. To see the graph, run [`dogsled model lineage`](#lineage).
 
-```sh
-dogsled model lineage              # View the full dependency graph
-dogsled model lineage fct_orders   # View subgraph for a specific model
-dogsled model lineage --json       # Emit model + column lineage JSON for agents
-dogsled model lineage --yaml       # Emit the same envelope as YAML for agent review notes
-dogsled model lineage --column fct_orders.ORDER_ID --json
-```
+## CLI reference
 
-## Entity Resolution
+For every option of the `dogsled model` commands, see the
+[CLI reference](../../docs/reference/cli.md#dogsled-model). For `dogsled model init` and
+the seed commands, see [Quick Start](#quick-start) and [Seeds](#seeds).
 
-Entity resolution identifies and merges duplicate records across sources. You define a resolution pipeline in YAML, Model Spec compiles it to warehouse SQL, and the unified CLI runs a composable workflow:
+Commands that take model names accept dbt-style selectors: `NAME` selects one model,
+`+NAME` adds its upstream models, `NAME+` adds its downstream models, `+NAME+` adds
+both, and `tag:TAG` selects models by tag. Without names, a command uses every model.
 
-```text
-validate → compile/run → review export/apply → cluster
-```
+`--integration HANDLE` selects one integration file. Without it, `compile`, `run`,
+`validate`, `test`, `lineage`, and `expect run` process each integration that a model
+uses, and `profile` requires it when a project has several. Model commands read the
+dialect, target schema, and target database from the integration, and a model's
+`target_schema` and `target_database` override them. The seed commands take
+`--dialect` instead, and write to the seed's `materialization.target_schema` or, when the
+seed doesn't set one, to `--schema` (default `PUBLIC`). `dogsled model` also takes `-v, --verbose` and
+`-q, --quiet`.
 
-See [`docs/reference/advanced/entity-graph-authoring-guide.md`](../../docs/reference/advanced/entity-graph-authoring-guide.md) for the current operator workflow, agent-task guidance, and runner requirements. Proposed commands such as `entity-graph quickstart` or `entity-graph scaffold` are roadmap items until they are registered in the CLI.
+### Compile
 
-### When to use it
+`dogsled model compile` generates SQL from model specs:
 
-- Merge accounts or companies across CRM, ecommerce, and enrichment systems
-- Deduplicate provider data before downstream modeling
-- Produce a stable crosswalk from source-system IDs to unified entity IDs
-
-### Best walkthrough
-
-Start with the repo example:
-
-```text
-packages/model-spec/examples/entity-graph-b2b-company-master/
-```
-
-It models a wholesale company master across Salesforce accounts, Shopify B2B companies, and Enrichment vendor.
-
-### Quick Start
-
-#### 1. Define source specs
-
-Create standard source specs for each input table in `sources/<connection>/`.
-
-#### 2. Create a resolution spec in `entity-graph/`
-
-```yaml
-# entity-graph/company_resolution.yml
-spec_version: '0.2'
-name: company_resolution
-type: resolution
-description: Resolve company entities across internal and provider sources.
-
-inputs:
-  - ref: revops.salesforce_accounts
-    role: internal
-    trust_tier: gold
-    id_fields: [salesforce_account_id]
-  - ref: marketing.enrichment_vendor_companies
-    role: provider
-    trust_tier: bronze
-    id_fields: [enrichment_vendor_company_id]
-
-standardize:
-  - field: company_name
-    transforms: [lowercase, strip_legal_suffixes, collapse_whitespace]
-  - field: domain
-    transforms: [lowercase, strip_www, strip_protocol]
-
-blocking:
-  rules:
-    - name: exact_domain
-      key: standardized_domain
-    - name: name_prefix
-      key: 'LEFT(standardized_company_name, 6)'
-
-deterministic_rules:
-  - name: duns_match
-    conditions:
-      - field: duns_number
-        operator: exact
-        both_not_null: true
-    action: auto_merge
-    confidence: 1.0
-
-scoring:
-  method: weighted_features
-  features:
-    - field: standardized_company_name
-      algorithm: jaro_winkler
-      weight: 0.45
-    - field: standardized_domain
-      algorithm: exact
-      weight: 0.25
-    - field: standardized_phone
-      algorithm: exact
-      weight: 0.15
-
-thresholds:
-  auto_merge: 0.93
-  review: 0.6
-  auto_reject: 0.6
-
-entity_id_policy:
-  strategy: stable
-  new_id: component_id
-  merge: oldest_entity_id
-  split: preserve_anchor
-
-outputs:
-  target_schema: ENTITY_GRAPH
-```
-
-#### 3. Validate and compile
-
-```sh
-dogsled entity-graph resolve validate company
-dogsled entity-graph resolve validate company --json
-dogsled entity-graph resolve compile company -o ./sql
-dogsled entity-graph resolve compile company --json
-```
-
-#### 4. Run stages 1-4
-
-```sh
-# Show the execution plan and emitted SQL
-dogsled entity-graph resolve run company --dry-run
-
-# Execute against the warehouse
-dogsled entity-graph resolve run company --runner ./runner.js
-
-# Emit a machine-readable execution summary
-dogsled entity-graph resolve run company --runner ./runner.js --json
-```
-
-`resolve run` builds:
-
-- `company__standardized`
-- `company__candidate_pairs`
-- `company__pair_scores`
-- `company__review_queue`
-
-#### 5. Export the review queue
-
-```sh
-# With a query-capable runner, write real CSV
-dogsled entity-graph review export company --format csv --runner ./runner.js --output ./review/company_queue.csv
-
-# Without --runner, emit the SQL query you should run in the warehouse
-dogsled entity-graph review export company --format csv
-
-# For agents, emit structured JSON instead of CSV/SQL stdout
-dogsled entity-graph review export company --runner ./runner.js --json
-```
-
-#### 6. Apply decisions and cluster
-
-```sh
-dogsled entity-graph review apply --input ./review/company_queue.csv --entity company --runner ./runner.js
-dogsled entity-graph resolve cluster company --runner ./runner.js
-dogsled entity-graph resolve cluster company --runner ./runner.js --json
-```
-
-### Resolution Spec Fields
-
-| Field                   | Required | Description                                                                                                                           |
-| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec_version`          | Yes      | Must be `"0.2"`                                                                                                                       |
-| `name`                  | Yes      | Resolution identifier, usually `{entity}_resolution`                                                                                  |
-| `type`                  | Yes      | Must be `resolution`                                                                                                                  |
-| `description`           | Yes      | Human-readable summary                                                                                                                |
-| `inputs`                | Yes      | Input sources with `ref` and optional metadata                                                                                        |
-| `standardize`           | No       | Ordered field transforms                                                                                                              |
-| `blocking`              | No       | Candidate-pair generation rules. Omit for an unbounded full cross join, or set `rules: []` with `candidate_limit` to cap the fallback |
-| `deterministic_rules`   | No       | Exact-match auto-merge rules                                                                                                          |
-| `scoring`               | No       | Weighted fuzzy matching features                                                                                                      |
-| `thresholds`            | Yes      | Score routing bands                                                                                                                   |
-| `agent_policy`          | No       | Optional LLM-review settings                                                                                                          |
-| `entity_id_policy`      | No       | Stable serving-ID policy. Defaults to `stable` with component IDs for first assignment, oldest-ID merge survival, and anchor splits   |
-| `pair_count_warn_limit` | No       | Warn when candidate-pair generation exceeds this count                                                                                |
-| `outputs`               | No       | Overrides like `target_schema`                                                                                                        |
-
-To cap the no-blocking fallback, use `blocking` with an empty `rules` array and a `candidate_limit`, for example `blocking: { rules: [], candidate_limit: 5000 }`.
-
-At least one of `deterministic_rules` or `scoring` is required.
-
-### Thresholds
-
-```text
-auto_merge > review >= auto_reject
-```
-
-Pairs at or above `auto_merge` are merged automatically. Pairs between `review` and `auto_merge` are routed into `__review_queue`.
-
-### Output Tables
-
-The main tables are named from the derived entity name, not the full spec name. `company_resolution` therefore creates tables like `company__pair_scores`, not `company_resolution__pair_scores`.
-
-| Table                    | DDL strategy         | Purpose                                                    |
-| ------------------------ | -------------------- | ---------------------------------------------------------- |
-| `__standardized`         | create or replace    | Normalized input rows                                      |
-| `__candidate_pairs`      | create or replace    | Candidate pairs after blocking                             |
-| `__pair_scores`          | create or replace    | Deterministic and fuzzy pair scores                        |
-| `__review_queue`         | create or replace    | Ambiguous pairs awaiting review                            |
-| `__review_decisions`     | create if not exists | Append-only decision log                                   |
-| `__components`           | create or replace    | Current connected-component topology                       |
-| `__entity_id_events`     | create if not exists | Append-only stable-ID assignment events                    |
-| `__entity_id_record_map` | create if not exists | Latest-ever record to stable entity map                    |
-| `__entity_id_current`    | create if not exists | Current active record membership                           |
-| `__entity_id_aliases`    | create if not exists | Retired IDs that resolve to active IDs                     |
-| `__clusters`             | create or replace    | Stable entity assignments; `cluster_id` equals `entity_id` |
-| `__crosswalks`           | create or replace    | Source record to stable entity mapping                     |
-| `__golden_record`        | create if not exists | Survivorship: best attribute per cluster                   |
-| `__golden_history`       | create if not exists | Attribute change history                                   |
-| `__not_match_edges`      | create if not exists | Explicit rejections that block rematches                   |
-| `__survivorship_audit`   | create if not exists | Field-level provenance audit trail                         |
-| `__split_events`         | create if not exists | Reserved for future cluster split events                   |
-
-### Standardize Functions
-
-Each `standardize` entry specifies a `field` (resolution field name) and a `transforms` list. Transforms are applied in the listed order. The output column is named `standardized_<field>`.
-
-```yaml
-standardize:
-  - field: company_name
-    transforms: [strip_legal_suffixes, lowercase, collapse_whitespace]
-  - field: domain
-    transforms: [strip_www, lowercase]
-  - field: phone
-    transforms: [digits_only, strip_country_code]
-```
-
-| Transform                | Effect                                                         | Model Spec function equivalent                |
-| ------------------------ | -------------------------------------------------------------- | --------------------------------------------- |
-| `lowercase`              | Lowercase all characters                                       | `lower(col)`                                  |
-| `uppercase`              | Uppercase all characters                                       | `upper(col)`                                  |
-| `trim`                   | Remove leading/trailing whitespace                             | `trim(col)`                                   |
-| `collapse_whitespace`    | Collapse runs of whitespace into one space                     | `collapse_whitespace(col)`                    |
-| `nullif_empty`           | Convert blank strings to `NULL`                                | `nullif_empty(col)`                           |
-| `normalize_email`        | Trim and lowercase emails                                      | `normalize_email(col)`                        |
-| `extract_email_domain`   | Extract the domain from an email address                       | `extract_email_domain(col)`                   |
-| `strip_email_subaddress` | Remove plus-addressing                                         | `strip_email_subaddress(col)`                 |
-| `strip_accents`          | Remove common accents and diacritics                           | `strip_accents(col)`                          |
-| `strip_legal_suffixes`   | Remove terminal Inc., LLC, Ltd., Corp., Co., etc.              | `strip_legal_suffixes(col)`                   |
-| `strip_trading_as`       | Remove d/b/a, dba, trading as, and t/a aliases                 | `strip_trading_as(col)`                       |
-| `normalize_company`      | Company-name convenience cleanup                               | `normalize_company(col)`                      |
-| `strip_www`              | Remove `http://`, `https://`, and `www.` prefixes              | `strip_www(col)`                              |
-| `strip_protocol`         | Remove `http://` or `https://` prefixes                        | `strip_www(col)` (same function handles both) |
-| `extract_domain`         | Extract host/domain from full URLs                             | `extract_domain(col)`                         |
-| `digits_only`            | Keep only `0–9` digits                                         | `digits_only(col)`                            |
-| `strip_country_code`     | Remove leading US/Canada `1` from 11-digit phone strings       | `strip_country_code(col)`                     |
-| `strip_phone_extension`  | Remove extension suffixes from phone strings                   | `strip_phone_extension(col)`                  |
-| `normalize_phone`        | Phone convenience cleanup                                      | `normalize_phone(col)`                        |
-| `normalize_state`        | Normalize US state names and abbreviations to two-letter codes | `normalize_state(col)`                        |
-| `remove_punctuation`     | Remove punctuation, leaving letters, digits, and spaces        | `remove_punctuation(col)`                     |
-| `fingerprint`            | Build a sorted/deduped token key for matching                  | `fingerprint(col)`                            |
-| `parse_number`           | Parse formatted currency/number strings                        | `parse_number(col)`                           |
-
-> **`parse_dates` is not a valid standardize transform.** It is a profiler-only suggestion name. Use `parse_date(col, 'iso8601')` in a Model Spec staging model column `expr` instead, then reference the cleaned column in the resolution field.
-
-**Recommended transform ordering** for common field types:
-
-- Company name: `[strip_legal_suffixes, lowercase, collapse_whitespace]`
-- Domain: `[strip_www, strip_protocol, lowercase]`
-- Phone: `[digits_only, strip_country_code]`
-- Email: `[lowercase, trim]`
-- State: `[uppercase]` (or `normalize_state` once implemented)
-
-Transforms are applied in order.
-
-### Fuzzy Algorithms
-
-| Algorithm          | Best for                   |
-| ------------------ | -------------------------- |
-| `exact`            | IDs, domains, hard keys    |
-| `jaro_winkler`     | Company or person names    |
-| `edit_distance`    | Short strings with typos   |
-| `soundex`          | Phonetic name matching     |
-| `numeric_distance` | Numeric proximity          |
-| `date_proximity`   | Dates within a known range |
-
-Fuzzy helpers use native-safe mappings only. Unsupported functions fail during compilation instead of silently passing through raw SQL. Today `soundex` is the broadest portable phonetic helper; `metaphone` is limited to PostgreSQL-family targets with the required extension support, and MySQL/Redshift continue to reject unsupported similarity helpers such as `jaro_winkler` or `edit_distance`.
-
-### Review Workflow
-
-- `review export` with `--runner` plus `query()` gives you real CSV/JSON/YAML output.
-- `review export` without `--runner` prints the SQL query you should run manually.
-- `review export --json` returns a machine-readable envelope with row counts, output path, and in-memory rows when materialized to stdout.
-- `review apply` accepts either `company` or `company_resolution` and writes to the normalized entity tables.
-- `review apply --json` returns counts plus per-statement execution status.
-- `resolve cluster` turns merge decisions into `__clusters` and `__crosswalks`.
-
-### Seed Data
-
-```sh
-dogsled model seed validate
-dogsled model seed validate --json
-dogsled model seed load
-dogsled model seed load --runner ./runner.js
-dogsled model seed diff --runner ./runner.js --json
-```
-
-Without `--runner`, `seed load` prints compiled SQL. With `--runner`, it executes it.
-The runner receives one statement per call: the `CREATE TABLE`, then one
-`INSERT` per 1000-row batch. This suits drivers that reject multi-statement
-scripts, such as BigQuery and Snowflake.
-
-Seed column types map to each `--dialect`:
-
-| Seed type                   | BigQuery    | Snowflake        | Postgres           | DuckDB             | MySQL                   | Databricks       | ClickHouse                 |
-| --------------------------- | ----------- | ---------------- | ------------------ | ------------------ | ----------------------- | ---------------- | -------------------------- |
-| `STRING`                    | `STRING`    | `VARCHAR`        | `VARCHAR(4096)`    | `VARCHAR`          | `VARCHAR(4096)`         | `STRING`         | `Nullable(String)`         |
-| `VARCHAR`, `TEXT`           | `STRING`    | as written       | as written         | as written         | `VARCHAR(4096)`, `TEXT` | `STRING`         | `Nullable(String)`         |
-| `INTEGER`, `INT`            | `INT64`     | `INTEGER`        | `INTEGER`          | `INTEGER`          | `INTEGER`               | `INTEGER`        | `Nullable(Int64)`          |
-| `FLOAT`, `DOUBLE`, `NUMBER` | `FLOAT64`   | `FLOAT`          | `DOUBLE PRECISION` | `DOUBLE PRECISION` | `DOUBLE`                | `DOUBLE`         | `Nullable(Float64)`        |
-| `DECIMAL`                   | `NUMERIC`   | `DECIMAL(38, 9)` | `DECIMAL`          | `DECIMAL(38, 9)`   | `DECIMAL(38, 9)`        | `DECIMAL(38, 9)` | `Nullable(Decimal(38, 9))` |
-| `BOOLEAN`, `BOOL`           | `BOOL`      | `BOOLEAN`        | `BOOLEAN`          | `BOOLEAN`          | `BOOLEAN`               | `BOOLEAN`        | `Nullable(Bool)`           |
-| `DATE`                      | `DATE`      | `DATE`           | `DATE`             | `DATE`             | `DATE`                  | `DATE`           | `Nullable(Date)`           |
-| `TIMESTAMP`                 | `TIMESTAMP` | `TIMESTAMP`      | `TIMESTAMP`        | `TIMESTAMP`        | `DATETIME`              | `TIMESTAMP`      | `Nullable(DateTime64(3))`  |
-
-A bare `DECIMAL` gets scale 9 where the dialect's default would round
-fractions (scale 0 on Snowflake, MySQL and Databricks; 3 on DuckDB). `NUMBER`
-is a float, as in seed validation. Snowflake's bare `NUMBER` has scale 0, so it
-becomes `FLOAT`. For exact values, use `DECIMAL` or `NUMBER(p, s)`.
-
-Common aliases and parameterized types are also accepted. On BigQuery they map
-to its types, for example `BIGINT` to `INT64`, `NUMERIC(10, 2)` stays as it is,
-and `VARCHAR(50)` becomes `STRING(50)`. On other dialects they are kept as
-written. The aliases are:
-
-- text: `CHAR`, `CHARACTER`, `NVARCHAR`;
-- integer: `BIGINT`, `SMALLINT`, `TINYINT`, `INT64`;
-- float: `REAL`, `FLOAT64`, `DOUBLE PRECISION`;
-- exact: `NUMERIC(p, s)`, `NUMBER(p, s)`;
-- temporal: `DATETIME`, `TIMESTAMP_NTZ`, `TIME`.
-
-Any other type name fails `seed validate` and `seed load` with the seed, column
-and type named.
-
-Values are written as literals of the column type. Integers, floats and
-booleans are written bare. Dates, timestamps and decimals use `CAST('…' AS
-type)`, and a value that does not parse is cast as quoted text, so the warehouse
-rejects it. A blank cell is `NULL`. Each `INSERT` holds up to 1000 rows and
-about 512 KB of SQL.
-
-`seed diff` compares values by type: `1.50` matches `1.5`, `yes` matches
-`true`, and a timestamp matches the same instant in the warehouse's format.
-
-If a load fails partway, the seed table may hold only some rows. Fix the error
-and rerun `seed load`, which rebuilds the table (`on_conflict: replace`) or
-inserts only missing keys (`on_conflict: skip`).
-
-All resolve/review/seed subcommands that perform operator workflows also accept `--json` for machine-readable summaries.
-
-### Survivorship
-
-After clustering, survivorship rules choose the winning attribute value per cluster and produce a golden record. Define a survivorship spec in `entity-graph/`:
-
-```yaml
-# entity-graph/company_survivorship.yml
-spec_version: '0.2'
-name: company_survivorship
-type: survivorship
-description: Golden-record rules for company.
-resolution_ref: company_resolution
-
-entity_id_policy:
-  strategy: stable_uuid
-
-default_timestamp_field: updated_at
-```
-
-```sh
-dogsled entity-graph survivorship validate [name...] [--json]
-dogsled entity-graph survivorship compile [name...] [-o dir] [--json]
-dogsled entity-graph survivorship run [name...] [--runner ./r.js] [--json]
-dogsled entity-graph survivorship inspect <name> [--cluster-id id] [--runner ./r.js] [--json]
-dogsled entity-graph survivorship init <entity>
-```
-
-`survivorship run` populates `__golden_record`, `__golden_history`, and `__survivorship_audit`. Use `survivorship inspect` to verify output for a specific cluster.
-
-### Truthsets
-
-Truthsets are labeled pair CSVs used to measure and tune threshold quality. Define a truthset spec in `entity-graph/`:
-
-```yaml
-# entity-graph/company_truthset.yml
-spec_version: '0.2'
-name: company_truthset
-type: truthset
-description: Regression labels for company matching.
-resolution_ref: company_resolution
-
-labels:
-  format: csv
-  path: data/company_truthset.csv
-
-targets:
-  min_auto_merge_precision: 0.98
-```
-
-The CSV requires `pair_id,label` columns with labels in `{merge, not_match}`.
-
-```sh
-dogsled entity-graph truthset validate [name...] [--json]
-dogsled entity-graph truthset score [name...] --runner ./r.js [--json]
-dogsled entity-graph truthset tune [name...] --runner ./r.js [--json]
-dogsled entity-graph truthset init <entity>
-```
-
-`truthset score` reports precision and recall at the current thresholds. `truthset tune` recommends new thresholds from labeled scores — treat recommendations as inputs to a reviewed spec change, not an automatic rewrite.
-
-### Agent Tasks
-
-Agent commands are bounded one-shot orchestration wrappers for coding agents and unattended routines. They wrap the lower-level `resolve`, `review`, `survivorship`, and `truthset` primitives. Start from `agent triage` to get one recommended next action per entity, default `agent review-batch` to `--mode propose`, and only move to `--mode apply` when policy allows writes. All agent commands accept `--profile <path>` to read entity names, mode, and output paths from a task profile YAML.
-
-See the [agent CLI reference](#agent) for the full command list.
-
-## CLI Reference
-
-### compile
-
-Generate SQL from model specs. Dialect and target schema come from the active integration file.
-
-```sh
+```bash
 dogsled model compile --integration duckdb                                 # All models to stdout
 dogsled model compile stg_customers --integration snowflake                # Single model
-dogsled model compile -o target/ --integration bigquery                    # Write each model to target/<integration>/MODEL.sql
-dogsled model compile -o target/ --include-metadata --integration duckdb   # Also emit metrics.json / relationships.json / vqs.json
-dogsled model compile --strict --integration duckdb                        # Reject implicit raw_sql fallbacks
+dogsled model compile -o target/ --integration bigquery                    # Write each model to target/INTEGRATION/MODEL.sql
+dogsled model compile -o target/ --include-metadata --integration duckdb   # Also emit metrics.json / relationships.json / entity-relationships.json / vqs.json
 ```
 
-### run
+`--include-metadata` requires `--output`. To reject expressions that fall back to raw
+SQL, run `dogsled model validate`.
 
-Compile and execute models against a warehouse. `dogsled model run` constructs the runner from the active integration via `@bobsled-inc/connections` — no hand-written runner module needed.
+### Run
 
-```sh
+`dogsled model run` compiles models and runs them in dependency order with a runner
+that it builds from the integration:
+
+```bash
 dogsled model run --integration duckdb --dry-run                # Show execution plan without running
-dogsled model run --integration snowflake --secrets env.yml     # Execute — all 5 dialects ship real built-in runners
+dogsled model run --integration snowflake --secrets env.yml     # Execute with the built-in Snowflake runner
 dogsled model run --secrets env.yml                             # Fan out — run every declared integration in sequence
 dogsled model run --integration duckdb --full-refresh           # Force full table rebuild
 ```
 
-Hosts that need custom runner construction (e.g. the host application for `sledhouse_oidc`) register via `@bobsled-inc/connections`'s `CustomRunnerRegistry`.
+Built-in runners cover DuckDB (`file` and `memory` auth), Snowflake (`pat`, `rsa_key`,
+and `oauth`), BigQuery (`adc`, `wif`, and `service_account`), PostgreSQL (`password`
+and `iam`), Databricks (`pat` and `oauth_m2m`), and ClickHouse (`password`). Their
+drivers are optional peer dependencies that load only when needed. Snowflake's
+`workload_identity` and `sledhouse_oidc` auth types need a
+[custom runner](#custom-sql-runner).
 
-### test
+On BigQuery, `model run` checks every model first. It looks up source tables in
+`INFORMATION_SCHEMA`, and a missing table fails the run with its name. It then dry-runs
+each model's SQL: up front when the model's inputs exist, or right before the model
+executes when it reads a table or view that the same run builds. A failed dry run stops
+that model and skips its dependents. An upstream model that the run doesn't build, such
+as one that you didn't select, must already exist. `model run --json` lists the models
+whose dry run waited in each integration's `deferred_models`.
 
-Generate test SQL from model test definitions.
+A model whose upstream already exists is checked against that upstream. If one change
+adds a column to an upstream model and reads it downstream, the first dry run fails,
+because the old upstream lacks the column. Run the upstream model first, then the rest:
 
-```sh
+```bash
+dogsled model run stg_orders --integration warehouse
+dogsled model run stg_orders+ --integration warehouse
+```
+
+A source whose table a model in the same run builds is ordered after that model only
+when the model already runs first. Otherwise, Dogsled warns; reference the model with
+`ref: MODEL` instead of the source, so that the DAG orders them.
+
+### Validate
+
+`dogsled model validate` checks model specs and the references of metrics,
+relationships, and verified queries, without writing SQL or connecting to the
+warehouse:
+
+```bash
+dogsled model validate --integration duckdb                # All models + entities (strict by default)
+dogsled model validate --no-strict --integration duckdb    # Allow raw_sql fallbacks
+dogsled model validate --integration duckdb --semantic-check=strict
+```
+
+Validation rejects expressions that fall back to raw SQL unless you pass
+`--no-strict`. `--semantic-check` warns about missing or divergent semantic metadata,
+and `--semantic-check=strict` fails on it.
+
+### Test
+
+`dogsled model test` generates SQL from each model's `tests` block:
+
+```bash
 dogsled model test --integration duckdb                # All models
 dogsled model test stg_orders --integration duckdb     # Single model
 ```
 
-Define tests in your model spec:
+Define tests in the model spec. In a `custom` test, `{name}` stands for the model's
+table:
 
 ```yaml
 tests:
@@ -1329,19 +1069,22 @@ tests:
     sql: 'SELECT * FROM {name} WHERE amount < 0'
 ```
 
-For the complete quality-gate contract surface, including field metadata, semantic checks, executable expectations, and clean specs, see [Data Tests And Contracts](../../docs/reference/advanced/data-tests-and-contracts.md).
+For field metadata, semantic checks, expectations, and cleaning specs, see
+[Data tests and contracts](../../docs/reference/advanced/data-tests-and-contracts.md).
 
-### expect
+### Expect
 
-Compile or execute model expectation sentinels. Expectations differ from `tests:` blocks: each expectation query returns a `violation_count`, and with `--runner` the command produces pass, warn, and fail statuses for agents and CI.
+`dogsled model expect run` compiles or runs expectations. Each expectation query returns
+a `violation_count`, and with `--runner`, the command reports pass, warn, and fail
+statuses for agents and CI:
 
-```sh
+```bash
 dogsled model expect run --integration duckdb                         # Compile all expectation SQL
 dogsled model expect run --integration duckdb --model stg_customers   # Scope to one model
 dogsled model expect run --integration duckdb --runner ./runner.js --json
 ```
 
-Define expectations in your model spec:
+Define expectations in the model spec:
 
 ```yaml
 expect:
@@ -1360,158 +1103,523 @@ expect:
       WHERE lifetime_value < 0
 ```
 
-Supported expectation kinds are `primary_key`, `non_null`, `unique`, `in_range`, `regex`, `schema_contains`, `row_count_between`, `accepted_values`, `expression`, and `custom`. Custom expectations must select a column aliased as `violation_count`.
+The kinds are `primary_key`, `non_null`, `unique`, `in_range`, `regex`,
+`schema_contains`, `row_count_between`, `accepted_values`, `expression`, and `custom`.
+`severity` is `error` (default) or `warn`. A `custom` query must return a column named
+`violation_count`, and `{model}` stands for the model's table.
 
-### validate
+### Lineage
 
-Check specs + metric / relationship / VQ cross-references without compiling.
+`dogsled model lineage` shows the dependency graph and the upstream references of each
+column:
 
-```sh
-dogsled model validate --integration duckdb                # All models + entities (strict by default)
-dogsled model validate --no-strict --integration duckdb    # Allow raw_sql fallbacks
-dogsled model validate --integration duckdb --semantic-check=strict
-```
-
-### lineage
-
-Display the model dependency graph and column-level upstream references.
-
-```sh
+```bash
 dogsled model lineage --integration duckdb                 # Full graph
-dogsled model lineage fct_orders --integration duckdb      # Subgraph
-dogsled model lineage --integration duckdb --json          # JSON envelope with columnLineage
-dogsled model lineage --integration duckdb --yaml          # YAML envelope with columnLineage
+dogsled model lineage fct_orders --integration duckdb      # One model
+dogsled model lineage +fct_orders --integration duckdb     # One model and its upstream models
+dogsled model lineage --integration duckdb --json          # JSON envelope with column_lineage
+dogsled model lineage --integration duckdb --yaml          # YAML envelope with column_lineage
 dogsled model lineage --integration duckdb --column fct_orders.ORDER_ID --json
 dogsled model lineage --integration duckdb --column fct_orders.ORDER_ID --yaml
 ```
 
-Column lineage traces parsed expressions, `include_all_columns` passthrough when source schemas are known, join predicates for joined-table outputs, and filter predicates that constrain row membership. Opaque boundaries such as `raw_sql`, subqueries, `flatten_json`, `pivot`, and `unpivot` are emitted with `isComplete=false` rather than guessed through. See [Model Spec Lineage Quick Start](./docs/lineage-quickstart.md) and the cross-project [Dogsled Lineage Guide](../../docs/reference/advanced/lineage-guide.md).
+Column lineage follows parsed expressions, `include_all_columns` passthrough when source
+schemas are known, join predicates, and filter predicates that limit which rows appear.
+At `raw_sql`, subqueries, `flatten_json`, `pivot`, and `unpivot`, it sets `isComplete` to
+`false` instead of guessing. For more information, see
+[Model Spec lineage quick start](docs/lineage-quickstart.md) and the
+[Dogsled lineage guide](../../docs/reference/advanced/lineage-guide.md).
 
-### profile
+### Profile
 
-Profile a warehouse table, Model Spec source, or Model Spec model with confidence-scored inferences.
+`dogsled model profile` profiles a warehouse table, a source, or a model:
 
-```sh
+```bash
 dogsled model profile ecom.raw_customers --integration ecom --json
 dogsled model profile fct_orders --integration ecom --sample-size 1000 --json
 dogsled model profile raw_customers --integration ecom --confidence-min 0.8
 ```
 
-Emit only cleaning suggestions:
+The command resolves source refs, model names, approximate source names, and physical
+table names. For a model whose columns set `references`, it also samples the referenced
+model, so that foreign key candidates include observed hit rates. To emit only cleaning
+suggestions, run `profile suggest cleaning`:
 
-```sh
+```bash
 dogsled model profile suggest cleaning ecom.raw_customers --integration ecom --confidence-min 0.9 --json
 ```
 
-Options:
+The command takes the following options:
 
-| Option                      | Description                                                                                                  |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `--integration <handle>`    | Select one integration; required when the project has more than one.                                         |
-| `--runner <path>`           | Use a custom module with `query(sql)` instead of constructing a runner from the integration.                 |
-| `--secrets <path>`          | YAML secret overlay for integration runner construction.                                                     |
-| `--sample-size <rows>`      | Rows to sample. Defaults to `500`; maximum is `100000`.                                                      |
-| `--confidence-min <number>` | Filter inferences, candidates, and suggestions to a confidence from `0` to `1`.                              |
-| `--json`                    | Emit a JSONL-compatible payload. Also auto-activates in CI, non-TTY output, or `DOGSLED_OUTPUT_FORMAT=json`. |
-| `--quiet`                   | Suppress human status logs.                                                                                  |
+| Option                    | Description                                                                                                                     |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `--integration HANDLE`    | Select one integration. Required when the project has more than one                                                             |
+| `--runner PATH`           | Use a module with `query(sql)` instead of a runner built from the integration                                                   |
+| `--secrets PATH`          | YAML secret overlay for the integration's runner                                                                                |
+| `--sample-size ROWS`      | Rows to sample. Defaults to `500`; the maximum is `100000`                                                                      |
+| `--confidence-min NUMBER` | Keep inferences, candidates, and suggestions at or above this confidence, from `0` to `1`                                       |
+| `--json`                  | Emit one line of JSON, which is valid JSON Lines. Also turns on in CI, without a terminal, or with `DOGSLED_OUTPUT_FORMAT=json` |
+| `--quiet`                 | Suppress status messages                                                                                                        |
 
-Read [Model Profiler User Guide](docs/profiler-user-guide.md) for output shape, runner requirements, and limitations.
+For the output format, runner requirements, and limits, see
+[Model profiler user guide](docs/profiler-user-guide.md).
 
-### init
+## Seeds
 
-Scaffold a new project with example files.
+Seeds load small reference tables from CSV files, and `dogsled model seed init NAME`
+creates a seed spec and CSV file. `seed load` and `seed diff` don't use an integration;
+they require `--dialect`. They write to the seed's `materialization.target_schema`, or to
+`--schema` when the seed doesn't set one (default `PUBLIC`):
 
-```sh
-dogsled model init my-project
+```bash
+dogsled model seed validate [--json]                                 # Validate seed specs
+dogsled model seed load --dialect duckdb [--runner ./r.js] [--json]  # Load seed data or print SQL
+dogsled model seed diff --dialect duckdb --runner ./r.js [--json]    # Compare warehouse state vs local CSV
 ```
 
-### resolve
+Without `--runner`, `seed load` prints the SQL. With it, the runner receives one
+statement for each call, the `CREATE TABLE` and then one `INSERT` for each batch, which
+suits drivers that reject multi-statement scripts, such as BigQuery and Snowflake.
+`seed diff` needs a runner module with `query(sql)`. For seed file fields, see
+[Project files](../../docs/reference/project-files.md). Seed column types map to each
+`--dialect` as follows:
 
-Entity resolution pipeline commands.
+| Seed type                   | BigQuery    | Snowflake        | PostgreSQL         | DuckDB             | MySQL                   | Databricks       | ClickHouse                 |
+| --------------------------- | ----------- | ---------------- | ------------------ | ------------------ | ----------------------- | ---------------- | -------------------------- |
+| `STRING`                    | `STRING`    | `VARCHAR`        | `VARCHAR(4096)`    | `VARCHAR`          | `VARCHAR(4096)`         | `STRING`         | `Nullable(String)`         |
+| `VARCHAR`, `TEXT`           | `STRING`    | as written       | as written         | as written         | `VARCHAR(4096)`, `TEXT` | `STRING`         | `Nullable(String)`         |
+| `INTEGER`, `INT`            | `INT64`     | `INTEGER`        | `INTEGER`          | `INTEGER`          | `INTEGER`               | `INTEGER`        | `Nullable(Int64)`          |
+| `FLOAT`, `DOUBLE`, `NUMBER` | `FLOAT64`   | `FLOAT`          | `DOUBLE PRECISION` | `DOUBLE PRECISION` | `DOUBLE`                | `DOUBLE`         | `Nullable(Float64)`        |
+| `DECIMAL`                   | `NUMERIC`   | `DECIMAL(38, 9)` | `DECIMAL`          | `DECIMAL(38, 9)`   | `DECIMAL(38, 9)`        | `DECIMAL(38, 9)` | `Nullable(Decimal(38, 9))` |
+| `BOOLEAN`, `BOOL`           | `BOOL`      | `BOOLEAN`        | `BOOLEAN`          | `BOOLEAN`          | `BOOLEAN`               | `BOOLEAN`        | `Nullable(Bool)`           |
+| `DATE`                      | `DATE`      | `DATE`           | `DATE`             | `DATE`             | `DATE`                  | `DATE`           | `Nullable(Date)`           |
+| `TIMESTAMP`                 | `TIMESTAMP` | `TIMESTAMP`      | `TIMESTAMP`        | `TIMESTAMP`        | `DATETIME`              | `TIMESTAMP`      | `Nullable(DateTime64(3))`  |
 
-```sh
-dogsled entity-graph resolve init <entity>                                          # Scaffold a new resolution spec
-dogsled entity-graph resolve validate [entity...] [--json]                          # Validate resolution specs
-dogsled entity-graph resolve compile [entity...] [-o dir] [--json]                  # Compile to SQL
-dogsled entity-graph resolve run [entity...] [--runner ./r.js] [--dry-run] [--json] # Run through threshold routing or print the plan
-dogsled entity-graph resolve cluster [entity...] [--runner ./r.js] [--json]         # Cluster after review
-dogsled entity-graph resolve report [entity...] [--json]                            # Spec summary
-dogsled entity-graph resolve status [entity...] [--runner ./r.js] [--json]          # Row counts across runtime tables
-dogsled entity-graph resolve estimate [entity...] [--runner ./r.js] [--json]        # Threshold-band volume estimates
-dogsled entity-graph resolve inspect pair --entity <name> --pair-id <id> [--runner ./r.js] [--json]
-dogsled entity-graph resolve inspect cluster --entity <name> --cluster-id <id> [--runner ./r.js] [--json]
-```
+A bare `DECIMAL` gets scale 9 where the dialect's default rounds fractions: scale 0 on
+Snowflake, MySQL, and Databricks, and 3 on DuckDB. `NUMBER` is a float, as in seed
+validation; Snowflake's bare `NUMBER` has scale 0, so it becomes `FLOAT`. For exact
+values, use `DECIMAL` or `NUMBER(p, s)`.
 
-### review
+Seeds also accept the following aliases and parameterized types. BigQuery maps them,
+such as `BIGINT` to `INT64` and `VARCHAR(50)` to `STRING(50)`, and keeps
+`NUMERIC(10, 2)`; other dialects keep them as written:
 
-Review queue management for entity resolution.
+- Text: `CHAR`, `CHARACTER`, `NVARCHAR`.
+- Integer: `BIGINT`, `SMALLINT`, `TINYINT`, `INT64`.
+- Float: `REAL`, `FLOAT64`, `DOUBLE PRECISION`.
+- Exact: `NUMERIC(p, s)`, `NUMBER(p, s)`.
+- Temporal: `DATETIME`, `TIMESTAMP_NTZ`, `TIME`.
 
-```sh
-dogsled entity-graph review export <entity...> [--format csv|json|yaml] [--template] [--all] [--limit n] [--runner ./r.js] [--json]
-dogsled entity-graph review apply --input <file|"-"> --entity <name> [--batch-id id] [--runner ./r.js] [--json]
-dogsled entity-graph review list <entity...> [--limit n] [--threshold-band review|agent_review|human_review] [--runner ./r.js] [--json]
-dogsled entity-graph review show --entity <name> --pair-id <id> [--runner ./r.js] [--json]
-dogsled entity-graph review decide --entity <name> --pair-id <id> --decision merge|not_match|defer [--runner ./r.js] [--json]
-```
+Any other type fails `seed validate` and `seed load`, naming the seed, column, and type.
 
-### seed
+Values become literals of the column type. Integers, floats, and booleans are bare.
+Dates, timestamps, and decimals use `CAST('…' AS type)`, and a value that doesn't parse
+is cast as quoted text, so the warehouse rejects it. A blank cell is `NULL`. Each
+`INSERT` holds up to 1,000 rows and about 512 KB of SQL. `seed diff` compares values by
+type: `1.50` matches `1.5`, `yes` matches `true`, and a timestamp matches the same
+instant in the warehouse's format. If a load fails partway, the table can hold some
+rows; fix the error and rerun `seed load`, which rebuilds the table
+(`on_conflict: replace`) or inserts only the missing keys (`on_conflict: skip`).
 
-Reference data loading.
+## Entity resolution
 
-```sh
-dogsled model seed validate [--json]               # Validate seed specs
-dogsled model seed load [--runner ./r.js] [--json] # Load seed data or print SQL
-dogsled model seed diff [--runner ./r.js] [--json]  # Compare warehouse state vs local CSV
-```
+Entity resolution finds records in different sources that describe the same entity and
+merges them. You define the pipeline in YAML, and `dogsled entity-graph` commands
+compile it to SQL, run it, export and apply reviews, and cluster the results. To create
+starter specs, run `dogsled entity-graph quickstart` or `dogsled entity-graph scaffold`.
+For the full workflow, agent tasks, and runner requirements, see the
+[Entity graph authoring guide](../../docs/reference/advanced/entity-graph-authoring-guide.md).
 
-### survivorship
+Use entity resolution for tasks such as the following:
 
-Golden-record survivorship rules.
+- Merge accounts or companies across CRM, ecommerce, and enrichment systems
+- Deduplicate provider data before downstream modeling
+- Produce a stable crosswalk from source-system IDs to unified entity IDs
 
-```sh
-dogsled entity-graph survivorship init <entity>                                             # Scaffold a survivorship spec
-dogsled entity-graph survivorship validate [name...] [--json]                               # Validate survivorship specs
-dogsled entity-graph survivorship compile [name...] [-o dir] [--json]                       # Compile to SQL
-dogsled entity-graph survivorship run [name...] [--runner ./r.js] [--json]                  # Run survivorship or print SQL
-dogsled entity-graph survivorship inspect <name> [--cluster-id id] [--runner ./r.js] [--json] # Inspect golden record
-```
+The [B2B company master example](examples/entity-graph-b2b-company-master/) builds a
+company master from Salesforce accounts, Shopify B2B companies, and an enrichment
+vendor's data, with resolution, survivorship, and truthsets.
 
-### truthset
+### Run entity resolution
 
-Threshold regression with labeled pairs.
+To resolve companies across two sources, follow these steps:
 
-```sh
-dogsled entity-graph truthset init <entity>                                   # Scaffold a truthset spec and CSV
-dogsled entity-graph truthset validate [name...] [--json]                     # Validate truthset specs
-dogsled entity-graph truthset score [name...] --runner ./r.js [--json]        # Measure precision/recall
-dogsled entity-graph truthset tune [name...] --runner ./r.js [--json]         # Recommend new thresholds
-```
+1. Create a source spec for each input table.
 
-### agent
+1. Create a resolution spec in the `entity-graph/` folder:
 
-Agent-native Entity Graph task orchestration.
+   ```yaml
+   # entity-graph/company_resolution.yml
+   spec_version: '0.2'
+   name: company_resolution
+   type: resolution
+   description: Resolve company entities across internal and provider sources.
 
-```sh
-dogsled entity-graph agent triage [entity...] --runner ./r.js [--profile path] [--json]
-dogsled entity-graph agent review-batch --entity <name> --runner ./r.js [--mode propose|apply] [--profile path] [--output-bundle path] [--json]
-dogsled entity-graph agent survivorship-refresh [entity...] --runner ./r.js [--profile path] [--json]
-dogsled entity-graph agent truthset-regress [entity...] --runner ./r.js [--profile path] [--json]
-dogsled entity-graph agent init-profile <name> [--entity name] [--operation review_batch] [--mode propose|apply]
-```
+   inputs:
+     - ref: revops.salesforce_accounts
+       role: internal
+       trust_tier: gold
+       id_fields: [salesforce_account_id]
+     - ref: marketing.enrichment_vendor_companies
+       role: provider
+       trust_tier: bronze
+       id_fields: [enrichment_vendor_company_id]
 
-### Global Options
+   standardize:
+     - field: company_name
+       transforms: [lowercase, strip_legal_suffixes, collapse_whitespace]
+     - field: domain
+       transforms: [lowercase, strip_www, strip_protocol]
+     - field: phone
+       transforms: [digits_only, strip_country_code]
+
+   blocking:
+     rules:
+       - name: exact_domain
+         key: standardized_domain
+       - name: name_prefix
+         key: 'LEFT(standardized_company_name, 6)'
+
+   deterministic_rules:
+     - name: duns_match
+       conditions:
+         - field: duns_number
+           operator: exact
+           both_not_null: true
+       action: auto_merge
+       confidence: 1.0
+
+   scoring:
+     method: weighted_features
+     features:
+       - field: standardized_company_name
+         algorithm: jaro_winkler
+         weight: 0.45
+       - field: standardized_domain
+         algorithm: exact
+         weight: 0.25
+       - field: standardized_phone
+         algorithm: exact
+         weight: 0.15
+
+   thresholds:
+     auto_merge: 0.93
+     review: 0.6
+     auto_reject: 0.6
+
+   entity_id_policy:
+     strategy: stable
+     new_id: component_id
+     merge: oldest_entity_id
+     split: preserve_anchor
+
+   outputs:
+     target_schema: ENTITY_GRAPH
+   ```
+
+1. Validate and compile the spec:
+
+   ```bash
+   dogsled entity-graph resolve validate company
+   dogsled entity-graph resolve validate company --json
+   dogsled entity-graph resolve compile company -o ./sql
+   dogsled entity-graph resolve compile company --json
+   ```
+
+1. Run the pipeline. To see the plan and SQL first, pass `--dry-run`:
+
+   ```bash
+   # Show the execution plan and emitted SQL
+   dogsled entity-graph resolve run company --dry-run
+
+   # Execute against the warehouse
+   dogsled entity-graph resolve run company --runner ./runner.js
+
+   # Emit a machine-readable execution summary
+   dogsled entity-graph resolve run company --runner ./runner.js --json
+   ```
+
+   `resolve run` builds `company__standardized`, `company__candidate_pairs`,
+   `company__pair_scores`, and `company__review_queue`, and then clusters the merged
+   pairs into the stable ID, crosswalk, golden record, and profile tables.
+
+1. Export the review queue:
+
+   ```bash
+   # With a query-capable runner, write real CSV
+   dogsled entity-graph review export company --format csv --runner ./runner.js --output ./review/company_queue.csv
+
+   # Without --runner, emit the SQL query you should run in the warehouse
+   dogsled entity-graph review export company --format csv
+
+   # For agents, emit structured JSON instead of CSV/SQL stdout
+   dogsled entity-graph review export company --runner ./runner.js --json
+   ```
+
+1. Apply the review decisions and cluster again:
+
+   ```bash
+   dogsled entity-graph review apply --input ./review/company_queue.csv --entity company --runner ./runner.js
+   dogsled entity-graph resolve cluster company --runner ./runner.js
+   dogsled entity-graph resolve cluster company --runner ./runner.js --json
+   ```
+
+### Resolution spec fields
+
+A resolution spec takes the following fields:
+
+| Field                   | Required | Description                                                                                                                      |
+| ----------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `spec_version`          | Yes      | Must be `"0.2"`                                                                                                                  |
+| `name`                  | Yes      | Resolution identifier, usually `ENTITY_resolution`                                                                               |
+| `type`                  | Yes      | Must be `resolution`                                                                                                             |
+| `description`           | Yes      | Summary of the resolution                                                                                                        |
+| `inputs`                | Yes      | Input sources, each with `ref` and `id_fields`, and optional `role` (`internal` or `provider`) and `trust_tier`                  |
+| `standardize`           | No       | Ordered field transforms. See [Standardize functions](#standardize-functions)                                                    |
+| `blocking`              | No       | Rules that generate candidate pairs. Without blocking, every pair is a candidate                                                 |
+| `deterministic_rules`   | No       | Exact-match rules that merge a pair (`action: auto_merge`) or send it to review (`action: flag_for_review`)                      |
+| `scoring`               | No       | `weighted_features` fuzzy matching, or `fellegi_sunter` probabilistic matching                                                   |
+| `thresholds`            | Yes      | Score bands that route pairs. See [Thresholds](#thresholds)                                                                      |
+| `agent_policy`          | No       | AI review settings                                                                                                               |
+| `entity_id_policy`      | No       | Stable serving-ID policy. Defaults to `stable`, with component IDs for new entities, oldest-ID merge survival, and anchor splits |
+| `pair_count_warn_limit` | No       | Warn when candidate-pair generation exceeds this count                                                                           |
+| `semantic_triage`       | No       | Embedding similarity that moves review pairs to merge or reject                                                                  |
+| `entity_semantics`      | No       | Definition, categories, and examples of the entity for AI review                                                                 |
+| `profile`               | No       | Golden-record attributes, PII masking, quality scoring, activations, and clean views                                             |
+| `outputs`               | No       | Overrides such as `target_schema`                                                                                                |
+
+A spec needs `deterministic_rules`, `scoring`, or both. To cap the candidates without
+blocking, set an empty `rules` list and a `candidate_limit`, such as
+`blocking: { rules: [], candidate_limit: 5000 }`.
+
+### Thresholds
+
+Thresholds must satisfy the following order:
 
 ```text
---integration <handle>   Active integration (the integration file with this name; required when >1 declared)
--v, --verbose            Verbose output
--q, --quiet              Suppress non-error output
+auto_merge > review >= auto_reject
 ```
 
-The legacy `--dialect` and `--schema` flags have been removed from the Model Spec CLI. Dialect, target schema, and target database now flow from the active integration file. Per-model `target_schema` / `target_database` overrides live on individual model YAMLs.
+Pairs at or above `auto_merge` merge automatically, and pairs from `review` up to
+`auto_merge` go to `__review_queue`. To turn off merges by score, set
+`auto_merge: null`; then only deterministic rules merge pairs, and the spec needs one.
+
+### Output tables
+
+Tables take their names from the entity, not the spec: `company_resolution` creates
+`company__pair_scores`, not `company_resolution__pair_scores`. Resolution creates the
+following tables:
+
+| Table                    | DDL strategy         | Purpose                                                    |
+| ------------------------ | -------------------- | ---------------------------------------------------------- |
+| `__standardized`         | create or replace    | Normalized input rows                                      |
+| `__resolve_state`        | create if not exists | Source watermarks for incremental runs                     |
+| `__match_inbox`          | create if not exists | Records that `match --mode stage` queues                   |
+| `__candidate_pairs`      | create or replace    | Candidate pairs after blocking                             |
+| `__pair_scores`          | create or replace    | Deterministic and fuzzy pair scores                        |
+| `__review_queue`         | create or replace    | Ambiguous pairs that wait for review                       |
+| `__review_decisions`     | create if not exists | Append-only decision log                                   |
+| `__components`           | create or replace    | Current connected-component topology                       |
+| `__entity_id_events`     | create if not exists | Append-only stable-ID assignment events                    |
+| `__entity_id_record_map` | create if not exists | Latest stable entity for every record ever seen            |
+| `__entity_id_current`    | create if not exists | Current active record membership                           |
+| `__entity_id_aliases`    | create if not exists | Retired IDs that resolve to active IDs                     |
+| `__clusters`             | create or replace    | Stable entity assignments; `cluster_id` equals `entity_id` |
+| `__crosswalks`           | create or replace    | Source record to stable entity mapping                     |
+| `__golden_record`        | create if not exists | Golden attributes, one row for each entity and attribute   |
+| `__golden`               | create or replace    | One wide golden row for each entity                        |
+| `__golden_masked`        | create or replace    | View of `__golden` with `profile.pii_controls` masking     |
+| `__entity_profile`       | create or replace    | Profile attributes, confidence, and freshness              |
+| `__entity_quality`       | create or replace    | Trust scores and trust tier for each entity                |
+| `__forgotten_records`    | create if not exists | Records removed with `entity-graph forget`                 |
+| `__not_match_edges`      | create if not exists | Explicit rejections that block rematches                   |
+| `__survivorship_audit`   | create if not exists | Field-level provenance audit trail                         |
+| `__split_events`         | create if not exists | Cluster splits that `review unmerge` records               |
+
+### Standardize functions
+
+Each `standardize` entry names a resolution `field` and a list of `transforms`, which
+apply in order. The output column is `standardized_FIELD`:
+
+```yaml
+standardize:
+  - field: company_name
+    transforms: [strip_legal_suffixes, lowercase, collapse_whitespace]
+  - field: domain
+    transforms: [strip_www, lowercase]
+  - field: phone
+    transforms: [digits_only, strip_country_code]
+```
+
+The following transforms are available:
+
+| Transform                     | Effect                                                                               | Model Spec function equivalent                |
+| ----------------------------- | ------------------------------------------------------------------------------------ | --------------------------------------------- |
+| `lowercase`                   | Lowercase all characters                                                             | `lower(col)`                                  |
+| `uppercase`                   | Uppercase all characters                                                             | `upper(col)`                                  |
+| `trim`                        | Remove leading and trailing whitespace                                               | `trim(col)`                                   |
+| `collapse_whitespace`         | Collapse runs of whitespace into one space                                           | `collapse_whitespace(col)`                    |
+| `nullif_empty`                | Convert blank strings to `NULL`                                                      | `nullif_empty(col)`                           |
+| `normalize_email`             | Trim and lowercase emails                                                            | `normalize_email(col)`                        |
+| `normalize_email_uid2`        | Normalize emails with UID2-compatible Gmail dot and plus handling                    | `normalize_email_uid2(col)`                   |
+| `extract_email_domain`        | Extract the domain from an email address                                             | `extract_email_domain(col)`                   |
+| `strip_email_subaddress`      | Remove plus-addressing                                                               | `strip_email_subaddress(col)`                 |
+| `strip_accents`               | Remove common accents and diacritics                                                 | `strip_accents(col)`                          |
+| `strip_legal_suffixes`        | Remove a trailing legal suffix, such as Inc., LLC, Ltd., Corp., or Co.               | `strip_legal_suffixes(col)`                   |
+| `strip_trading_as`            | Remove d/b/a, dba, trading as, and t/a aliases                                       | `strip_trading_as(col)`                       |
+| `normalize_company`           | Company-name cleanup in one step                                                     | `normalize_company(col)`                      |
+| `strip_www`                   | Remove `http://`, `https://`, and `www.` prefixes                                    | `strip_www(col)`                              |
+| `strip_protocol`              | Remove `http://` or `https://` prefixes                                              | `strip_www(col)` (same function handles both) |
+| `extract_domain`              | Extract the host from full URLs                                                      | `extract_domain(col)`                         |
+| `digits_only`                 | Keep only the digits `0–9`                                                           | `digits_only(col)`                            |
+| `strip_country_code`          | Remove a leading US or Canada `1` from 11-digit phone strings                        | `strip_country_code(col)`                     |
+| `strip_phone_extension`       | Remove extension suffixes from phone strings                                         | `strip_phone_extension(col)`                  |
+| `normalize_phone`             | Phone cleanup in one step                                                            | `normalize_phone(col)`                        |
+| `normalize_state`             | Normalize US state names and abbreviations to two-letter codes                       | `normalize_state(col)`                        |
+| `expand_street_abbreviations` | Convert USPS street suffixes, unit designators, and directionals to short forms      | `expand_street_abbreviations(col)`            |
+| `normalize_street`            | Lowercase, remove punctuation, collapse whitespace, and standardize USPS tokens      | `normalize_street(col)`                       |
+| `normalize_postal`            | Trim, uppercase, and compact postal codes, and shorten US ZIP+4 codes to five digits | `normalize_postal(col)`                       |
+| `remove_punctuation`          | Remove punctuation, leaving letters, digits, and spaces                              | `remove_punctuation(col)`                     |
+| `fingerprint`                 | Build a sorted, deduplicated token key for matching                                  | `fingerprint(col)`                            |
+| `parse_number`                | Parse formatted currency and number strings                                          | `parse_number(col)`                           |
+| `sha256`                      | Hash with SHA-256. Must be the last transform                                        | `sha256(col)`                                 |
+| `hmac_sha256`                 | Keyed match hash with `DOGSLED_MATCH_KEY_SECRET`. Must be the last transform         | `hmac_sha256(col)`                            |
+
+A field hashed with `sha256` or `hmac_sha256` can use only `exact` scoring.
+`parse_dates` isn't a transform; the profiler uses that name for a suggestion. To parse
+dates, use `parse_date(col, 'iso8601')` in a staging model column, and then reference
+the cleaned column in the resolution field.
+
+The following transform orders suit common fields:
+
+- Company name: `[strip_legal_suffixes, lowercase, collapse_whitespace]`
+- Domain: `[strip_www, strip_protocol, lowercase]`
+- Phone: `[digits_only, strip_country_code]`
+- Email: `[lowercase, trim]`
+- State: `[normalize_state]`
+
+### Fuzzy algorithms
+
+Scoring features use the following algorithms:
+
+| Algorithm          | Best for                   |
+| ------------------ | -------------------------- |
+| `exact`            | IDs, domains, hard keys    |
+| `jaro_winkler`     | Company or person names    |
+| `edit_distance`    | Short strings with typos   |
+| `soundex`          | Phonetic name matching     |
+| `numeric_distance` | Numeric proximity          |
+| `date_proximity`   | Dates within a known range |
+| `token_cosine`     | Multi-word text            |
+
+Fuzzy algorithms compile only to native functions; if a target lacks one, compilation
+fails instead of passing raw SQL through. `soundex` works on every target.
+`jaro_winkler` and `edit_distance` work on Snowflake, BigQuery, Databricks, DuckDB, and
+PostgreSQL, and ClickHouse also has `edit_distance`. `token_cosine` works on those five
+targets and Redshift. MySQL has only `soundex`. `metaphone` works only on PostgreSQL and
+pgvector, with the extension that provides it.
+
+### Review workflow
+
+The review commands behave as follows:
+
+- With a `--runner` module that implements `query()`, `review export` writes CSV, JSON,
+  or YAML rows. Without `--runner`, it prints the SQL to run yourself.
+- `review export --json` returns an envelope with the row count, the output path, and
+  the rows when they go to standard output.
+- `review apply` accepts the entity name (`company`) or the spec name
+  (`company_resolution`), writes the decisions to the entity's tables, and with
+  `--json` returns counts and the status of each statement.
+- `resolve cluster` turns merge decisions into `__clusters` and `__crosswalks`.
+- Every `resolve`, `review`, and seed command that changes data accepts `--json`.
+
+`resolve` also has `init`, `report`, `status`, `estimate`, and `inspect` commands, and
+`review` has `list`, `show`, `decide`, `unmerge`, and `feedback`. For their options, see
+[`dogsled entity-graph resolve`](../../docs/reference/cli.md#dogsled-entity-graph-resolve)
+and
+[`dogsled entity-graph review`](../../docs/reference/cli.md#dogsled-entity-graph-review)
+in the CLI reference.
+
+### Survivorship
+
+After clustering, survivorship rules choose each attribute's value in an entity's golden
+record. Define a survivorship spec in `entity-graph/`:
+
+```yaml
+# entity-graph/company_survivorship.yml
+spec_version: '0.2'
+name: company_survivorship
+type: survivorship
+description: Golden-record rules for company.
+resolution_ref: company_resolution
+
+entity_id_policy:
+  strategy: stable_uuid
+
+default_timestamp_field: updated_at
+```
+
+The `survivorship` commands are `init`, `validate`, `compile`, `run`, and `inspect`. For
+their options, see
+[`dogsled entity-graph survivorship`](../../docs/reference/cli.md#dogsled-entity-graph-survivorship).
+`survivorship run` writes each attribute's chosen value, source, and strategy to
+`__survivorship_audit`. Clustering builds `__golden_record` and `__golden` and applies
+the survivorship rules when a spec exists. To check one cluster, run
+`survivorship inspect` with `--cluster-id`.
+
+### Truthsets
+
+A truthset is a CSV file of labeled pairs that measures and tunes threshold quality.
+Define a truthset spec in `entity-graph/`:
+
+```yaml
+# entity-graph/company_truthset.yml
+spec_version: '0.2'
+name: company_truthset
+type: truthset
+description: Regression labels for company matching.
+resolution_ref: company_resolution
+
+labels:
+  format: csv
+  path: data/company_truthset.csv
+
+targets:
+  min_auto_merge_precision: 0.98
+```
+
+The CSV file needs `pair_id` and `label` columns, and each label is `merge` or
+`not_match`. `labels.path` is relative to the spec file.
+
+`truthset init` creates a spec and CSV file, and `truthset validate` checks them.
+`truthset score` reports precision and recall at the current thresholds, and
+`truthset tune` recommends thresholds from labeled scores; treat a recommendation as
+input to a reviewed spec change, not as an automatic rewrite. `truthset train` learns
+the match and non-match probabilities of `fellegi_sunter` scoring. `score`, `tune`, and
+`train` need a `--runner` module. For their options, see
+[`dogsled entity-graph truthset`](../../docs/reference/cli.md#dogsled-entity-graph-truthset).
+
+### Agent tasks
+
+The `agent` commands run bounded, one-shot tasks for coding agents and scheduled
+routines, on top of the `resolve`, `review`, `survivorship`, and `truthset` commands.
+Start with `agent triage`, which recommends one next action for each entity. Run
+`agent review-batch` with `--mode propose`, and use `--mode apply` only when your policy
+allows writes. The other tasks are `survivorship-refresh`, `truthset-regress`,
+`onboard-discover`, `onboard-generate`, and `onboard-verify`. `agent init-profile`
+creates a task profile YAML file, and `--profile PATH` reads entity names, the mode, and
+output paths from one. For their options, see
+[`dogsled entity-graph agent`](../../docs/reference/cli.md#dogsled-entity-graph-agent).
 
 ## Configuration
 
-Create a `model-spec.yml` in your project root for optional settings. All fields are optional — warehouse dialect, schema, database, and credentials live entirely in the integration file. Sources, models, metrics, relationships, VQs, and integrations are found by their declared `type` anywhere in the project, so their directory keys are accepted but no longer limit where files live; `seeds_dir`, `entity_graph_dir`, and `targets_dir` still locate seeds, Entity Graph specs, and load targets. A `model-spec.yml` stored anywhere other than the project root declares `type: model_spec_config`:
+An optional `model-spec.yml` file at the project root holds Model Spec settings, all
+optional; the warehouse dialect, schema, database, and credentials live in integration
+files. Dogsled finds sources, models, metrics, relationships, verified queries, and
+integrations by their `type` anywhere in the project, so their folder keys don't limit
+where those files live, but `seeds_dir` and `entity_graph_dir` still locate seeds and
+entity graph specs. A configuration file elsewhere must declare
+`type: model_spec_config`:
 
 ```yaml
 type: model_spec_config # Required only when the file is not the root model-spec.yml
@@ -1520,17 +1628,25 @@ models_dir: models # Where model specs live
 seeds_dir: seeds # Where seed specs live
 entity_graph_dir: entity-graph # Where entity graph specs live
 integrations_dir: integrations # Where integration specs live
-targets_dir: targets # Where load-target specs live (consumed by loader)
+targets_dir: targets # Where load-target specs live
 metrics_dir: metrics # First-class named measures
 relationships_dir: relationships # Multi-column join descriptions
 vqs_dir: vqs # Verified NLQ-to-SQL pairings
 ```
 
-Top-level `dialect:` / `schema:` are removed and fail validation. Legacy `mdm_dir:` is still accepted as an alias for `entity_graph_dir:` so existing Model Spec project configs keep loading.
+`checkpoint_store` sets where agentic models keep checkpoints: an `integration` and a
+`schema`, and optional `database`, `lease_seconds`, and `retention_days`. For more
+information, see [Agentic execution state](docs/agentic-state.md). The removed
+`dialect` and `schema` keys fail validation, and `mdm_dir` still works as an alias for
+`entity_graph_dir`.
 
 ## Library API
 
-Use the compiler programmatically in your own tools:
+Code in this repository imports the compiler from `@bobsled-inc/model-spec`.
+Applications that install `@bobsled-inc/dogsled` import the same functions from
+`@bobsled-inc/dogsled/model-spec`, `@bobsled-inc/dogsled/model-spec/project`, and
+`@bobsled-inc/dogsled/connections`. The following example compiles every model for
+Snowflake:
 
 ```ts
 import {
@@ -1559,9 +1675,10 @@ for (const node of order) {
 }
 ```
 
-### Dialect Introspection
+### Dialect introspection
 
-Query supported compiler targets and their capabilities at runtime:
+To query compiler targets and their capabilities at run time, use the dialect
+functions:
 
 ```ts
 import {
@@ -1590,9 +1707,10 @@ isSupportedDialect('redshift'); // true
 isSupportedDialect('oracle'); // false
 ```
 
-### Custom SQL Runner
+### Custom SQL runner
 
-For custom orchestration, resolve a runner directly from an integration via `@bobsled-inc/connections`:
+For custom orchestration, resolve a runner from an integration with
+`@bobsled-inc/connections`:
 
 ```ts
 import { executeSqlStatements } from '@bobsled-inc/model-spec';
@@ -1616,15 +1734,20 @@ const results = await executeSqlStatements(statements, runnerModule.run, {
 await runnerModule.close?.();
 ```
 
-Hosts can plug custom runners in via `CustomRunnerRegistry.register(sourceType, authType, factory)` before calling `resolveRunner(integration, { customRunners })`. The host application uses this to wire `sledhouse_oidc`.
+To plug in your own runner, create a `CustomRunnerRegistry`, call its
+`register(sourceType, authType, factory)` method, and pass the registry to
+`resolveRunner(integration, { customRunners })`.
 
 ### Metadata entities
+
+To load metrics, relationships, and verified queries and check their references, import
+the registry functions from the `project` subpath:
 
 ```ts
 import {
   loadMetadataRegistry,
   validateMetadataReferences,
-} from '@bobsled-inc/model-spec';
+} from '@bobsled-inc/model-spec/project';
 
 const registry = await loadMetadataRegistry(process.cwd(), {
   metricsDir: 'metrics',
@@ -1641,48 +1764,39 @@ validateMetadataReferences(registry, {
 
 ## Dialects
 
-| Dialect      | Quoting     | Case  | Example          |
-| ------------ | ----------- | ----- | ---------------- |
-| `snowflake`  | `"COL"`     | UPPER | `"ORDER_ID"`     |
-| `bigquery`   | `` `col` `` | lower | `` `order_id` `` |
-| `postgres`   | `"col"`     | lower | `"order_id"`     |
-| `databricks` | `` `col` `` | lower | `` `order_id` `` |
-| `mysql`      | `` `col` `` | lower | `` `order_id` `` |
-| `duckdb`     | `"col"`     | lower | `"order_id"`     |
+The compiler quotes identifiers for each target as follows:
 
-Function calls are automatically mapped across dialects (e.g., `DATEDIFF` on Snowflake becomes `DATE_DIFF` on BigQuery).
+| Dialect      | Quoting     | Case       | Example          |
+| ------------ | ----------- | ---------- | ---------------- |
+| `snowflake`  | `"COL"`     | UPPER      | `"ORDER_ID"`     |
+| `bigquery`   | `` `col` `` | lower      | `` `order_id` `` |
+| `postgres`   | `"col"`     | lower      | `"order_id"`     |
+| `databricks` | `` `col` `` | lower      | `` `order_id` `` |
+| `mysql`      | `` `col` `` | lower      | `` `order_id` `` |
+| `duckdb`     | `"col"`     | lower      | `"order_id"`     |
+| `clickhouse` | `` `col` `` | as written | `` `ORDER_ID` `` |
 
-## Examples
+`redshift` and `pgvector` quote like `postgres`. The compiler also maps function calls:
+for example, `DATEDIFF` on Snowflake becomes `DATE_DIFF` on BigQuery.
 
-See [Build models](../../docs/guides/build-models.md) for a step-by-step project with sources, staging models and a fact table.
+## Agentic models
 
-See [`examples/entity-graph-b2b-company-master/`](./examples/entity-graph-b2b-company-master/) for a B2B company master across Salesforce, Shopify B2B, and Enrichment vendor demonstrating the full entity resolution, survivorship, and truthset workflow.
-
-## Further Reading
-
-- [Project files reference](../../docs/reference/project-files.md): every model, source and integration field
-- [Materializations reference](./docs/materializations-reference.md)
-- [Lineage Quick Start](./docs/lineage-quickstart.md) — model and column lineage commands for agents and reviewers
-
-## License
-
-Apache-2.0
-
-## Agentic contracts
-
-The [agentic contract guide](docs/agentic-contracts.md) documents the public
-`@bobsled-inc/model-spec/agentic` schemas and callable executor interface.
-The [execution state guide](docs/agentic-state.md) covers durable local checkpoints,
-supplied stores and explicit start/resume calls. [Database publication](docs/agentic-publication.md) confirms atomic output and receipts. CLI
-execution uses a supplied executor or the built-in TypeSafe classifier. Start with
-the [user guide](../../docs/guides/agentic-models.md), then use the
+An agentic model (`model_kind: agentic`) sends prepared rows to an AI executor and
+stores the typed results as a table. From the CLI, the executor is a module that you
+supply or the built-in TypeSafe classifier. Start with
+[Agentic models](../../docs/guides/agentic-models.md), then use the
 [YAML reference](../../docs/reference/advanced/agentic-model-reference.md),
-[operations guide](../../docs/reference/advanced/agentic-model-operations.md), or
-[host integration guide](docs/agentic-hosts.md).
+[operations guide](../../docs/reference/advanced/agentic-model-operations.md), and
+[host integration guide](docs/agentic-hosts.md). The
+[contracts guide](docs/agentic-contracts.md) covers the public
+`@bobsled-inc/model-spec/agentic` schemas and executor interface, the
+[execution state guide](docs/agentic-state.md) covers durable checkpoints, supplied
+stores, and explicit start and resume calls, and the
+[publication guide](docs/agentic-publication.md) covers atomic output and receipts.
 
 ### Incremental agentic inputs
 
-Declare a cursor on an agentic model input:
+To process only new rows, declare a cursor on an agentic model input:
 
 ```yaml
 sources:
@@ -1692,63 +1806,68 @@ sources:
       cursor_field: updated_at
 ```
 
-The first batch reads all input rows. Later batches read rows whose cursor is
-strictly greater than the last published batch's cursor. Dogsled freezes these
-inputs and their maximum cursor values in the execution checkpoint. It advances
-the shared cursor only after publication is confirmed. A successful input that
-returns zero output rows still advances progress. Output metadata timestamps do
-not control this cursor.
+The first batch reads all input rows; later batches read rows whose cursor is strictly
+greater than the last published batch's cursor. Dogsled freezes these inputs and their
+maximum cursors in the execution checkpoint, and it advances the shared cursor only
+after it confirms publication. An input that succeeds with zero output rows still
+advances progress. Output metadata timestamps don't control this cursor.
 
-Use a non-null timestamp, date, integer, or number column. Timestamps returned by
-hosts must be UTC ISO strings; fractional seconds are retained. Inputs that arrive
-late with older or equal cursor values are not selected. Deletions require an
-explicit input record. Cursor fields must belong to prepared inputs, not tool-only
-sources. Each configured input is filtered independently; design grouped/reduce
-inputs accordingly when a group requires unchanged context rows.
+Use a non-null timestamp, date, integer, or number column. Timestamps that hosts return
+must be UTC ISO strings; Dogsled keeps fractional seconds. Late inputs with an older or
+equal cursor aren't selected, and a deletion needs an explicit input record. Cursor
+fields must belong to prepared inputs, not to sources that only tools read. Dogsled
+filters each input independently, so plan grouped or reduced inputs that need
+unchanged context rows accordingly.
 
-Storage follows the execution configuration:
+Where Dogsled stores cursors depends on the execution configuration:
 
-- Local file checkpoints share one `agentic_cursors` index in `.dogsled/model-spec/run-state.json`.
-- The default DuckDB publisher shares one `_dogsled_agentic_publication.cursors`
-  table across models when no separate checkpoint store is supplied.
-- A configured warehouse checkpoint store shares one `__dogsled_cursors` table in
-  its system schema. PostgreSQL, Snowflake, BigQuery, and Databricks are supported.
-  Databricks requires catalog-managed transactions, as for publication.
-- Library hosts can supply `agentic.cursorStore`, or expose `cursors` on their
-  checkpoint store. Dogsled does not silently use local cursors for a supplied store.
+- Local file checkpoints share one `agentic_cursors` index in
+  `.dogsled/model-spec/run-state.json`.
+- The default DuckDB publisher shares one `_dogsled_agentic_publication.cursors` table
+  across models when no separate checkpoint store is supplied.
+- A configured warehouse checkpoint store shares one `__dogsled_cursors` table in its
+  system schema, on PostgreSQL, Snowflake, BigQuery, or Databricks. Databricks requires
+  catalog-managed transactions, as publication does.
+- Library hosts can supply `agentic.cursorStore` or expose `cursors` on their checkpoint
+  store. Dogsled doesn't fall back to local cursors for a supplied store.
 
-A cursor record belongs to a scope, model, and target and holds each input's
-bookmark. It reserves the unfinished batch's run ID. Resume that ID to reuse saved work. A fresh start can take over an unpublished
-batch only after exclusive acquisition and durable retirement of the old run.
-Prepared or confirmed publication must be resumed first; see
-[fresh-start recovery](docs/agentic-state.md#starting-fresh-after-a-failed-incremental-run). Changing input references or cursor
-fields conflicts with existing progress; migrate/reset that progress explicitly.
-`fullRefresh` does not reset agentic cursors and is rejected for incremental agentic
-models.
+A cursor record belongs to a scope, a model, and a target, holds each input's bookmark,
+and reserves the run ID of the unfinished batch; resume that ID to reuse saved work. A
+fresh start can take over an unpublished batch only after it acquires the run
+exclusively and durably retires the old run, and a prepared or confirmed publication
+must be resumed first; see
+[fresh-start recovery](docs/agentic-state.md#starting-fresh-after-a-failed-incremental-run).
+Changing input references or cursor fields conflicts with existing progress, so migrate
+or reset that progress explicitly. Dogsled rejects `fullRefresh` for incremental agentic
+models, and it doesn't reset their cursors.
 
-Large backlogs are processed in batches. A run takes the oldest new rows that fit
-in one batch, in cursor order, and leaves the rest for the next run; the CLI then
-warns that more rows are waiting. A batch is what the run's state store holds:
-10,000 rows and 16 MiB on the row store on DuckDB, PostgreSQL and Snowflake, including
-the DuckDB run files the CLI uses by default, and 1,000 rows and 1 MiB on the file store
-and the warehouse store. See [row store limits](docs/agentic-state.md#row-store-limits). The run saves this with
-the batch, so a resumed run warns too. Rows that share the cursor
-value at the cut are never split across batches. If more rows share one cursor value
-than fit in a batch, the run fails and asks for a cursor with more distinct values.
+A run takes the oldest new rows that fit in one batch, in cursor order, leaves the rest
+for the next run, and warns that more rows are waiting. A batch is what the run's state
+store holds: 10,000 rows and 16 MiB on the row store on DuckDB, PostgreSQL, and
+Snowflake, which includes the CLI's default DuckDB run files, and 1,000 rows and 1 MiB
+on the file store and the warehouse store; see
+[row store limits](docs/agentic-state.md#row-store-limits). The run saves this limit
+with the batch, so a resumed run warns too. A batch never splits rows that share the
+cursor value at the cut; if more rows share one value than fit, the run fails and asks
+for a cursor with more distinct values.
 
-Hosts receive `prepare(context).incremental` with `cursor_field` and optional
-`after`. Apply the filter **before** the input row limit. Dogsled checks returned
+Hosts receive `prepare(context).incremental` with `cursor_field` and an optional
+`after`. Apply the filter **before** the input row limit; Dogsled checks the returned
 rows again. Hosts that set `incrementalBatches` also receive `batch: true` and must
-order rows by the cursor; other hosts keep failing when the backlog does not fit. Existing hosts remain valid for bounded inputs, but must implement
-filter pushdown to process large upstream tables efficiently. Agentic input
-cursors require durable publication; the experimental publication callback is
-not supported.
+order rows by the cursor; for other hosts, a run fails when the backlog doesn't fit.
+Existing hosts stay valid for bounded inputs but must push the filter down to process
+large tables efficiently. Agentic input cursors require durable publication, not the
+experimental publication callback.
 
-## OSI import and export
+## Ossie import and export
 
-Dogsled supports importing and exporting semantic models in the Open Semantic
-Interchange (OSI) format. Use [OSI import and export](docs/ossie-interchange.md)
-to convert between OSI documents and native source, model, metric, and relationship
-YAML, and verified queries (with `0.2.0.dev0`). The guide covers the CLI and SDK, incomplete imports, DOGSLED extensions,
-metadata preservation, export limitations, and migration from older raw OSI
-project files.
+Dogsled imports and exports semantic models in the Apache Ossie (incubating) format.
+`dogsled model ossie import` and `dogsled model ossie export` convert between Ossie
+documents and native source, model, metric, and relationship YAML, and verified queries
+with Ossie `0.2.0.dev0`. For the CLI and SDK, incomplete imports, `DOGSLED` extensions,
+metadata preservation, export limits, and migration from older raw Ossie project files,
+see [Import and export Ossie semantic models](docs/ossie-interchange.md).
+
+## License
+
+Apache-2.0
