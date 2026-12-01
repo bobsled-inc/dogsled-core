@@ -1,10 +1,21 @@
-# Programmatic Edit API
+# Programmatic edit API
 
-`@bobsled-inc/model-spec/edit` provides small, ORM-style functions for editing Model Spec YAML specs without reconstructing whole files. It is intended for agents, web UIs, and services that need granular edits such as updating a column description, marking a field as PII, or adjusting a verified query.
+The edit API changes a small part of a Model Spec YAML file, such as a column description,
+a PII flag, or the SQL of a verified query, without rebuilding the whole file. It's for
+coding agents, web UIs, and services that need granular edits.
 
-The YAML files remain the source of truth. The edit API reads the existing document, applies one targeted mutation with the `yaml` package's comment-preserving document API, validates the result with the same Zod schemas used by the compiler, then writes the file atomically.
+The YAML files remain the source of truth. Each function reads the existing file, applies
+one change with the comment-preserving document API of the `yaml` package, validates the
+result with the Zod schemas that the compiler uses, and writes the file atomically.
 
-## Install and Import
+> [!NOTE]
+> The API is the subpath `@bobsled-inc/model-spec/edit` of the workspace package. The
+> published `@bobsled-inc/dogsled` package doesn't export this subpath. For the
+> published entry points, see [Library API](../../dogsled/docs/library-api.md).
+
+## Import and results
+
+Import the functions that you need:
 
 ```ts
 import {
@@ -21,7 +32,7 @@ Every function returns an `EditResult`:
 type EditResult<T> = { ok: true; data: T } | { ok: false; error: string };
 ```
 
-Successful edits return the edited file path and serialized YAML content:
+A successful edit returns the path of the edited file and the serialized YAML:
 
 ```ts
 type EditFileResult = {
@@ -30,11 +41,24 @@ type EditFileResult = {
 };
 ```
 
-## Directory Resolution
+## Options that every function accepts
 
-Pass `projectDir` for every edit. The API reads `model-spec.yml` when present and honors directory overrides such as `sources_dir`, `models_dir`, `metrics_dir`, `relationships_dir`, and `vqs_dir`.
+| Option             | Description                                                                                                 |
+| ------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `projectDir`       | Required. The project folder.                                                                               |
+| `sourcesDir`       | Limits the search for sources to this folder, relative to `projectDir`.                                     |
+| `modelsDir`        | Limits the search for models to this folder.                                                                |
+| `metricsDir`       | Limits the search for metrics to this folder.                                                               |
+| `relationshipsDir` | Limits the search for relationships to this folder.                                                         |
+| `vqsDir`           | Limits the search for verified queries to this folder.                                                      |
+| `dryRun`           | When `true`, validates the edit and returns the content without writing the file.                           |
+| `skipValidation`   | When `true`, skips validation. For more information, see [Preview and validation](#preview-and-validation). |
 
-You can override directories per call:
+## Find the file to edit
+
+The API doesn't read `model-spec.yml` or a fixed folder layout. It scans the project and
+finds a spec by its declared `type` and `name`, in any folder. Names match without regard
+to case. An override such as `sourcesDir` limits the scan to that folder:
 
 ```ts
 updateSourceColumn({
@@ -47,9 +71,25 @@ updateSourceColumn({
 });
 ```
 
-## Source Edits
+A source is identified by `sourceName` and `connection`, so the same source name can
+exist under several warehouse handles. If no spec matches, or more than one spec matches,
+the function returns `{ ok: false, error }` and writes nothing. Problems in other files of
+the project don't block the edit.
 
-Use source edits for files under `sources/`. Source lookup uses both `sourceName` and `connection` so the same source name can exist under multiple warehouse handles.
+## Edit a source
+
+Use the source functions for files of `type: source`:
+
+| Function             | Options                                                                      |
+| -------------------- | ---------------------------------------------------------------------------- |
+| `updateSourceColumn` | `sourceName`, `connection`, `columnName`, `patch`                            |
+| `addSourceColumn`    | `sourceName`, `connection`, `column` (`name`, `type`, and optional metadata) |
+| `removeSourceColumn` | `sourceName`, `connection`, `columnName`                                     |
+| `updateSource`       | `sourceName`, `connection`, `patch` (`description`, `trust_tier`)            |
+
+The patch of a column can set the following metadata fields: `description`,
+`semantic_role`, `tags`, `unit`, `format`, `pii`, `enum_values`, `examples`, `references`,
+`business_rule`, `quality_notes`, `owner`, `deprecated`, and `embedding_candidate`.
 
 ```ts
 const result = updateSourceColumn({
@@ -67,16 +107,7 @@ const result = updateSourceColumn({
 if (!result.ok) throw new Error(result.error);
 ```
 
-Available functions:
-
-```ts
-updateSourceColumn(opts);
-addSourceColumn(opts);
-removeSourceColumn(opts);
-updateSource(opts);
-```
-
-Set a patch field to `undefined` to remove it:
+To remove a field, set it to `undefined`:
 
 ```ts
 updateSourceColumn({
@@ -88,40 +119,22 @@ updateSourceColumn({
 });
 ```
 
-`removeSourceColumn` refuses to remove the last remaining column because source specs require at least one column.
+`removeSourceColumn` refuses to remove the last column, because a source needs at least
+one column.
 
-### Source API Reference
+## Edit a model
 
-```ts
-updateSourceColumn({
-  projectDir,
-  sourceName,
-  connection,
-  columnName,
-  patch,
-  dryRun,
-});
+Use the model functions for files of `type: model`:
 
-addSourceColumn({
-  projectDir,
-  sourceName,
-  connection,
-  column: { name, type, ...metadata },
-});
+| Function            | Options                                                                                                   |
+| ------------------- | --------------------------------------------------------------------------------------------------------- |
+| `updateModelColumn` | `modelName`, `columnName`, `patch` (`expr`, `type`, `primary_key`, `not_null`, and metadata)              |
+| `addModelColumn`    | `modelName`, `column` (`name`, `expr`, and optional metadata)                                             |
+| `removeModelColumn` | `modelName`, `columnName`                                                                                 |
+| `updateModel`       | `modelName`, `patch` (`description`, `grain`, `tags`, `owner`, `trust_tier`, `source`, `materialization`) |
 
-removeSourceColumn({ projectDir, sourceName, connection, columnName });
-
-updateSource({
-  projectDir,
-  sourceName,
-  connection,
-  patch: { description, trust_tier },
-});
-```
-
-## Model Edits
-
-Use model edits for files under `models/`.
+`removeModelColumn` refuses to remove the last column unless the model sets
+`include_all_columns: true`.
 
 ```ts
 addModelColumn({
@@ -134,20 +147,7 @@ addModelColumn({
     semantic_role: 'time_dimension',
   },
 });
-```
 
-Available functions:
-
-```ts
-updateModelColumn(opts);
-addModelColumn(opts);
-removeModelColumn(opts);
-updateModel(opts);
-```
-
-`updateModelColumn` supports field metadata plus model-column fields:
-
-```ts
 updateModelColumn({
   projectDir,
   modelName: 'stg_orders',
@@ -159,11 +159,7 @@ updateModelColumn({
     description: 'Order date at day grain',
   },
 });
-```
 
-`updateModel` supports model-level metadata:
-
-```ts
 updateModel({
   projectDir,
   modelName: 'fct_orders',
@@ -176,34 +172,13 @@ updateModel({
 });
 ```
 
-### Model API Reference
+## Edit metrics, relationships, and verified queries
 
-```ts
-updateModelColumn({
-  projectDir,
-  modelName,
-  columnName,
-  patch: { expr, type, primary_key, not_null, ...metadata },
-});
-
-addModelColumn({
-  projectDir,
-  modelName,
-  column: { name, expr, ...metadata },
-});
-
-removeModelColumn({ projectDir, modelName, columnName });
-
-updateModel({
-  projectDir,
-  modelName,
-  patch: { description, grain, tags, owner, trust_tier },
-});
-```
-
-## Metadata Edits
-
-Use metadata edits for first-class metric, relationship, and verified query specs.
+| Function             | Options                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------ |
+| `updateMetric`       | `metricName`, `patch` (`description`, `expression`, `model`, `models`, `synonyms`, `tags`) |
+| `updateRelationship` | `relationshipName`, `patch` (`description`, `join_type`, `relationship_type`, `tags`)      |
+| `updateVq`           | `vqName`, `patch` (`description`, `nlq`, `sql`, `tags`)                                    |
 
 ```ts
 updateMetric({
@@ -230,33 +205,12 @@ updateVq({
 });
 ```
 
-### Metadata API Reference
+These functions check the shape of the edited file only. Cross-file checks, such as
+whether the model of a metric exists, belong to `dogsled model validate`.
 
-```ts
-updateMetric({
-  projectDir,
-  metricName,
-  patch: { description, expression, model, models, synonyms, tags },
-});
+## Preview and validation
 
-updateRelationship({
-  projectDir,
-  relationshipName,
-  patch: { description, join_type, relationship_type, tags },
-});
-
-updateVq({
-  projectDir,
-  vqName,
-  patch: { description, nlq, sql, tags },
-});
-```
-
-Metadata edit functions validate the edited file shape only. Cross-file checks such as "does this metric model exist?" still belong to `dogsled model validate`.
-
-## Dry Runs and Validation
-
-Use `dryRun: true` to validate and get the edited YAML content without writing to disk:
+To validate an edit and get the new YAML without writing the file, set `dryRun: true`:
 
 ```ts
 const preview = updateSourceColumn({
@@ -269,15 +223,19 @@ const preview = updateSourceColumn({
 });
 ```
 
-By default, every edit validates the serialized YAML before writing. Validation failures return `{ ok: false, error }` and leave the file untouched.
+By default, every edit validates the serialized YAML before it writes. A validation
+failure returns `{ ok: false, error }` and leaves the file unchanged.
 
-`skipValidation: true` exists for migration tools that intentionally need an intermediate invalid state. Do not use it for normal agents or UI edits.
+The option `skipValidation: true` exists for migration tools that need an invalid
+intermediate state. Don't use it for agent or UI edits.
 
-## File Safety
+## File safety
 
-Writes are atomic: content is written to a temporary file in the same directory and then renamed into place. Callers that need to show a diff can use the returned `content` instead of re-reading the file.
+A write is atomic. Dogsled writes the content to a temporary file in the same directory,
+and then renames it into place. To show a diff, use the returned `content` instead of
+reading the file again.
 
-Each edit call reads the latest file from disk, so sequential calls naturally build on earlier writes:
+Each call reads the latest file from disk, so sequential calls build on earlier writes:
 
 ```ts
 const base = { projectDir, sourceName: 'raw_customers', connection: 'ecom' };
@@ -287,20 +245,26 @@ updateSourceColumn({ ...base, columnName: 'PHONE', patch: { pii: true } });
 updateSourceColumn({ ...base, columnName: 'NAME', patch: { pii: true } });
 ```
 
-For concurrent editors, serialize writes at the application layer. The edit API intentionally keeps the package small and does not implement file locks or multi-file transactions.
+The API doesn't lock files and doesn't support transactions across files. For concurrent
+editors, serialize the writes in your application.
 
-## Operational Guidance
+## Guidance for UIs and agents
 
-For UI workflows:
+For a UI, follow these practices:
 
-- Use `dryRun: true` on every form preview.
-- Show `result.error` directly only to technical users; for end users, map validation errors into form fields when possible.
-- Save by calling the same function without `dryRun`.
-- Run `dogsled model validate` after a batch of edits if the UI allows several files to change.
+- Use `dryRun: true` for every form preview, and save by calling the same function
+  without `dryRun`.
+- Show `result.error` directly only to technical users. For other users, map validation
+  errors to form fields where you can.
+- If a user can change several files in one session, run `dogsled model validate` after
+  the batch.
 
-For agent workflows:
+For a coding agent, follow these practices:
 
-- Prefer one edit call per user intent, such as one column description update or one metric expression update.
-- Read lineage before removing columns or changing model expressions used downstream.
-- Do not use `skipValidation` unless you are writing a migration that immediately performs a second edit to restore validity.
-- Commit YAML changes after validation so reviewers can inspect the exact source-of-truth diff.
+- Make one call for each user intent, such as one column description or one metric
+  expression.
+- Read the lineage before you remove a column or change an expression that downstream
+  models use. For more information, see [Trace model lineage](lineage-quickstart.md).
+- Don't use `skipValidation`, unless a migration restores validity with a second edit.
+- Commit the YAML changes after validation, so that reviewers can inspect the exact
+  change to the source of truth.

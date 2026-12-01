@@ -1,14 +1,21 @@
 # Customer ontologies
 
-An ontology describes business concepts and how they relate. A semantic model
-names the data fields, joins, and metrics used to answer questions. A mapping
-connects the two. These customer definitions are separate from Dogsled's own
-system model and from the existing relationship extraction configuration.
+A customer ontology describes your business concepts and how they relate, such as an
+order and its order number. This guide shows how to write, validate, change, and
+exchange ontologies and the mappings that connect them to your semantic model.
 
-## Author a definition
+A semantic model names the data fields, joins, and metrics that answer questions about
+the concepts, and a mapping connects the two. Customer ontologies are separate from
+Dogsled's own system model and from relationship extraction settings.
 
-Put a YAML file in any indexed project folder. The `type` identifies the file;
-no special folder is required. Names are case-sensitive.
+## Write an ontology
+
+Put the ontology in a YAML file in any folder of the project except hidden folders and
+`node_modules`, which Dogsled doesn't read. Dogsled identifies the file by its `type`,
+so the file doesn't need a special folder. Names are case-sensitive.
+
+For example, the following ontology defines an order, which an order number
+identifies:
 
 ```yaml
 spec_version: '0.2'
@@ -28,13 +35,18 @@ ontology:
         verbalizes: ['{Order} has number {OrderNumber}']
 ```
 
-The native envelope adds `spec_version` and `type` to the pinned Ossie ontology
-shape. All standard ontology fields remain available: descriptions, AI context,
-prefixes, concepts, inheritance, identifying relationships, constraints,
-derivations, verbalizations, and IRIs. Ontology root extensions are not accepted.
-The bundled schema is the complete field reference.
+The file is an Apache Ossie (incubating) ontology with two more fields, `spec_version`
+and `type`. It takes every standard ontology field: descriptions, AI context,
+prefixes, concepts, inheritance, identifying relationships, constraints, derivations,
+verbalizations, and IRIs. It doesn't take extensions at the root of the ontology. For
+every field, see the
+[bundled ontology schema](../../packages/model-spec/src/ontology/upstream/ontology.json).
 
-A mapping uses `type: ontology_mapping`. It names an ontology and a semantic scope:
+## Map concepts to the semantic model
+
+A mapping (`type: ontology_mapping`) names an ontology and a semantic scope, and maps
+concepts to fields. For example, the following mapping maps each `Order` to the
+`order_number` field of the `warehouse.orders` source:
 
 ```yaml
 spec_version: '0.2'
@@ -52,13 +64,17 @@ concept_mappings:
       - expression: orders.order_number
 ```
 
-Here `warehouse.orders` is a source's `connection.name`. Derived models use their
-model name. Dataset aliases belong to the named scope. Mappings with the same scope
-name must have the same bindings. Optional bindings list `relationships`, `metrics`,
-and `verified_queries`. Standard nested referent and link mappings remain available.
-A link tree's depth follows the relationship's role order; sibling nodes are branches.
+Here, `warehouse.orders` refers to a source by its `connection` and `name`. To bind a
+SQL model, use the model's name. Each dataset alias, such as `orders`, belongs to the
+named scope, so mappings that use the same scope name must have the same bindings.
+Bindings can also list `relationships`, `metrics`, and `verified_queries`. Mappings
+also take the standard nested referent and link mappings. The depth of a link tree
+follows the order of the relationship's roles, and sibling nodes are branches.
 
 ## Inspect and validate
+
+To list the ontology and mapping files, read the definition of one concept, and
+validate the project, run the following commands:
 
 ```bash
 dogsled ontology list --project-root . --json
@@ -66,27 +82,33 @@ dogsled ontology describe sales --concept Order --yaml
 dogsled ontology validate --strict --json
 ```
 
-Validation checks document shapes, names, inheritance, relationship roles,
-identifiers, namespace IRIs, and mapping references. Direct `dataset.field`
-expressions have field reference checks. Rule checks cover concept and role names,
-inherited relationship navigation, role arguments, comparisons, `AND`, `OR`, `NOT`,
-and `EXISTS`. They check reference types and required role coverage, including
-recursive declarations, without computing results. Rules are limited to 1000 tokens
-and 64 nesting levels during checking. Other rule syntax and complex mapping
-expressions remain context with `expression_not_verified` warnings. Strict
-validation fails on these warnings. Static validation is not proof that a rule
-holds in the data.
-Dogsled does not execute rules or check warehouse rows during these operations.
+Validation checks the shape of each document, names, inheritance, relationship roles,
+identifiers, namespace IRIs, and mapping references. It checks that each direct
+`dataset.field` expression refers to a field that exists. In rules, it checks concept
+and role names, navigation through inherited relationships, role arguments,
+comparisons, `AND`, `OR`, `NOT`, and `EXISTS`, including reference types and required
+role coverage in recursive declarations. It doesn't compute results.
 
-An unmapped ontology is valid. Missing ontology or model bindings make a mapping
-incomplete. Diagnostics contain a code, file path, field path, severity, and message.
-Validation failures use exit code 2. Runtime failures use exit code 1.
+Dogsled doesn't check rules that are longer than 1000 tokens or nested deeper than 64
+levels, other rule syntax, or complex mapping expressions. It keeps them as context and
+reports an `expression_not_verified` warning for each one, and `--strict` turns those
+warnings into failures. Validation doesn't run rules or read warehouse rows, so a valid
+rule isn't proof that the rule holds in the data.
 
-Exact reads include related concepts, parent definitions, source hashes, root context,
-and diagnostics. A source hash identifies file contents; it is not a Cloud deployment
-version. A host must attach its deployment identity when using these APIs.
+An ontology without a mapping is valid. A mapping whose ontology or model bindings are
+missing is incomplete. Each diagnostic has a code, a file path, a field path, a
+severity, and a message. Validation failures exit with code 2, and runtime failures
+exit with code 1.
+
+`dogsled ontology describe` returns exact definitions with their related concepts,
+parent definitions, source hashes, root context, and diagnostics. A source hash
+identifies the contents of a file, not a deployed version, so a host application that
+deploys definitions must attach its own deployment identity.
 
 ## Preview changes
+
+To preview creating a file from a native YAML file, patching a file, and deleting a
+file, run the following commands:
 
 ```bash
 dogsled ontology create business/concepts.yml ./new-ontology.yml --yaml
@@ -94,15 +116,21 @@ dogsled ontology edit business/concepts.yml ./description-patch.yml --yaml
 dogsled ontology delete business/concepts.yml --yaml
 ```
 
-These commands preview changes. Add `--apply` to write. Create the parent folder
-first. Creation never overwrites a file. Patches preserve unrelated YAML comments.
-A rename is a patch to `name`; the preview lists affected mapping and relationship
-extraction files. Unresolved extraction references also appear in validation. Update
-those references in the same draft before deploying. Delete never deletes related
-files automatically. Edits can leave a draft with reported reference errors. A draft with schema errors
-can be repaired or deleted if its YAML and declared file type remain readable.
+These commands only preview the change. To write it, add `--apply`. Before you create
+a file, create its parent folder. `create` never overwrites a file, and a patch keeps
+unrelated YAML comments.
+
+To rename a definition, patch its `name`. The preview lists the mapping and
+relationship extraction files that refer to the old name, and validation reports the
+references that no longer resolve. Update those references in the same draft before
+you deploy it. `delete` never deletes related files. An edit can leave a draft with
+reference errors, which validation reports. You can still repair or delete a draft
+with schema errors, as long as its YAML and its `type` are readable.
 
 ## Exchange Ossie documents
+
+To preview an export, write an export to a new folder, and preview an import, run the
+following commands:
 
 ```bash
 dogsled ontology export --ossie-version 0.2.0.dev0 --yaml
@@ -110,79 +138,92 @@ dogsled ontology export --ossie-version 0.2.0.dev0 --out ./new-export
 dogsled ontology import ./sales.ontology.yml ./sales.mapping.yml --json
 ```
 
-Ontology exchange supports only `0.2.0.dev0`. The default target remains `0.1.1`,
-so ontology export requires an explicit supported target. An unsupported target
-fails before any files are written, with or without strict mode. Semantic-model-only
-conversion retains its existing version support.
+Ontology exchange supports only Ossie version `0.2.0.dev0`. The `--ossie-version` flag
+defaults to `0.1.1`, so pass `--ossie-version 0.2.0.dev0` to every ontology export. An
+export to an unsupported version fails before it writes any files, with or without
+`--strict`. A conversion of semantic models alone supports the versions that
+[`dogsled model ossie`](semantic-model.md#exchange-models-with-apache-ossie) supports.
 
-Import returns native file previews. Apply a reviewed native file with `create`.
-Import does not fetch IRIs or guess connections. Pass `--connection warehouse` to
-choose a connection for standard semantic sources. When a bundle includes semantic
-models, its mappings bind to the imported native files. Embedded legacy mappings are split
-into separate mapping files. Allowed foreign mapping extensions stay inert.
-Native bindings use a versioned `DOGSLED` mapping extension. Rules and identities
-survive conversion; comments and source folder layout are not exchange guarantees.
+Import returns previews of native Dogsled files. To write a file after you review it,
+pass it to `dogsled ontology create`. Import doesn't fetch IRIs or guess connections:
+to choose a connection for imported semantic sources, pass `--connection`, such as
+`--connection warehouse`. When the documents include semantic models, the imported
+mappings bind to the imported native files. Import splits embedded legacy mappings
+into separate mapping files, and keeps allowed mapping extensions from other vendors
+without acting on them. Native bindings use a versioned `DOGSLED` mapping extension.
+Rules and identities survive conversion, but comments and folder layout might not.
 
-The ontology and mapping schema revision is
-`0a908aa87ef093588416dbbcde399f8bdeac00cd`. Its referenced semantic schema is bundled
-with it. Existing semantic conversion uses a different pinned development revision.
-Semantic fields that its converter cannot preserve require an explicit diagnostic;
-a shared version label is not a guarantee of compatibility.
+Dogsled bundles the ontology and mapping schemas from Ossie revision
+`0a908aa87ef093588416dbbcde399f8bdeac00cd`, with the semantic model schema that they
+refer to. `dogsled model ossie` uses a different pinned development revision. When its
+converter can't keep a semantic field, it reports a diagnostic. Two documents with the
+same version label aren't necessarily compatible.
 
-## Library and MCP access
+## Use the library and MCP tools
 
-Import config-only APIs from `@bobsled-inc/dogsled/ontology`:
+The `@bobsled-inc/dogsled/ontology` export has the following functions, which read
+and write configuration only:
 
 - `parseOntologyDocument(value)` validates a native document.
-- `loadOntologyCatalog(index)` reads an existing Project Index and reports diagnostics.
-- `getOntologyContext(catalog, request)` retrieves exact definitions and related context.
+- `loadOntologyCatalog(index)` reads an existing Project Index and reports
+  diagnostics.
+- `getOntologyContext(catalog, request)` returns exact definitions and related
+  context.
 - `editOntologyFile(root, request)` previews or applies a create, patch, or delete.
-- `importOntologyDocuments(inputs, context?)` and `exportOntologyDocuments(inputs, options)` return conversion results.
-- `createOntologyTools({ projectRoot, authorize })` exposes shared operations to a host.
+- `importOntologyDocuments(inputs, context?)` and
+  `exportOntologyDocuments(inputs, options)` return conversion results.
+- `createOntologyTools({ projectRoot, authorize })` gives a host application the same
+  operations as tools.
 
-Start a local MCP server without a SQL runner:
+The ontology tools also run as a local Model Context Protocol (MCP) server, which
+doesn't need a SQL runner. To start the server, run the following command:
 
 ```bash
 dogsled ontology serve --project-root .
 ```
 
-The server exposes `ontology_list`, `ontology_describe`, `ontology_validate`,
-`ontology_edit`, `ontology_import`, and `ontology_export`. It uses stdio and grants
-read/preview access to the selected local project. Add `--allow-write` only when
-MCP clients should apply file edits. Embedded hosts must supply an authorization
-callback for every read and write. Definition text never grants tool permissions.
+The server offers the `ontology_list`, `ontology_describe`, `ontology_validate`,
+`ontology_edit`, `ontology_import`, and `ontology_export` tools over standard input and
+output. It lets MCP clients read the project and preview changes. To let clients apply
+file edits, add `--allow-write`. A host application that embeds the tools must supply
+an `authorize` callback, which Dogsled calls for every read and write. Text in a
+definition never grants a tool permission.
 
-The server does not query data. A host agent first reads definitions and mappings,
-then uses its existing semantic-model and query tools to obtain evidence. Cloud
-search, deployment, and vector indexing are separate integrations.
+The server doesn't query data. An agent first reads the definitions and mappings, and
+then uses its semantic model and query tools to collect evidence. The server doesn't
+search, deploy, or index definitions.
 
 ## Relationship extraction
 
-An existing extraction relation can add `ontology_ref` with `ontology`, `concept`,
-`relationship`, `left_concept`, and `right_concept`. Its existing `left_entity` and
-`right_entity` fields bind those concept roles to extraction entity types.
-The compiler obtains the shared description and rejects conflicting local meaning.
-Only binary, non-derived relationships are accepted by this adapter. This limit
-does not restrict the general ontology format.
+A relation in a relationship extraction spec can take an `ontology_ref` with
+`ontology`, `concept`, `relationship`, `left_concept`, and `right_concept`. The
+relation's `left_entity` and `right_entity` fields bind those concept roles to
+extraction entity types. The compiler takes the relationship's description from the
+ontology, and rejects a relation whose roles or cardinality conflict with it. The
+ontology relationship must be binary and not derived. This limit applies to
+relationship extraction only, not to ontologies in general.
 
-A [complete checked example](../../packages/model-spec/tests/fixtures/customer-ontology/business/concepts.yml)
-includes a [source model](../../packages/model-spec/tests/fixtures/customer-ontology/warehouse/orders.yml)
+## Validate the example
+
+The repository has a complete example: an
+[ontology](../../packages/model-spec/tests/fixtures/customer-ontology/business/concepts.yml),
+a [source](../../packages/model-spec/tests/fixtures/customer-ontology/warehouse/orders.yml),
 and a [mapping](../../packages/model-spec/tests/fixtures/customer-ontology/business/mapping.yml).
-Validate that example without a warehouse connection:
+To validate the example without a warehouse connection, run the following command in
+a checkout of the repository:
 
 ```bash
 dogsled ontology validate --project-root packages/model-spec/tests/fixtures/customer-ontology --strict
 ```
 
-## Learn with existing projects
+## What's next
 
-- The [TV Night tutorial](tv-night.md) distinguishes episodes from shows and
-  production status from story closure. Chapter 3 maps those concepts to the
-  existing show and episode source fields.
-
-- The [Retail tutorial](retail.md) follows sales lines to products and suppliers,
-  using real field mappings in its synthetic warehouse sources. Chapter 3 explains
-  why counting sales lines differs from summing units sold.
-- The [Ossie round-trip example](../../examples/osi-roundtrip/README.md) distinguishes
-  an individual Order from a status summary. Its automated check exports and imports
-  the ontology and validates the resulting mappings without a database connection.
+- [TV Night](tv-night.md): in Chapter 3, map episodes, shows, and production status to
+  the show and episode source fields, and see why episode counts aren't show counts.
+- [Retail](retail.md): in Chapter 3, follow sales lines to products and suppliers, and
+  see why counting sales lines differs from summing units sold.
+- [Ossie round-trip example](../../examples/osi-roundtrip/README.md): export and
+  import an ontology that tells an individual order from a status summary, without a
+  database connection.
+- [Semantic model](semantic-model.md): the sources, models, metrics, and relationships
+  that mappings bind to.

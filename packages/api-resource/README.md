@@ -1,17 +1,44 @@
 # @bobsled-inc/api-resource
 
-This workspace is bundled inside `@bobsled-inc/dogsled` and is not published on its own. User documentation is in [`docs/`](../../docs/README.md); this README describes the package for contributors.
+The `@bobsled-inc/api-resource` package plans API requests without sending them. It
+validates a resource's inputs, applies defaults, interpolates the resource's
+templates, and builds the first HTTP request. This page describes the package for
+contributors.
 
-Dependency-light request planning shared by Dogsled extraction and its
-catalog-only API resource probe.
+This package is bundled into `@bobsled-inc/dogsled` and isn't published to npm on its
+own, and it has no public import path.
 
-This private workspace validates scalar inputs, applies defaults, interpolates
-resource templates, and constructs the first HTTP request. It deliberately
-does not perform network access, retries, pagination, loading, or state
-management. Static HTTP authentication is shared here with normal extraction;
-the catalog probe performs OAuth/custom-token exchanges through the caller's
-injected executor so the caller retains DNS, SSRF, redirect, timeout, abort,
-and response-limit policy.
+## Where it fits
 
-The package must remain safe to import without loading extractor, DuckDB, or
-other native execution dependencies.
+The following code uses the package:
+
+- `@bobsled-inc/extractor` builds requests with it and applies static HTTP
+  authentication through it, so extraction and the catalog probe share that code.
+- The catalog probe, `probeApiResource` in `@bobsled-inc/integrations/catalog`, plans
+  a catalog resource's request with it. Applications reach the probe through
+  `@bobsled-inc/dogsled/integrations/catalog`.
+- `@bobsled-inc/dogsled` uses it for agentic sources, action previews, and webhooks.
+
+The package doesn't make network calls, retry, paginate, load data, or keep state.
+The catalog probe runs OAuth and custom-token exchanges through an executor that the
+caller injects, so the caller keeps its own DNS, server-side request forgery (SSRF),
+redirect, timeout, cancellation, and response-size policies.
+
+The package must stay safe to import without loading the extractor, DuckDB, or other
+native dependencies. Its only runtime dependencies are `@aws-crypto/sha256-js` and
+`@smithy/signature-v4`.
+
+## Development
+
+To build and test the package, run the following commands from the repository root:
+
+```bash
+pnpm --filter @bobsled-inc/api-resource build
+pnpm --filter @bobsled-inc/api-resource typecheck
+pnpm --filter @bobsled-inc/api-resource test:unit
+```
+
+## Related documentation
+
+- [Extract from an API](../../docs/guides/extract-from-an-api.md): the resource
+  fields that this package plans requests from.
