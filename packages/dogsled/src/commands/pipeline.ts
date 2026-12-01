@@ -72,7 +72,6 @@ import {
   keepCapturedState,
   SINGLE_DESTINATION_KEY,
   stagedExtractorStatePath,
-  stagedStateCapturePath,
   type PipelineStagedOptions,
   type StagedLoadInvocation,
 } from './pipeline-staged.js';
@@ -1012,11 +1011,14 @@ async function runMultiDestPipeline(
 
     throwIfPipelineAborted(dependencies.signal);
     if (options.staged) {
-      // The state commit waits for publish; keep the capture's STATE lines for it.
-      await keepCapturedState(capturePath, options.staged);
-      const file = stagedStateCapturePath(options.staged);
+      // The state commit waits for publish. Keep what it saves, since it goes with the capture
+      // folder: the state a file source held there, or the capture's STATE lines.
+      const [flag, file] = await keepCapturedState(
+        capturedStateSource(captureDir, capturePath),
+        options.staged
+      );
       dependencies.onStagedCommit?.(
-        stagedStateCommit('--capture-file', file, options, dependencies, redact, childEnv)
+        stagedStateCommit(flag, file, options, dependencies, redact, childEnv)
       );
       manifest.commit_state = { status: 'skipped' };
       preserveCapture = false;

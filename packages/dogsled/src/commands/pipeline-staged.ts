@@ -52,7 +52,10 @@ export function stagedLoadArgs(staged: PipelineStagedOptions, key: string): stri
   ];
 }
 
-/** Where a run with one destination keeps the extractor's state until publish. */
+/**
+ * Where a staged run keeps the extractor's held state until publish. With one destination the
+ * extractor writes it here; with several, the run copies it here from its capture folder.
+ */
 export function stagedExtractorStatePath(staged: PipelineStagedOptions): string {
   return path.join(staged.root, 'extractor-state.json');
 }
@@ -63,16 +66,24 @@ export function stagedStateCapturePath(staged: PipelineStagedOptions): string {
 }
 
 /**
- * Keep the STATE lines of a fan-out capture, which the run deletes, for the state commit after
- * publish. The capture holds every row; the STATE lines are a small part of it.
+ * Keep the state that the commit after publish saves from a fan-out run, whose capture folder the
+ * run deletes. `source` is what `capturedStateSource` picked there: the state a file source held,
+ * or the capture, which holds every row and whose STATE lines are a small part of it. Returns the
+ * same pick for the kept copy.
  */
 export async function keepCapturedState(
-  capturePath: string,
+  [flag, file]: ['--staged-state' | '--capture-file', string],
   staged: PipelineStagedOptions
-): Promise<void> {
-  const output = fs.createWriteStream(stagedStateCapturePath(staged), { flags: 'wx', mode: 0o600 });
+): Promise<['--staged-state' | '--capture-file', string]> {
+  if (flag === '--staged-state') {
+    const kept = stagedExtractorStatePath(staged);
+    await fs.promises.copyFile(file, kept, fs.constants.COPYFILE_EXCL);
+    return [flag, kept];
+  }
+  const kept = stagedStateCapturePath(staged);
+  const output = fs.createWriteStream(kept, { flags: 'wx', mode: 0o600 });
   const lines = readline.createInterface({
-    input: fs.createReadStream(capturePath),
+    input: fs.createReadStream(file),
     crlfDelay: Infinity,
   });
   for await (const line of lines) {
@@ -83,6 +94,7 @@ export async function keepCapturedState(
     output.once('error', reject);
     output.end(() => resolve());
   });
+  return [flag, kept];
 }
 
 /** Staged mode supports only some destinations; refuse a run that loads into another. */

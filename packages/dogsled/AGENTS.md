@@ -101,7 +101,8 @@ Always use `process.exitCode = N; return;` — never `process.exit()`.
 - With several destinations, the extractor keeps a file source's state in the capture folder, and
   `capturedStateSource()` has the state commit read it from there instead of the capture. Keep
   `--no-state-write` beside `--staged-state`: it holds API and warehouse cursors back until every
-  load succeeds and keeps copy Resources refused
+  load succeeds and keeps copy Resources refused. A staged run copies what `capturedStateSource()`
+  picked into its staged folder (`keepCapturedState()`), because the capture folder is gone by publish
 - Of a pipeline's children, only the embed child of a `provider: host` run gets
   `DOGSLED_HOST_EMBEDDING_URL` and `DOGSLED_HOST_EMBEDDING_TOKEN`. `getRuntimeEnv()` drops them for
   every other child and for placeholder resolution; keep new pipeline spawns on it. Code that

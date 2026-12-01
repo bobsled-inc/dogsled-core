@@ -34,7 +34,10 @@ export async function buildExtractEnv(
  * in the capture folder, because its STATE messages leave out the files it read. Other sources
  * save the cursors of the STATE messages in the capture.
  */
-export function capturedStateSource(captureDir: string, capturePath: string): string[] {
+export function capturedStateSource(
+  captureDir: string,
+  capturePath: string
+): ['--staged-state' | '--capture-file', string] {
   const stagedPath = stagedStatePath(captureDir);
   return fs.existsSync(stagedPath)
     ? ['--staged-state', stagedPath]
