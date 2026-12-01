@@ -12,8 +12,8 @@ This guide covers the following tasks:
 - [Copy files as they are](#copy-files-as-they-are) to a folder or a bucket.
 - [Read from cloud storage](#read-from-cloud-storage) and SFTP servers.
 
-The last section, [File limits and state size](#file-limits-and-state-size), describes
-the limits that apply to every file resource.
+[File limits and state size](#file-limits-and-state-size) describes the limits that
+apply to file resources.
 
 ## Before you begin
 
@@ -136,10 +136,12 @@ To add a third day and load only that file, follow these steps:
    ```
 
 An incremental run reads a file again when its modified time, ETag, or size changes,
-whether `cursor.field` is `last_modified` or `etag`. The run reads the changed file in
-full and appends its rows again. To replace those rows instead, set
+whether `cursor.field` is `last_modified` or `etag`. For Google Cloud Storage, the
+object generation identifies the file version. The run reads the changed file in
+full and appends its rows again. To replace those rows, set
 `extract.table.load_strategy: merge` and a `primary_key`.
-`replication.method: full_refresh` reads every matching file on every run.
+`replication.method: full_refresh` reads matching files each run, up to the
+[file limit](#file-limits-and-state-size).
 
 ## File formats and options
 
@@ -424,23 +426,15 @@ with a warning.
 
 ### How a copy chooses files
 
-On S3 and Google Cloud Storage, the server sets each file's time. A run remembers the
-newest time that it copied, called the watermark, and the files that it copied within
-`lookback_seconds` of the watermark. The lookback is 1 hour unless you set it. The next
-run takes the files at or after the watermark minus the lookback, except the files that
-it already copied unchanged, oldest first.
+A run considers new and changed files, oldest first. On S3 and Google Cloud Storage,
+a late file stays eligible until its timestamp is behind the saved cutoff. See
+[Saved state of file resources](#saved-state-of-file-resources).
 
-The lookback catches a file that lands late with an older time, such as a slow upload.
-S3 dates an object from the start of its upload, so set `lookback_seconds` longer than
-your slowest upload. A run doesn't take a file whose time is older than that window. The
-watermark never passes the present, so a store with a fast clock can't hide later files.
-
-For Google Cloud Storage, Dogsled uses the time that an object was created, because its
+For Google Cloud Storage, Dogsled uses the time that an object was created. Its
 modified time also changes when only its metadata changes, such as when its storage
 class changes. A change to the source type, endpoint, bucket, host, port, base
-directory, or `path` starts the copy over, because the files that it now reads might be
-older than the watermark. SFTP servers and local folders let a client set any time, so
-for them Dogsled keeps a record of each file, as it does for other file resources.
+directory, or `path` starts the copy over because a copy names each file by its path.
+SFTP servers and local folders track each file version.
 
 ### Copy limits
 
@@ -451,11 +445,6 @@ run copies at most `max_files_per_run` files (10,000 unless you set it), oldest 
 and the next run takes the rest. `--limit` caps the files in a run instead and saves no
 state. A file that the source can't read, such as an S3 object in an archive storage
 class, fails the run until you restore it or move it out of the folder.
-
-The saved state grows with the files inside the lookback window on S3 and Google Cloud
-Storage, and with every file on SFTP servers and local folders. A state backend that
-loads state over HTTP refuses more than 8 MiB, so keep `lookback_seconds` small for a
-bucket that receives tens of thousands of files in an hour.
 
 ### How a copy moves data
 
@@ -682,30 +671,95 @@ resource uses `parse.max_file_size_mb` as its size limit instead, and records ea
 larger file in `__parse_errors`. A copy fails the run instead of skipping a file. For
 more information, see [Copy limits](#copy-limits).
 
-For a resource that reads rows or documents, the file limit counts the files that a run
-tries to read. An incremental run doesn't count the files that it skips because it
-already read them, so a path with more matching files than the limit still gives its
-newer files to later runs. When more files are ready than one run can read, the run
-reads up to the limit, logs a warning, and the next run continues with the rest. A file
-that fails to download counts too, and counts again on each run, because Dogsled never
-marks it as read.
+For a resource that reads rows or documents, a run lists the whole path and then
+tries unread files oldest first. The file limit counts attempted reads, including
+failed downloads. If more files are eligible, the run reads up to the limit and
+logs a warning. A later run continues with the rest once enough files can be read.
 
-A `full_refresh` resource starts at the front on every run, so it reads the same first
-files each time and never reaches the rest, and it logs the warning too. A one-time full
-refresh of an incremental resource also stops at the limit, so the table holds only
-those files until later runs add the rest. To read every file in one run, raise
-`limits.max_files_per_run` or narrow `source.path`.
+A `full_refresh` resource reads the same oldest files each time if it reaches the cap,
+and it logs a warning. A one-time full refresh of an incremental resource also stops
+at the limit, so the table holds only those files until later runs add the rest.
+To read every file in one run, raise `limits.max_files_per_run` or narrow `source.path`.
 
-A run stops listing the path when it finds one more file than the limit allows, or when
-it reaches the end of the path. It reports every oversize file that it passes, and a
-document resource with `parse.on_error: fail` stops at the first one.
+A run reports every file listed above the size limit. A document resource with
+`parse.on_error: fail` stops at the first one.
 
-The saved state of a resource that reads rows keeps an entry of a few hundred bytes for
-every file that it has read, and it keeps the entry after the file is gone. A resource
-that has read a million files carries a state file of hundreds of megabytes. The HTTPS
-state backend can't load a state document larger than 8 MiB, which a few tens of
-thousands of files fill. A copy has its own limit and state rules. For more information,
-see [Copy files as they are](#copy-files-as-they-are).
+### Saved state of file resources
+
+An incremental file resource, whether it reads rows, documents or copies files, saves
+which files it has read, so the next run reads only new and changed files. A file has
+changed when its version has: its GCS generation, or else its ETag, modified time and
+size. A GCS storage class change keeps the generation, so it is not read again.
+
+Each file a run reads keeps a token: the first 8 bytes of the SHA-256 of its key, a
+zero byte and its version, as 11 base64url characters. The version is the generation,
+or `<etag>|<modified time>|<size>`. A run reads new files oldest first, by time and
+then by key, so a run that stops at `max_files_per_run` leaves only newer files.
+
+**Exact tracking.** Structured and document resources track each file version
+by default, so a newly listed file is eligible regardless of its timestamp.
+SFTP and local folders use exact tracking for every file resource. State grows
+by 11 bytes for each read file still listed in `source.path`, and the run warns
+when the count passes `limits.max_tracked_files` (50,000 by default). A deleted
+file's token drops out when the next run lists the path. If the file reappears
+after that, it is read again.
+
+**Time-based compaction on S3 and GCS.** Copy resources use compaction by default.
+Structured and document resources enable it with `replication.cursor.compact_state: true`.
+When the number of read tokens passes `limits.max_tracked_files`, a settled point
+stores a timestamp and key to summarize earlier files. When it advances, it stops at
+least `replication.cursor.lookback_seconds` (1 hour by default) behind the run's start.
+The tracker keeps enough tokens to identify newer read files, as well as retry
+tokens for unread files the cutoff passes. If the retry budget fills, other
+unread files hold the cutoff back. Recent files and unread backlogs can keep
+state above the target.
+
+A file that appears behind an existing settled point can be missed. S3 dates a
+multipart upload from its start, and S3 replication keeps the source object's
+creation time. The run warns when the count before the cutoff increases. Deleting
+files before that cutoff can hide the increase. Raising `limits.max_tracked_files`
+or increasing the lookback slows future compaction. Use `--full-refresh` to
+replay matching files and rebuild state. The file cap still applies. For a
+structured or document resource, turning off compaction also replays previously
+summarized files while keeping the explicit tokens.
+
+The HTTP state backend limits the whole state document to 8 MiB. A save over
+that limit fails before replacing the previous state. Large exact-tracking paths
+can use a file state backend or move processed files out of the listed path.
+
+**Files that fail.** A file that fails to download, a document that fails to parse
+with `parse.on_error: skip`, and a file over the size limit wait to be tried again on
+each run, and are read once they can be. A file listed over the size limit is
+skipped without a download and does not count toward `max_files_per_run`.
+The other failures count on each run, and enough old failures can hold back
+newer files. A copy fails the run on such a file instead.
+
+**Changes.** A `full_refresh` resource reads every file on each run, so it saves no
+state per file. A one-off `--full-refresh` reads files oldest first up to the limit
+and saves the state anew. A change to the source type, endpoint, bucket, host, port
+or base directory starts the state over. When the `source.path` of a resource that
+reads rows changes, it reads the files the new path adds and keeps the rest; a copy
+starts over. For a compacted GCS path, the extractor can reread old files when
+it cannot determine which ones matched the previous glob.
+If a wider path needs more retry tokens than `limits.max_tracked_files`, the run
+fails without replacing its bookmark. Raise the budget or turn off compaction
+before retrying the path change.
+
+The first run uses earlier state as written. A file missing from a per-file map
+is unread. Legacy S3 and GCS copy state still uses its watermark and lookback
+for that run. The new state carries
+`file_state: 2`, which earlier releases refuse, so a run on an earlier release fails
+instead of reading every file again.
+
+| Field           | Meaning                                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------------------------- |
+| `file_state`    | `2`                                                                                                           |
+| `scope`         | The source type, endpoint, bucket, host, port and base directory; a copy adds `path`                          |
+| `path`          | The `source.path` the state was saved for                                                                     |
+| `settled`       | `[time, key]` when time-based compaction runs                                                                 |
+| `settled_count` | Files listed before `settled` at the last run                                                                 |
+| `seen`          | Tokens of read files still listed at or after `settled`, or all read files still listed if there is no cutoff |
+| `retry`         | Tokens of unread files listed before `settled`                                                                |
 
 ## What's next
 

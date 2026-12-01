@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
+import { RESPONSE_BODY_LIMITS } from '../../src/framework/core/response-body.js';
 import {
   ExtractorConfigError,
   ExtractorDataError,
@@ -416,6 +417,23 @@ describe('HttpStateStore.save', () => {
     const init = fakeFetch.mock.calls[0]![1] as RequestInit;
     const headers = new Headers(init.headers);
     expect(headers.get('Authorization')).toBe('Bearer secret-token');
+  });
+
+  it('rejects a state that exceeds the backend read limit before sending a PUT', async () => {
+    const fakeFetch = vi.fn();
+    const store = new HttpStateStore({ url: 'https://example.com/state', fetch: fakeFetch });
+    const state = {
+      streams: {
+        example: {
+          last_run_at: '2026-04-18T10:00:00Z',
+          record_count: 0,
+          cursor_value: 'é'.repeat(RESPONSE_BODY_LIMITS.state / 2),
+        },
+      },
+    };
+
+    await expect(store.save(state)).rejects.toThrow(ExtractorDataError);
+    expect(fakeFetch).not.toHaveBeenCalled();
   });
 
   it('throws on non-2xx response', async () => {
