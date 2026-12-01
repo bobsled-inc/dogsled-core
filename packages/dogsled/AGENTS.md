@@ -53,7 +53,7 @@ In default Project mode, Dogsled merges typed pipeline fragments by pipeline and
 
 ## Output Modes
 
-All commands support `--json`, `--verbose`, `--quiet`. JSON mode auto-activates in CI, non-TTY, or `DOGSLED_OUTPUT_FORMAT=json`. When adding JSON output for an agent-consumable command result or export, also add equivalent `--yaml` output. Do not apply this to JSONL protocol streams, structured logs/events, or fixed external API contracts unless a YAML consumer is explicitly needed.
+All commands support `--json`, `--verbose`, `--quiet`, except the delegated `extract` and `mcp` inspection commands, which take `--format json`. JSON mode auto-activates in CI, non-TTY, or `DOGSLED_OUTPUT_FORMAT=json`. When adding JSON output for an agent-consumable command result or export, also add equivalent `--yaml` output. Do not apply this to JSONL protocol streams, structured logs/events, or fixed external API contracts unless a YAML consumer is explicitly needed.
 
 **Always use `fmt.*` functions** from `lib/output/formatter.ts` — never `console.log` or `console.error`.
 
@@ -70,10 +70,10 @@ Always use `process.exitCode = N; return;` — never `process.exit()`.
 
 ## Delegation Behavior
 
-- `extract`, `embed`, `load`, `model`, `entity-graph`, and `query` delegate by subprocess to their respective package CLIs
+- `extract`, `embed`, `load`, `model`, `entity-graph`, `query`, `activate`, and the `mcp` commands other than `mcp serve` delegate by subprocess to their respective package CLIs; `model run` starts a child process from this package instead, which adds API-backed sources and cross-warehouse publishing
 - Root parsing short-circuits for delegated subcommands (e.g., `dogsled extract run --help` shows underlying command help)
 - `embed` accepts bare flags without an explicit `run` subcommand (for example `dogsled embed --config ./embedder.json`)
-- `pipeline` is the only composed command — it wires extractor stdout to loader stdin, or extractor -> embedder -> loader when `--embed-config-json` is present
+- `pipeline` and `runner run` are the composed commands — they wire extractor stdout to loader stdin, or extractor -> embedder -> loader when `--embed-config-json` is present
 - `pipeline` forwards output controls (`--json`, `--verbose`, `--quiet`, `--log-format`) across extract, embed, and load so stderr stays machine-parseable
 - Inline `--embed-config-json` payloads are validated, written to a `0600` temp file, and then passed to the embed subprocess by path
 - Delegation resolved via `runtime/delegation.ts` (argv matching) and `runtime/workspace.ts` (find CLI entrypoints)

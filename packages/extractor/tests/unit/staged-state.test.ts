@@ -435,9 +435,30 @@ output:
       await commit('--staged-state', stagedPath);
       expect(process.exitCode).toBe(0);
       const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
-      expect(Object.keys(streams['files/docs']!.files!)).toEqual([
-        expect.stringContaining('docs/a.md'),
-      ]);
+      // One file read: one 11-character token.
+      expect(streams['files/docs']).toMatchObject({ file_state: 2 });
+      expect(streams['files/docs']!.seen).toHaveLength(11);
+    }
+  );
+
+  it.each(['--advance-state', '--no-state-write'])(
+    'replaces the state of an earlier release whole with %s, so its map of files is gone',
+    async (flag) => {
+      const earlier = {
+        last_run_at: '2026-11-01T00:00:00.000Z',
+        record_count: 1,
+        files: { 'file:///gone/old.md': { last_modified: '2026-11-01T00:00:00.000Z', size: 4 } },
+      };
+      fs.mkdirSync(path.dirname(statePath()), { recursive: true });
+      fs.writeFileSync(statePath(), JSON.stringify({ streams: { 'files/docs': earlier } }));
+
+      await extract(flag, '--staged-state', stagedPath);
+      await commit('--staged-state', stagedPath);
+      expect(process.exitCode).toBe(0);
+      const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
+      expect(streams['files/docs']).toMatchObject({ file_state: 2 });
+      expect(streams['files/docs']).not.toHaveProperty('files');
+      expect(streams['files/docs']!.seen).toHaveLength(11);
     }
   );
 

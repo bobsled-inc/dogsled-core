@@ -15,11 +15,11 @@ Self-contained demo workspace for the Dogsled Explorer entity graph surface. Not
 
 ```bash
 cd workspace/entity-graph-demo
-pnpm --filter @bobsled-inc/model-spec exec model seed load --runner ./runner.duckdb.js
-pnpm --filter @bobsled-inc/entity-graph exec entity-graph resolve run company --runner ./runner.duckdb.js
-pnpm --filter @bobsled-inc/entity-graph exec entity-graph resolve cluster company --runner ./runner.duckdb.js
-pnpm --filter @bobsled-inc/entity-graph exec entity-graph resolve profile company --runner ./runner.duckdb.js
-pnpm --filter @bobsled-inc/entity-graph exec entity-graph survivorship refresh company --runner ./runner.duckdb.js
+pnpm exec dogsled model seed load --runner ./runner.duckdb.js --dialect duckdb
+pnpm exec dogsled entity-graph resolve run company --runner ./runner.duckdb.js
+pnpm exec dogsled entity-graph resolve cluster company --runner ./runner.duckdb.js
+pnpm exec dogsled entity-graph resolve profile company --runner ./runner.duckdb.js
+pnpm exec dogsled entity-graph survivorship run company --runner ./runner.duckdb.js
 ```
 
 The `dogsled` binary (`packages/dogsled`) wraps both — `dogsled model seed load ...` and `dogsled entity-graph resolve run ...` work identically when installed.
@@ -38,14 +38,14 @@ cd workspace/entity-graph-demo
 export ANTHROPIC_API_KEY=sk-ant-...   # the reviewer role's key (env indirection)
 
 # 1. Judge only — inspect the decision bundle, nothing written:
-pnpm --filter @bobsled-inc/entity-graph exec entity-graph resolve review company --runner ./runner.duckdb.js --dry-run --json
+pnpm exec dogsled entity-graph resolve review company --runner ./runner.duckdb.js --dry-run --json
 
 # 2. Write gated decisions (confidence ≥ auto_apply_threshold → applied,
 #    below → proposed for human confirmation, defer → deferred):
-pnpm --filter @bobsled-inc/entity-graph exec entity-graph resolve review company --runner ./runner.duckdb.js
+pnpm exec dogsled entity-graph resolve review company --runner ./runner.duckdb.js
 
 # 3. Fold applied merges into clusters + golden records:
-pnpm --filter @bobsled-inc/entity-graph exec entity-graph resolve cluster company --runner ./runner.duckdb.js
+pnpm exec dogsled entity-graph resolve cluster company --runner ./runner.duckdb.js
 ```
 
 Without `ANTHROPIC_API_KEY`, the review is fail-soft: the run stays green, the

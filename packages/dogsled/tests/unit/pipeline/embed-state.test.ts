@@ -1,5 +1,6 @@
 import { spawn as spawnChild } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -109,8 +110,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** The project the test made last, whose files `filesOf` checks the saved state against. */
+let projectRoot = '';
+
 function makeProject(embed = true): string {
   const root = makeTempDir('dogsled-embed-state-');
+  projectRoot = root;
   const write = (file: string, body: string): void => {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
     fs.writeFileSync(path.join(root, file), body);
@@ -288,10 +293,28 @@ async function outcome(result: ReturnType<typeof start>['result']) {
 
 const stages = (children: Array<{ stage: Stage }>): Stage[] => children.map(({ stage }) => stage);
 
+/**
+ * The files in `data/docs` that the saved state marks as read. The state keeps a token per file
+ * read: the first 8 bytes of SHA-256 of the key and version, where a local file's version is its
+ * ETag, modified time and size.
+ */
 function filesOf(state: PipelineExecutionState | undefined): string[] {
-  const stream = state?.streams['files/docs'] as { files?: Record<string, unknown> } | undefined;
-  return Object.keys(stream?.files ?? {})
-    .map((uri) => path.basename(uri))
+  const seen = state?.streams['files/docs']?.seen ?? '';
+  const tokens = new Set(seen.match(/.{11}/g) ?? []);
+  const folder = path.join(projectRoot, 'data/docs');
+  return fs
+    .readdirSync(folder)
+    .filter((name) => {
+      const info = fs.statSync(path.join(folder, name));
+      const etag = `${info.size}-${Math.trunc(info.mtimeMs)}`;
+      const version = `${etag}|${info.mtime.toISOString()}|${info.size}`;
+      const token = createHash('sha256')
+        .update(`docs/${name}\0${version}`)
+        .digest()
+        .subarray(0, 8)
+        .toString('base64url');
+      return tokens.has(token);
+    })
     .sort();
 }
 

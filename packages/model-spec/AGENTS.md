@@ -105,8 +105,8 @@ dogsled model init [directory]
 
 ```bash
 dogsled model seed validate [--json]
-dogsled model seed load [--runner ./r.js] [--json]
-dogsled model seed diff --runner ./r.js [--json]
+dogsled model seed load --dialect DIALECT [--runner ./r.js] [--json]
+dogsled model seed diff --dialect DIALECT --runner ./r.js [--json]
 ```
 
 For Entity Graph commands, see:

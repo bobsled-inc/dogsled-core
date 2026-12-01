@@ -1,20 +1,47 @@
 # @bobsled-inc/protocol
 
-This workspace is bundled inside `@bobsled-inc/dogsled` and is not published on its own. User documentation is in [`docs/`](../../docs/README.md); this README describes the package for contributors.
+The `@bobsled-inc/protocol` package defines the messages that Dogsled extractors,
+enrichers, and loaders exchange, plus the column types, load strategies, exit codes,
+and errors that the other packages share. This page describes the package for
+contributors. For the user reference, see [Protocol](../../docs/reference/protocol.md).
 
-Dogsled protocol message types shared between `@bobsled-inc/extractor` (producer) and `@bobsled-inc/loader` (consumer).
+This package is bundled into `@bobsled-inc/dogsled` and isn't published to npm on its
+own. Applications can import its runtime error classes from
+`@bobsled-inc/dogsled/errors`.
 
-This package is the leaf dependency of the Dogsled data pipeline — zero external dependencies.
+## Where it fits
 
-## Message Protocol
+Data flows between stages as newline-delimited JSON. `@bobsled-inc/extractor` writes
+data messages to standard output, and `@bobsled-inc/loader` reads them from standard
+input. `@bobsled-inc/embedder` reads and rewrites the same messages between them.
+Every stage writes control messages to standard error.
 
-Data flows as newline-delimited JSON between the extractor (stdout) and loader (stdin). Control messages go to stderr.
+This package is the base of the dependency graph: it imports no other workspace
+package, and its only runtime dependency is `zod`.
 
-### Data Messages (stdout)
+## Messages
 
-#### SCHEMA
+Every message has `"_v": 1` and a `type`. The following table lists the message
+types:
 
-Declares the structure of a stream before any records are sent.
+| Type               | Written to         | Purpose                                                       |
+| ------------------ | ------------------ | ------------------------------------------------------------- |
+| `SCHEMA`           | Standard output    | Declares a stream's columns before its records.               |
+| `RECORD`           | Standard output    | Carries one record.                                           |
+| `STATE`            | Standard output    | Checkpoints incremental extraction.                           |
+| `BATCH`            | Standard output    | Points at batch files instead of inlining records.            |
+| `REPLACE`          | Standard output    | Replaces the rows whose `key` column has one of `values`.     |
+| `FILE`             | Standard output    | Copies one file as it is.                                     |
+| `LINEAGE`          | Standard output    | Records the upstream columns of one output column.            |
+| `LOG`              | Standard error     | Carries a log line, with an optional `event` and attributes.  |
+| `METRIC`           | Standard error     | Carries counters, such as records emitted and API calls.      |
+| `PROGRESS`         | Standard error     | Reports run and resource events, such as `resource_complete`. |
+| `RUN_SUMMARY`      | `run_summary.json` | Summarizes an `extract run` that has `--output-dir`.          |
+| `PIPELINE_SUMMARY` | Standard error     | Summarizes a `dogsled pipeline` run.                          |
+
+### Data messages
+
+A `SCHEMA` message declares the structure of a stream before any records:
 
 ```json
 {
@@ -35,9 +62,7 @@ Declares the structure of a stream before any records are sent.
 }
 ```
 
-#### RECORD
-
-A single data record for a stream.
+A `RECORD` message carries one record of a stream:
 
 ```json
 {
@@ -54,9 +79,7 @@ A single data record for a stream.
 }
 ```
 
-#### STATE
-
-Checkpoint for incremental extraction. Emitted after processing a batch of records.
+A `STATE` message checkpoints incremental extraction after a batch of records:
 
 ```json
 {
@@ -71,9 +94,8 @@ Checkpoint for incremental extraction. Emitted after processing a batch of recor
 }
 ```
 
-#### BATCH
-
-Pointer to pre-created batch files (for large datasets). JSONL remains the default; Parquet is opt-in.
+A `BATCH` message points at batch files for large extractions. Batches use JSON Lines
+unless you choose Parquet:
 
 ```json
 {
@@ -85,9 +107,9 @@ Pointer to pre-created batch files (for large datasets). JSONL remains the defau
 }
 ```
 
-### Control Messages (stderr)
+### Control messages
 
-#### LOG
+A `LOG` message carries a level and a message:
 
 ```json
 {
@@ -99,7 +121,7 @@ Pointer to pre-created batch files (for large datasets). JSONL remains the defau
 }
 ```
 
-#### METRIC
+A `METRIC` message carries counters for a stream:
 
 ```json
 {
@@ -111,24 +133,25 @@ Pointer to pre-created batch files (for large datasets). JSONL remains the defau
 }
 ```
 
-## Column Types
+## Column types
+
+The following table lists the column types that a `SCHEMA` message can declare:
 
 | Type        | Description                     |
 | ----------- | ------------------------------- |
 | `string`    | Text                            |
 | `integer`   | Whole numbers                   |
 | `number`    | Floating point                  |
-| `boolean`   | True/false                      |
-| `timestamp` | ISO 8601 datetime               |
+| `boolean`   | True or false                   |
+| `timestamp` | ISO 8601 date and time          |
 | `array`     | JSON array                      |
 | `object`    | JSON object                     |
 | `vector`    | Fixed-dimension embedding array |
 
-## Vector Columns
+### Vector columns
 
-Vector columns are used for embedding workflows and must include a `dimension` on the `SchemaColumn`.
-
-Example:
+Embedding workflows use `vector` columns. A vector column must include a
+`dimension`:
 
 ```json
 {
@@ -138,9 +161,12 @@ Example:
 }
 ```
 
-They are typically added by `@bobsled-inc/embedder` or `dogsled embed`, then consumed by vector-aware loader destinations.
+`dogsled embed` adds vector columns, and loader destinations that support vectors
+store them.
 
-## Load Strategies
+## Load strategies
+
+The following table lists the load strategies that a `SCHEMA` message can declare:
 
 | Strategy       | Description                                                                  |
 | -------------- | ---------------------------------------------------------------------------- |
@@ -148,22 +174,26 @@ They are typically added by `@bobsled-inc/embedder` or `dogsled embed`, then con
 | `merge`        | Upsert on `key_properties` (deduplicated)                                    |
 | `full_refresh` | Replace the stream's rows; destination schema repair is destination-specific |
 
-Schema evolution is controlled separately with the optional `schema_behavior`
-field. `evolve` adds compatible columns, while `strict` and `freeze` apply the
-destination contract for drift. Snowflake's default `evolve` behavior may
-replace a drifted table during `full_refresh`; this is a destination behavior,
-not a protocol schema mode.
+The optional `schema_behavior` field controls schema changes separately. `evolve`
+adds compatible columns, and `strict` and `freeze` apply the destination's contract
+for drift. During `full_refresh`, Snowflake's default `evolve` behavior can replace
+a drifted table; that's a destination behavior, not a protocol schema mode.
 
-## Exit Codes
+## Exit codes
 
-| Code | Constant          | Meaning                 |
-| ---- | ----------------- | ----------------------- |
-| 0    | `EXIT_SUCCESS`    | Success                 |
-| 1    | `EXIT_ERROR`      | Runtime/system error    |
-| 2    | `EXIT_VALIDATION` | User input/schema error |
-| 3    | `EXIT_DRIFT`      | Changes detected (plan) |
+The following table lists the exit codes that Dogsled commands share:
+
+| Code | Constant          | Meaning                    |
+| ---- | ----------------- | -------------------------- |
+| 0    | `EXIT_SUCCESS`    | Success                    |
+| 1    | `EXIT_ERROR`      | Runtime or system error    |
+| 2    | `EXIT_VALIDATION` | User input or schema error |
+| 3    | `EXIT_DRIFT`      | Changes detected (plan)    |
 
 ## Usage
+
+The following example narrows a value with a type guard and raises a validation
+error:
 
 ```typescript
 import type { SchemaMessage, RecordMessage, StdoutMessage } from '@bobsled-inc/protocol';
@@ -180,6 +210,8 @@ throw new CommandError('Invalid configuration', EXIT_VALIDATION);
 
 ## Development
 
+To build and test the package, run the following commands from the repository root:
+
 ```bash
 pnpm --filter @bobsled-inc/protocol build
 pnpm --filter @bobsled-inc/protocol typecheck
@@ -188,4 +220,10 @@ pnpm --filter @bobsled-inc/protocol test
 
 ## License
 
-[MIT](../../LICENSE)
+Apache-2.0. See [LICENSE](LICENSE).
+
+## Related documentation
+
+- [Protocol](../../docs/reference/protocol.md): every message, with real output.
+- [Concepts](../../docs/concepts.md): how extractors, loaders, and the protocol fit
+  together.

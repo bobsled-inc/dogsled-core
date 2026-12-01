@@ -87,7 +87,9 @@ describe('file storage extractor', () => {
     expect(messages.filter((message) => message.type === 'RECORD')).toHaveLength(2);
     expect(messages.at(-1)).toMatchObject({ type: 'STATE', stream: 'customers' });
     expect(result.recordCount).toBe(2);
-    expect(Object.keys(state.streams['local_exports/customers']?.files ?? {})).toHaveLength(2);
+    // One 11-character token per file read.
+    expect(state.streams['local_exports/customers']).toMatchObject({ file_state: 2 });
+    expect(state.streams['local_exports/customers']?.seen).toHaveLength(22);
     expect(messages.find((message) => message.type === 'RECORD')?.record).toHaveProperty(
       '_file_uri'
     );

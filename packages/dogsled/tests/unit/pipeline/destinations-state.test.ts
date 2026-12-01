@@ -1,5 +1,6 @@
 import { spawn as spawnChild } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { createServer, type Server } from 'node:https';
@@ -194,10 +195,30 @@ function start(projectRoot: string, { failingLoad, onLoad, env, ...options }: Ru
 
 const stages = (children: Array<{ stage: Stage }>): Stage[] => children.map(({ stage }) => stage);
 
-function filesOf(state: PipelineExecutionState | undefined): string[] {
-  const stream = state?.streams['files/orders'] as { files?: Record<string, unknown> } | undefined;
-  return Object.keys(stream?.files ?? {})
-    .map((uri) => path.basename(uri))
+/**
+ * The files in `data/orders` that the saved state marks as read. Version 2 of file state keeps a
+ * token per file read, not a map of files: the first 8 bytes of SHA-256 of the key and version,
+ * where a local file's version is its ETag, modified time and size.
+ */
+function filesOf(root: string, state: PipelineExecutionState | undefined): string[] {
+  const stream = state?.streams['files/orders'];
+  expect(stream).toMatchObject({ file_state: 2 });
+  expect(stream).not.toHaveProperty('files');
+  const tokens = new Set(stream?.seen?.match(/.{11}/g) ?? []);
+  const folder = path.join(root, 'data/orders');
+  return fs
+    .readdirSync(folder)
+    .filter((name) => {
+      const info = fs.statSync(path.join(folder, name));
+      const etag = `${info.size}-${Math.trunc(info.mtimeMs)}`;
+      const version = `${etag}|${info.mtime.toISOString()}|${info.size}`;
+      const token = createHash('sha256')
+        .update(`orders/${name}\0${version}`)
+        .digest()
+        .subarray(0, 8)
+        .toString('base64url');
+      return tokens.has(token);
+    })
     .sort();
 }
 
@@ -220,7 +241,7 @@ describe('the state of files that a pipeline with several destinations reads', (
     expect(firstResult.metrics.totalRecordsExtracted).toBe(5);
     expect(stages(first.children)).toEqual(['extract', 'load', 'load', 'commit-state']);
     expect(savedWhenLoading).toEqual([false, false]);
-    expect(filesOf(JSON.parse(fs.readFileSync(statePath, 'utf8')))).toEqual(['orders.csv']);
+    expect(filesOf(root, JSON.parse(fs.readFileSync(statePath, 'utf8')))).toEqual(['orders.csv']);
 
     const { args } = first.children.at(-1)!;
     const stagedPath = args[args.indexOf('--staged-state') + 1]!;
@@ -231,7 +252,7 @@ describe('the state of files that a pipeline with several destinations reads', (
     const second = await start(root).result;
     expect(second).toMatchObject({ status: 'success', exitCode: 0 });
     expect(second.metrics.totalRecordsExtracted).toBe(0);
-    expect(filesOf(JSON.parse(fs.readFileSync(statePath, 'utf8')))).toEqual(['orders.csv']);
+    expect(filesOf(root, JSON.parse(fs.readFileSync(statePath, 'utf8')))).toEqual(['orders.csv']);
     for (const database of ['wh', 'arch']) {
       expect(await rows(root, database)).toEqual({ rows: 5, ids: 5 });
     }
@@ -247,12 +268,12 @@ describe('the state of files that a pipeline with several destinations reads', (
     const retry = await start(root, { state: EMPTY }).result;
     expect(retry).toMatchObject({ status: 'success', exitCode: 0 });
     expect(retry.metrics.totalRecordsExtracted).toBe(5);
-    expect(filesOf(retry.state)).toEqual(['orders.csv']);
+    expect(filesOf(root, retry.state)).toEqual(['orders.csv']);
     expect(await rows(root, 'arch')).toEqual({ rows: 5, ids: 5 });
 
     const next = await start(root, { state: retry.state! }).result;
     expect(next.metrics.totalRecordsExtracted).toBe(0);
-    expect(filesOf(next.state)).toEqual(['orders.csv']);
+    expect(filesOf(root, next.state)).toEqual(['orders.csv']);
   }, 240_000);
 });
 

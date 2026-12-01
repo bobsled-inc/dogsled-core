@@ -1,12 +1,12 @@
-# Entity Graph External Reviewer Contract
+# Entity graph external reviewer contract
 
-Dogsled's agent review phase (`entity-graph resolve review`) can ship the
-unreviewed gray-zone pairs to an **external reviewer** — any agent you host or
-run locally — instead of the in-dogsled model judge. This page is the wire
-contract for bringing your own reviewer: the request Dogsled sends, the response
-it expects, and what happens when things go wrong.
+The agent review step, `dogsled entity-graph resolve review`, can send the unreviewed
+pairs in the review band to an external reviewer: an agent that you host or run
+locally, used instead of the built-in model judge. This page is the contract for such
+a reviewer: the request that Dogsled sends, the response that it expects, and what
+happens when something fails.
 
-The reviewer is configured in the resolution spec:
+You configure the reviewer in the resolution spec:
 
 ```yaml
 # entity-graph/<entity>_resolution.yml
@@ -22,33 +22,39 @@ agent_policy:
     # command: 'my-reviewer --json'           # kind: command (mutually exclusive with url)
 ```
 
-## Judge tier — `agent_policy.judge`
+## Judge tier
 
-`agent_policy.judge` picks the lane that serves the review phase. It is a
-per-entity selector: pinning one entity's tier never affects another entity in
-the same run.
+`agent_policy.judge` chooses which kind of judge serves the review step. You set it for
+each entity, so pinning one entity's tier doesn't affect another entity in the same run.
 
-| `judge`                      | Who serves the phase                                                                                                                                                                                                                                                            |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| absent (**default → model**) | Today's precedence, unchanged: an external transport (`reviewerOverride` > `agent_policy.reviewer`) still wins when present; otherwise the in-dogsled model judge / panel serves. Backward-compatible for every existing spec.                                                  |
-| `model`                      | **Pin the in-dogsled model judge.** `reviewerOverride` **and** `agent_policy.reviewer` are ignored (a host cannot upgrade a pinned-model entity; an ignored override is surfaced as a warning).                                                                                 |
-| `agent`                      | **Require an external/tool-using reviewer transport** (`reviewerOverride` > `agent_policy.reviewer`). If neither is available the phase **skips** with `skipped_reason: 'no_judge_configured'` and a warning naming the missing piece — it never falls back to the model judge. |
+| `judge`                        | Who serves the step                                                                                                                                                                                                                                                       |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Omitted (the default, `model`) | An external transport (`reviewerOverride`, then `agent_policy.reviewer`) serves the step when one is configured. Otherwise, the built-in model judge or panel serves it.                                                                                                  |
+| `model`                        | Always the built-in model judge. Dogsled ignores `reviewerOverride` and `agent_policy.reviewer`, so a host can't upgrade an entity that's pinned to the model. It reports an ignored override as a warning.                                                               |
+| `agent`                        | An external reviewer transport (`reviewerOverride`, then `agent_policy.reviewer`) is required. If neither is available, the step skips with `skipped_reason: 'no_judge_configured'` and a warning that names the missing setting. It never falls back to the model judge. |
 
-A host-injected `llmClient` (the programmatic/test escape hatch) still wins over
-every tier, including a pinned `judge`. Skips are fail-soft: a missing agent-tier
-reviewer leaves the queue intact and never fails the run.
+A host-injected `llmClient`, which is meant for programmatic use and tests, takes
+precedence over every tier, including a pinned `judge`. Skips are fail-soft: when an
+agent-tier entity has no reviewer, the queue stays as it was and the run doesn't fail.
 
-Judge precedence in `resolve review` (once the tier lane is chosen): a
-host-injected `llmClient` > `reviewerOverride` (programmatic) >
-`agent_policy.reviewer` > `agent_policy.model` (single judge and/or panel).
-External reviewer decisions are written with `decision_source: 'agent'`; the
-in-dogsled model judge writes `'agent_auto'`.
+After the tier picks a lane, `resolve review` uses the first judge in the following
+order:
 
-## Request — `entity_graph_review_request.v1`
+1. A host-injected `llmClient`.
+1. `reviewerOverride`, which a host passes programmatically.
+1. `agent_policy.reviewer`.
+1. `agent_policy.model`, as a single judge, a panel, or both.
 
-Both transports receive the same JSON document. Over `http` it is the POST
-body; over `command` it arrives on stdin. Dogsled sends one request per batch of
-pairs (`agent_policy.batch_size`, default 100).
+Dogsled writes external reviewer decisions with `decision_source: 'agent'` and model
+judge decisions with `'agent_auto'`.
+
+## Request
+
+Both transports receive the same JSON document, with `version` set to
+`entity_graph_review_request.v1`. Over `http`, it's the POST body. Over `command`, it
+arrives on standard input. Dogsled sends one request per batch of pairs; the batch size
+is `agent_policy.batch_size`, which defaults to 100. The following example shows a
+request:
 
 ```jsonc
 {
@@ -90,9 +96,10 @@ pairs (`agent_policy.batch_size`, default 100).
 }
 ```
 
-## Response — decisions
+## Response
 
-A decision has this shape (camelCase, exactly Dogsled's `PairDecision` type):
+Each decision has the following shape, which matches Dogsled's camelCase
+`PairDecision` type:
 
 ```jsonc
 {
@@ -103,17 +110,20 @@ A decision has this shape (camelCase, exactly Dogsled's `PairDecision` type):
 }
 ```
 
-`defer` means "a human should look at this" — the pair lands in the human
-review queue as `deferred`. Omitting a pair entirely means "I didn't get to
-it" — the pair simply stays in the agent queue for the next run. Prefer
-omission over low-confidence guessing.
+All four fields are required. Dogsled drops a decision that's missing one or that has
+the wrong type.
 
-### Usage reporting (optional, additive)
+A `defer` decision means that a person should look at the pair: the pair lands in the
+human review queue as `deferred`. Leaving a pair out of the response means that the
+reviewer didn't get to it: the pair stays in the agent queue for the next run. Leave a
+pair out rather than guess with low confidence.
 
-Any decisions response — the sync `200 { decisions }` body, the async poll
-`{ status: "done", decisions }` body, and the `command`-transport stdout — may
-carry an optional `usage` block. Both fields are optional; an absent block is a
-no-op:
+### Usage reporting
+
+Any decisions response can carry an optional `usage` block: the synchronous
+`200 { decisions }` body, the asynchronous poll `{ status: "done", decisions }` body,
+and the command transport's standard output. Both fields in the block are optional, and
+a missing block has no effect:
 
 ```jsonc
 {
@@ -125,13 +135,14 @@ no-op:
 }
 ```
 
-Dogsled accumulates `usage` across every batch of a run. When `job.max_cost_usd`
-is set and the accumulated `cost_usd` reaches it, Dogsled stops dispatching
-further batches (the remaining pairs stay in the queue for the next run) —
-matching the in-dogsled model judge's cost-ceiling behavior. Unrecognized keys are
-ignored; malformed `usage` is treated as absent.
+Dogsled adds up `usage` across every batch of a run. When `job.max_cost_usd` is set and
+the total `cost_usd` reaches it, Dogsled stops sending batches, and the remaining pairs
+stay in the queue for the next run. The model judge applies the same cost limit.
+Dogsled ignores unknown keys and treats a malformed `usage` block as missing.
 
-### `http` transport
+### HTTP transport
+
+Dogsled sends each request as follows:
 
 ```text
 POST {url}
@@ -139,22 +150,23 @@ Authorization: Bearer {auth_token}     (when auth_token is configured)
 Content-Type: application/json
 ```
 
-Respond either **synchronously** (small batches):
+For small batches, respond synchronously:
 
 ```text
 200 OK
 { "decisions": [ PairDecision, ... ] }
 ```
 
-or **asynchronously** — acknowledge, then let Dogsled poll:
+Otherwise, acknowledge the request and let Dogsled poll:
 
 ```text
 202 Accepted
 { "job_id": "abc123" }
 ```
 
-Dogsled then polls `GET {url}/{job_id}` (same bearer token) every
-`poll_interval_s` seconds until `timeout_s` is exhausted:
+Dogsled then polls `GET {url}/{job_id}`, with the same bearer token, every
+`poll_interval_s` seconds until `timeout_s` runs out. Each poll response is one of the
+following:
 
 ```jsonc
 { "status": "running" }
@@ -162,23 +174,31 @@ Dogsled then polls `GET {url}/{job_id}` (same bearer token) every
 { "status": "failed", "error": "why" }
 ```
 
-The reviewer URL must be `https` (a bearer token travels with every request);
-plain `http` is allowed only for loopback hosts. HTTP redirects are refused —
-respond directly from the configured URL, or the request counts as a
-transport failure.
+The reviewer URL must use `https`, because a bearer token travels with every request.
+Plain `http` is allowed only for loopback hosts. Dogsled refuses HTTP redirects:
+respond directly from the configured URL, or the request counts as a transport failure.
 
-### `command` transport
+### Command transport
 
-Dogsled executes a local argv array such as `command: [node, reviewer.mjs]` without a shell, with only PATH, system-root, temporary-directory and locale variables. Quoted command strings remain supported without expansion. The process receives request JSON on stdin and must print one JSON document to stdout:
+Dogsled runs the command without a shell. Give `command` as an argument array, such as
+`[node, reviewer.mjs]`, or as a string, which Dogsled splits into arguments without
+expanding variables. Outside quotes, a string command can't contain shell operators
+such as `|`, `;`, `&`, `<`, `>`, `$`, or backticks. The process gets only the `PATH`,
+`SystemRoot`, `TMPDIR`, `TMP`, `TEMP`, and `LANG` environment variables.
+
+The process receives the request JSON on standard input. It must print one JSON
+document to standard output, such as the following, and exit with status 0:
 
 ```json
 { "decisions": [] }
 ```
 
-and exit 0. Non-zero exits, output that isn't valid JSON, and processes still
-running at `timeout_s` (they are killed) all count as transport failures.
+Dogsled treats a non-zero exit status, output that isn't valid JSON, and a process
+still running at `timeout_s` as transport failures. It stops a process that runs past
+`timeout_s`.
 
-A minimal reviewer:
+The following minimal reviewer merges the pairs that it's sure about and defers the
+rest:
 
 ```js
 // my-reviewer.mjs — reads the request on stdin, merges everything it is sure about
@@ -197,6 +217,8 @@ process.stdout.write(
 );
 ```
 
+To use it, configure the reviewer as follows:
+
 ```yaml
 agent_policy:
   enabled: true
@@ -206,36 +228,42 @@ agent_policy:
     timeout_s: 120
 ```
 
-## Failure semantics (fail-soft)
+## Failure behavior
 
-A reviewer problem **never fails the run**. On timeout, transport error,
-non-JSON output, or a `failed` job status, the affected pairs get **no
-decision** — they stay in the review queue for the next attempt — and the run
-finishes green (exit 0) with warnings describing what happened.
+A reviewer problem never fails the run. After a timeout, a transport error, output that
+isn't JSON, or a `failed` job status, the affected pairs get no decision and stay in the
+review queue for the next attempt. The run finishes successfully (exit status 0) with
+warnings that describe what happened.
 
-Within an otherwise valid response:
+Within an otherwise valid response, Dogsled handles decisions as follows:
 
-- decisions for **unknown `pairId`s** are dropped with a warning;
-- **duplicate** decisions for the same pair keep the first, with a warning;
-- **malformed** decision entries are dropped with a warning;
-- `confidence` outside `[0, 1]` is clamped.
+- It drops decisions for unknown `pairId` values, with a warning.
+- It keeps the first of several decisions for the same pair, with a warning.
+- It drops malformed decisions, with a warning.
+- It clamps `confidence` values outside `[0, 1]`.
 
-Valid decisions then flow through the same confidence gate as every other
-review path: confidence ≥ `agent_policy.auto_apply_threshold` (default 0.75)
-is `applied`, below it is `proposed` (human confirmation), `defer` is
-`deferred`. Applied merges fold into golden records on the next
-`resolve cluster`.
+Valid decisions then go through the same confidence gate as every other review path:
+
+- A decision whose confidence reaches `agent_policy.auto_apply_threshold` (default
+  0.75) is `applied`.
+- A decision with lower confidence is `proposed`, for a person to confirm.
+- A `defer` decision is `deferred`.
+
+The next `resolve cluster` folds applied merges into golden records.
 
 ## Secrets
 
-`auth_token` must be an env placeholder (`$MY_TOKEN` or
-`${{ env.MY_TOKEN }}`), resolved at runtime through the project's secret
-resolver (`--secrets <file>` or process env). Literal tokens are rejected at
-spec validation time.
+`auth_token` must be an environment variable placeholder, such as `$MY_TOKEN` or
+`${{ env.MY_TOKEN }}`. Dogsled resolves it at run time through the project's secret
+resolver, from the `--secrets FILE` option or the process environment. Spec validation
+rejects a literal token.
 
 ## Programmatic use
 
-Hosts embedding Dogsled can skip YAML entirely:
+Code inside this repository can skip the YAML and pass a reviewer directly.
+`reviewResolveProject` comes from the `@bobsled-inc/entity-graph` workspace package,
+which `@bobsled-inc/dogsled` bundles but doesn't export, so an application outside this
+repository can't import it:
 
 ```ts
 import { reviewResolveProject } from '@bobsled-inc/entity-graph/api';
@@ -248,11 +276,12 @@ await reviewResolveProject({
 });
 ```
 
-`reviewerOverride` wins over the spec's `agent_policy.reviewer`; an injected
-`llmClient` wins over both.
+`reviewerOverride` takes precedence over the spec's `agent_policy.reviewer`, and an
+injected `llmClient` takes precedence over both.
 
-## Related
+## Related pages
 
-- Authoring guide: [`docs/reference/advanced/entity-graph-authoring-guide.md`](entity-graph-authoring-guide.md)
-  (agent review configuration, model judge, panels)
-- Demo project: `workspace/entity-graph-demo`
+- [Entity graph authoring guide](entity-graph-authoring-guide.md#agent-review): agent
+  review configuration, the model judge, and panels.
+- [Entity graph demo project](../../../workspace/entity-graph-demo/README.md): a DuckDB
+  project with a sample command reviewer, `sample-reviewer.mjs`.
