@@ -104,19 +104,29 @@ function candidate(input: {
 function createRunner(options: {
   chunks: MentionChunkRow[];
   candidates: MentionCandidateRow[];
-}): EntityGraphRunnerHandle & { candidateQueries: () => number; inserts: string[] } {
+  profileAliasError?: Error;
+}): EntityGraphRunnerHandle & {
+  candidateQueries: () => number;
+  candidateParams: unknown[];
+  inserts: string[];
+} {
   let candidateQueries = 0;
+  const candidateParams: unknown[] = [];
   const inserts: string[] = [];
   const runner = {
     async run(sql: string) {
       inserts.push(sql);
       return { rowCount: 1 };
     },
-    async query(sql: string) {
+    async query(sql: string, params?: unknown) {
       if (sql.includes('__chunks')) return options.chunks;
       if (sql.includes('jaro_winkler_similarity')) {
         candidateQueries += 1;
+        candidateParams.push(params);
         return options.candidates;
+      }
+      if (options.profileAliasError && sql.includes('__entity_profile')) {
+        throw options.profileAliasError;
       }
       return [];
     },
@@ -126,6 +136,7 @@ function createRunner(options: {
     source: 'runner_path',
     close: vi.fn(async () => undefined),
     candidateQueries: () => candidateQueries,
+    candidateParams,
     inserts,
   };
 }
@@ -180,7 +191,42 @@ describe('extractMentionsProject', () => {
     expect(result.chunks_processed).toBe(5);
     expect(result.by_resolution_method).toEqual({ exact_match: 5 });
     expect(runner.candidateQueries()).toBe(1);
+    expect(runner.candidateParams).toEqual([['Acme Corp', 0.55, 10]]);
     expect(runner.inserts.join('\n')).toContain('__document_mentions');
+  });
+
+  it('records a failed profile alias read in diagnostics and keeps extracting', async () => {
+    const runner = createRunner({
+      chunks: [
+        {
+          chunk_id: 'chunk_0',
+          chunk_text: 'Acme Corp renewed.',
+          document_id: 'doc_0',
+          document_version_id: 'doc_0@v1',
+        },
+      ],
+      candidates: [candidate({ entity_id: 'cust_acme', canonical_name: 'Acme Corp', sim: 0.99 })],
+      profileAliasError: new Error('Binder Error: Referenced column "entity_type" not found'),
+    });
+    mocks.runnerHandle = runner;
+
+    const result = await extractMentionsProject({
+      cwd: tmpDir,
+      entity: 'Customer',
+      schema: 'entity_graph',
+      fallback: 'compromise',
+      fallbackExtractor: fallbackSpan(),
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+    });
+
+    expect(result.by_resolution_method).toEqual({ exact_match: 1 });
+    expect(result.diagnostics).toMatchObject({
+      profile_alias_matches: 0,
+      lookup_failures: { profile_aliases: 1 },
+      lookup_errors: {
+        profile_aliases: 'Binder Error: Referenced column "entity_type" not found',
+      },
+    });
   });
 
   it('returns a dry-run plan without requiring a runner', async () => {

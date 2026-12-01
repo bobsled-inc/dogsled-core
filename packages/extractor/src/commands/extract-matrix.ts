@@ -6,6 +6,7 @@ import { generateModelSpecSource } from '../model-spec/generate-source.js';
 import { ControlLogger } from '../runtime/control.js';
 import { dispatchSourceKind } from '../runtime/dispatch.js';
 import { Emitter } from '../runtime/emitter.js';
+import { isFileStorageSource } from '../runtime/file-storage-extractor.js';
 import {
   EMPTY_FAN_OUT_CONTEXT,
   FanOutPrimaryKeyTracker,
@@ -27,11 +28,7 @@ import {
   getResourceProgressMetadata,
   logSchemaBehaviorDefaultWarning,
 } from '../runtime/schema-diagnostics.js';
-import {
-  classifyFailureReason,
-  ResourceCircuitBreaker,
-  serializeExtractorErrorCause,
-} from '../runtime/errors.js';
+import { describeFailure, ResourceCircuitBreaker } from '../runtime/errors.js';
 import { TransportClientPool } from '../runtime/transport-client-pool.js';
 import { getErrorMessage } from '../framework/core/shared.js';
 import type {
@@ -43,6 +40,7 @@ import type {
 import type { ResourceResult } from '../runtime/run-summary.js';
 import { extractResource, shouldAdvanceDurableState } from './extract-resource.js';
 import { mergeResourceInputs, type ResourceInputsMap } from './resource-inputs.js';
+import { createIterationFailures, reportResourceFailure } from './resource-failure.js';
 import type { ExtractOptions } from './extract-command-options.js';
 import { CommandError } from './common.js';
 
@@ -401,6 +399,7 @@ export async function extractResourcesWithMatrices(
           bookmark: StreamBookmark;
           partition: string | undefined;
         }> = [];
+        const iterationFailures = createIterationFailures();
 
         await runWithConcurrency(
           [...iterationInputs.values()],
@@ -458,9 +457,9 @@ export async function extractResourcesWithMatrices(
               totalForEachApiCalls += result.apiCalls;
               deferredStates.push({ bookmark: result.bookmark, partition });
             } catch (iterationError) {
-              const message =
-                iterationError instanceof Error ? iterationError.message : String(iterationError);
-              await logger.warn(`${resource.name} (${JSON.stringify(mergedInputs)}): ${message}`);
+              const label = `${resource.name} (${JSON.stringify(mergedInputs)}): ${describeFailure(iterationError)}`;
+              iterationFailures.record(iterationError, label);
+              await logger.warn(label);
             }
           }
         );
@@ -486,6 +485,35 @@ export async function extractResourcesWithMatrices(
 
         totalRecords += totalForEachRecords;
         const forEachDuration = Date.now() - startedAt;
+        const resourceFailure = iterationFailures.resourceFailure(iterationInputs.size);
+        if (resourceFailure !== undefined) {
+          failedResources += 1;
+          // The iterations that succeeded did send their records.
+          await logger.metric(resource.name, {
+            records_emitted: totalForEachRecords,
+            api_calls: totalForEachApiCalls,
+            duration_ms: forEachDuration,
+          });
+          await reportResourceFailure({
+            logger,
+            resourceResults,
+            circuitBreaker,
+            integrationName,
+            resourceName: resource.name,
+            matrixLabel,
+            matrixMetadata,
+            error: resourceFailure.error,
+            message: resourceFailure.message,
+            durationMs: forEachDuration,
+            recordsEmitted: totalForEachRecords,
+            apiCalls: totalForEachApiCalls,
+            progress: {
+              for_each_iterations: iterationInputs.size,
+              for_each_failed_iterations: iterationFailures.count,
+            },
+          });
+          return;
+        }
         await logger.metric(resource.name, {
           records_emitted: totalForEachRecords,
           api_calls: totalForEachApiCalls,
@@ -536,7 +564,12 @@ export async function extractResourcesWithMatrices(
         logger,
         state,
         stateStore,
-        advanceState: shouldAdvanceDurableState(opts),
+        // A file source stages its state for the pipeline under --no-state-write too, as a
+        // pipeline with several destinations runs it: STATE messages leave out the files it read.
+        advanceState:
+          opts.stagedState !== undefined && isFileStorageSource(integration)
+            ? opts.limit == null
+            : shouldAdvanceDurableState(opts),
         stateWriteDisabled: opts.noStateWrite === true || opts.stateWrite === false,
         fullRefresh: opts.fullRefresh,
         limit: opts.limit,
@@ -648,30 +681,19 @@ export async function extractResourcesWithMatrices(
         });
       } catch (resourceError) {
         failedResources += 1;
-        const resourceDuration = Date.now() - startedAt;
-        const message = getErrorMessage(resourceError);
-        const failureReason = classifyFailureReason(resourceError);
-        const cause = serializeExtractorErrorCause(resourceError);
-        await logger.error(`Failed: ${integrationName}/${resource.name}${matrixLabel}: ${message}`);
-
-        resourceResults.push({
-          resource: resource.name,
-          status: 'error',
-          records_emitted: 0,
-          api_calls: 0,
-          duration_ms: resourceDuration,
-          error: message,
-          failure_reason: failureReason,
-        });
-        circuitBreaker.recordFailure();
-        await logger.progress('resource_error', resource.name, {
-          status: 'error',
-          error: message,
-          failure_reason: failureReason,
-          ...matrixMetadata,
-          ...(cause ? { cause: { ...cause } } : {}),
-          duration_ms: resourceDuration,
-          elapsed_ms: resourceDuration,
+        await reportResourceFailure({
+          logger,
+          resourceResults,
+          circuitBreaker,
+          integrationName,
+          resourceName: resource.name,
+          matrixLabel,
+          matrixMetadata,
+          error: resourceError,
+          message: getErrorMessage(resourceError),
+          durationMs: Date.now() - startedAt,
+          recordsEmitted: 0,
+          apiCalls: 0,
         });
       }
     });

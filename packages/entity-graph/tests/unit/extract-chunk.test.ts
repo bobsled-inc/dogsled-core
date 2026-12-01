@@ -393,6 +393,44 @@ describe('extractChunk fallback mode (compromise NER without LLM)', () => {
     expect(rows[0]?.notes?.review_route).toBe('agent_review');
   });
 
+  it('counts every failed retrieval and keeps the first non-empty error on one line, truncated', async () => {
+    const fallback = fakeFallback([
+      { name: 'Acme', type: 'company', start: 0, end: 4 },
+      { name: 'Globex', type: 'company', start: 9, end: 15 },
+      { name: 'Initech', type: 'company', start: 20, end: 27 },
+    ]);
+    const firstError = `Binder Error: column "profile_attrs" not found\nLINE 12: ${'x'.repeat(400)}`;
+    const strategy: CandidateRetrievalStrategy = {
+      dialect: 'duckdb',
+      retrieve: vi
+        .fn()
+        .mockRejectedValueOnce(new Error(''))
+        .mockRejectedValueOnce(new Error(firstError))
+        .mockRejectedValueOnce(new Error('third error')),
+    };
+    const diag = diagnostics();
+    const rows = await extractChunk(
+      {
+        chunk_id: 'c1',
+        chunk_text: 'Acme and Globex and Initech',
+        document_id: 'd1',
+        document_version_id: 'd1@v1',
+      },
+      {
+        strategy,
+        fallback,
+        extractionRole: 'mention.extract.role',
+        mode: 'fallback',
+        diagnostics: diag,
+      }
+    );
+    expect(rows).toHaveLength(3);
+    expect(diag.lookup_failures).toEqual({ candidate_retrieval: 3 });
+    expect(diag.lookup_errors?.candidate_retrieval).toBe(
+      `Binder Error: column "profile_attrs" not found LINE 12: ${'x'.repeat(400)}`.slice(0, 300)
+    );
+  });
+
   it('primary mode requires llmCall — throws when omitted', async () => {
     const fallback = fakeFallback([{ name: 'Acme', type: 'company', start: 0, end: 4 }]);
     const strategy = fakeStrategy([]);
