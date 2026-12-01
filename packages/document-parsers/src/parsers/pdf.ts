@@ -5,8 +5,9 @@ import {
   decodeWithFont,
   fontLookup,
   fontStateFor,
-  mostlyUnreadable,
+  onlyUnreadableText,
   resolveContentStreamFonts,
+  unreadableRunChars,
 } from './pdf-fonts.js';
 import type { FontState, PdfFont } from './pdf-fonts.js';
 import { findObjectHeaders, ownerObjectNumber } from './pdf-objects.js';
@@ -14,6 +15,7 @@ import type { ObjectHeader, PdfDecodedStream } from './pdf-objects.js';
 import { normalizeExtractedText } from './xml.js';
 
 const PARSER_VERSION = 'pdf:1.2.0';
+type TextBudget = Record<'chars' | 'blocks' | 'unreadable', number>;
 
 export const PDF_SECURITY_LIMITS = {
   maxStreams: 4_096,
@@ -67,7 +69,7 @@ export const pdfParser: DocumentParser = {
       const headers = findObjectHeaders(raw);
       const { streams, bodyRanges } = extractPdfStreams(raw, headers);
       const streamFonts = resolveContentStreamFonts(raw, headers, bodyRanges, streams);
-      const textBudget = { chars: 0, blocks: 0 };
+      const textBudget = { chars: 0, blocks: 0, unreadable: 0 };
       const textBlocks: string[] = [];
       const fontStates = new Map<number, FontState>();
       for (const stream of streams) {
@@ -77,15 +79,12 @@ export const pdfParser: DocumentParser = {
         }
       }
       const text = normalizeExtractedText(textBlocks.join('\n'));
-      const unreadable = mostlyUnreadable(text);
-      if (unreadable) {
+      if (onlyUnreadableText(text, textBudget.unreadable)) {
         return {
           status: 'error',
           format: 'pdf',
           errorCode: 'unsupported_format',
-          message:
-            `PDF text uses fonts with no Unicode map: ${unreadable.chars} of ` +
-            `${unreadable.visible} characters are unreadable`,
+          message: `PDF text uses fonts with no Unicode map: ${textBudget.unreadable} characters are unreadable and none are readable`,
           parserVersion: PARSER_VERSION,
         };
       }
@@ -209,6 +208,7 @@ function extractPdfStreams(
     streams.push({
       text: Buffer.from(bytes).toString('latin1'),
       objectNumber: ownerObjectNumber(headers, bodyStart),
+      filePosition: bodyStart,
     });
   }
   if (streams.length === 0) {
@@ -217,7 +217,7 @@ function extractPdfStreams(
         `PDF content exceeds the ${PDF_SECURITY_LIMITS.maxDecompressedBytes}-byte processing limit`
       );
     }
-    streams.push({ text: raw, objectNumber: undefined });
+    streams.push({ text: raw, objectNumber: undefined, filePosition: 0 });
   }
   return { streams, bodyRanges };
 }
@@ -241,7 +241,7 @@ function findObjectRef(raw: string, bodyStart: number): string | undefined {
 
 function extractTextFromContent(
   content: string,
-  budget: { chars: number; blocks: number },
+  budget: TextBudget,
   fontState: FontState | undefined
 ): string[] {
   const out: string[] = [];
@@ -257,7 +257,7 @@ function extractTextFromContent(
   const arrayRe = /\[([\s\S]*?)\]\s*TJ\b/g;
   while ((match = arrayRe.exec(content)) !== null) {
     const body = match[1] ?? '';
-    const font = fontFor(match.index);
+    const font = fontFor(match.index + match[0].length);
     const pieceRe = /\((?:\\.|[^\\)])*\)|<[\da-fA-F\s]+>/g;
     let pieceMatch: RegExpExecArray | null;
     const pieces: string[] = [];
@@ -289,12 +289,13 @@ function extractTextFromContent(
   return out;
 }
 
-function appendTextBlock(
-  output: string[],
-  value: string,
-  budget: { chars: number; blocks: number }
-): void {
+function appendTextBlock(output: string[], value: string, budget: TextBudget): void {
   if (!value) return;
+  const unreadable = unreadableRunChars(value);
+  if (unreadable > 0) {
+    budget.unreadable += unreadable;
+    return;
+  }
   if (budget.blocks >= PDF_SECURITY_LIMITS.maxTextBlocks) {
     throw new PdfLimitError(
       `PDF extracted text exceeds the ${PDF_SECURITY_LIMITS.maxTextBlocks}-block limit`
@@ -312,9 +313,8 @@ function appendTextBlock(
 
 function decodePdfStringToken(token: string, font: PdfFont | undefined): string {
   const bytes = token.startsWith('<') ? pdfHexStringBytes(token) : pdfLiteralStringBytes(token);
-  return font
-    ? decodeWithFont(bytes, font, PDF_SECURITY_LIMITS.maxExtractedTextChars)
-    : decodePdfBytes(bytes);
+  const decoded = font && decodeWithFont(bytes, font, PDF_SECURITY_LIMITS.maxExtractedTextChars);
+  return decoded ?? decodePdfBytes(bytes);
 }
 
 function pdfHexStringBytes(token: string): Uint8Array {

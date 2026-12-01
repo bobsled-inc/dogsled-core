@@ -189,10 +189,10 @@ Document options:
 
 - `parse.formats`: any of `pdf`, `docx`, `pptx`, `html`, `md`, `txt`, `eml` (all by
   default). `parse.max_file_size_mb` defaults to 100 and allows up to 500.
-- PDF text is read through each font's Unicode map (`ToUnicode`) when the font has one. A
-  PDF whose text would come out mostly as control characters, because its fonts have no
-  such map, goes to `__parse_errors` as `unsupported_format` instead of loading unreadable
-  text.
+- PDF text is read through each font's Unicode map (`ToUnicode`) when the font has one.
+  Text that would come out mostly as control characters, because its font has no such
+  map, is left out. A PDF with no readable text left goes to `__parse_errors` as
+  `unsupported_format`.
 - `chunk.strategy`: `recursive` (default) or `paragraph`. See [Chunk by paragraph](#chunk-by-paragraph).
 - `chunk.max_tokens` (default 800), `chunk.overlap_tokens` (default 120, or 0 with
   `paragraph`) and `chunk.tokenizer` (`cl100k_base`, `o200k_base` or `p50k_base`).

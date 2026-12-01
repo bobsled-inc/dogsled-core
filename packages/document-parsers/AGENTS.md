@@ -25,8 +25,11 @@ used by extractor document resources.
   only a stage that rejects its input fails the document.
 - PDF strings are font codes. A font's `/ToUnicode` CMap decodes them when the
   page or form resources name it, including objects packed in object streams.
-  Anything unresolved keeps plain byte decoding; mostly unreadable output is an
-  `unsupported_format` error, not text.
+  Simple fonts always read one byte per code. Anything unresolved keeps plain
+  byte decoding. Mostly unreadable runs are dropped; a PDF left with no
+  readable text is `unsupported_format`.
+- Font reading is bounded by `PDF_FONT_WORK_LIMITS` (objects, lexed characters,
+  CMap and font-map entries, pages) and falls back to plain decoding past them.
 
 ## Adding Or Changing A Parser
 

@@ -1,7 +1,11 @@
 /**
  * ToUnicode CMap parsing: codespace ranges and `bfchar`/`bfrange` entries,
- * keyed by code length and code.
+ * keyed by code length and code. Every entry read, valid or not, is charged
+ * to the document's work budget.
  */
+
+import { PDF_FONT_WORK_LIMITS } from './pdf-objects.js';
+import type { PdfFontWork } from './pdf-objects.js';
 
 export interface CodeRange {
   readonly low: readonly number[];
@@ -13,38 +17,38 @@ export interface ToUnicodeCMap {
   readonly unicode: Map<number, string>;
 }
 
-export const MAX_CMAP_ENTRIES = 0x40000;
+const MAX_CODESPACE_RANGES = 16;
 const MAX_RANGE_ENTRIES = 0x10000;
 const MAX_TARGET_UNITS = 256;
 const CODE_KEY = 0x1_0000_0000;
 
-/**
- * Parses the codespace ranges and `bfchar`/`bfrange` entries of a ToUnicode
- * CMap. `budget` caps the entries read across all CMaps of a document.
- */
-export function parseToUnicodeCMap(text: string, budget: { entries: number }): ToUnicodeCMap {
+export function parseToUnicodeCMap(text: string, work: PdfFontWork): ToUnicodeCMap {
   const codespace: CodeRange[] = [];
   const unicode = new Map<number, string>();
   const hexRe = /<([\da-fA-F\s]*)>/g;
+  const spend = (): boolean => {
+    if (work.cmapEntries >= PDF_FONT_WORK_LIMITS.maxCMapEntries) return false;
+    work.cmapEntries += 1;
+    return true;
+  };
 
   for (const body of sections(text, 'begincodespacerange', 'endcodespacerange')) {
     const bounds = [...body.matchAll(hexRe)].map((match) => hexDigits(match[1]!));
     for (let i = 0; i + 1 < bounds.length; i += 2) {
+      if (codespace.length >= MAX_CODESPACE_RANGES || !spend()) break;
       const low = bounds[i]!;
       const high = bounds[i + 1]!;
-      const length = low.length / 2;
-      if (length >= 1 && length <= 4 && high.length === low.length) {
+      if (validCodeHex(low) && high.length === low.length) {
         codespace.push({ low: hexBytes(low), high: hexBytes(high) });
       }
     }
   }
 
   const add = (code: string, target: string): boolean => {
-    const length = code.length / 2;
-    if (budget.entries <= 0) return false;
-    if (length < 1 || length > 4) return true;
-    budget.entries -= 1;
-    unicode.set(codeKey(length, Number.parseInt(code, 16)), target);
+    if (!spend()) return false;
+    if (validCodeHex(code)) {
+      unicode.set(codeKey(code.length / 2, Number.parseInt(code, 16)), target);
+    }
     return true;
   };
 
@@ -56,33 +60,42 @@ export function parseToUnicodeCMap(text: string, budget: { entries: number }): T
   }
 
   for (const body of sections(text, 'beginbfrange', 'endbfrange')) {
-    const rangeRe = /<([\da-fA-F\s]*)>\s*<([\da-fA-F\s]*)>\s*(?:<([\da-fA-F\s]*)>|\[([^\]]*)\])/g;
+    const rangeRe =
+      /<([\da-fA-F\s]*)>\s*<([\da-fA-F\s]*)>\s*(?:<([\da-fA-F\s]*)>|\[((?:\s*<[\da-fA-F\s]*>)*)\s*\])/g;
     for (const match of body.matchAll(rangeRe)) {
       const lowHex = hexDigits(match[1]!);
+      const highHex = hexDigits(match[2]!);
+      if (!validCodeHex(lowHex) || highHex.length !== lowHex.length) {
+        if (!spend()) break;
+        continue;
+      }
       const low = Number.parseInt(lowHex, 16);
-      const high = Number.parseInt(hexDigits(match[2]!), 16);
-      const count = Math.min(high - low + 1, MAX_RANGE_ENTRIES);
-      if (!(count > 0)) continue;
+      const count = Math.min(Number.parseInt(highHex, 16) - low + 1, MAX_RANGE_ENTRIES);
+      const codeAt = (offset: number): string =>
+        (low + offset).toString(16).padStart(lowHex.length, '0');
+      let open = true;
       if (match[3] !== undefined) {
         const units = utf16Units(hexDigits(match[3]));
-        const base = units.pop();
-        if (base === undefined) continue;
+        const base = units.pop() ?? 0;
         const head = String.fromCharCode(...units);
-        for (let offset = 0; offset < count; offset += 1) {
-          const code = (low + offset).toString(16).padStart(lowHex.length, '0');
-          if (!add(code, head + String.fromCharCode((base + offset) & 0xffff))) break;
+        for (let offset = 0; offset < count && open; offset += 1) {
+          open = add(codeAt(offset), head + String.fromCharCode((base + offset) & 0xffff));
         }
       } else {
         const targets = [...match[4]!.matchAll(hexRe)].map((item) => utf16(hexDigits(item[1]!)));
-        for (let offset = 0; offset < count && offset < targets.length; offset += 1) {
-          const code = (low + offset).toString(16).padStart(lowHex.length, '0');
-          if (!add(code, targets[offset]!)) break;
+        for (let offset = 0; offset < count && offset < targets.length && open; offset += 1) {
+          open = add(codeAt(offset), targets[offset]!);
         }
       }
+      if (!open || !spend()) break;
     }
   }
 
   return { codespace, unicode };
+}
+
+function validCodeHex(hex: string): boolean {
+  return hex.length >= 2 && hex.length <= 8;
 }
 
 function sections(text: string, begin: string, end: string): string[] {
