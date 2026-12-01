@@ -1,9 +1,19 @@
 import type { DocumentParser, ParseOptions, ParseResult } from '../types.js';
 
 import { applyPdfFilterChain, parsePdfFilterChain, PdfFilterLimitError } from './pdf-filters.js';
+import {
+  mostlyUnreadable,
+  decodeWithFont,
+  findFontSwitches,
+  fontAt,
+  resolveContentStreamFonts,
+} from './pdf-fonts.js';
+import type { PdfFont, PdfFontMap } from './pdf-fonts.js';
+import { findObjectHeaders, ownerObjectNumber } from './pdf-objects.js';
+import type { ObjectHeader, PdfDecodedStream } from './pdf-objects.js';
 import { normalizeExtractedText } from './xml.js';
 
-const PARSER_VERSION = 'pdf:1.1.0';
+const PARSER_VERSION = 'pdf:1.2.0';
 
 export const PDF_SECURITY_LIMITS = {
   maxStreams: 4_096,
@@ -54,15 +64,31 @@ export const pdfParser: DocumentParser = {
         };
       }
 
-      const streams = extractPdfStreams(raw);
+      const headers = findObjectHeaders(raw);
+      const { streams, bodyRanges } = extractPdfStreams(raw, headers);
+      const streamFonts = resolveContentStreamFonts(raw, headers, bodyRanges, streams);
       const textBudget = { chars: 0, blocks: 0 };
       const textBlocks: string[] = [];
       for (const stream of streams) {
-        for (const block of extractTextFromContent(stream, textBudget)) {
+        const fonts =
+          stream.objectNumber === undefined ? undefined : streamFonts.get(stream.objectNumber);
+        for (const block of extractTextFromContent(stream.text, textBudget, fonts)) {
           textBlocks.push(block);
         }
       }
       const text = normalizeExtractedText(textBlocks.join('\n'));
+      const unreadable = mostlyUnreadable(text);
+      if (unreadable) {
+        return {
+          status: 'error',
+          format: 'pdf',
+          errorCode: 'unsupported_format',
+          message:
+            `PDF text uses fonts with no Unicode map: ${unreadable.chars} of ` +
+            `${unreadable.visible} characters are unreadable`,
+          parserVersion: PARSER_VERSION,
+        };
+      }
       return {
         status: 'parsed',
         format: 'pdf',
@@ -115,8 +141,12 @@ function countPages(raw: string): number {
   return pageCount;
 }
 
-function extractPdfStreams(raw: string): string[] {
-  const streams: string[] = [];
+function extractPdfStreams(
+  raw: string,
+  headers: readonly ObjectHeader[]
+): { streams: PdfDecodedStream[]; bodyRanges: [number, number][] } {
+  const streams: PdfDecodedStream[] = [];
+  const bodyRanges: [number, number][] = [];
   let totalDecompressedBytes = 0;
   let seenStreams = 0;
   const streamRe = /<<([\s\S]*?)>>\s*stream(?:\r\n|\n|\r)?/g;
@@ -136,11 +166,13 @@ function extractPdfStreams(raw: string): string[] {
       const length = Number.parseInt(lengthMatch[1], 10);
       body = raw.slice(bodyStart, bodyStart + length);
       streamRe.lastIndex = bodyStart + length;
+      bodyRanges.push([bodyStart, bodyStart + length]);
     } else {
       const end = raw.indexOf('endstream', bodyStart);
       if (end < 0) continue;
       body = raw.slice(bodyStart, end).replace(/\r?\n$/, '');
       streamRe.lastIndex = end + 'endstream'.length;
+      bodyRanges.push([bodyStart, end]);
     }
     let bytes = latin1Bytes(body);
     const chain = parsePdfFilterChain(dict);
@@ -174,7 +206,10 @@ function extractPdfStreams(raw: string): string[] {
         `PDF content streams exceed the ${PDF_SECURITY_LIMITS.maxDecompressedBytes}-byte aggregate decompression limit`
       );
     }
-    streams.push(Buffer.from(bytes).toString('latin1'));
+    streams.push({
+      text: Buffer.from(bytes).toString('latin1'),
+      objectNumber: ownerObjectNumber(headers, bodyStart),
+    });
   }
   if (streams.length === 0) {
     if (Buffer.byteLength(raw, 'latin1') > PDF_SECURITY_LIMITS.maxDecompressedBytes) {
@@ -182,9 +217,9 @@ function extractPdfStreams(raw: string): string[] {
         `PDF content exceeds the ${PDF_SECURITY_LIMITS.maxDecompressedBytes}-byte processing limit`
       );
     }
-    streams.push(raw);
+    streams.push({ text: raw, objectNumber: undefined });
   }
-  return streams;
+  return { streams, bodyRanges };
 }
 
 /**
@@ -206,20 +241,25 @@ function findObjectRef(raw: string, bodyStart: number): string | undefined {
 
 function extractTextFromContent(
   content: string,
-  budget: { chars: number; blocks: number }
+  budget: { chars: number; blocks: number },
+  fonts: PdfFontMap | undefined
 ): string[] {
   const out: string[] = [];
+  const switches = fonts && fonts.size > 0 ? findFontSwitches(content, fonts) : [];
+  const fontFor = (offset: number): PdfFont | undefined =>
+    switches.length > 0 ? fontAt(switches, offset) : undefined;
 
   const tjRe = /(\((?:\\.|[^\\)])*\)|<[\da-fA-F\s]+>)\s*Tj\b/g;
   let match: RegExpExecArray | null;
   while ((match = tjRe.exec(content)) !== null) {
-    const value = decodePdfStringToken(match[1] ?? '');
+    const value = decodePdfStringToken(match[1] ?? '', fontFor(match.index));
     appendTextBlock(out, value, budget);
   }
 
   const arrayRe = /\[([\s\S]*?)\]\s*TJ\b/g;
   while ((match = arrayRe.exec(content)) !== null) {
     const body = match[1] ?? '';
+    const font = fontFor(match.index);
     const pieceRe = /\((?:\\.|[^\\)])*\)|<[\da-fA-F\s]+>/g;
     let pieceMatch: RegExpExecArray | null;
     const pieces: string[] = [];
@@ -230,7 +270,7 @@ function extractTextFromContent(
           `PDF text array exceeds the ${PDF_SECURITY_LIMITS.maxTextBlocks}-piece limit`
         );
       }
-      const piece = decodePdfStringToken(pieceMatch[0]);
+      const piece = decodePdfStringToken(pieceMatch[0], font);
       pieces.push(piece);
       joinedLength += piece.length;
       if (budget.chars + joinedLength > PDF_SECURITY_LIMITS.maxExtractedTextChars) {
@@ -244,7 +284,7 @@ function extractTextFromContent(
 
   const quoteRe = /(\((?:\\.|[^\\)])*\))\s*['"]/g;
   while ((match = quoteRe.exec(content)) !== null) {
-    const value = decodePdfStringToken(match[1] ?? '');
+    const value = decodePdfStringToken(match[1] ?? '', fontFor(match.index));
     appendTextBlock(out, value, budget);
   }
 
@@ -272,24 +312,22 @@ function appendTextBlock(
   budget.chars += value.length;
 }
 
-function decodePdfStringToken(token: string): string {
-  if (token.startsWith('<')) {
-    return decodePdfHexString(token);
-  }
-  return decodePdfLiteralString(token);
+function decodePdfStringToken(token: string, font: PdfFont | undefined): string {
+  const bytes = token.startsWith('<') ? pdfHexStringBytes(token) : pdfLiteralStringBytes(token);
+  return font ? decodeWithFont(bytes, font) : decodePdfBytes(bytes);
 }
 
-function decodePdfHexString(token: string): string {
+function pdfHexStringBytes(token: string): Uint8Array {
   const hex = token.slice(1, -1).replace(/\s+/g, '');
   const padded = hex.length % 2 === 0 ? hex : `${hex}0`;
   const bytes: number[] = [];
   for (let i = 0; i < padded.length; i += 2) {
     bytes.push(Number.parseInt(padded.slice(i, i + 2), 16));
   }
-  return decodePdfBytes(new Uint8Array(bytes));
+  return new Uint8Array(bytes);
 }
 
-function decodePdfLiteralString(token: string): string {
+function pdfLiteralStringBytes(token: string): Uint8Array {
   const bytes: number[] = [];
   for (let i = 1; i < token.length - 1; i += 1) {
     const char = token[i]!;
@@ -337,7 +375,7 @@ function decodePdfLiteralString(token: string): string {
         }
     }
   }
-  return decodePdfBytes(new Uint8Array(bytes));
+  return new Uint8Array(bytes);
 }
 
 function decodePdfBytes(bytes: Uint8Array): string {

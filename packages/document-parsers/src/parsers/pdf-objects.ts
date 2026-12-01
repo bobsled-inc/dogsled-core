@@ -1,0 +1,293 @@
+/**
+ * Just enough of the PDF object syntax to walk dictionaries: an index of
+ * `N G obj` objects, including those packed in compressed object streams, and
+ * a lexer that reads one value. Strings are skipped, not decoded.
+ */
+
+export interface PdfDecodedStream {
+  readonly text: string;
+  readonly objectNumber: number | undefined;
+}
+
+export type PdfValue =
+  | { readonly kind: 'dict'; readonly entries: ReadonlyMap<string, PdfValue> }
+  | { readonly kind: 'array'; readonly items: readonly PdfValue[] }
+  | { readonly kind: 'name'; readonly value: string }
+  | { readonly kind: 'number'; readonly value: number }
+  | { readonly kind: 'ref'; readonly objectNumber: number }
+  | { readonly kind: 'other' };
+
+const MAX_INDEXED_OBJECTS = 1_000_000;
+const MAX_NESTING = 32;
+const MAX_REF_CHAIN = 16;
+const OTHER: PdfValue = { kind: 'other' };
+
+class PdfSyntaxError extends Error {}
+
+export interface ObjectHeader {
+  readonly objectNumber: number;
+  readonly offset: number;
+}
+
+/** `N G obj` headers in file order; `offset` is the first character after `obj`. */
+export function findObjectHeaders(raw: string): ObjectHeader[] {
+  const headers: ObjectHeader[] = [];
+  const headerRe = /(\d+)\s+\d+\s+obj\b/g;
+  let match: RegExpExecArray | null;
+  while ((match = headerRe.exec(raw)) !== null && headers.length < MAX_INDEXED_OBJECTS) {
+    headers.push({ objectNumber: Number(match[1]), offset: headerRe.lastIndex });
+  }
+  return headers;
+}
+
+/** Object number of the last header before `offset`, if any. */
+export function ownerObjectNumber(
+  headers: readonly ObjectHeader[],
+  offset: number
+): number | undefined {
+  let low = 0;
+  let high = headers.length - 1;
+  let found: number | undefined;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (headers[mid]!.offset <= offset) {
+      found = headers[mid]!.objectNumber;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return found;
+}
+
+export class PdfObjects {
+  private readonly sources = new Map<number, { text: string; offset: number }>();
+  private readonly parsed = new Map<number, PdfValue>();
+  readonly streams = new Map<number, string>();
+
+  constructor(
+    raw: string,
+    headers: readonly ObjectHeader[],
+    streamRanges: readonly (readonly [number, number])[],
+    decoded: readonly PdfDecodedStream[]
+  ) {
+    let range = 0;
+    for (const header of headers) {
+      while (range < streamRanges.length && streamRanges[range]![1] <= header.offset) range += 1;
+      const inside = range < streamRanges.length && streamRanges[range]![0] <= header.offset;
+      if (!inside) this.sources.set(header.objectNumber, { text: raw, offset: header.offset });
+    }
+    for (const stream of decoded) {
+      if (stream.objectNumber !== undefined && !this.streams.has(stream.objectNumber)) {
+        this.streams.set(stream.objectNumber, stream.text);
+      }
+    }
+    for (const [objectNumber, text] of this.streams) {
+      try {
+        this.indexObjectStream(objectNumber, text);
+      } catch (error) {
+        if (!(error instanceof PdfSyntaxError)) throw error;
+      }
+    }
+  }
+
+  private indexObjectStream(objectNumber: number, text: string): void {
+    const dict = this.get(objectNumber);
+    if (nameOf(entry(dict, 'Type')) !== 'ObjStm') return;
+    const count = numberOf(entry(dict, 'N'));
+    const first = numberOf(entry(dict, 'First'));
+    if (count === undefined || first === undefined || first > text.length) return;
+    const lexer = new Lexer(text.slice(0, first), 0);
+    for (let i = 0; i < count && this.sources.size < MAX_INDEXED_OBJECTS; i += 1) {
+      const num = lexer.readValue(0);
+      const offset = lexer.readValue(0);
+      if (num?.kind !== 'number' || offset?.kind !== 'number') return;
+      if (!this.sources.has(num.value)) {
+        this.sources.set(num.value, { text, offset: first + offset.value });
+      }
+    }
+  }
+
+  objectNumbers(): IterableIterator<number> {
+    return this.sources.keys();
+  }
+
+  get(objectNumber: number): PdfValue {
+    const cached = this.parsed.get(objectNumber);
+    if (cached) return cached;
+    const source = this.sources.get(objectNumber);
+    let value = OTHER;
+    try {
+      if (source) value = new Lexer(source.text, source.offset).readValue(0) ?? OTHER;
+    } catch (error) {
+      if (!(error instanceof PdfSyntaxError)) throw error;
+    }
+    this.parsed.set(objectNumber, value);
+    return value;
+  }
+
+  resolve(value: PdfValue | undefined): PdfValue | undefined {
+    let current = value;
+    for (let hops = 0; current?.kind === 'ref'; hops += 1) {
+      if (hops >= MAX_REF_CHAIN) return undefined;
+      current = this.get(current.objectNumber);
+    }
+    return current;
+  }
+}
+
+export function entry(value: PdfValue | undefined, key: string): PdfValue | undefined {
+  return value?.kind === 'dict' ? value.entries.get(key) : undefined;
+}
+
+export function nameOf(value: PdfValue | undefined): string | undefined {
+  return value?.kind === 'name' ? value.value : undefined;
+}
+
+export function numberOf(value: PdfValue | undefined): number | undefined {
+  return value?.kind === 'number' && Number.isInteger(value.value) && value.value >= 0
+    ? value.value
+    : undefined;
+}
+
+function isWhitespace(char: string | undefined): boolean {
+  return (
+    char === ' ' ||
+    char === '\n' ||
+    char === '\r' ||
+    char === '\t' ||
+    char === '\f' ||
+    char === '\0'
+  );
+}
+
+function isDelimiter(char: string | undefined): boolean {
+  return char !== undefined && '()<>[]{}/%'.includes(char);
+}
+
+export function decodePdfName(name: string): string {
+  return name.replace(/#([\da-fA-F]{2})/g, (_match, code: string) =>
+    String.fromCharCode(Number.parseInt(code, 16))
+  );
+}
+
+/** Reads one PDF object value; enough of the syntax to walk dictionaries. */
+class Lexer {
+  constructor(
+    private readonly src: string,
+    private pos: number
+  ) {}
+
+  readValue(depth: number): PdfValue | undefined {
+    if (depth > MAX_NESTING) throw new PdfSyntaxError('PDF object nesting is too deep');
+    this.skipWhitespace();
+    const char = this.src[this.pos];
+    if (char === undefined || char === ']' || char === '>') return undefined;
+    if (char === '<' && this.src[this.pos + 1] === '<') return this.readDict(depth);
+    if (char === '<') return this.skipPast('>');
+    if (char === '[') return this.readArray(depth);
+    if (char === '(') return this.skipLiteralString();
+    if (char === '/') return { kind: 'name', value: decodePdfName(this.readToken(1)) };
+    if (isDelimiter(char)) {
+      this.pos += 1;
+      return OTHER;
+    }
+    const token = this.readToken(0);
+    if (!/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(token)) return OTHER;
+    const value = Number(token);
+    if (/^\d+$/.test(token)) {
+      const save = this.pos;
+      this.skipWhitespace();
+      const generation = this.readToken(0);
+      this.skipWhitespace();
+      if (/^\d+$/.test(generation) && this.src[this.pos] === 'R') {
+        const after = this.src[this.pos + 1];
+        if (after === undefined || isWhitespace(after) || isDelimiter(after)) {
+          this.pos += 1;
+          return { kind: 'ref', objectNumber: value };
+        }
+      }
+      this.pos = save;
+    }
+    return { kind: 'number', value };
+  }
+
+  private readDict(depth: number): PdfValue {
+    this.pos += 2;
+    const entries = new Map<string, PdfValue>();
+    for (;;) {
+      this.skipWhitespace();
+      if (this.src.startsWith('>>', this.pos)) {
+        this.pos += 2;
+        break;
+      }
+      const key = this.readValue(depth + 1);
+      if (key?.kind !== 'name') break;
+      const value = this.readValue(depth + 1);
+      if (value === undefined) break;
+      entries.set(key.value, value);
+    }
+    return { kind: 'dict', entries };
+  }
+
+  private readArray(depth: number): PdfValue {
+    this.pos += 1;
+    const items: PdfValue[] = [];
+    for (;;) {
+      const item = this.readValue(depth + 1);
+      if (item === undefined) break;
+      items.push(item);
+    }
+    if (this.src[this.pos] === ']') this.pos += 1;
+    return { kind: 'array', items };
+  }
+
+  private skipPast(terminator: string): PdfValue {
+    const end = this.src.indexOf(terminator, this.pos + 1);
+    this.pos = end < 0 ? this.src.length : end + terminator.length;
+    return OTHER;
+  }
+
+  private skipLiteralString(): PdfValue {
+    let nesting = 0;
+    for (; this.pos < this.src.length; this.pos += 1) {
+      const char = this.src[this.pos];
+      if (char === '\\') {
+        this.pos += 1;
+      } else if (char === '(') {
+        nesting += 1;
+      } else if (char === ')') {
+        nesting -= 1;
+        if (nesting === 0) {
+          this.pos += 1;
+          break;
+        }
+      }
+    }
+    return OTHER;
+  }
+
+  private readToken(skip: number): string {
+    const start = this.pos + skip;
+    let end = start;
+    while (end < this.src.length && !isWhitespace(this.src[end]) && !isDelimiter(this.src[end])) {
+      end += 1;
+    }
+    this.pos = end;
+    return this.src.slice(start, end);
+  }
+
+  private skipWhitespace(): void {
+    for (;;) {
+      while (isWhitespace(this.src[this.pos])) this.pos += 1;
+      if (this.src[this.pos] !== '%') return;
+      while (
+        this.pos < this.src.length &&
+        this.src[this.pos] !== '\n' &&
+        this.src[this.pos] !== '\r'
+      ) {
+        this.pos += 1;
+      }
+    }
+  }
+}

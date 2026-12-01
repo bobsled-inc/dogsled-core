@@ -6,6 +6,8 @@ Each section lists the changes that first shipped in that version. A version wit
 
 ## Unreleased
 
+- The PDF parser now reads text through each font's Unicode map (`ToUnicode`), for simple and for composite (Type 0, `Identity-H`) fonts, also when the font sits in a compressed object stream. PDFs from office and publishing tools often embed subset fonts whose codes are not letters, and their text came out as shifted or control characters, with most digits lost, so their chunks and vectors were unusable. A PDF whose text would still be mostly control characters, because its fonts have no Unicode map, now goes to `__parse_errors` as `unsupported_format` instead of loading that text. The parser version is now `pdf:1.2.0`. Files an incremental run already read keep their old text and chunks until the file is read again: run once with `--full-refresh` to read them again.
+
 - A project file may declare `type: data_product`. Dogsled accepts it, as it does `type: agent`, and leaves it to the host application. Dogsled loads nothing from it.
 
 - A read from an API now retries a timeout, a refused, reset or dropped connection (even mid-body), and HTTP 429, 502, 503 and 504. Each attempt gets its own `timeout_ms`, so with the defaults a read, including a lookup or live query, can take up to five attempts of it, plus the waits between them. Each retry logs an `http.request_retry` warning. `retry.max_retries` now takes 0 to 10. Actions and activation keep their earlier retry behavior. Integrations that set `retry_on` or `max_retries`, as most do, keep 4 attempts and no retry on 504. `RateLimiter.fetchWithRetry` throws `RequestRetryError` after repeated failures.

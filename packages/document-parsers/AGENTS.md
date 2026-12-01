@@ -23,6 +23,10 @@ used by extractor document resources.
   `ASCII85Decode`, `ASCIIHexDecode`, `FlateDecode`, `LZWDecode`, and
   `RunLengthDecode`. A chain naming an image or unknown codec skips that stream;
   only a stage that rejects its input fails the document.
+- PDF strings are font codes. A font's `/ToUnicode` CMap decodes them when the
+  page or form resources name it, including objects packed in object streams.
+  Anything unresolved keeps plain byte decoding; mostly unreadable output is an
+  `unsupported_format` error, not text.
 
 ## Adding Or Changing A Parser
 
