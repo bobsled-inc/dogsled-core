@@ -293,21 +293,21 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
   rows into the target in one transaction, so a full refresh switches at once and its
   readers see the old rows until then. Running publish again changes nothing. A
   Postgres staging table is `UNLOGGED`, which a crash empties without dropping it, so
-  publish refuses a staging table that holds another number of rows than the run
-  staged, and a table that holds extra rows from a rerun of one attempt. It holds only
+  publish checks the staging row count against the manifest before changing the
+  target. The staging table holds only
   the columns the loader writes, so a target column with a default, an identity or a
   generation expression loads as it does without staging.
 - `merge` streams and file copies write directly. Keep each stream's load strategy fixed for the attempt.
 - `dogsled load discard` drops the staging instead, and removes the manifest, so a
   later `publish` finds nothing to publish. It marks the manifest incomplete first, so a
   discard that stops part way blocks a later `publish` too. If the pipeline
-  reports a retained staging directory after a failed discard, run `load discard`
-  there with the same destination options. Wait for the load process to exit before discarding.
+  reports a failed discard, wait for the load process to exit. Retry `load discard`
+  with the destination's reported `--staged-dir` and the same destination options.
+  Each destination has its own staging directory inside the pipeline's recovery directory.
 
 `publish` and `discard` take the destination flags of the run. Staged loads support
-`local`, `gcs`, `s3`, `postgres`, `bigquery` and `snowflake`, and refuse other
-destinations. A staged load
-stops, with nothing published, before its files or buffered rows would leave less than
+`local`, `gcs`, `s3`, `postgres`, `bigquery` and `snowflake`. A staged load
+stops staging before its files or buffered rows would leave less than
 8 GiB of free disk (`--staged-disk-reserve`), or when its publish estimate exceeds the
 time left before `--staged-deadline`. The loader estimates time during staging.
 Use fenced publish to control when new units start. A role that may not create
@@ -355,11 +355,11 @@ run gets only the time that is left.
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's
 state, a PostgreSQL `change_tracking` slot included, then moves only when publish
-saves it, for every kind of source. Short-lived tokens can expire before publish: pass
-`env` to `publish` or `discard` with renewed credentials, and Dogsled plans each loader's
-environment from it as it planned the run's. A staged run that stops for disk or time
-reports it in `result.errors` with the code `STAGING_DISK_FULL` or `STAGING_DEADLINE` and
-a message that says nothing was published. With several destinations, the run also stops
+saves it, for every kind of source. If credentials expire before publication, pass
+renewed values through the `env` option of `publish` or `discard`. A staged run that
+stops for disk or time reports `STAGING_DISK_FULL` or `STAGING_DEADLINE` in
+`result.errors`. Staged data remains unpublished and direct writes may remain.
+With several destinations, the run also stops
 when the capture of the extracted rows would leave less than 8 GiB free. `staged` takes
 `diskReserveBytes` to change that reserve for every loader and for the capture, for
 example to fit a machine whose temp folder is small. A reserve of 0 turns off the buffer

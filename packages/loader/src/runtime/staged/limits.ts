@@ -1,7 +1,7 @@
 /**
  * Limits that stop a staged load early, before it stages work that publish could never finish:
  * the free disk staged files need, and the time publish needs before the attempt's deadline.
- * Both fail with a plain message that says nothing was published.
+ * Limits apply to staged data. A direct write may already have reached its destination.
  */
 
 import * as fs from 'node:fs/promises';
@@ -87,8 +87,8 @@ export class StagingDiskGuard {
       `Stopped before publishing: this run's files need more disk than this machine has free. ` +
         `It staged ${formatBytes(totals.fileBytes)} of the ${formatBytes(this.budget)} it can hold, ` +
         `in ${totals.files} files from ${totals.streams.size} streams, and ` +
-        `${formatBytes(this.reserveBytes)} must stay free. Nothing was published, so the next ` +
-        `run starts from the same place. Split the pipeline's resources across more pipelines, ` +
+        `${formatBytes(this.reserveBytes)} must stay free. Staged data remains unpublished. ` +
+        `Direct writes may remain. Split the pipeline's resources across more pipelines, ` +
         `or have each run read less (for example, lower limits.max_files_per_run).`,
       1,
       { code: STAGING_DISK_FULL }
@@ -120,7 +120,7 @@ export function createBufferDiskGuard(
     throw new CommandError(
       `Stopped before publishing: this run's rows need more disk than this machine has free. ` +
         `It buffered ${formatBytes(bufferedBytes())}, and ${formatBytes(reserveBytes)} must stay ` +
-        `free. Nothing was published, so the next run starts from the same place. Split the ` +
+        `free. Staged data remains unpublished. Direct writes may remain. Split the ` +
         `pipeline's resources across more pipelines, or have each run read less.`,
       1,
       { code: STAGING_DISK_FULL }
@@ -209,7 +209,7 @@ export function assertPublishFits(
   throw new CommandError(
     `Stopped before publishing: this run staged ${staged || 'its data'}, which needs about ` +
       `${formatDuration(reserve)} to publish, and the run must end by ${deadlineAt.toISOString()}. ` +
-      `Nothing was published, so the next run starts from the same place. Split the pipeline's ` +
+      `Staged data remains unpublished. Direct writes may remain. Split the pipeline's ` +
       `resources across more pipelines.`,
     1,
     { code: STAGING_DEADLINE }

@@ -284,7 +284,7 @@ describe('staged file loads', () => {
       }
     ).catch((caught: unknown) => caught);
     expect((error as { payload?: unknown }).payload).toEqual({ code: STAGING_DISK_FULL });
-    expect((error as Error).message).toMatch(/Nothing was published/);
+    expect((error as Error).message).toMatch(/Staged data remains unpublished/);
   });
 });
 
@@ -371,7 +371,9 @@ describe('staged database loads', () => {
       freeDiskBytes: async () => 1_000,
     }).catch((caught: unknown) => caught);
     expect((error as { payload?: unknown }).payload).toEqual({ code: STAGING_DISK_FULL });
-    expect((error as Error).message).toMatch(/rows need more disk.*Nothing was published/);
+    expect((error as Error).message).toMatch(
+      /rows need more disk.*Staged data remains unpublished/
+    );
     expect(warehouse.calls.some((call) => call.startsWith('stage '))).toBe(false);
     expect(warehouse.staging.size).toBe(0);
   });
