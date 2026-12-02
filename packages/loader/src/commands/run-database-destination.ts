@@ -45,6 +45,8 @@ export interface CreateDatabaseDestinationOptions {
   queryTag?: string;
   /** Trusted physical warehouse override for a materialized Snowflake destination. */
   destinationWarehouse?: string;
+  /** How long a failed publish waits for its job before it cancels it, in ms. BigQuery only. */
+  publishWaitMs?: number;
 }
 
 function validateSnowflakeWorkloadIdentityConflicts(
@@ -330,6 +332,7 @@ export async function createDefaultDatabaseDestination(
       gcsStagingPrefix: config.gcsStagingPrefix,
       tempDir: options?.tempDir,
       logger: options?.logger,
+      publishWaitMs: options?.publishWaitMs,
     });
   }
 

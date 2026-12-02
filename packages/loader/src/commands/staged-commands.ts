@@ -10,7 +10,7 @@ import { CommandError } from '@bobsled-inc/protocol';
 import { createDestination } from '../runtime/destinations/index.js';
 import { isStagingDestination } from '../runtime/destinations/database.js';
 import { createLogger, type LoaderLogger } from '../runtime/logger.js';
-import { formatBytes } from '../runtime/staged/limits.js';
+import { formatBytes, publishJobWaitMs } from '../runtime/staged/limits.js';
 import { readStagedManifest, type StagedManifest } from '../runtime/staged/manifest.js';
 import {
   discardStaged,
@@ -28,7 +28,7 @@ import {
   type DatabaseDestConfig,
 } from './run-database-destination.js';
 import { handleRunError } from './run-errors.js';
-import { addLoadOptions, addStagedRunOptions } from './run-options.js';
+import { addLoadOptions, addStagedRunOptions, parseStagedDeadline } from './run-options.js';
 import { resolveRunConfig, resolveRunOptions } from './run-reconciliation.js';
 import { createStdinFence } from './staged-gate.js';
 
@@ -38,7 +38,10 @@ import type { FileDestConfig } from '../schemas/config.js';
 
 export interface StagedCommandDependencies {
   createDestination?: (config: FileDestConfig) => FileDestination;
-  createDatabaseDestination?: (config: DatabaseDestConfig) => DatabaseDestination;
+  createDatabaseDestination?: (
+    config: DatabaseDestConfig,
+    options?: { publishWaitMs?: number }
+  ) => DatabaseDestination;
   stdin?: Readable;
   stdout?: Writable;
   stderr?: Writable;
@@ -51,6 +54,8 @@ export interface PublishStagedLoadOptions {
   gate?: PublishGate;
   /** Why the gate closed, for the END line. */
   stopReason?: () => string | undefined;
+  /** When the attempt must have published by. It bounds how long a publish waits for a job. */
+  deadlineAt?: Date;
 }
 
 function describe(error: unknown): string {
@@ -128,8 +133,13 @@ export async function publishStagedLoad(
   };
   let outcome: PublishOutcome;
   if (isDatabaseDestConfig(config)) {
-    outcome = await withDatabaseDestination(config, dependencies, logger, async (destination) =>
-      publishStagedTables(manifest, destination, hooks)
+    // Set once, from the time left when publish starts.
+    outcome = await withDatabaseDestination(
+      config,
+      dependencies,
+      logger,
+      async (destination) => publishStagedTables(manifest, destination, hooks),
+      { publishWaitMs: publishJobWaitMs(options.deadlineAt) }
     );
   } else {
     const destination = dependencies.createDestination?.(config) ?? createDestination(config);
@@ -192,16 +202,18 @@ async function withDatabaseDestination<T>(
   config: DatabaseDestConfig,
   dependencies: StagedCommandDependencies,
   logger: LoaderLogger,
-  run: (destination: DatabaseDestination & StagingDestination) => Promise<T>
+  run: (destination: DatabaseDestination & StagingDestination) => Promise<T>,
+  destinationOptions: { publishWaitMs?: number } = {}
 ): Promise<T> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dogsled-publish-'));
   try {
     const destination =
-      dependencies.createDatabaseDestination?.(config) ??
+      dependencies.createDatabaseDestination?.(config, destinationOptions) ??
       (await createDefaultDatabaseDestination(config, {
         tempDir,
         logger,
         queryTag: dependencies.queryTag,
+        ...destinationOptions,
       }));
     if (!isStagingDestination(destination)) {
       throw new CommandError(`Staged mode does not support ${config.dest}.`, 2);
@@ -219,6 +231,7 @@ async function withDatabaseDestination<T>(
 
 interface StagedCommandOptions {
   stagedDir: string;
+  stagedDeadline?: string;
   fence?: string;
   logFormat?: string;
   queryTag?: string;
@@ -284,8 +297,10 @@ async function runFencedPublish(
   dependencies: StagedCommandDependencies
 ): Promise<number> {
   const commandDependencies = { ...dependencies, queryTag: options.queryTag };
+  const deadlineAt = parseStagedDeadline(options.stagedDeadline);
+  const base = { dir: options.stagedDir, ...(deadlineAt ? { deadlineAt } : {}) };
   if (options.fence === undefined) {
-    return publishStagedLoad(config, { dir: options.stagedDir }, commandDependencies);
+    return publishStagedLoad(config, base, commandDependencies);
   }
   const fence = createStdinFence(dependencies.stdin ?? process.stdin);
   const stdout = dependencies.stdout ?? process.stdout;
@@ -297,7 +312,7 @@ async function runFencedPublish(
   try {
     return await publishStagedLoad(
       config,
-      { dir: options.stagedDir, gate: fence.gate, stopReason: () => fence.stopReason },
+      { ...base, gate: fence.gate, stopReason: () => fence.stopReason },
       commandDependencies
     );
   } finally {

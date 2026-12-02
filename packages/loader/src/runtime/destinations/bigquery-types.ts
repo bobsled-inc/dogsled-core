@@ -108,4 +108,9 @@ export interface BigQueryDestinationOptions {
   gcsStagingBucket?: string;
   gcsStagingPrefix?: string;
   logger?: LoaderLogger;
+  /**
+   * How long a failed staged publish waits for BigQuery to say how its job ended, before it
+   * cancels the job, in ms. Default 30 minutes. `load publish` sets it from the deadline.
+   */
+  publishWaitMs?: number;
 }
