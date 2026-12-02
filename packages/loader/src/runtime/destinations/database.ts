@@ -53,6 +53,11 @@ export interface EnsureTableOptions {
    * ownership contract.
    */
   tableOwnershipMarker?: string;
+  /**
+   * The stream's rows wait in staging until publish. A destination must then leave the target's
+   * rows alone: a Snowflake full refresh replaces a drifted target at publish, not here.
+   */
+  staged?: boolean;
 }
 
 export type PartitionSource =
@@ -130,12 +135,41 @@ export interface StagedTablePublish extends StagingTableRef {
   /** False when no staging table exists and publish only deletes REPLACE slices. */
   created: boolean;
   replace?: { key: string; values: string[] };
+  replaceTarget?: StagedTargetReplacement;
   /**
-   * The rows the run staged, from its manifest. A destination whose staging table can lose rows
-   * (a Postgres UNLOGGED table that a crash emptied) or hold extra ones (an insert sent twice, a
-   * leftover from an earlier try) refuses to publish a table that holds another count.
+   * The rows the run staged, from its manifest. A destination checks its staging table against it
+   * before it publishes: no rows means an earlier publish moved them, the same count means
+   * publish, and any other count means the table is not what the run staged. A Postgres UNLOGGED
+   * table that a crash emptied, a file loaded twice after a lost reply, and the rows of an earlier
+   * try of the attempt all show as another count, and `assertStagedRows` refuses them.
    */
   rows?: number;
+}
+
+/** Refuse a staging table that holds a count other than the rows the run staged. */
+export function assertStagedRows(
+  unit: Pick<StagedTablePublish, 'rows' | 'staging'>,
+  held: number
+): void {
+  if (unit.rows === undefined || held === unit.rows) return;
+  throw new Error(
+    `The staging table ${unit.staging} holds ${held} rows, but the run staged ${unit.rows}, so ` +
+      'nothing was published. Discard this load and run it again.'
+  );
+}
+
+/**
+ * Publish replaces the target with the staged rows instead of inserting into it: a Snowflake full
+ * refresh whose target schema drifted, which a load without staged mode replaces at once.
+ */
+export interface StagedTargetReplacement {
+  /** Columns the new target clusters by. */
+  clusterBy: string[];
+}
+
+/** What preparing a staging table tells publish. */
+export interface StagingPrepared {
+  replaceTarget?: StagedTargetReplacement;
 }
 
 /** A role that cannot create the staging table; the loader then loads straight into the target. */
@@ -166,9 +200,13 @@ export interface StagingDestination {
   readonly maxTableNameLength: number;
   /**
    * Create the staging table of a target that ensureTable prepared, or give an existing one the
-   * target's new columns. Throws StagingNotPermittedError when the role cannot create tables.
+   * target's new columns. Throws StagingNotPermittedError when the role cannot create tables;
+   * the target must then be ready for a direct load.
    */
-  prepareStagingTable(ref: StagingTableRef, columns: SchemaColumn[]): Promise<void>;
+  prepareStagingTable(
+    ref: StagingTableRef,
+    columns: SchemaColumn[]
+  ): Promise<StagingPrepared | void>;
   /** Append a flushed file to the staging table. */
   loadStagingFile(
     ref: StagingTableRef,

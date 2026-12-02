@@ -16,7 +16,13 @@ import { RESERVED_TABLE_PREFIX } from '../identifiers.js';
 
 /** The destinations staged mode supports. Every other destination refuses `--staged-dir`. */
 export const STAGED_FILE_DESTINATIONS = ['local', 'gcs', 's3'] as const;
-export const STAGED_DATABASE_DESTINATIONS = ['postgres'] as const;
+export const STAGED_DATABASE_DESTINATIONS = [
+  'postgres',
+  'bigquery',
+  'snowflake',
+  'databricks',
+  'clickhouse',
+] as const;
 export const STAGED_DESTINATIONS = [
   ...STAGED_FILE_DESTINATIONS,
   ...STAGED_DATABASE_DESTINATIONS,
@@ -81,6 +87,11 @@ const StagedTableSchema = z
       .strict()
       .optional(),
     ownershipMarker: z.string().min(1).max(256).optional(),
+    /** Publish replaces the target, whose schema drifted, with the staged rows. */
+    replaceTarget: z
+      .object({ clusterBy: z.array(z.string().min(1)) })
+      .strict()
+      .optional(),
   })
   .strict();
 

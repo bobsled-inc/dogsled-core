@@ -45,6 +45,13 @@ export interface CreateDatabaseDestinationOptions {
   queryTag?: string;
   /** Trusted physical warehouse override for a materialized Snowflake destination. */
   destinationWarehouse?: string;
+  /** How long a statement may wait for its reply, in ms. Only ClickHouse takes it. */
+  requestTimeoutMs?: number;
+  /**
+   * When the attempt must have published by. It bounds how long a failed publish waits for its
+   * job before it cancels it. BigQuery only.
+   */
+  publishDeadlineAt?: Date;
 }
 
 function validateSnowflakeWorkloadIdentityConflicts(
@@ -140,13 +147,14 @@ export async function createDefaultDatabaseDestination(
   if (config.dest === 'snowflake') {
     const queryTag = validateQueryTag(options?.queryTag);
     validateSnowflakeWorkloadIdentityConflicts(config, options?.tokenProvider !== undefined);
-    const { SnowflakeDestination } = await import('../runtime/destinations/snowflake.js');
+    const { SnowflakeStagingDestination } =
+      await import('../runtime/destinations/snowflake-staging.js');
     const configTokenProvider = config.tokenCommand
       ? (await import('../runtime/bigquery-auth.js')).createTokenCommandProvider(
           config.tokenCommand
         )
       : undefined;
-    return new SnowflakeDestination({
+    return new SnowflakeStagingDestination({
       account: config.account,
       username: config.username,
       password: config.password,
@@ -196,8 +204,9 @@ export async function createDefaultDatabaseDestination(
   }
 
   if (config.dest === 'databricks') {
-    const { DatabricksDestination } = await import('../runtime/destinations/databricks.js');
-    return new DatabricksDestination({
+    const { DatabricksStagingDestination } =
+      await import('../runtime/destinations/databricks-staging.js');
+    return new DatabricksStagingDestination({
       serverHostname: config.serverHostname,
       httpPath: config.httpPath,
       accessToken: config.accessToken,
@@ -230,8 +239,9 @@ export async function createDefaultDatabaseDestination(
   }
 
   if (config.dest === 'clickhouse') {
-    const { ClickHouseDestination } = await import('../runtime/destinations/clickhouse.js');
-    return new ClickHouseDestination({
+    const { ClickHouseStagingDestination } =
+      await import('../runtime/destinations/clickhouse-staging.js');
+    return new ClickHouseStagingDestination({
       host: config.host,
       port: config.port,
       database: config.database,
@@ -240,6 +250,7 @@ export async function createDefaultDatabaseDestination(
       ssl: config.ssl,
       vectorIndex: config.vectorIndex,
       logger: options?.logger,
+      requestTimeoutMs: options?.requestTimeoutMs,
     });
   }
 
@@ -306,7 +317,8 @@ export async function createDefaultDatabaseDestination(
   }
 
   if (config.dest === 'bigquery') {
-    const { BigQueryDestination } = await import('../runtime/destinations/bigquery.js');
+    const { BigQueryStagingDestination } =
+      await import('../runtime/destinations/bigquery-staging.js');
     // `credentials_token_command` (tokenCommand) takes precedence over the
     // static `credentials_access_token` (accessToken): wrap it into a token
     // provider the destination calls per fetch for proactive/reactive refresh.
@@ -315,7 +327,7 @@ export async function createDefaultDatabaseDestination(
           config.tokenCommand
         )
       : undefined;
-    return new BigQueryDestination({
+    return new BigQueryStagingDestination({
       projectId: config.projectId,
       datasetId: config.datasetId,
       location: config.location,
@@ -328,6 +340,7 @@ export async function createDefaultDatabaseDestination(
       gcsStagingPrefix: config.gcsStagingPrefix,
       tempDir: options?.tempDir,
       logger: options?.logger,
+      publishDeadlineAt: options?.publishDeadlineAt,
     });
   }
 

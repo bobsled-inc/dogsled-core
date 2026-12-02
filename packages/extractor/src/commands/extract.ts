@@ -266,12 +266,13 @@ export function registerExtractCommand(program: Command): void {
       const timeoutMs = parseInt(opts.timeout ?? '14400000', 10);
       const maxConsecutiveFailures = parseInt(opts.maxConsecutiveFailures ?? '5', 10);
       const runStartedAt = new Date();
-      let timeoutReached = false;
+      const timeout = new AbortController();
       const timeoutHandle =
         isFinite(timeoutMs) && timeoutMs > 0
-          ? setTimeout(() => {
-              timeoutReached = true;
-            }, timeoutMs)
+          ? setTimeout(
+              () => timeout.abort(new DOMException('Extraction timed out.', 'TimeoutError')),
+              timeoutMs
+            )
           : undefined;
 
       let totalRecords = 0;
@@ -510,7 +511,8 @@ export function registerExtractCommand(program: Command): void {
                 parentResources,
                 presentResources,
                 runStartedAt,
-                isTimedOut: () => timeoutReached,
+                isTimedOut: () => timeout.signal.aborted,
+                signal: timeout.signal,
                 defaultSchemaBehavior: ctx.config.default_load?.defaults?.schema_behavior,
                 embedConfigFromFile,
                 resourceResults,
@@ -543,7 +545,8 @@ export function registerExtractCommand(program: Command): void {
         }
 
         await logger.info(`Extraction complete: ${totalRecords} total records`);
-        if (totalFailedResources > 0) {
+        if (timeout.signal.aborted) await logger.error('Extraction timed out.');
+        if (totalFailedResources > 0 || timeout.signal.aborted) {
           process.exitCode = 1;
         }
       } finally {

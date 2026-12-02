@@ -158,6 +158,12 @@ export async function runDatabaseLoader(
   let staged = dependencies.staged;
   if (staged) {
     assertStagedDestination(rawConfig.dest);
+    if (reconcileSchemaStreams.size > 0) {
+      throw new CommandError(
+        '--reconcile-schema changes the target before publish, so staged mode cannot run it.',
+        2
+      );
+    }
     staged = { ...staged, dir: await openStagedFolder(staged.dir) };
   }
 
@@ -689,19 +695,17 @@ export async function runDatabaseLoader(
           streamStrategies.set(safeStream, message.load_strategy);
           sourceStreams.set(safeStream, message.stream);
           try {
-            await destination.ensureTable(
-              targetSchema,
-              safeStream,
-              message.schema.columns,
-              buildEnsureTableOptions(
+            await destination.ensureTable(targetSchema, safeStream, message.schema.columns, {
+              ...buildEnsureTableOptions(
                 message,
                 cliSchemaBehavior,
                 shouldReconcile,
                 effectiveStrategy,
                 streamSchemaBehaviorOverrides.get(safeStream),
                 streamTableOwnershipMarkerOverrides.get(safeStream)
-              )
-            );
+              ),
+              ...(isStagedStream(safeStream) ? { staged: true } : {}),
+            });
             await stagedTables?.prepare(
               targetSchema,
               safeStream,

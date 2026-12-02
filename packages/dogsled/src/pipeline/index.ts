@@ -15,6 +15,7 @@ import {
   type PipelineExecutionStage,
   type PipelineOptions,
 } from '../commands/pipeline.js';
+import { stagedLoadEnvs } from '../commands/pipeline-staged-env.js';
 import { type ResolvedPipeline, type ResolvedResource } from '../runner/config/loader.js';
 import { getWorkloadIdentitySourceEnvNames } from '../commands/pipeline-load-args.js';
 import type { PipelineStop } from '../commands/pipeline-summary.js';
@@ -61,6 +62,7 @@ export type {
   StagedPublishControl,
   StagedPublishedUnit,
   StagedPublishEvent,
+  StagedDiscardOptions,
   StagedPublishOptions,
   StagedPublishResult,
   StagedUnitRef,
@@ -150,34 +152,36 @@ export async function runProjectPipeline(
       ])
     ),
   };
-  const { resourceNames, pipelineOptions } = buildPipelineInvocation({
-    pipeline: {
-      ...pipeline,
-      embed:
-        pipeline.embed &&
-        resolvePipelineEmbed({
-          pipeline,
-          embed: pipeline.embed,
-          projectRoot: project.projectRoot,
-          index,
-          declaredEnvNames,
-          env: runtimeEnv,
-        }),
-    },
-    config: runtimeConfig,
-    resources: options.resources,
-    fullRefresh: options.fullRefresh,
-    reconcileSchema: options.reconcileSchema,
-    outputDir: options.outputDir,
-    logFile: options.logFile,
-    logFormat: options.logFormat,
-    verbose: options.verbose,
-    quiet: options.quiet,
-    warehouse: options.warehouse,
-    destinationWarehouse: options.destinationWarehouse,
-    queryTag: options.queryTag,
-    env: withoutHostEmbeddingEnv(runtimeEnv),
-  });
+  const planInvocation = (env: NodeJS.ProcessEnv) =>
+    buildPipelineInvocation({
+      pipeline: {
+        ...pipeline,
+        embed:
+          pipeline.embed &&
+          resolvePipelineEmbed({
+            pipeline,
+            embed: pipeline.embed,
+            projectRoot: project.projectRoot,
+            index,
+            declaredEnvNames,
+            env,
+          }),
+      },
+      config: runtimeConfig,
+      resources: options.resources,
+      fullRefresh: options.fullRefresh,
+      reconcileSchema: options.reconcileSchema,
+      outputDir: options.outputDir,
+      logFile: options.logFile,
+      logFormat: options.logFormat,
+      verbose: options.verbose,
+      quiet: options.quiet,
+      warehouse: options.warehouse,
+      destinationWarehouse: options.destinationWarehouse,
+      queryTag: options.queryTag,
+      env: withoutHostEmbeddingEnv(env),
+    });
+  const { resourceNames, pipelineOptions } = planInvocation(runtimeEnv);
   pipelineOptions.declaredEnvNames = declaredEnvNames;
   if (options.maxRecords !== undefined) {
     pipelineOptions.limit = options.maxRecords;
@@ -342,6 +346,13 @@ export async function runProjectPipeline(
             ? readInvocationState(invocationState.directory, invocationState.state)
             : undefined,
         cleanup: () => cleanupInvocationState(true),
+        loadEnvs: (env) => {
+          const renewedEnv = { ...process.env, ...env };
+          const renewed = planInvocation(renewedEnv).pipelineOptions;
+          renewed.declaredEnvNames = declaredEnvNames;
+          renewed.staged = stagedSetup.staged;
+          return stagedLoadEnvs(renewed, { env: renewedEnv });
+        },
       });
       stagedRun = settled.run;
       for (const error of settled.errors) warnings.push(redact(error));

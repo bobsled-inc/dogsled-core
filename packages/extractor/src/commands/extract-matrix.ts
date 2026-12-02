@@ -87,6 +87,7 @@ export interface ExtractResourcesWithMatricesParams {
   presentResources: Set<string>;
   runStartedAt: Date;
   isTimedOut: () => boolean;
+  signal?: AbortSignal;
   defaultSchemaBehavior: SchemaBehavior | undefined;
   embedConfigFromFile: EmbedConfigFile | undefined;
   resourceResults: ResourceResult[];
@@ -114,6 +115,7 @@ export async function extractResourcesWithMatrices(
     presentResources,
     runStartedAt,
     isTimedOut,
+    signal,
     defaultSchemaBehavior,
     embedConfigFromFile,
     resourceResults,
@@ -445,6 +447,7 @@ export async function extractResourcesWithMatrices(
                 stateStore,
                 batchDir,
                 opts,
+                signal,
                 onRecord,
                 inputOverrides: mergedInputs,
                 inputContext: currentInputs,
@@ -621,6 +624,7 @@ export async function extractResourcesWithMatrices(
           stateStore,
           batchDir,
           opts,
+          signal,
           onRecord,
           inputOverrides: currentInputs,
           inputContext: currentInputs,
