@@ -234,6 +234,10 @@ The following options control parsing and chunking:
   `txt`, and `eml`. The default is all of them.
 - `parse.max_file_size_mb`: the largest file to parse. The default is 100, and the
   maximum is 500.
+- `parse.pdf.timeout_seconds`: the time limit for one PDF, from 1 to 300 seconds. The
+  default is 30 seconds plus 1 second per MB of the file, up to 5 minutes.
+- `parse.pdf.isolation`: how PDFs are parsed: `auto` (the default), `child` or `worker`. For
+  more information, see [How a PDF is isolated](#how-a-pdf-is-isolated).
 - `chunk.strategy`: `recursive` (the default) or `paragraph`. For more information, see
   [Chunk by paragraph](#chunk-by-paragraph).
 - `chunk.max_tokens`: the largest chunk, in tokens. The default is 800.
@@ -264,6 +268,114 @@ An incremental run skips a file that didn't change, even when a `parse` or `chun
 setting or the pipeline's `embed` block changed, or when a new Dogsled version parses
 the format differently. To parse, chunk, and embed every file again, run one time with
 `--full-refresh`.
+
+### PDF text and limits
+
+Dogsled reads PDF text with Mozilla's pdf.js, in a separate, locked-down process for each
+file (see [How a PDF is isolated](#how-a-pdf-is-isolated)). Text comes page by page in the
+order the page draws it, with spaces between words, a line break at the end of each line,
+a blank line where the gap between lines is clearly larger than the page's usual line
+spacing, and a blank line between pages. Most producers draw text in reading order. A page
+drawn row by row across two columns comes out with the columns interleaved. A heading set
+with wide letter spacing can come out with a space between its letters. Each PDF costs a
+new Node.js process, about 70 MB and a few tens of milliseconds more than a worker thread.
+
+Dogsled reads this text from a page:
+
+- Text drawn on the page, including text in form XObjects and invisible text, such as
+  the text layer of a scanned page that was run through OCR.
+- Text typed into FreeText annotations, sticky-note comments, and the values of text
+  and choice form fields, each as its own paragraph after the page's text.
+
+It doesn't read document properties, such as the title, alternative text, link
+comments, or images. Dogsled does no OCR, so a scanned PDF with no text layer loads with
+empty text.
+
+Each file must stay within these limits. A file that passes one is stopped, and
+`__parse_errors` records it as `file_too_large` with the limit in the message. The whole
+file is rejected, not cut short, and the run goes on with the next file.
+
+| Limit                                       | Value                                                                                             |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Pages                                       | 10,000                                                                                            |
+| Extracted text                              | 8,388,608 characters                                                                              |
+| Time                                        | 30 seconds plus 1 second per MB of the file, up to 5 minutes, or `parse.pdf.timeout_seconds`      |
+| Memory for one file                         | A quarter of the container's or machine's memory, between 256 MB and 1,024 MB                     |
+| File size                                   | `parse.max_file_size_mb`, and what fits in the memory for one file: about (memory − 100 MB) / 2.5 |
+| PDFs parsed at the same time in one process | 1                                                                                                 |
+
+The memory for one file is the resident memory of the process that parses it, including
+Node.js itself (about 70 MB). Ordinary PDFs need about 256 MB. A file that stalls pdf.js
+costs the full time limit even when it's small, so a batch of such files costs 30 seconds
+each; set `parse.pdf.timeout_seconds` (1 to 300) to give each PDF less time.
+
+Other PDFs go to `__parse_errors` as follows:
+
+- `encrypted_input`: the file is encrypted.
+- `corrupt_input`: the file isn't a PDF, pdf.js can't read its structure, or it is cut
+  short, for example by an interrupted upload.
+- `unsupported_format`: the file has no readable text. Either its text is in fonts that
+  have no Unicode map, which would come out as control or private-use characters, or it
+  needs a predefined CJK character map, which Dogsled doesn't ship.
+- `partial_text`: the document loaded, but text in fonts that need a predefined CJK
+  character map is missing from it, for example Japanese or Korean text in some macOS
+  PDFs. The message names the map. The document and its chunks are in their tables too.
+
+In a file that also has readable text, Dogsled drops only the unreadable runs of text.
+
+Known limit: Chinese, Japanese and Korean text in fonts that need predefined character
+maps is not extracted. Such a file is reported as `partial_text` or `unsupported_format`
+as described above.
+
+#### How a PDF is isolated
+
+On Linux and macOS, Dogsled starts a new Node.js child process for each PDF through
+`/bin/sh`, which turns off core dumps, sets a kernel CPU-time limit (the file's time limit
+plus 5 seconds) and then runs Node in the system's temporary folder. Node runs with its permission model on and no permissions, SQLite
+turned off, an empty environment, and the parser program on its standard input, so no
+extra file is needed next to Dogsled or a bundle that contains it. The bytes and the text
+travel over a plain pipe as length-prefixed messages, and the result is a fixed binary
+layout that Dogsled reads field by field. Dogsled kills the child at any limit, and the
+CPU-time limit also stops a child if the application dies without killing it. The child
+switches off signal listeners before pdf.js loads, so code inside it can't catch the
+CPU-time signal.
+
+The permission model blocks file system calls, child processes, worker threads, native
+addons and the inspector. It doesn't cover everything: on every Node.js line it leaves
+`node:sqlite` (which Dogsled turns off), the internal `process._kill`, and trace logging
+open, and on Node.js 24 it doesn't cover the network. Before pdf.js loads, Dogsled replaces
+these and other outward functions inside the child: `fetch`, WebSocket, the network,
+DNS, file and process modules, process signals, heap snapshots and the internal bindings.
+The network is blocked by Node.js itself from Node.js 25; on Node.js 24 these replacements
+are the only network barrier. Use Node.js 25 or later for full network isolation. The
+replacements are a second layer, not a sandbox: code that got past them inside the child
+could still send signals to processes of the same user, and on Node.js 24 open network
+connections.
+
+Dogsled measures the child's memory by reading it from the operating system every 100
+milliseconds. This is best effort: code that ran inside the child could allocate faster
+than that. Where the memory can't be read, such as on Windows, Dogsled doesn't use a child,
+and if three reads in a row fail during a parse, Dogsled stops the child and fails the file
+with `parser_internal_error`.
+
+When the application can't start a measured child, Dogsled parses PDFs one at a time in a
+worker thread of its own process instead, with the same limits and replacements but
+without the permission model. That happens on Windows, and when the application forbids
+child processes, runs under Node's permission model without `--allow-child-process`, or
+has no usable `node` executable. On Windows no child is started, so the worker's heap
+limit, the time limit and the application's own lifetime bound each parse. Dogsled decides this when it parses the first PDF, tries
+again a minute after a failed attempt, and logs a warning once when it uses a worker or
+when the network isn't isolated. A file can't change this. If neither can start, each PDF
+fails with `parser_internal_error`; Dogsled never parses a PDF in the application's own
+thread. Set `parse.pdf.isolation` to `child` to refuse the worker, or to `worker` to use it.
+
+An application that embeds Dogsled's parsers can set other limits and the isolation with
+`createDefaultRegistry({ pdfLimits, pdfIsolation })`, where `pdfIsolation` is `auto`
+(the default), `child` or `worker`. `pdfParser.isolation()` reports the mode in use. On a
+host with 1 to 3 GB of memory, keep one PDF at a time and the memory for one file at 256 to
+700 MB, `parse.max_file_size_mb` below a sixth of the memory, and a time limit of 30 to 60
+seconds. Each parse runs `/bin/sh`, `node` and, on macOS, `/bin/ps`, which dependency
+scanners may report.
 
 ### Hidden HTML content
 
@@ -305,7 +417,8 @@ The `paragraph` strategy follows these rules:
   the blank lines between them.
 - Dogsled cuts a paragraph longer than `max_tokens` the way that `recursive` cuts it.
   Only a single character that takes more tokens than `max_tokens` makes a longer chunk.
-  PDF text usually has no blank lines, so `paragraph` cuts it by size.
+  PDF text has a blank line between pages and at paragraph gaps within a page, so
+  `paragraph` cuts it at those breaks and then by size.
 - A short last paragraph joins the chunk before it when both fit in `max_tokens`.
 - Chunks don't overlap: `overlap_tokens` must be 0 or left out.
 
