@@ -19,6 +19,7 @@ const systemName =
   /__dogsled_(?:cp_[a-f0-9]{48}_[cp]|bq_checkpoint_(?:log|cursors|header_\d{1,2}|guard_\d{1,2})|cursors)|_dogsled_pub_[a-f0-9]+_(?:control|stages|receipts)/;
 const systemTable = new RegExp('`(' + systemName.source + ')`', 'g');
 const wholeSystemName = new RegExp('^(?:' + systemName.source + ')$');
+const unscopedSystemTable = /\b(?:__dogsled_|_dogsled_pub_)\w*/i;
 
 export function bigQueryTableContention(error: unknown): boolean {
   for (let depth = 0; depth < 8 && error instanceof Error; depth++, error = error.cause) {
@@ -49,14 +50,16 @@ export async function bigQueryCheckpointDataset(): Promise<BigQueryCheckpointDat
   const config = env.DOGSLED_MODEL_SPEC_CHECKPOINT_INTEGRATION;
   if (
     !bigQueryCheckpointEnabled ||
-    env.FC_BQ_GUARD !== '1' ||
+    env.DOGSLED_MODEL_SPEC_BIGQUERY_GUARD !== '1' ||
     env.BIGQUERY_EMULATOR_HOST !== undefined ||
     !account ||
     account !== env.CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT ||
     !credentials ||
     credentials !== env.GOOGLE_APPLICATION_CREDENTIALS
   ) {
-    throw new Error('BigQuery checkpoint tests require the impersonation guard and credentials');
+    throw new Error(
+      'BigQuery checkpoint tests require explicit guard opt-in and impersonated credentials'
+    );
   }
   if (
     !project ||
@@ -116,9 +119,13 @@ export function scopeBigQueryCheckpointTables(
   const table = (name: string) => `${dataset.namespace}.${q(prefix + name)}`;
   const references = `${dataset.namespace}.`;
   function scopedSql(sql: string) {
-    return sql.replace(systemTable, (match: string, name: string, offset: number) =>
+    const scoped = sql.replace(systemTable, (match: string, name: string, offset: number) =>
       sql.startsWith(references, offset - references.length) ? q(prefix + name) : match
     );
+    if (unscopedSystemTable.test(scoped)) {
+      throw new Error('BigQuery checkpoint test SQL contains an unscoped system table');
+    }
+    return scoped;
   }
   function scopedParams(sql: string, params?: SqlParams) {
     if (!sql.includes('INFORMATION_SCHEMA') || !Array.isArray(params)) return params;
@@ -158,9 +165,10 @@ export function scopeBigQueryCheckpointTables(
   customRunners.register('bigquery', 'adc', (_, context) => open(context));
 
   async function run(sql: string) {
+    const scoped = scopedSql(sql);
     const runner = await dataset.open();
     try {
-      await runner.run(sql);
+      await runner.run(scoped);
     } finally {
       await runner.close?.();
     }

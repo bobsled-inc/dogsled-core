@@ -89,6 +89,7 @@ export async function createSqlAgenticPublisher(
   // Control tables initialized by this publisher. Preflight and inspection always initialize;
   // claim reuses an earlier initialization. Any failed operation forgets them.
   const initialized = new Set<string>();
+  const knownDatasets = new Set<string>();
   // How the columns of the probe stage created by the latest preflight compared values, by
   // target. A no-op checks its target in place only when every target column matches.
   const stageColumns = new Map<string, ColumnComparison[]>();
@@ -103,6 +104,7 @@ export async function createSqlAgenticPublisher(
       return await fn(sqlPublicationDb(runner, dialect, signal), runner);
     } catch (error) {
       initialized.clear();
+      knownDatasets.clear();
       stageColumns.clear();
       throw error;
     } finally {
@@ -111,7 +113,7 @@ export async function createSqlAgenticPublisher(
   }
   async function initialize(db: PublicationDb, names: PublicationNames, always = false) {
     if (!always && initialized.has(names.control)) return;
-    await initPublication(db, names, dialect);
+    await initPublication(db, names, dialect, knownDatasets);
     initialized.add(names.control);
   }
   async function checks(

@@ -50,31 +50,43 @@ export type PublicationNames = ReturnType<typeof publicationNames>;
 export async function ensureWarehouseSchema(
   db: PublicationDb,
   namespace: string,
-  dialect: PublicationDialect
+  dialect: PublicationDialect,
+  knownDatasets?: Set<string>
 ): Promise<void> {
-  if (dialect === 'bigquery') {
-    try {
-      await db.query(`SELECT column_name FROM ${namespace}.INFORMATION_SCHEMA.COLUMNS LIMIT 1`);
-      return;
-    } catch (error) {
-      if (!(error instanceof Error) || !/^Not found: Dataset /i.test(error.message)) throw error;
-    }
+  if (dialect !== 'bigquery') {
+    await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+    return;
   }
-  await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+  if (knownDatasets?.has(namespace)) return;
+  try {
+    await db.query(`SELECT table_name FROM ${namespace}.INFORMATION_SCHEMA.TABLES LIMIT 1`);
+  } catch (error) {
+    if (!isMissingBigQueryDataset(error)) throw error;
+    await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+  }
+  knownDatasets?.add(namespace);
+}
+
+function isMissingBigQueryDataset(error: unknown): boolean {
+  for (let depth = 0; depth < 8 && error instanceof Error; depth++, error = error.cause) {
+    if (/\bNot found: Dataset\s/i.test(error.message)) return true;
+  }
+  return false;
 }
 
 export async function initPublication(
   db: PublicationDb,
   names: PublicationNames,
-  dialect: PublicationDialect
+  dialect: PublicationDialect,
+  knownDatasets?: Set<string>
 ) {
   const text = publicationType('string', dialect);
   const integer = publicationType('integer', dialect);
   const q = (name: string) => quoteIdentifier(name, dialect);
   const suffix = publicationTableSuffix(dialect);
-  await ensureWarehouseSchema(db, names.storageNamespace, dialect);
+  await ensureWarehouseSchema(db, names.storageNamespace, dialect, knownDatasets);
   if (names.storageNamespace !== names.namespace) {
-    await ensureWarehouseSchema(db, names.namespace, dialect);
+    await ensureWarehouseSchema(db, names.namespace, dialect, knownDatasets);
   }
   // Atomic CTAS creates exactly one control row; warehouse PKs are not always enforced.
   await db.run(

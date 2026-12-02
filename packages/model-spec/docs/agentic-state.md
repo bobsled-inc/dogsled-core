@@ -796,7 +796,8 @@ automatically. Stop all owners before operator cleanup, and keep runs needed for
 resume or publication recovery.
 
 The checkpoint schema needs permissions to create tables and to run
-`SELECT`, `INSERT`, `UPDATE`, and `DELETE`. The built-in warehouse publisher also uses
+`SELECT`, `INSERT`, `UPDATE`, and `DELETE`. PostgreSQL, Snowflake, and Databricks also
+need permission to create the schema, even when it exists. The built-in warehouse publisher also uses
 this schema name for control, stage-manifest, receipt, staging-data, and processed-key
 tables. Publication tables stay in the output database or catalog and use its
 integration, so publication and its receipt can commit together. To keep checkpoints and
@@ -804,11 +805,11 @@ publication tables in one physical schema, configure the checkpoint integration
 with the same database or catalog as the model output.
 Final output still uses the model's configured destination.
 
-For BigQuery, pre-create the checkpoint, publication, and output datasets. Give each
+For BigQuery, pre-create the checkpoint, publication, and output datasets in the location
+configured on their connections. Give each
 integration access to read table metadata and write tables in its datasets, and to
 run jobs in its project. Dogsled only requires `bigquery.datasets.create` when it
-needs to create a missing dataset. The warehouse checkpoint store also issues
-schema creation commands on PostgreSQL, Snowflake, and Databricks.
+needs to create a missing dataset.
 
 The legacy BigQuery warehouse checkpoint store can surface table update rate limits
 or transaction aborts when several workers try to take over an expired lease or start

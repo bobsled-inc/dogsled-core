@@ -215,13 +215,14 @@ lease doesn't extend the model timeout. If the configured store is invalid, the 
 fails; Dogsled doesn't fall back to local files.
 
 The checkpoint schema needs permissions to create tables and to select, insert,
-update, and delete rows. It holds frozen inputs, intermediate findings,
+update, and delete rows. PostgreSQL, Snowflake, and Databricks also need permission
+to create the schema, even when it exists. The schema holds frozen inputs, intermediate findings,
 accepted results, and usage. The encoding of checkpoint payloads isn't encryption, so
 apply your normal data access, encryption, and retention policies. A configured
 checkpoint schema also names the publication storage in the output database or
 catalog. The final model output still goes to its configured destination.
 
-For BigQuery, use pre-created datasets to run with dataset-scoped access. Grant the
+For BigQuery, pre-create the datasets in the location configured on the connection. Grant the
 connection permission to read table metadata and write tables in the datasets it uses,
 and to run jobs in the billing project. BigQuery checkpoints use a streaming log with
 group commit and hold up to 10,000 rows and 16 MiB per batch. After a stop, up to the
