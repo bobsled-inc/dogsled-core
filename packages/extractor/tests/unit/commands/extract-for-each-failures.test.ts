@@ -10,8 +10,10 @@ import {
   describeFailure,
   ExtractorDataError,
   ExtractorTransientError,
+  isAbsentFailure,
   isUnreadDataFailure,
   ResourceCircuitBreaker,
+  toExtractorHttpRuntimeError,
   toExtractorRuntimeError,
 } from '../../../src/runtime/errors.js';
 import { EMPTY_FAN_OUT_CONTEXT } from '../../../src/runtime/for-each.js';
@@ -58,8 +60,8 @@ function makeHarness() {
   };
 }
 
-/** A child Resource that reads one delivery per for_each iteration. */
-function deliveryRowsResource() {
+/** A child Resource that reads one delivery per for_each iteration, in pages when `paged`. */
+function deliveryRowsResource(paged = false) {
   const resource = makeResource({
     name: 'rows',
     api: {
@@ -72,7 +74,12 @@ function deliveryRowsResource() {
       id: { type: 'string', path: '$.id' },
       delivery_date: { type: 'string', path: '$.__input__.delivery_date' },
     },
-    extract: { record_path: '$' },
+    extract: paged
+      ? {
+          record_path: '$.data',
+          pagination: { type: 'cursor', cursor_path: '$.next', cursor_param: 'cursor' },
+        }
+      : { record_path: '$' },
   });
   resource.extract.for_each = {
     resource: 'deliveries',
@@ -103,12 +110,39 @@ function stubDeliveryApi(failures: Record<string, number>) {
   return fetcher;
 }
 
-async function extractDeliveries() {
-  const integration = makeProvider('https://api.example.com/');
+/**
+ * Answers each delivery with two pages of one row each. A delivery that
+ * `failures` names gets its first page, then that status for its second.
+ */
+function stubPagedDeliveryApi(failures: Record<string, number>) {
+  const fetcher = vi.fn().mockImplementation(async (input: string | URL | Request) => {
+    const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+    const delivery = url.searchParams.get('deliveryDate') ?? '';
+    const secondPage = url.searchParams.get('cursor') === 'page-2';
+    const status = failures[delivery];
+    if (secondPage && status !== undefined) {
+      return new Response('{"error":"failed"}', {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    const body = secondPage
+      ? { data: [{ id: `row-${delivery}-2` }], next: null }
+      : { data: [{ id: `row-${delivery}-1` }], next: 'page-2' };
+    return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  return fetcher;
+}
+
+async function extractDeliveries(
+  resource = deliveryRowsResource(),
+  deliveries: readonly string[] = DELIVERIES,
+  integration = makeProvider('https://api.example.com/')
+) {
   const client = new ExtractorClient({ integration });
   const harness = makeHarness();
   const resourceResults: ResourceResult[] = [];
-  const resource = deliveryRowsResource();
   const circuitBreaker = new ResourceCircuitBreaker();
   const result = await extractResourcesWithMatrices({
     ...harness,
@@ -125,7 +159,7 @@ async function extractDeliveries() {
     forEachCache: new Map([
       [
         'deliveries',
-        DELIVERIES.map((delivery_date) => ({
+        deliveries.map((delivery_date) => ({
           input: {},
           output: { delivery_date },
           context: EMPTY_FAN_OUT_CONTEXT,
@@ -267,6 +301,85 @@ describe('for_each iteration failures', () => {
     ]);
   });
 
+  it.each([400, 410])(
+    'fails the Resource when an iteration gets a %i after its first page',
+    async (status) => {
+      // Such as an expired page token: the rest of that delivery stays unread.
+      stubPagedDeliveryApi({ '2026-11-02': status });
+
+      const run = await extractDeliveries(deliveryRowsResource(true));
+
+      expect(run.result.failedResources).toBe(1);
+      expect(run.resourceResults).toEqual([
+        expect.objectContaining({
+          status: 'error',
+          error: expect.stringContaining(
+            `1 of 3 for_each iterations failed, leaving records unread; first: rows ({"delivery_date":"2026-11-02"}): The provider could not complete the operation. (HTTP ${status}) after 1 page`
+          ),
+        }),
+      ]);
+      // The two deliveries that finished keep their saved positions.
+      expect(run.states).toHaveLength(2);
+    }
+  );
+
+  it('skips a 404 for the only parent and succeeds', async () => {
+    stubDeliveryApi({ '2026-11-01': 404 });
+
+    const run = await extractDeliveries(deliveryRowsResource(), ['2026-11-01']);
+
+    expect(run.result.failedResources).toBe(0);
+    expect(run.resourceResults[0]).toMatchObject({ status: 'success', records_emitted: 0 });
+    expect(run.warnings).toEqual([
+      expect.objectContaining({ message: expect.stringContaining('(HTTP 404)') }),
+    ]);
+  });
+
+  it('succeeds when every parent answers 404 or 410 before any page', async () => {
+    stubDeliveryApi({ '2026-11-01': 404, '2026-11-02': 410, '2026-11-03': 404 });
+
+    const run = await extractDeliveries();
+
+    expect(run.result.failedResources).toBe(0);
+    expect(run.resourceResults[0]).toMatchObject({ status: 'success', records_emitted: 0 });
+    expect(run.warnings).toHaveLength(3);
+  });
+
+  it.each([404, 410])('fails the Resource when the token endpoint returns %i', async (status) => {
+    const tokenUrl = 'https://auth.example.com/token';
+    const integration = makeProvider('https://api.example.com/', {
+      auth: { type: 'custom-token', token_url: tokenUrl, token_request: { method: 'POST' } },
+    });
+    const fetcher = vi.fn(async (url: string | URL | Request) => {
+      expect(String(url)).toBe(tokenUrl);
+      return new Response(null, { status });
+    });
+    vi.stubGlobal('fetch', fetcher);
+
+    const run = await extractDeliveries(deliveryRowsResource(), DELIVERIES, integration);
+
+    expect(fetcher).toHaveBeenCalled();
+    expect(run.result.failedResources).toBe(1);
+    expect(run.resourceResults[0]).toMatchObject({
+      status: 'error',
+      error: expect.stringContaining(`(HTTP ${status})`),
+    });
+    expect(run.records).toHaveLength(0);
+    expect(run.states).toHaveLength(0);
+  });
+
+  it('fails the Resource when the only parent fails for a reason other than absence', async () => {
+    stubDeliveryApi({ '2026-11-01': 400 });
+
+    const run = await extractDeliveries(deliveryRowsResource(), ['2026-11-01']);
+
+    expect(run.result.failedResources).toBe(1);
+    expect(run.resourceResults[0]).toMatchObject({
+      status: 'error',
+      error: expect.stringMatching(/^1 of 1 for_each iterations failed; first: rows /),
+    });
+  });
+
   it('fails the Resource when every iteration fails, even for item-level reasons', async () => {
     stubDeliveryApi({ '2026-11-01': 404, '2026-11-02': 404, '2026-11-03': 403 });
 
@@ -317,12 +430,18 @@ describe('describeFailure', () => {
 describe('isUnreadDataFailure', () => {
   const runtimeError = (
     kind: 'auth' | 'validation' | 'provider' | 'timeout' | 'cancellation' | 'internal',
-    options: { providerStatus?: number; retryable?: boolean; code?: string; cause?: Error } = {}
+    options: {
+      providerStatus?: number;
+      retryable?: boolean;
+      code?: string;
+      cause?: Error;
+      operation?: 'extractor.http.request' | 'extractor.mcp.call_tool';
+    } = {}
   ) =>
     toExtractorRuntimeError({
       kind,
       code: options.code ?? 'TEST',
-      operation: 'extractor.http.request',
+      operation: options.operation ?? 'extractor.http.request',
       retryable: options.retryable ?? false,
       ...(options.providerStatus !== undefined ? { providerStatus: options.providerStatus } : {}),
       ...(options.cause !== undefined ? { cause: options.cause } : {}),
@@ -345,6 +464,10 @@ describe('isUnreadDataFailure', () => {
       runtimeError('validation', { providerStatus: 401 }),
     ],
     ['an authentication failure that carries a 403', runtimeError('auth', { providerStatus: 403 })],
+    [
+      'a missing MCP transport endpoint',
+      runtimeError('validation', { operation: 'extractor.mcp.call_tool', providerStatus: 404 }),
+    ],
     [
       'an HTTP response over the size limit',
       runtimeError('validation', { code: 'EXTRACTOR_HTTP_RESPONSE_BODY_LIMIT' }),
@@ -371,10 +494,6 @@ describe('isUnreadDataFailure', () => {
     ['an internal failure', runtimeError('internal')],
     ['an unclassified error', new Error('unexpected')],
     [
-      'an MCP 404, which arrives as a validation error',
-      runtimeError('validation', { providerStatus: 404 }),
-    ],
-    [
       'an HTTP request whose input fails validation',
       runtimeError('validation', {
         code: 'EXTRACTOR_HTTP_VALIDATION_FAILURE',
@@ -390,5 +509,34 @@ describe('isUnreadDataFailure', () => {
     ],
   ])('treats %s as a failure of that one item', (_label, error) => {
     expect(isUnreadDataFailure(error)).toBe(false);
+  });
+});
+
+describe('isAbsentFailure', () => {
+  const runtimeError = (kind: 'auth' | 'validation' | 'provider', providerStatus?: number) =>
+    toExtractorRuntimeError({
+      kind,
+      code: 'TEST',
+      operation: 'extractor.http.request',
+      retryable: false,
+      ...(providerStatus !== undefined ? { providerStatus } : {}),
+    });
+
+  it.each([404, 410])('treats a child HTTP %i as absent', (status) => {
+    const failure = toExtractorHttpRuntimeError(
+      Object.assign(new Error('Unavailable'), { status })
+    );
+    expect(isAbsentFailure(failure)).toBe(true);
+  });
+
+  it.each([
+    ['HTTP 400', runtimeError('provider', 400)],
+    ['HTTP 403', runtimeError('auth', 403)],
+    ['HTTP 503', runtimeError('provider', 503)],
+    ['a validation failure carrying HTTP 404', runtimeError('validation', 404)],
+    ['a provider failure without a status', runtimeError('provider')],
+    ['an unclassified error', new Error('not found')],
+  ])('does not treat %s as an absence', (_label, error) => {
+    expect(isAbsentFailure(error)).toBe(false);
   });
 });

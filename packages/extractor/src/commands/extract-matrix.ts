@@ -28,7 +28,7 @@ import {
   getResourceProgressMetadata,
   logSchemaBehaviorDefaultWarning,
 } from '../runtime/schema-diagnostics.js';
-import { describeFailure, ResourceCircuitBreaker } from '../runtime/errors.js';
+import { ResourceCircuitBreaker } from '../runtime/errors.js';
 import { TransportClientPool } from '../runtime/transport-client-pool.js';
 import { getErrorMessage } from '../framework/core/shared.js';
 import type {
@@ -408,6 +408,7 @@ export async function extractResourcesWithMatrices(
           forEach.concurrency,
           async (workItem) => {
             const mergedInputs = { ...workItem.inputs };
+            let pagesRead = 0;
             try {
               assertCompleteFanOutContext(resource.name, resource.output, workItem.context);
               const shouldCacheParent = parentResources.has(resource.name);
@@ -449,6 +450,9 @@ export async function extractResourcesWithMatrices(
                 opts,
                 signal,
                 onRecord,
+                onPage: () => {
+                  pagesRead += 1;
+                },
                 inputOverrides: mergedInputs,
                 inputContext: currentInputs,
                 fanOutContext: workItem.context,
@@ -460,9 +464,9 @@ export async function extractResourcesWithMatrices(
               totalForEachApiCalls += result.apiCalls;
               deferredStates.push({ bookmark: result.bookmark, partition });
             } catch (iterationError) {
-              const label = `${resource.name} (${JSON.stringify(mergedInputs)}): ${describeFailure(iterationError)}`;
-              iterationFailures.record(iterationError, label);
-              await logger.warn(label);
+              await logger.warn(
+                iterationFailures.record(resource.name, mergedInputs, iterationError, pagesRead)
+              );
             }
           }
         );

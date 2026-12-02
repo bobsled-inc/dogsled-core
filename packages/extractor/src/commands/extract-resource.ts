@@ -82,6 +82,8 @@ export interface ExtractResourceParams {
   opts: ExtractOptions;
   signal?: AbortSignal;
   onRecord?: (record: Record<string, unknown>) => void;
+  /** Called as each page arrives, before its records are read. */
+  onPage?: () => void;
   inputOverrides?: Record<string, unknown>;
   inputContext?: Record<string, unknown>;
   /** Mapped outputs of proven fan-out ancestors for contextual output fields. */
@@ -118,6 +120,7 @@ export async function extractResource({
   opts,
   signal,
   onRecord,
+  onPage,
   inputOverrides,
   inputContext,
   fanOutContext,
@@ -334,6 +337,7 @@ export async function extractResource({
     let sourceRecordOrdinal = 0;
 
     for await (const page of pageIterator) {
+      onPage?.();
       signal?.throwIfAborted();
       const resolvedInputs =
         page.input ??
