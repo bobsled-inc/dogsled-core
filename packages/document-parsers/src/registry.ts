@@ -2,7 +2,8 @@ import { htmlParser } from './parsers/html.js';
 import { markdownParser } from './parsers/markdown.js';
 import { docxParser } from './parsers/docx.js';
 import { emailParser } from './parsers/email.js';
-import { pdfParser } from './parsers/pdf.js';
+import { createPdfParser, PDF_SECURITY_LIMITS, pdfParser } from './parsers/pdf.js';
+import type { PdfIsolation, PdfParserLimits } from './parsers/pdf.js';
 import { pptxParser } from './parsers/pptx.js';
 import { textParser } from './parsers/text.js';
 import type {
@@ -102,13 +103,29 @@ export function sanitizeUriForError(sourceUri: string): string {
   return cutoff >= 0 ? sourceUri.slice(0, cutoff) : sourceUri;
 }
 
+export interface DefaultRegistryOptions {
+  /** Lower or raise the PDF parser's limits, for example a shorter time limit on a small host. */
+  readonly pdfLimits?: Partial<PdfParserLimits>;
+  /** Force the PDF parser's isolation: `child`, `worker`, or `auto` (the default). */
+  readonly pdfIsolation?: PdfIsolation;
+}
+
 /** Build the default registry with all seven v1 parsers wired. */
-export function createDefaultRegistry(): DocumentParserRegistry {
+export function createDefaultRegistry(
+  options: DefaultRegistryOptions = {}
+): DocumentParserRegistry {
   const reg = new DocumentParserRegistry();
   reg.register(textParser);
   reg.register(markdownParser);
   reg.register(htmlParser);
-  reg.register(pdfParser);
+  reg.register(
+    options.pdfLimits || options.pdfIsolation
+      ? createPdfParser(
+          { ...PDF_SECURITY_LIMITS, ...options.pdfLimits },
+          { isolation: options.pdfIsolation ?? 'auto' }
+        )
+      : pdfParser
+  );
   reg.register(docxParser);
   reg.register(pptxParser);
   reg.register(emailParser);
