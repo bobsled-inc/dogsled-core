@@ -322,11 +322,12 @@ drifted Snowflake target is the exception (below). If the warehouse cannot say w
 publish committed, and staging still holds rows or cannot be read, the publish fails, and
 the next run may load the same rows again. BigQuery requests cancellation when a job
 continues past the wait. If the loader cannot confirm how the job ended or observe
-staging drained, the failure includes the job ID and location for reconciliation.
-Check the job before retrying or discarding staging. The pipeline retains staging for reconciliation. The loader works that wait out when it starts to
-wait: the time left then before `--staged-deadline`, less ten minutes, and never under
-ten minutes; with no deadline it is thirty minutes. A table whose job fails late in the
-run gets only the time that is left.
+staging drained, the failure includes the job ID and location for reconciliation. Check
+the job before retrying or discarding staging. The pipeline retains its recovery directory
+when a publish outcome is unknown. The loader works that wait out when it starts to wait:
+the time left then before `--staged-deadline`, less ten minutes, and never under ten
+minutes; with no deadline it is thirty minutes. A table whose job fails late in the run
+gets only the time that is left.
 
 - **BigQuery.** The staging table takes the stream's columns but no partitions, so a
   staging load never meets the limit of 4,000 changed partitions per job, and it
@@ -335,11 +336,13 @@ run gets only the time that is left.
   truncates the target for a full refresh, inserts the staged rows and empties staging.
   Each try sends the script under one job ID, so a resend after a lost reply meets the
   same job, and BigQuery runs it once. The loader looks the job up in the location of the
-  staging table, and cancels a script that still runs after that wait. The transaction
-  also does nothing when staging is
-  already empty. Publish counts staging first and refuses a count that is not the run's. A backfill that spans more than 3,999 days is
-  inserted in date slices inside that transaction. A transaction that a concurrent
-  update cancelled is tried again after a minute.
+  staging table, and requests cancellation if a script still runs after that wait. If the
+  loader cannot confirm the job stopped or observe that staging was drained, it reports
+  the job ID and location; check the job before retrying or discarding staging. The
+  transaction also does nothing when staging is already empty. Publish counts staging
+  first and refuses a count that is not the run's. A backfill that spans more than 3,999
+  days is inserted in date slices inside that transaction. A transaction that a
+  concurrent update cancelled is tried again after a minute.
 - **Snowflake.** The staging table is `TRANSIENT`. Each table publishes on a connection
   of its own, in one transaction. The transaction rolls back its target write if
   another publisher drained the staging rows first. A full refresh uses `INSERT OVERWRITE`, which keeps
