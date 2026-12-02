@@ -320,8 +320,9 @@ usually goes with the sweep of a later staged load, which drops staging tables m
 three days old, and the next run of the same attempt would drop it and make it again
 (below). A replace of a
 drifted Snowflake target is the exception (below). If the warehouse cannot say whether a
-publish committed, and staging cannot be read either, the publish fails, and the next run
-may load the same rows again.
+publish committed, and staging still holds rows or cannot be read, the publish fails, and
+the next run may load the same rows again. BigQuery cancels a publish script that still
+runs after ten minutes, so a script cannot commit after its publish has failed.
 
 - **BigQuery.** The staging table takes the stream's columns but no partitions, so a
   staging load never meets the limit of 4,000 changed partitions per job, and it
@@ -329,7 +330,9 @@ may load the same rows again.
   table, reads it as published, and reports the rows the run staged. Publish runs one transaction that
   truncates the target for a full refresh, inserts the staged rows and empties staging.
   Each try sends the script under one job ID, so a resend after a lost reply meets the
-  same job, and BigQuery runs it once. The transaction also does nothing when staging is
+  same job, and BigQuery runs it once. The loader looks the job up in the location of the
+  staging table, and cancels a script that still runs after ten minutes. The transaction
+  also does nothing when staging is
   already empty. Publish counts staging first and refuses a count that is not the run's. A backfill that spans more than 3,999 days is
   inserted in date slices inside that transaction. A transaction that a concurrent
   update cancelled is tried again after a minute.
@@ -339,8 +342,10 @@ may load the same rows again.
   replaces the target at publish with `CREATE OR REPLACE ... COPY GRANTS`, not when the
   run starts, and a failed drop of staging after that replace fails the publish, because
   the replace leaves staging full. Publish counts staging first and refuses a count that
-  is not the run's. A staged load refuses `--reconcile-schema`, which changes the target
-  before publish.
+  is not the run's. A `COPY` that the loader sends again after a lost reply finds its file
+  loaded already, or purged, and counts no rows, so the run's count is short and publish
+  refuses the table until a discard and a rerun. A staged load refuses `--reconcile-schema`,
+  which changes the target before publish.
 - **Databricks.** The staging table is made `LIKE` the target. A full refresh
   publishes with one `INSERT OVERWRITE`. An append stamps its rows with one publish
   time and inserts with `INSERT INTO ... REPLACE WHERE` that time, so a retry replaces

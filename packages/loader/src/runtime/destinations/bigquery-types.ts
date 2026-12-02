@@ -25,6 +25,8 @@ export interface BigQueryTableLike {
         labels?: Record<string, string>;
         type?: string;
         externalDataConfiguration?: unknown;
+        /** Where the dataset, and so the table, lives. `jobs.get` needs it for a single-region job. */
+        location?: string;
       },
       ...unknown[],
     ]

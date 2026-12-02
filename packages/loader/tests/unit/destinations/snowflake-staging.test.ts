@@ -476,6 +476,9 @@ describe('Snowflake staged loads', () => {
     expect(copyLoadedRows(answer([{ status: 'Copy executed with 0 files processed.' }], 1))).toBe(
       0
     );
+    expect(copyLoadedRows(answer([{ STATUS: 'Copy executed with 0 files processed.' }], 1))).toBe(
+      0
+    );
   });
 });
 
