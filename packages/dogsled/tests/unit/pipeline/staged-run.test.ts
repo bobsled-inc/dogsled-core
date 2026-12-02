@@ -96,10 +96,16 @@ interface Spawned {
   kind: 'extract' | 'commit' | 'run' | 'publish' | 'discard';
   args: string[];
   stdinLines: string[];
+  env?: NodeJS.ProcessEnv;
 }
 
 /** A publish child: waits for its first lease, publishes one unit per lease line until STOP. */
-function publishChild(spawned: Spawned, units: string[], gone: string[] = []): ChildProcess {
+function publishChild(
+  spawned: Spawned,
+  units: string[],
+  gone: string[],
+  unresolved = false
+): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -112,11 +118,27 @@ function publishChild(spawned: Spawned, units: string[], gone: string[] = []): C
   let left = [...units];
   let done = 0;
   const end = (status: string) => {
-    write({ type: 'END', status, done, failed: 0, left: left.length });
+    write({ type: 'END', status, done, failed: unresolved ? 1 : 0, left: left.length });
     stdout.end();
     (child.stderr as PassThrough).end();
     setImmediate(() => child.emit('close', status === 'complete' ? 0 : 1, null));
   };
+  if (unresolved) {
+    setImmediate(() => {
+      const unit = left.shift();
+      write({ type: 'START', unit, stream: 'items' });
+      write({
+        type: 'FAIL',
+        unit,
+        stream: 'items',
+        outcome: 'unknown',
+        jobId: 'dogsled-publish-example',
+        error: 'BigQuery publish outcome is unknown for job dogsled-publish-example.',
+      });
+      end('failed');
+    });
+    return child;
+  }
   const publishNext = () => {
     const unit = left.shift();
     if (!unit) return;
@@ -225,11 +247,16 @@ function harness(
     hangingExtract?: boolean;
     /** Units whose DONE line says the destination found no staging table. */
     gone?: string[];
+    unresolved?: boolean;
   } = {}
 ) {
   const spawned: Spawned[] = [];
   const killed: string[] = [];
-  const spawn = (_command: string, args: readonly string[]) => {
+  const spawn = (
+    _command: string,
+    args: readonly string[],
+    spawnOptions?: { env?: NodeJS.ProcessEnv }
+  ) => {
     const kind: Spawned['kind'] = args.includes('commit-state')
       ? 'commit'
       : args.includes('--dest')
@@ -239,10 +266,15 @@ function harness(
             ? 'discard'
             : 'run'
         : 'extract';
-    const entry: Spawned = { kind, args: [...args], stdinLines: [] };
+    const entry: Spawned = { kind, args: [...args], stdinLines: [], env: spawnOptions?.env };
     spawned.push(entry);
     if (kind === 'publish') {
-      return publishChild(entry, options.units ?? ['file:a', 'file:b'], options.gone ?? []);
+      return publishChild(
+        entry,
+        options.units ?? ['file:a', 'file:b'],
+        options.gone ?? [],
+        options.unresolved
+      );
     }
     if (kind === 'extract') {
       const held = argValue(args, '--staged-state');
@@ -402,6 +434,30 @@ describe('staged runs through runProjectPipeline', () => {
     expect(publish.stdinLines.map((line) => JSON.parse(line).type)).toEqual(['LEASE', 'STOP']);
     expect(spawned.some((entry) => entry.kind === 'discard')).toBe(true);
     expect(spawned.some((entry) => entry.kind === 'commit')).toBe(false);
+  });
+
+  it('retains the staging directory and job diagnostic when publish is unresolved', async () => {
+    const unit = 'table:public.orders';
+    const { spawned, spawn } = harness({ units: [unit], unresolved: true });
+    const result = await run(makeProject(LANDING, ['landing']), spawn);
+    const load = spawned.find((entry) => entry.kind === 'run')!;
+    const root = path.dirname(flag(load.args, '--staged-dir')!);
+    try {
+      const outcome = await result.staged!.publish().done;
+      expect(outcome).toMatchObject({
+        status: 'failed',
+        failed: [],
+        unknown: [{ destination: 'default', unit }],
+      });
+      expect(outcome.errors).toContain(
+        'BigQuery publish outcome is unknown for job dogsled-publish-example.'
+      );
+      expect(outcome.errors).toContain(`Staging retained in ${root} for recovery.`);
+      expect(spawned.some((entry) => entry.kind === 'discard')).toBe(false);
+      expect(fs.existsSync(root)).toBe(true);
+    } finally {
+      fs.rmSync(root, { force: true, recursive: true });
+    }
   });
 
   it('discards a run that failed before it returns, and hands back no handle', async () => {
@@ -678,5 +734,92 @@ describe('staged runs through runProjectPipeline', () => {
     const result = await run(makeProject(KENNEL, ['kennel']), spawn);
     expect(result.status).toBe('failure');
     expect(result.errors[0]?.message).toMatch(/Staged mode does not support duckdb/);
+  });
+});
+
+const WAREHOUSE = `  warehouse:
+    type: bigquery
+    project: example-project
+    dataset: example_dataset
+    credentials_access_token: \${{ env.WAREHOUSE_TOKEN }}
+`;
+
+const tokenEnv = (generation: number) => ({
+  HOST_SOURCE_TOKEN: 'synthetic-token',
+  WAREHOUSE_TOKEN: `warehouse-token-${generation}`,
+});
+
+/** Every key kept; only values that carried the first token changed, to the second. */
+function expectRenewed(runEnv: NodeJS.ProcessEnv = {}, renewedEnv: NodeJS.ProcessEnv = {}) {
+  expect(Object.keys(renewedEnv).sort()).toEqual(Object.keys(runEnv).sort());
+  const changed = Object.keys(runEnv).filter((key) => runEnv[key] !== renewedEnv[key]);
+  expect(changed.length).toBeGreaterThan(0);
+  for (const key of changed) {
+    expect(runEnv[key]).toContain('warehouse-token-1');
+    expect(renewedEnv[key]).toBe(runEnv[key]!.replaceAll('warehouse-token-1', 'warehouse-token-2'));
+  }
+}
+
+const byStagedDir = (spawned: Spawned[], kind: Spawned['kind']) =>
+  new Map(
+    spawned
+      .filter((entry) => entry.kind === kind)
+      .map((entry) => [flag(entry.args, '--staged-dir'), entry.env])
+  );
+
+describe('renewed credentials at publish', () => {
+  const runWithTokens = (destinations: string, names: string[], spawn: Parameters<typeof run>[1]) =>
+    run(makeProject(destinations, names), spawn, {
+      env: tokenEnv(1),
+      declaredEnvNames: ['HOST_SOURCE_TOKEN', 'WAREHOUSE_TOKEN'],
+    });
+
+  it('plans each loader env again from the renewed host env, on both argv paths', async () => {
+    for (const [destinations, names] of [
+      [WAREHOUSE, ['warehouse']],
+      [`${WAREHOUSE}${LANDING}`, ['warehouse', 'landing']],
+    ] as const) {
+      const { spawned, spawn } = harness();
+      const result = await runWithTokens(destinations, [...names], spawn);
+      expect(result.status).toBe('success');
+      const published = await result.staged!.publish({ env: tokenEnv(2) }).done;
+      expect(published.status).toBe('published');
+      const runEnvs = byStagedDir(spawned, 'run');
+      const publishEnvs = byStagedDir(spawned, 'publish');
+      expect([...publishEnvs.keys()].sort()).toEqual([...runEnvs.keys()].sort());
+      const warehouseDir = [...runEnvs].find(([, env]) =>
+        Object.values(env ?? {}).includes('warehouse-token-1')
+      )?.[0];
+      expect(warehouseDir).toBeDefined();
+      expectRenewed(runEnvs.get(warehouseDir), publishEnvs.get(warehouseDir));
+    }
+  });
+
+  it('keeps the run env without a renewed one, and discards with a renewed one', async () => {
+    const first = harness();
+    const kept = await runWithTokens(WAREHOUSE, ['warehouse'], first.spawn);
+    await kept.staged!.publish().done;
+    const runEnvs = byStagedDir(first.spawned, 'run');
+    const [dir] = [...runEnvs.keys()];
+    expect(byStagedDir(first.spawned, 'publish').get(dir)).toEqual(runEnvs.get(dir));
+
+    const second = harness();
+    const discarded = await runWithTokens(WAREHOUSE, ['warehouse'], second.spawn);
+    expect((await discarded.staged!.discard({ env: tokenEnv(2) })).errors).toEqual([]);
+    const secondRun = byStagedDir(second.spawned, 'run');
+    const [secondDir] = [...secondRun.keys()];
+    expectRenewed(secondRun.get(secondDir), byStagedDir(second.spawned, 'discard').get(secondDir));
+  });
+
+  it('discards with the run env when the renewed env cannot be planned', async () => {
+    const { spawned, spawn } = harness();
+    const result = await runWithTokens(WAREHOUSE, ['warehouse'], spawn);
+    const published = await result.staged!.publish({ env: { HOST_SOURCE_TOKEN: 'only' } }).done;
+    expect(published.status).toBe('failed');
+    expect(published.errors.join(' ')).toMatch(/WAREHOUSE_TOKEN/u);
+    expect(spawned.some((entry) => entry.kind === 'publish')).toBe(false);
+    const runEnvs = byStagedDir(spawned, 'run');
+    const [dir] = [...runEnvs.keys()];
+    expect(byStagedDir(spawned, 'discard').get(dir)).toEqual(runEnvs.get(dir));
   });
 });

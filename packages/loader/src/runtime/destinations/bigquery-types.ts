@@ -21,10 +21,12 @@ export interface BigQueryTableLike {
       {
         schema?: { fields?: Array<{ name: string; type: string; mode?: string }> };
         clustering?: { fields?: string[] };
-        timePartitioning?: { field?: string };
+        timePartitioning?: { field?: string; type?: string };
         labels?: Record<string, string>;
         type?: string;
         externalDataConfiguration?: unknown;
+        /** Where the dataset, and so the table, lives. `jobs.get` needs it for a single-region job. */
+        location?: string;
       },
       ...unknown[],
     ]
@@ -51,7 +53,12 @@ export interface BigQueryJobLike {
   getMetadata?(): Promise<
     [
       {
-        status?: { errors?: Array<{ message: string }> };
+        status?: {
+          errors?: Array<{ message: string }>;
+          /** `PENDING`, `RUNNING` or `DONE`. A job that is `DONE` with an `errorResult` failed. */
+          state?: string;
+          errorResult?: { message?: string; reason?: string };
+        };
         statistics?: {
           query?: { numDmlAffectedRows?: string };
           load?: { outputRows?: string };
@@ -80,7 +87,11 @@ export interface BigQueryClientLike {
     location?: string;
     labels?: Record<string, string>;
     params?: Record<string, unknown>;
+    /** The job's ID. BigQuery refuses a second job with the same ID, with a 409. */
+    jobId?: string;
   }): Promise<[BigQueryJobLike, ...unknown[]]>;
+  /** A handle to a job that exists already, by its ID. */
+  job?(id: string, options?: { location?: string }): BigQueryJobLike;
 }
 
 export interface BigQueryDestinationOptions {
@@ -97,4 +108,11 @@ export interface BigQueryDestinationOptions {
   gcsStagingBucket?: string;
   gcsStagingPrefix?: string;
   logger?: LoaderLogger;
+  /**
+   * When the attempt must have published by (`load publish` passes `--staged-deadline`). A failed
+   * staged publish waits for BigQuery to say how its job ended, and then cancels a job that still
+   * runs. It works the wait out when it starts to wait: the time left before this deadline, less
+   * ten minutes, and at least ten minutes. With no deadline the wait is thirty minutes.
+   */
+  publishDeadlineAt?: Date;
 }

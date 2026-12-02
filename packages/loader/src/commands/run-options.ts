@@ -220,6 +220,16 @@ export function addStagedRunOptions(command: Command): Command {
 
 const STAGED_ATTEMPT = /^[A-Za-z0-9._:-]{1,200}$/;
 
+/** The time `--staged-deadline` names, or undefined without the flag. */
+export function parseStagedDeadline(value: string | undefined): Date | undefined {
+  if (value === undefined) return undefined;
+  const deadlineAt = new Date(value);
+  if (Number.isNaN(deadlineAt.getTime())) {
+    throw new CommandError('--staged-deadline must be an ISO 8601 time.', 2);
+  }
+  return deadlineAt;
+}
+
 /** The staged mode a `load run` asked for, or undefined without `--staged-dir`. */
 export function resolveStagedRunOptions(options: {
   stagedDir?: string;
@@ -244,13 +254,7 @@ export function resolveStagedRunOptions(options: {
   if (!STAGED_ATTEMPT.test(attempt)) {
     throw new CommandError('--staged-attempt takes letters, digits, ".", "_", ":" and "-".', 2);
   }
-  let deadlineAt: Date | undefined;
-  if (options.stagedDeadline !== undefined) {
-    deadlineAt = new Date(options.stagedDeadline);
-    if (Number.isNaN(deadlineAt.getTime())) {
-      throw new CommandError('--staged-deadline must be an ISO 8601 time.', 2);
-    }
-  }
+  const deadlineAt = parseStagedDeadline(options.stagedDeadline);
   return {
     dir: options.stagedDir,
     attempt,

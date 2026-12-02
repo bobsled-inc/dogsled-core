@@ -306,7 +306,7 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
   Each destination has its own staging directory inside the pipeline's recovery directory.
 
 `publish` and `discard` take the destination flags of the run. Staged loads support
-`local`, `gcs`, `s3` and `postgres`, and refuse other destinations. A staged load
+`local`, `gcs`, `s3`, `postgres`, `bigquery` and `snowflake`. A staged load
 stops staging before its files or buffered rows would leave less than
 8 GiB of free disk (`--staged-disk-reserve`), or when its publish estimate exceeds the
 time left before `--staged-deadline`. The loader estimates time during staging.
@@ -314,13 +314,55 @@ Use fenced publish to control when new units start. A role that may not create
 tables loads straight into the target with a warning. A later staged load into
 the same schema drops staging tables more than three days old.
 
+Each warehouse publishes its own way. A publish that fails after it sent its commit
+reads the staging table again, and an empty one counts as published, so the run is not
+loaded twice. A failed drop of the staging table after the commit is logged and does
+not fail the publish: the empty table expires or falls to a later sweep. A replace of a
+drifted Snowflake target is the exception (below). If the warehouse cannot say whether a
+publish committed, and staging still holds rows or cannot be read, the publish fails, and
+the next run may load the same rows again. BigQuery requests cancellation when a job
+continues past the wait. If the loader cannot confirm how the job ended or observe
+staging drained, the failure includes the job ID and location for reconciliation. Check
+the job before retrying or discarding staging. The pipeline retains its recovery directory
+when a publish outcome is unknown. The loader works that wait out when it starts to wait:
+the time left then before `--staged-deadline`, less ten minutes, and never under ten
+minutes; with no deadline it is thirty minutes. A table whose job fails late in the run
+gets only the time that is left.
+
+- **BigQuery.** The staging table takes the stream's columns but no partitions, so a
+  staging load never meets the limit of 4,000 changed partitions per job, and it
+  expires after three days. Publish within that time: a later publish finds no staging
+  table, reads it as published, and reports the rows the run staged. Publish runs one transaction that
+  truncates the target for a full refresh, inserts the staged rows and empties staging.
+  Each try sends the script under one job ID, so a resend after a lost reply meets the
+  same job, and BigQuery runs it once. The loader looks the job up in the location of the
+  staging table, and requests cancellation if a script still runs after that wait. If the
+  loader cannot confirm the job stopped or observe that staging was drained, it reports
+  the job ID and location; check the job before retrying or discarding staging. The
+  transaction also does nothing when staging is already empty. Publish counts staging
+  first and refuses a count that is not the run's. A backfill that spans more than 3,999
+  days is inserted in date slices inside that transaction. A transaction that a
+  concurrent update cancelled is tried again after a minute.
+- **Snowflake.** The staging table is `TRANSIENT`. Each table publishes on a connection
+  of its own, in one transaction. The transaction rolls back its target write if
+  another publisher drained the staging rows first. A full refresh uses `INSERT OVERWRITE`, which keeps
+  the target's grants and table type. When the target's schema changed, a full refresh
+  replaces the target at publish with `CREATE OR REPLACE ... COPY GRANTS`, not when the
+  run starts, and a failed drop of staging after that replace fails the publish, because
+  the replace leaves staging full. Publish counts staging first and refuses a count that
+  is not the run's. A `COPY` that the loader sends again after a lost reply finds its file
+  loaded already, or purged, and counts no rows, so the run's count is short and publish
+  refuses the table until a discard and a rerun. A staged load refuses `--reconcile-schema`,
+  which changes the target before publish.
+
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's
 state, a PostgreSQL `change_tracking` slot included, then moves only when publish
-saves it, for every kind of source. A staged run that stops for disk or time reports
-it in `result.errors` with the code `STAGING_DISK_FULL` or `STAGING_DEADLINE`.
-Staged data remains unpublished and direct writes may remain. With several destinations,
-the run also stops
+saves it, for every kind of source. If credentials expire before publication, pass
+renewed values through the `env` option of `publish` or `discard`. A staged run that
+stops for disk or time reports `STAGING_DISK_FULL` or `STAGING_DEADLINE` in
+`result.errors`. Staged data remains unpublished and direct writes may remain.
+With several destinations, the run also stops
 when the capture of the extracted rows would leave less than 8 GiB free. `staged` takes
 `diskReserveBytes` to change that reserve for every loader and for the capture, for
 example to fit a machine whose temp folder is small. A reserve of 0 turns off the buffer

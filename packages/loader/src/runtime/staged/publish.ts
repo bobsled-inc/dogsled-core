@@ -8,6 +8,8 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
+import { CommandError } from '@bobsled-inc/protocol';
+
 import type { StagingDestination } from '../destinations/database.js';
 import type { FileDestination } from '../destinations/types.js';
 import { FILE_PUBLISH_LANES, TABLE_PUBLISH_LANES } from './limits.js';
@@ -20,6 +22,16 @@ import {
   type StagedManifest,
   type StagedTable,
 } from './manifest.js';
+
+export class StagedPublishOutcomeUnknownError extends CommandError {
+  constructor(
+    message: string,
+    readonly jobId: string,
+    readonly location: string | undefined
+  ) {
+    super(message, 1, { code: 'staged_publish_outcome_unknown', jobId, location });
+  }
+}
 
 /** Asked before each unit starts; false starts nothing more. */
 export type PublishGate = () => Promise<boolean>;
