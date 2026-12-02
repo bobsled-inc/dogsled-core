@@ -310,14 +310,20 @@ stops, with nothing published, before its files or buffered rows would leave les
 with a warning. A later staged load into the same schema drops staging tables more
 than three days old.
 
-Each warehouse publishes its own way:
+Each warehouse publishes its own way. A publish that fails after it sent its commit
+reads the staging table again, and an empty one counts as published, so the run is not
+loaded twice. Dropping the staging table after the commit never fails a publish:
+a failed drop is logged, and the empty table expires or falls to a later sweep.
 
 - **BigQuery.** The staging table takes the stream's columns but no partitions, so a
   staging load never meets the limit of 4,000 changed partitions per job, and it
-  expires after three days. Publish runs one transaction that truncates the target for
-  a full refresh, inserts the staged rows and empties staging. A backfill that spans
-  more than 3,999 days is inserted in date slices inside that transaction. A
-  transaction that a concurrent update cancelled is tried again after a minute.
+  expires after three days. Publish within that time: a later publish finds no staging
+  table, reads it as published, and reports no rows. Publish runs one transaction that
+  truncates the target for a full refresh, inserts the staged rows and empties staging.
+  The transaction does nothing when staging is already empty, so a script that BigQuery
+  receives twice moves the rows once. A backfill that spans more than 3,999 days is
+  inserted in date slices inside that transaction. A transaction that a concurrent
+  update cancelled is tried again after a minute.
 - **Snowflake.** The staging table is `TRANSIENT`. Each table publishes on a connection
   of its own, in one transaction. A full refresh uses `INSERT OVERWRITE`, which keeps
   the target's grants and table type. When the target's schema changed, a full refresh

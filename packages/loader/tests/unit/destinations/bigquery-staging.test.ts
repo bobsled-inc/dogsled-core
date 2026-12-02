@@ -4,10 +4,13 @@ import * as path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { BigQueryDestination } from '../../../src/runtime/destinations/bigquery.js';
+import { bigQueryLabelValue } from '../../../src/runtime/destinations/bigquery-identifiers.js';
 import {
   BigQueryStagingDestination,
   bigQueryPublishSlices,
   buildBigQueryPublishScript,
+  isBigQueryPermissionDenied,
 } from '../../../src/runtime/destinations/bigquery-staging.js';
 import { StagingNotPermittedError } from '../../../src/runtime/destinations/database.js';
 
@@ -17,6 +20,7 @@ import type {
   BigQueryTableLike,
 } from '../../../src/runtime/destinations/bigquery.js';
 import type { StagedTablePublish } from '../../../src/runtime/destinations/database.js';
+import type { LoaderLogger } from '../../../src/runtime/logger.js';
 import type { SchemaColumn } from '@bobsled-inc/protocol';
 
 const columns: SchemaColumn[] = [
@@ -32,15 +36,37 @@ interface FakeTable {
   timePartitioning?: { field?: string; type?: string };
 }
 
-/** A BigQuery client that records every query and load, and answers like the service. */
+const TRUNCATE_STAGING = `TRUNCATE TABLE \`ds\`.\`${STAGING}\``;
+
+/**
+ * A BigQuery client that records every query and load, and answers like the service. It also
+ * keeps the rows of the target and of staging, and runs a publish script the way BigQuery does,
+ * so a script that runs twice shows in the target's rows.
+ */
 function fakeBigQuery(
   options: {
     staged?: { rows: number; minDate?: string; maxDate?: string };
+    /** Rows the target holds before the first publish. */
+    targetRows?: number;
     denyCreate?: boolean;
+    /** The error the CREATE of the staging table reports. */
+    createError?: Error;
     abortScripts?: number;
+    /** Scripts BigQuery runs but whose reply the network loses: it resends them. */
+    lostReplies?: number;
+    /** What polling a publish script reports; `applied` says whether the script ran first. */
+    pollError?: { error: Error; applied: boolean };
+    failDrop?: boolean;
+    /** The count that looks at staging again after a failed publish cannot be answered. */
+    failRecheck?: boolean;
+    logger?: LoaderLogger;
   } = {}
 ) {
-  const queries: Array<{ query: string; params?: Record<string, unknown> }> = [];
+  const queries: Array<{
+    query: string;
+    params?: Record<string, unknown>;
+    labels?: Record<string, string>;
+  }> = [];
   const loads: Array<{ table: string; writeDisposition: unknown }> = [];
   const tables = new Map<string, FakeTable>([
     [
@@ -53,22 +79,60 @@ function fakeBigQuery(
     ],
   ]);
   const staged = { ...(options.staged ?? { rows: 3 }) };
+  const warehouse = { target: options.targetRows ?? 5 };
   let aborts = options.abortScripts ?? 0;
+  let lostReplies = options.lostReplies ?? 0;
   const job = (rows: Record<string, unknown>[] = [], error?: Error): BigQueryJobLike => ({
     getQueryResults: () => (error ? Promise.reject(error) : Promise.resolve([rows])),
   });
+  /** The IF block of a publish script acts only while staging holds rows. */
+  const runScript = (script: string, params?: Record<string, unknown>) => {
+    let skipping = false;
+    let copied = false;
+    for (const line of script.split('\n')) {
+      if (line.startsWith('IF (SELECT COUNT(*) FROM ')) {
+        skipping = staged.rows === 0;
+      } else if (line === 'END IF;') {
+        skipping = false;
+      } else if (!skipping) {
+        if (line.startsWith('TRUNCATE TABLE `ds`.`orders`')) {
+          warehouse.target = 0;
+        } else if (line.startsWith('DELETE FROM `ds`.`orders`')) {
+          const values = (params?.['replace_values'] as unknown[] | undefined) ?? [];
+          warehouse.target = Math.max(0, warehouse.target - values.length);
+        } else if (line.startsWith('INSERT INTO `ds`.`orders`') && !copied) {
+          warehouse.target += staged.rows;
+          copied = true;
+        } else if (line.startsWith(TRUNCATE_STAGING)) {
+          staged.rows = 0;
+        }
+      }
+    }
+  };
   const createQueryJob = async (request: {
     query: string;
     params?: Record<string, unknown>;
+    labels?: Record<string, string>;
   }): Promise<[BigQueryJobLike]> => {
-    queries.push({ query: request.query, ...(request.params ? { params: request.params } : {}) });
+    queries.push({
+      query: request.query,
+      ...(request.params ? { params: request.params } : {}),
+      ...(request.labels ? { labels: request.labels } : {}),
+    });
     const { query } = request;
     if (query.startsWith('CREATE TABLE IF NOT EXISTS `ds`.`_dogsled_stg_')) {
       if (options.denyCreate) {
         return [job([], Object.assign(new Error('Access Denied: Table ds'), { code: 403 }))];
       }
+      if (options.createError) {
+        return [job([], options.createError)];
+      }
       tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     } else if (query.startsWith('SELECT COUNT(*) AS staged')) {
+      // The first count also reads the partition dates; the one that looks again does not.
+      if (options.failRecheck && query.startsWith('SELECT COUNT(*) AS staged FROM')) {
+        return [job([], new Error('unreachable'))];
+      }
       return [
         job([
           {
@@ -88,8 +152,20 @@ function fakeBigQuery(
           ),
         ];
       }
-      staged.rows = 0;
+      if (options.pollError?.applied !== false) {
+        runScript(query, request.params);
+      }
+      if (lostReplies > 0) {
+        lostReplies -= 1;
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
+      if (options.pollError) {
+        return [job([], options.pollError.error)];
+      }
     } else if (query.startsWith('DROP TABLE IF EXISTS')) {
+      if (options.failDrop) {
+        return [job([], new Error('drop failed'))];
+      }
       tables.set(`ds.${STAGING}`, { exists: false, fields: [] });
     } else if (query.includes('INFORMATION_SCHEMA.TABLES')) {
       return [job([{ table_name: STAGING }, { table_name: '_dogsled_stg_orders_abc' }])];
@@ -129,8 +205,15 @@ function fakeBigQuery(
     datasetId: 'ds',
     client,
     stagingFormat: 'jsonl',
+    ...(options.logger ? { logger: options.logger } : {}),
   });
-  return { destination, queries, loads, tables, staged };
+  return { destination, client, queries, loads, tables, staged, warehouse };
+}
+
+function fakeLogger() {
+  const warn = vi.fn();
+  const logger: LoaderLogger = { info: vi.fn(), warn, error: vi.fn(), metric: vi.fn() };
+  return { logger, warn };
 }
 
 const unit = (overrides: Partial<StagedTablePublish> = {}): StagedTablePublish => ({
@@ -186,9 +269,11 @@ describe('BigQuery publish SQL', () => {
     });
     expect(append.split('\n')).toEqual([
       'BEGIN TRANSACTION;',
+      'IF (SELECT COUNT(*) FROM `ds`.`stg`) > 0 THEN',
       'DELETE FROM `ds`.`orders` WHERE `doc_id` IN UNNEST(@replace_values);',
       'INSERT INTO `ds`.`orders` (`id`, `_time_extracted`, `_dogsled_loaded_at`) SELECT `id`, `_time_extracted`, CURRENT_TIMESTAMP() FROM `ds`.`stg`;',
       'TRUNCATE TABLE `ds`.`stg`;',
+      'END IF;',
       'COMMIT TRANSACTION;',
     ]);
     const refresh = buildBigQueryPublishScript({
@@ -199,9 +284,31 @@ describe('BigQuery publish SQL', () => {
       replaceKey: 'doc_id',
       slices: ['a', 'b'],
     });
-    expect(refresh).toContain('BEGIN TRANSACTION;\nTRUNCATE TABLE `ds`.`orders`;\n');
+    expect(refresh).toContain(
+      'BEGIN TRANSACTION;\nIF (SELECT COUNT(*) FROM `ds`.`stg`) > 0 THEN\nTRUNCATE TABLE `ds`.`orders`;\n'
+    );
     expect(refresh).not.toContain('DELETE FROM');
     expect(refresh.match(/INSERT INTO/g)).toHaveLength(2);
+  });
+
+  it('puts every statement that changes a table inside the staging check', () => {
+    const script = buildBigQueryPublishScript({
+      target: '`ds`.`orders`',
+      staging: '`ds`.`stg`',
+      columns: ['id'],
+      fullRefresh: true,
+      slices: [],
+    }).split('\n');
+    const open = script.findIndex((line) => line.startsWith('IF (SELECT COUNT(*)'));
+    const close = script.indexOf('END IF;');
+    const changes = script
+      .map((line, index) => ({ line, index }))
+      .filter(({ line }) => /^(TRUNCATE|DELETE|INSERT)/.test(line));
+    expect(changes.length).toBeGreaterThan(0);
+    for (const { index } of changes) {
+      expect(index).toBeGreaterThan(open);
+      expect(index).toBeLessThan(close);
+    }
   });
 });
 
@@ -293,8 +400,99 @@ describe('BigQuery staged loads', () => {
     expect((await publishing).rowsAffected).toBe(3);
     const counts = fake.queries.filter((entry) => entry.query.startsWith('SELECT COUNT(*)'));
     const scripts = fake.queries.filter((entry) => entry.query.startsWith('BEGIN TRANSACTION'));
-    expect(counts).toHaveLength(2);
+    // One count before each try, and one after the cancelled script found staging still full.
+    expect(counts).toHaveLength(3);
     expect(scripts).toHaveLength(2);
+  });
+
+  it.each([
+    { name: 'a full refresh', strategy: 'full_refresh' as const, replace: undefined, target: 3 },
+    {
+      name: 'a REPLACE delete',
+      strategy: 'append' as const,
+      replace: { key: 'id', values: ['1', '2'] },
+      target: 6,
+    },
+  ])(
+    'keeps what $name published when BigQuery ran the script but its reply was lost',
+    async ({ strategy, replace, target }) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const fake = fakeBigQuery({ lostReplies: 1, targetRows: 5 });
+      fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+      const publishing = fake.destination.publishStagedTable(
+        unit({ strategy, ...(replace ? { replace } : {}) })
+      );
+      await vi.advanceTimersByTimeAsync(200_000);
+      expect((await publishing).rowsAffected).toBe(3);
+      const scripts = fake.queries.filter((entry) => entry.query.startsWith('BEGIN TRANSACTION'));
+      // The client sent the script twice, under two job IDs. The second send found staging empty.
+      expect(scripts).toHaveLength(2);
+      expect(fake.warehouse.target).toBe(target);
+      expect(fake.staged.rows).toBe(0);
+    }
+  );
+
+  it('counts a publish as done when the script committed but polling it failed', async () => {
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const published = await fake.destination.publishStagedTable(unit());
+    expect(published.rowsAffected).toBe(3);
+    expect(fake.warehouse.target).toBe(8);
+    expect(fake.queries.at(-1)?.query).toBe(`DROP TABLE IF EXISTS \`ds\`.\`${STAGING}\``);
+  });
+
+  it('fails with its own error when polling failed and staging still holds the rows', async () => {
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: false },
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('job lookup failed');
+    expect(fake.queries.some((entry) => entry.query.startsWith('DROP TABLE'))).toBe(false);
+    expect(fake.staged.rows).toBe(3);
+    expect(fake.warehouse.target).toBe(5);
+  });
+
+  it('fails with its own error when staging cannot be read again either', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+      failRecheck: true,
+      logger,
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('job lookup failed');
+    expect(warn).toHaveBeenCalledWith(
+      'publish_recheck_failed',
+      expect.objectContaining({ error: 'unreachable' })
+    );
+  });
+
+  it('does not fail a publish that committed when dropping staging fails', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeBigQuery({ failDrop: true, logger });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(3);
+    expect(warn).toHaveBeenCalledWith(
+      'staging_table_drop_failed',
+      expect.objectContaining({ table: STAGING })
+    );
+
+    // A rerun that finds staging empty drops it again, and a failing drop does not fail it either.
+    warn.mockClear();
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(0);
+    expect(warn).toHaveBeenCalledWith('staging_table_drop_failed', expect.any(Object));
+    expect(fake.warehouse.target).toBe(8);
+  });
+
+  it('labels the publish job with a value BigQuery accepts', async () => {
+    const fake = fakeBigQuery();
+    fake.tables.set('ds.Orders', { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    await fake.destination.publishStagedTable(unit({ table: 'Orders' }));
+    const script = fake.queries.find((entry) => entry.query.startsWith('BEGIN TRANSACTION'));
+    expect(script?.labels).toEqual({ dogsled_stream: 'orders', dogsled_strategy: 'append' });
   });
 
   it('falls back to a direct load when the role cannot create the staging table', async () => {
@@ -326,5 +524,79 @@ describe('BigQuery staged loads', () => {
     expect(fake.queries[0]?.query).toBe(
       "SELECT table_name FROM `ds`.INFORMATION_SCHEMA.TABLES WHERE STARTS_WITH(table_name, '_dogsled_stg_')"
     );
+  });
+});
+
+describe('BigQuery permission errors', () => {
+  it('reads accessDenied as a missing permission, and any other 403 as a failure', () => {
+    expect(isBigQueryPermissionDenied({ code: 403, errors: [{ reason: 'accessDenied' }] })).toBe(
+      true
+    );
+    expect(isBigQueryPermissionDenied(new Error('Access Denied: Dataset ds: no permission'))).toBe(
+      true
+    );
+    expect(
+      isBigQueryPermissionDenied({ code: 403, errors: [{ reason: 'rateLimitExceeded' }] })
+    ).toBe(false);
+    expect(isBigQueryPermissionDenied({ code: 403, message: 'Quota exceeded' })).toBe(false);
+    expect(isBigQueryPermissionDenied({ code: 403 })).toBe(false);
+  });
+
+  it('fails a staging table on a quota 403 instead of loading straight into the target', async () => {
+    const quota = Object.assign(new Error('Project is over its daily limit'), {
+      code: 403,
+      errors: [{ reason: 'dailyLimitExceeded' }],
+    });
+    const fake = fakeBigQuery({ createError: quota });
+    const failure = await fake.destination
+      .prepareStagingTable(
+        { schema: 'ds', table: 'orders', stagingSchema: 'ds', staging: STAGING },
+        columns
+      )
+      .catch((error: unknown) => error);
+    expect(failure).not.toBeInstanceOf(StagingNotPermittedError);
+    expect(failure).toMatchObject({ message: 'Project is over its daily limit' });
+  });
+});
+
+describe('BigQuery job labels', () => {
+  it('lowercases a value, replaces other characters and keeps at most 63', () => {
+    expect(bigQueryLabelValue('Orders')).toBe('orders');
+    expect(bigQueryLabelValue('My_Table-1')).toBe('my_table-1');
+    expect(bigQueryLabelValue('a b.c')).toBe('a_b_c');
+    expect(bigQueryLabelValue('T'.repeat(100))).toBe('t'.repeat(63));
+  });
+});
+
+describe('BigQuery loads that are not staged, through the staging class', () => {
+  /** A truncate-then-append sequence, and everything the destination asked BigQuery for. */
+  async function sequence(make: (client: BigQueryClientLike) => BigQueryDestination) {
+    const fake = fakeBigQuery();
+    fake.tables.delete('ds.orders');
+    const destination = make(fake.client);
+    await destination.initialize();
+    await destination.ensureTable('ds', 'orders', columns, { loadStrategy: 'full_refresh' });
+    const file = flushedFile();
+    await destination.loadAndFinalize('ds', 'orders', file, columns, 'full_refresh', []);
+    await destination.loadAndFinalize('ds', 'orders', file, columns, 'full_refresh', []);
+    await destination.loadAndFinalize('ds', 'orders', file, columns, 'append', []);
+    return { queries: fake.queries.map((entry) => entry.query), loads: fake.loads };
+  }
+
+  it('asks BigQuery for exactly what the base class asks for, and stages nothing', async () => {
+    const plain = await sequence(
+      (client) => new BigQueryDestination({ datasetId: 'ds', client, stagingFormat: 'jsonl' })
+    );
+    const staging = await sequence(
+      (client) =>
+        new BigQueryStagingDestination({ datasetId: 'ds', client, stagingFormat: 'jsonl' })
+    );
+    expect(staging).toEqual(plain);
+    expect(plain.loads.map((load) => load.writeDisposition)).toEqual([
+      'WRITE_TRUNCATE',
+      'WRITE_APPEND',
+      'WRITE_APPEND',
+    ]);
+    expect(plain.queries.some((query) => query.includes('_dogsled_stg_'))).toBe(false);
   });
 });

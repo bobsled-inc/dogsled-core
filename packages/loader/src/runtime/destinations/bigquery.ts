@@ -29,7 +29,7 @@ import {
   OWNERSHIP_LABEL,
   validateOwnershipMarker,
 } from './bigquery-ownership.js';
-import { quoteBqIdentifier } from './bigquery-identifiers.js';
+import { bigQueryLabelValue, quoteBqIdentifier } from './bigquery-identifiers.js';
 import {
   buildBigQuerySchemaField,
   getExistingBigQueryType,
@@ -938,7 +938,7 @@ export class BigQueryDestination implements DatabaseDestination {
           client.createQueryJob({
             query: mergeSql,
             location: this.location,
-            labels: { dogsled_stream: safeTable, dogsled_strategy: strategy },
+            labels: { dogsled_stream: bigQueryLabelValue(safeTable), dogsled_strategy: strategy },
           }),
         {
           onRetry: (attempt, delay, error) => {
