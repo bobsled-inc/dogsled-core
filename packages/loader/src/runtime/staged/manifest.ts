@@ -36,7 +36,7 @@ export function assertStagedDestination(dest: string): void {
   }
 }
 
-/** Free disk staged files leave alone by default: 8 GB. */
+/** Free disk that staged files, warehouse buffers and a capture leave alone by default: 8 GiB. */
 export const DEFAULT_STAGED_DISK_RESERVE_BYTES = 8 * 1024 ** 3;
 
 export interface StagedRunOptions {

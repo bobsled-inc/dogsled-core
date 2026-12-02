@@ -238,6 +238,7 @@ describe('Postgres staging', () => {
       created: true,
     });
     expect(result.rowsAffected).toBe(0);
+    expect(result.alreadyPublished).toBe(true);
     expect(sql().slice(sql().indexOf('BEGIN'))).toEqual([
       'BEGIN',
       'SELECT to_regclass($1) AS table_oid',

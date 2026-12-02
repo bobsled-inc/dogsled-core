@@ -305,7 +305,7 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
 `publish` and `discard` take the destination flags of the run. Staged loads support
 `local`, `gcs`, `s3` and `postgres`, and refuse other destinations. A staged load
 stops, with nothing published, before its files or buffered rows would leave less than
-8 GB of free disk (`--staged-disk-reserve`), or once publishing could not finish before
+8 GiB of free disk (`--staged-disk-reserve`), or once publishing could not finish before
 `--staged-deadline`. A role that may not create tables loads straight into the target,
 with a warning. A later staged load into the same schema drops staging tables more
 than three days old.
@@ -316,9 +316,10 @@ state, a PostgreSQL `change_tracking` slot included, then moves only when publis
 saves it, for every kind of source. A staged run that stops for disk or time reports
 it in `result.errors` with the code `STAGING_DISK_FULL` or `STAGING_DEADLINE` and a
 message that says nothing was published. With several destinations, the run also stops
-when the capture of the extracted rows would leave less than 8 GB free. `staged` takes
+when the capture of the extracted rows would leave less than 8 GiB free. `staged` takes
 `diskReserveBytes` to change that reserve for every loader and for the capture, for
-example to fit a machine whose temp folder is small.
+example to fit a machine whose temp folder is small. A reserve of 0 turns off the buffer
+and capture checks. On the command line, `8GB` means 8e9 bytes, not 8 GiB.
 
 ## Check loaded data
 

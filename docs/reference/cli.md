@@ -939,7 +939,7 @@ Options:
   --staged-dir <dir>                                  Write only to staging, in this private folder; `load publish` makes it visible later (local, gcs, s3, postgres)
   --staged-attempt <id>                               Attempt id that names staging tables (default: random)
   --staged-deadline <time>                            ISO 8601 time publish must finish by; staging stops early once publish could not fit
-  --staged-disk-reserve <size>                        Free disk staged files must leave, for example 8GB (default 8GB)
+  --staged-disk-reserve <size>                        Free disk that staged files, warehouse buffers and a pipeline capture must leave, for example 8GB (8e9 bytes). Default 8GiB. 0 turns the buffer and capture checks off
   --dry-run                                           Read protocol and print strategy table without loading
   -h, --help                                          display help for command
 ```
@@ -1066,7 +1066,7 @@ Options:
   --staged-dir <dir>                                  Write only to staging, in this private folder; `load publish` makes it visible later (local, gcs, s3, postgres)
   --staged-attempt <id>                               Attempt id that names staging tables (default: random)
   --staged-deadline <time>                            ISO 8601 time publish must finish by; staging stops early once publish could not fit
-  --staged-disk-reserve <size>                        Free disk staged files must leave, for example 8GB (default 8GB)
+  --staged-disk-reserve <size>                        Free disk that staged files, warehouse buffers and a pipeline capture must leave, for example 8GB (8e9 bytes). Default 8GiB. 0 turns the buffer and capture checks off
   --fence <source>                                    Start each file or table only under a lease the host grants; "stdin" reads LEASE and STOP lines from stdin
   -h, --help                                          display help for command
 ```
@@ -1192,7 +1192,7 @@ Options:
   --staged-dir <dir>                                  Write only to staging, in this private folder; `load publish` makes it visible later (local, gcs, s3, postgres)
   --staged-attempt <id>                               Attempt id that names staging tables (default: random)
   --staged-deadline <time>                            ISO 8601 time publish must finish by; staging stops early once publish could not fit
-  --staged-disk-reserve <size>                        Free disk staged files must leave, for example 8GB (default 8GB)
+  --staged-disk-reserve <size>                        Free disk that staged files, warehouse buffers and a pipeline capture must leave, for example 8GB (8e9 bytes). Default 8GiB. 0 turns the buffer and capture checks off
   -h, --help                                          display help for command
 ```
 

@@ -36,6 +36,11 @@ export interface PublishedUnit extends PublishUnitRef {
   target: string;
   bytes: number;
   rows?: number;
+  /**
+   * The destination found no staging table and moved nothing. An earlier try may have published
+   * the table, or something else may have dropped it, such as the sweep of a later staged load.
+   */
+  alreadyPublished?: boolean;
   ms: number;
 }
 
@@ -206,15 +211,18 @@ export async function publishStagedTables(
     options.gate ?? openGate,
     async (table: StagedTable & LaneUnit) => {
       const started = now();
-      // A retry that finds an earlier commit has nothing left to move and reports no rows, so the
-      // unit reports what the run staged.
-      await destination.publishStagedTable(table);
-      const unit = {
+      // A destination that finds no staging table has nothing to move and reports no rows. An
+      // earlier try may have published the table, or something else may have dropped it, such as
+      // the sweep of a later staged load, and the destination cannot tell which. So the unit
+      // reports the rows the run staged, and says when the destination found no table.
+      const result = await destination.publishStagedTable(table);
+      const unit: PublishedUnit = {
         unit: table.unit,
         stream: table.stream,
         target: `${table.schema}.${table.table}`,
         bytes: table.bytes,
         rows: table.rows,
+        ...(result.alreadyPublished ? { alreadyPublished: true } : {}),
         ms: now() - started,
       };
       published.push(unit);

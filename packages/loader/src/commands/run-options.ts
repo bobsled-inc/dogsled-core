@@ -211,7 +211,7 @@ export function addStagedRunOptions(command: Command): Command {
     )
     .option(
       '--staged-disk-reserve <size>',
-      'Free disk staged files must leave, for example 8GB (default 8GB)'
+      'Free disk that staged files, warehouse buffers and a pipeline capture must leave, for example 8GB (8e9 bytes). Default 8GiB. 0 turns the buffer and capture checks off'
     );
 }
 
