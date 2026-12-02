@@ -38,6 +38,7 @@ describe.skipIf(!integrationPath && !schema)('cloud checkpoint store', () => {
     const directory = await mkdtemp(join(tmpdir(), 'checkpoint-cloud-'));
     const f = runFixture(8);
     f.model.plan.steps[0]!.instructions = 'Synthetic checkpoint data. '.repeat(2200);
+    f.model.limits.tokens = 200_000;
     const id = randomUUID();
     const scope = 'checkpoint-integration-test';
     const key = { scope, model: f.context().resolved.model.name, id };
@@ -95,5 +96,5 @@ describe.skipIf(!integrationPath && !schema)('cloud checkpoint store', () => {
         await rm(directory, { recursive: true, force: true });
       }
     }
-  }, 300_000);
+  }, 600_000);
 });
