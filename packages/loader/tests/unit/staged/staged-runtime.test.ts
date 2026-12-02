@@ -95,6 +95,18 @@ describe('staged folder and manifest', () => {
     expect(await readStagedManifest(path.join(dir, 'never-opened'))).toBeUndefined();
   });
 
+  it('lets only one fresh load claim the same empty directory', async () => {
+    const folder = path.join(dir, 'shared');
+    const results = await Promise.allSettled([openStagedFolder(folder), openStagedFolder(folder)]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results).toContainEqual({
+      status: 'rejected',
+      reason: expect.objectContaining({
+        message: 'A staged load requires a new or empty --staged-dir.',
+      }),
+    });
+  });
+
   it('refuses destinations staged mode does not support', () => {
     expect(() => assertStagedDestination('s3')).not.toThrow();
     expect(() => assertStagedDestination('postgres')).not.toThrow();

@@ -219,6 +219,7 @@ export async function runProjectPipeline(
   let invocationStateCleaned = false;
   // A staged run that succeeded owns the state folder until it publishes or discards.
   let stagedRun: StagedPipelineRun | undefined;
+  let stagedCleanupDelegated = false;
   const cleanupInvocationState = (force = false): void => {
     if (!invocationState.directory || invocationStateCleaned || (stagedRun && !force)) return;
     try {
@@ -329,6 +330,7 @@ export async function runProjectPipeline(
       }
     }
     if (stagedSetup) {
+      stagedCleanupDelegated = true;
       const settled = await stagedSetup.settle(status === 'success' && errors.length === 0, {
         metaUrl: dependencies.metaUrl ?? import.meta.url,
         cwd: project.projectRoot,
@@ -381,7 +383,7 @@ export async function runProjectPipeline(
     };
   } finally {
     cleanupInvocationState();
-    if (stagedSetup && !stagedRun) {
+    if (stagedSetup && !stagedCleanupDelegated) {
       fs.rmSync(stagedSetup.staged.root, { force: true, recursive: true });
     }
   }

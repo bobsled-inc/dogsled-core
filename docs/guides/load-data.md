@@ -277,9 +277,9 @@ orders               full_refresh    ["order_id"]         —               _tim
 
 ## Staged loads
 
-A load writes as it goes, so a run that fails partway leaves files and rows behind,
-and a full refresh that fails leaves a half-empty table. With `--staged-dir`, a load
-writes only to staging, and nothing reaches a reader until you publish it:
+Use staged loads to defer file uploads and warehouse append or full-refresh
+writes until you publish them. Give each load a new or empty private directory
+with `--staged-dir`.
 
 ```bash
 dogsled load run --staged-dir /tmp/orders-staged --dest postgres ... < orders.jsonl
@@ -297,18 +297,21 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
   staged, and a table that holds extra rows from a rerun of one attempt. It holds only
   the columns the loader writes, so a target column with a default, an identity or a
   generation expression loads as it does without staging.
-- `merge` streams and file copies load as they always have.
+- `merge` streams and file copies write directly. Keep each stream's load strategy fixed for the attempt.
 - `dogsled load discard` drops the staging instead, and removes the manifest, so a
   later `publish` finds nothing to publish. It marks the manifest incomplete first, so a
-  discard that stops part way blocks a later `publish` too.
+  discard that stops part way blocks a later `publish` too. If the pipeline
+  reports a retained staging directory after a failed discard, run `load discard`
+  there with the same destination options. Wait for the load process to exit before discarding.
 
 `publish` and `discard` take the destination flags of the run. Staged loads support
 `local`, `gcs`, `s3` and `postgres`, and refuse other destinations. A staged load
 stops, with nothing published, before its files or buffered rows would leave less than
-8 GiB of free disk (`--staged-disk-reserve`), or once publishing could not finish before
-`--staged-deadline`. A role that may not create tables loads straight into the target,
-with a warning. A later staged load into the same schema drops staging tables more
-than three days old.
+8 GiB of free disk (`--staged-disk-reserve`), or when its publish estimate exceeds the
+time left before `--staged-deadline`. The loader estimates time during staging.
+Use fenced publish to control when new units start. A role that may not create
+tables loads straight into the target with a warning. A later staged load into
+the same schema drops staging tables more than three days old.
 
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's
