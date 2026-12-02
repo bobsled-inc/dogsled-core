@@ -133,6 +133,8 @@ export async function publishStagedLoad(
   };
   let outcome: PublishOutcome;
   if (isDatabaseDestConfig(config)) {
+    // The client takes its request timeout when it is created, so the wait is set once, from the
+    // time left when publish starts.
     outcome = await withDatabaseDestination(
       config,
       dependencies,

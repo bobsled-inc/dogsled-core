@@ -315,8 +315,10 @@ Each warehouse publishes its own way. A publish that fails after it sent its com
 reads the staging table again, and an empty one counts as published, so the run is not
 loaded twice. A failed drop of the staging table after the commit is logged and does
 not fail the publish. BigQuery and Snowflake leave an empty table, which expires or falls
-to a later sweep; Databricks and ClickHouse can leave published rows in it, and the next
-run of the same attempt drops it and makes it again (below). A replace of a
+to a later sweep; Databricks and ClickHouse can leave published rows in it. A leftover
+usually goes with the sweep of a later staged load, which drops staging tables more than
+three days old, and the next run of the same attempt would drop it and make it again
+(below). A replace of a
 drifted Snowflake target is the exception (below). If the warehouse cannot say whether a
 publish committed, and staging cannot be read either, the publish fails, and the next run
 may load the same rows again.
@@ -366,16 +368,23 @@ may load the same rows again.
   table is dropped, so a rerun does not swap back. A move that fails after it may have run
   is settled by reading staging: an append has moved everything when staging is empty.
   Dropping staging after the last move only logs when it fails. Publish counts staging
-  first: a full refresh needs the run's count, an append at most that, and an empty table
-  moves nothing. A new run that finds its staging table already there, left by an earlier
-  try of the same attempt, drops it and makes it again. Publish is not one
+  first. A full refresh of a `MergeTree` or `SharedMergeTree` table needs the run's
+  count. Every other table refuses only more than the run's: a rerun of an append finds
+  fewer once some partitions moved, and the engines that merge rows
+  (`ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, the collapsing ones)
+  collapse them as they arrive, so their staging can hold fewer rows than the run staged.
+  An empty table moves nothing. A new run that finds its staging table already there, left
+  by an earlier try of the same attempt, drops it and makes it again. It first gives the
+  target its own comment back if a swap marker on it names that table, even when the table
+  is already gone. Publish is not one
   transaction: REPLACE slices are deleted before their new rows move in, and partitions
   appear one at a time, so readers can see a slice missing, or old and new partitions
   together, until publish ends. A move that fails on a later partition (a lock timeout,
   back-pressure from inserts, or `max_parts_to_move`) leaves the earlier partitions
   published, and the next run loads them again. Publish statements wait up to ten minutes
   for a reply, less when `--staged-deadline` is nearer, so a slow move is not given up
-  while the server still works on it. A target loads directly, with a warning, when it feeds a
+  while the server still works on it. The wait is set once, when publish starts, from the
+  time then left. A target loads directly, with a warning, when it feeds a
   materialized view (moved parts fire no view), is replicated, has an engine other than
   a `MergeTree` one, or when the user lacks a privilege that publish needs on the target
   or on the staging table: `SELECT`, `INSERT`, `CREATE TABLE`, `DROP TABLE`,

@@ -549,6 +549,33 @@ describe('ClickHouse staged loads', () => {
     );
   });
 
+  it('gives the target its own comment back when a swap marker outlives the staging table', async () => {
+    const fake = fakeClickHouse();
+    await fake.destination.initialize();
+    // An earlier try swapped and dropped the old table, then stopped before it gave the comment
+    // back: the marker names a staging table that is gone.
+    fake.tables.get('orders')!.comment = exchangeComment(STAGING, 'kept');
+    expect(fake.tables.has(STAGING)).toBe(false);
+    await fake.destination.prepareStagingTable(ref, columns);
+    expect(fake.tables.get('orders')!.comment).toBe('kept');
+
+    // The new run swaps, because the marker no longer says that a swap already happened.
+    fake.tables.get(STAGING)!.partitions = ['202610', '202611'];
+    await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh', rows: 20 }));
+    expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toHaveLength(1);
+  });
+
+  it('loads straight into the target when the user cannot give the comment back', async () => {
+    const fake = fakeClickHouse();
+    await fake.destination.initialize();
+    fake.tables.get('orders')!.comment = exchangeComment(STAGING, 'kept');
+    fake.accessDenied.add(`ALTER TABLE ${TARGET_SQL} MODIFY COMMENT`);
+    await expect(fake.destination.prepareStagingTable(ref, columns)).rejects.toBeInstanceOf(
+      StagingNotPermittedError
+    );
+    expect(created(fake)).toBe(false);
+  });
+
   it('fails with its own error when staging cannot be read again after a failed move', async () => {
     const { logger, warn } = fakeLogger();
     const fake = fakeClickHouse({ logger });
@@ -691,6 +718,67 @@ describe('ClickHouse staged loads', () => {
     );
     expect((await fake.destination.publishStagedTable(unit({ rows: 20 }))).rowsAffected).toBe(10);
     expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it.each(['SummingMergeTree', 'ReplacingMergeTree', 'CollapsingMergeTree'])(
+    'publishes a full refresh of a %s table whose rows collapsed in staging',
+    async (engine) => {
+      const fake = fakeClickHouse({ engine });
+      await staged(fake);
+      // 1,000 rows went in, and the engine collapsed them to 4 as they arrived.
+      fake.tables.get(STAGING)!.rows = 4;
+      const published = await fake.destination.publishStagedTable(
+        unit({ strategy: 'full_refresh', rows: 1000 })
+      );
+      expect(published.rowsAffected).toBe(4);
+      expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toHaveLength(
+        1
+      );
+      expect(fake.tables.has(STAGING)).toBe(false);
+    }
+  );
+
+  it('finishes the swap of a collapsing table on a rerun, although its target merged further', async () => {
+    const fake = fakeClickHouse({ engine: 'SummingMergeTree' });
+    await staged(fake);
+    fake.tables.get(STAGING)!.rows = 4;
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh', rows: 1000 }));
+    // The target is the table that staging was, and a merge has taken it from 4 rows to 3.
+    fake.tables.get('orders')!.rows = 3;
+    const rerun = await fake.destination.publishStagedTable(
+      unit({ strategy: 'full_refresh', rows: 1000 })
+    );
+    expect(rerun.rowsAffected).toBe(3);
+    expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toHaveLength(1);
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it.each(['SummingMergeTree', 'ReplacingMergeTree'])(
+    'refuses a full refresh of a %s table whose staging holds more rows than the run staged',
+    async (engine) => {
+      const fake = fakeClickHouse({ engine });
+      await staged(fake);
+      await expect(
+        fake.destination.publishStagedTable(unit({ strategy: 'full_refresh', rows: 10 }))
+      ).rejects.toThrow(/holds 20 rows, but the run staged 10, so nothing was published/);
+      expect(
+        fake.statements.some(
+          (statement) => statement.startsWith('EXCHANGE') || statement.includes('PARTITION')
+        )
+      ).toBe(false);
+      expect(fake.tables.has(STAGING)).toBe(true);
+    }
+  );
+
+  it("still needs the run's count for a full refresh of a SharedMergeTree table", async () => {
+    const fake = fakeClickHouse({ engine: 'SharedMergeTree' });
+    await staged(fake);
+    fake.tables.get(STAGING)!.rows = 4;
+    await expect(
+      fake.destination.publishStagedTable(unit({ strategy: 'full_refresh', rows: 1000 }))
+    ).rejects.toThrow(/holds 4 rows, but the run staged 1000, so nothing was published/);
+    expect(fake.statements.some((statement) => statement.startsWith('EXCHANGE'))).toBe(false);
   });
 
   it('loads straight into a target that feeds materialized views', async () => {

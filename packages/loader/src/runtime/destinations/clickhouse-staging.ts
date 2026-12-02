@@ -12,10 +12,14 @@
  *
  * A staging table that exists when a new run first prepares it is dropped and made again: the
  * attempt fixes its name, so it is a leftover of an earlier try, which can still carry a swap
- * marker or the comment that says a delete is done, and no count of rows shows that. Before a
- * publish moves anything, staging is counted. A full refresh needs the run's count, and an append
- * at most that: a rerun after some partitions moved finds fewer. Nothing staged moves nothing, as
- * a swap or a replace by partitions would empty the target.
+ * marker or the comment that says a delete is done, and no count of rows shows that. The marker
+ * can outlive the table, so the target gets its own comment back whenever the marker names this
+ * staging name. Before a publish moves anything, staging is counted. A full refresh of a MergeTree
+ * or SharedMergeTree table needs the run's count. Any other table refuses only more than the
+ * run's: a rerun of an append finds fewer once some partitions moved, and the other MergeTree
+ * engines (Replacing, Summing, Aggregating, Collapsing) merge rows as they arrive, so their
+ * staging can hold fewer rows than the run staged. Nothing staged moves nothing, as a swap or a
+ * replace by partitions would empty the target.
  *
  * A move that fails after it may have run, as a lost reply does, is settled by reading staging
  * again: an append has moved everything when staging is empty. After an EXCHANGE, staging holds the
@@ -64,6 +68,12 @@ export const SLICES_DELETED_COMMENT = 'dogsled: REPLACE slices deleted';
 const EXCHANGE_PREFIX = 'dogsled-exchange:';
 /** Only a MergeTree-family engine (`MergeTree`, `ReplacingMergeTree`, ...) has partitions to move. */
 const MERGE_TREE = /MergeTree$/;
+/**
+ * Engines whose staging table keeps every row it is given, so a full refresh counts the run's rows
+ * there. Staging takes the target's engine, and the others collapse rows as they arrive
+ * (`optimize_on_insert`) and as they merge.
+ */
+const EXACT_COUNT_ENGINES = new Set(['MergeTree', 'SharedMergeTree']);
 /**
  * What staged publish asks of the user, by ClickHouse's privilege names, from its sources
  * (InterpreterAlterQuery.cpp and InterpreterRenameQuery.cpp): `MOVE PARTITION ... TO TABLE` needs
@@ -160,8 +170,14 @@ export class ClickHouseStagingDestination
     const target = sanitizeTableName(ref.table);
     const staging = this.qualified(database, ref.staging);
     const tables = await this.tables(database, [target, ref.staging]);
-    if (tables.has(ref.staging) && !this.prepared.has(ref.staging)) {
-      await this.dropLeftover(database, target, ref.staging, tables.get(target)?.comment ?? '');
+    if (!this.prepared.has(ref.staging)) {
+      await this.dropLeftover(
+        database,
+        target,
+        ref.staging,
+        tables.get(target)?.comment ?? '',
+        tables.has(ref.staging)
+      );
       tables.delete(ref.staging);
     }
     this.prepared.add(ref.staging);
@@ -210,29 +226,33 @@ export class ClickHouseStagingDestination
   }
 
   /**
-   * A staging table that exists when a new run first prepares it is a leftover of an earlier try
-   * of the same attempt, which fixes the name. A drop that failed after a publish left it: with the
-   * rows that a replace by partitions copied, with the old rows of a swap, or with the comment that
-   * says an append deleted its REPLACE slices. A new load starts from nothing, so it goes. If the
-   * try swapped, the marker on the target says staging holds the old table; the target gets its own
-   * comment back first, or this run's publish would read the marker as a swap already done.
+   * The first time a run prepares a staging name, it clears what an earlier try of the same
+   * attempt left, since the attempt fixes the name. A drop that failed after a publish left the
+   * table: with the rows that a replace by partitions copied, with the old rows of a swap, or with
+   * the comment that says an append deleted its REPLACE slices. It goes, so the load starts from
+   * nothing. A swap's marker on the target can outlive the table: the drop worked and giving the
+   * comment back failed, or the process died between the two. So the target gets its own comment
+   * back whenever the marker names this staging name, whether or not the table is still there, or
+   * this run's publish would read the marker as a swap already done and drop the new rows.
    */
   private async dropLeftover(
     database: string,
     target: string,
     staging: string,
-    targetComment: string
+    targetComment: string,
+    tableExists: boolean
   ): Promise<void> {
     try {
       const swapped = parseExchangeComment(targetComment);
       if (swapped?.staging === staging) {
         await this.comment(this.qualified(database, target), swapped.original);
       }
-      await this.run(`DROP TABLE IF EXISTS ${this.qualified(database, staging)}`);
+      if (tableExists) await this.run(`DROP TABLE IF EXISTS ${this.qualified(database, staging)}`);
     } catch (error) {
       if (!isClickHousePermissionDenied(error)) throw error;
       throw new StagingNotPermittedError(
-        `The ClickHouse user cannot drop the staging table ${staging} that an earlier try left.`,
+        `The ClickHouse user cannot clear what an earlier try left: the staging table ${staging}, ` +
+          `or the swap marker on ${database}.${target}.`,
         { cause: error }
       );
     }
@@ -295,17 +315,19 @@ export class ClickHouseStagingDestination
       `SELECT count() AS staged FROM ${swapped?.staging === unit.staging ? qualifiedTarget : qualifiedStaging}`
     );
     const staged = Number(counted[0]?.['staged'] ?? 0);
-    if (unit.strategy === 'full_refresh') {
-      if (staged === 0 && swapped?.staging !== unit.staging) {
-        // Nothing is staged, and a swap or a replace by partitions would empty the target.
-        await this.dropStagingAfterPublish(database, unit.staging);
-        return { rowsAffected: unit.rows ?? 0 };
-      }
-      // A full refresh leaves its rows where the count reads them, so the count is the run's.
+    if (unit.strategy === 'full_refresh' && staged === 0 && swapped?.staging !== unit.staging) {
+      // Nothing is staged, and a swap or a replace by partitions would empty the target.
+      await this.dropStagingAfterPublish(database, unit.staging);
+      return { rowsAffected: unit.rows ?? 0 };
+    }
+    // A full refresh of a plain MergeTree leaves its rows where the count reads them, so the count
+    // is the run's. Any other table can hold fewer: an append moves partitions out of staging, and
+    // the other engines collapse rows as they arrive and as they merge. More than the run staged is
+    // wrong for all of them.
+    const targetEngine = (targetInfo ?? stagingInfo).engine;
+    if (unit.strategy === 'full_refresh' && EXACT_COUNT_ENGINES.has(targetEngine)) {
       assertStagedRows(unit, staged);
     } else if (unit.rows !== undefined && staged > unit.rows) {
-      // An append moves partitions out of staging, so a rerun finds fewer rows than the run
-      // staged. More means rows that the run did not stage.
       assertStagedRows(unit, staged);
     }
 
