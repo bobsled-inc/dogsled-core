@@ -299,7 +299,8 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
   generation expression loads as it does without staging.
 - `merge` streams and file copies load as they always have.
 - `dogsled load discard` drops the staging instead, and removes the manifest, so a
-  later `publish` finds nothing to publish.
+  later `publish` finds nothing to publish. It marks the manifest incomplete first, so a
+  discard that stops part way blocks a later `publish` too.
 
 `publish` and `discard` take the destination flags of the run. Staged loads support
 `local`, `gcs`, `s3` and `postgres`, and refuse other destinations. A staged load
@@ -313,7 +314,7 @@ Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's
 state, a PostgreSQL `change_tracking` slot included, then moves only when publish
 saves it, for every kind of source. A staged run that stops for disk or time reports
-it in `result.errors` with the code `staging_disk_full` or `staging_deadline` and a
+it in `result.errors` with the code `STAGING_DISK_FULL` or `STAGING_DEADLINE` and a
 message that says nothing was published. With several destinations, the run also stops
 when the capture of the extracted rows would leave less than 8 GB free. `staged` takes
 `diskReserveBytes` to change that reserve for every loader and for the capture, for

@@ -8,13 +8,14 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
-import type { LoadResult, StagingDestination } from '../destinations/database.js';
+import type { StagingDestination } from '../destinations/database.js';
 import type { FileDestination } from '../destinations/types.js';
 import { FILE_PUBLISH_LANES, TABLE_PUBLISH_LANES } from './limits.js';
 import {
   STAGED_FILES_FOLDER,
   STAGED_MANIFEST_FILE,
   stagedFilePath,
+  writeStagedManifest,
   type StagedFile,
   type StagedManifest,
   type StagedTable,
@@ -205,13 +206,15 @@ export async function publishStagedTables(
     options.gate ?? openGate,
     async (table: StagedTable & LaneUnit) => {
       const started = now();
-      const loaded: LoadResult = await destination.publishStagedTable(table);
+      // A retry that finds an earlier commit has nothing left to move and reports no rows, so the
+      // unit reports what the run staged.
+      await destination.publishStagedTable(table);
       const unit = {
         unit: table.unit,
         stream: table.stream,
         target: `${table.schema}.${table.table}`,
         bytes: table.bytes,
-        rows: loaded.rowsAffected,
+        rows: table.rows,
         ms: now() - started,
       };
       published.push(unit);
@@ -227,12 +230,18 @@ export async function publishStagedTables(
  * so a later publish finds nothing to publish instead of reporting success for files and tables
  * that are gone. Every table is tried even when one fails; the first failure is thrown at the end,
  * with the manifest kept, so a second discard still knows what to drop.
+ *
+ * The manifest is marked incomplete before anything goes. Publish refuses an incomplete manifest,
+ * so a discard that stops part way, by a failed drop or a dead process, cannot leave a manifest
+ * that publish still trusts while some of its tables or files are gone: publish would read each
+ * missing one as already published, publish the rest, and report success.
  */
 export async function discardStaged(
   dir: string,
   manifest: StagedManifest | undefined,
   destination: StagingDestination | undefined
 ): Promise<{ droppedTables: number }> {
+  if (manifest?.complete) await writeStagedManifest(dir, { ...manifest, complete: false });
   let droppedTables = 0;
   let firstFailure: unknown;
   if (manifest && destination) {

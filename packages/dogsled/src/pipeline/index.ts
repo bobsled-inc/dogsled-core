@@ -39,6 +39,7 @@ import { resolvePipelineEmbed } from './embed.js';
 import { createPipelineRedactor } from './redaction.js';
 import { prepareInvocationState, readInvocationState } from './invocation-state.js';
 import { resolveDefaultPipelineRunProject } from './resolve-project.js';
+import { publicStopCode } from './staged-codes.js';
 import { prepareStagedRun, validateStagedOptions, type StagedPipelineRun } from './staged-run.js';
 import { expandInputMatrix } from '../runner/config/input-matrix.js';
 
@@ -51,11 +52,8 @@ import type {
   DogsledConfig,
 } from '../runner/config/schema.js';
 export { HOST_EMBEDDING_TOKEN_ENV, HOST_EMBEDDING_URL_ENV } from '@bobsled-inc/protocol';
-export {
-  STAGED_DESTINATIONS as STAGED_DESTINATION_TYPES,
-  STAGING_DEADLINE,
-  STAGING_DISK_FULL,
-} from '@bobsled-inc/loader';
+export { STAGED_DESTINATIONS as STAGED_DESTINATION_TYPES } from '@bobsled-inc/loader';
+export { STAGING_DEADLINE, STAGING_DISK_FULL } from './staged-codes.js';
 export type {
   RunProjectPipelineStagedOptions,
   StagedDestinationSummary,
@@ -293,7 +291,7 @@ export async function runProjectPipeline(
 
     if (stagedStop) {
       errors.push({
-        code: stagedStop.code,
+        code: publicStopCode(stagedStop.code),
         message: redact(stagedStop.message),
         stage: stagedStop.stage,
       });

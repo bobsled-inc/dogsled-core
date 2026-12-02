@@ -9,7 +9,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runDatabaseLoader, runFileLoader } from '../../../src/commands/run.js';
 import { resolveStagedRunOptions } from '../../../src/commands/run-options.js';
 import { discardStagedLoad, publishStagedLoad } from '../../../src/commands/staged-commands.js';
-import { DEFAULT_STAGED_DISK_RESERVE_BYTES } from '../../../src/runtime/staged/manifest.js';
+import {
+  DEFAULT_STAGED_DISK_RESERVE_BYTES,
+  readStagedManifest,
+} from '../../../src/runtime/staged/manifest.js';
 import { formatBytes, STAGING_DISK_FULL } from '../../../src/runtime/staged/limits.js';
 import { StagingWarehouse } from '../../helpers/staging-warehouse.js';
 import { BufferingWritable } from '../../helpers/stream.js';
@@ -397,6 +400,63 @@ describe('staged database loads', () => {
     // The tables are gone, so publish used to read each as already published and exit 0.
     await expect(publish(warehouse)).rejects.toThrow(/holds no manifest/);
     expect(warehouse.rows('public', 'orders')).toHaveLength(0);
+  });
+
+  it('marks the manifest incomplete before it drops anything, and a discard that stops part way blocks a publish', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [
+      schema('orders'),
+      ...records('orders', 3),
+      schema('users'),
+      ...records('users', 3),
+    ]);
+    const drop = warehouse.dropStagingTable.bind(warehouse);
+    const seen: boolean[] = [];
+    let drops = 0;
+    warehouse.dropStagingTable = async (ref) => {
+      drops += 1;
+      seen.push((await readStagedManifest(stagedDir))!.complete);
+      if (drops === 2) throw new Error('drop failed');
+      await drop(ref);
+    };
+    await expect(discard(warehouse)).rejects.toThrow('drop failed');
+    // The first table is gone and the second is not. Publish must not read the gone one as
+    // published, publish the other, and report success.
+    expect(seen).toEqual([false, false]);
+    await expect(publish(warehouse)).rejects.toThrow(/did not finish/);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(0);
+    expect(warehouse.rows('public', 'users')).toHaveLength(0);
+
+    // The manifest is still there, so a second discard drops the table that is left.
+    warehouse.dropStagingTable = drop;
+    expect(await discard(warehouse)).toBe(0);
+    await expect(publish(warehouse)).rejects.toThrow(/holds no manifest/);
+  });
+
+  it('reports the rows the run staged for a table that an earlier publish already moved', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders'), ...records('orders', 3)]);
+    const events = async () => {
+      const stdout = new BufferingWritable();
+      await publishStagedLoad(
+        config,
+        { dir: stagedDir },
+        {
+          createDatabaseDestination: () => warehouse,
+          stdout,
+          stderr: new BufferingWritable(),
+        }
+      );
+      return stdout
+        .toString()
+        .split('\n')
+        .filter(Boolean)
+        .map((entry) => JSON.parse(entry) as { type: string; rows?: number });
+    };
+    expect((await events()).find((event) => event.type === 'DONE')?.rows).toBe(3);
+    // The second publish finds the staging table gone and moves nothing, but the table still
+    // holds the rows of the run.
+    expect((await events()).find((event) => event.type === 'DONE')?.rows).toBe(3);
   });
 
   it('never empties a fully refreshed target before publish', async () => {

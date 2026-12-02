@@ -354,7 +354,7 @@ export interface RunProjectPipelineStagedOptions {
   /**
    * Bytes of disk the run leaves free. Its staged files, its buffered warehouse rows and, with
    * several destinations, the capture of the extracted rows each stop before they would leave
-   * less, and the run fails with `staging_disk_full`. Default: 8 GiB. Set it to what fits the
+   * less, and the run fails with `STAGING_DISK_FULL`. Default: 8 GiB. Set it to what fits the
    * machine's disk.
    */
   diskReserveBytes?: number;

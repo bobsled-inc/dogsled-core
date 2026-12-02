@@ -9,7 +9,11 @@ import { PassThrough } from 'node:stream';
 import { formatBytes } from '@bobsled-inc/loader';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { runProjectPipeline } from '../../../src/pipeline/index.js';
+import {
+  runProjectPipeline,
+  STAGING_DEADLINE,
+  STAGING_DISK_FULL,
+} from '../../../src/pipeline/index.js';
 
 const tempDirs: string[] = [];
 
@@ -436,7 +440,7 @@ describe('staged runs through runProjectPipeline', () => {
     const result = await run(makeProject(LANDING, ['landing']), spawn);
     expect(result.status).toBe('failure');
     expect(result.staged).toBeUndefined();
-    expect(result.errors).toEqual([{ code: 'staging_disk_full', message, stage: 'load' }]);
+    expect(result.errors).toEqual([{ code: 'STAGING_DISK_FULL', message, stage: 'load' }]);
   });
 
   it('returns a staged load that stopped for time in plain words', async () => {
@@ -456,7 +460,12 @@ describe('staged runs through runProjectPipeline', () => {
     });
     const result = await run(makeProject(LANDING, ['landing']), spawn);
     expect(result.status).toBe('failure');
-    expect(result.errors).toEqual([{ code: 'staging_deadline', message, stage: 'load' }]);
+    expect(result.errors).toEqual([{ code: 'STAGING_DEADLINE', message, stage: 'load' }]);
+  });
+
+  it('names a stop with codes in the style of the other errors, and exports them', () => {
+    expect(STAGING_DISK_FULL).toBe('STAGING_DISK_FULL');
+    expect(STAGING_DEADLINE).toBe('STAGING_DEADLINE');
   });
 
   it('returns the stop of one destination of a fan-out in plain words', async () => {
@@ -470,7 +479,7 @@ describe('staged runs through runProjectPipeline', () => {
     });
     const result = await run(makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']), spawn);
     expect(result.status).toBe('failure');
-    expect(result.errors[0]).toEqual({ code: 'staging_disk_full', message, stage: 'load' });
+    expect(result.errors[0]).toEqual({ code: 'STAGING_DISK_FULL', message, stage: 'load' });
     expect(spawned.some((entry) => entry.kind === 'publish')).toBe(false);
   });
 
@@ -484,7 +493,7 @@ describe('staged runs through runProjectPipeline', () => {
     );
     expect(result.status).toBe('failure');
     expect(result.errors).toHaveLength(1);
-    expect(result.errors[0]).toMatchObject({ code: 'staging_disk_full', stage: 'extract' });
+    expect(result.errors[0]).toMatchObject({ code: 'STAGING_DISK_FULL', stage: 'extract' });
     expect(result.errors[0]!.message).toMatch(
       /rows this run extracted need more disk.*Nothing was published/
     );
@@ -504,7 +513,7 @@ describe('staged runs through runProjectPipeline', () => {
     );
     expect(result.status).toBe('failure');
     expect(killed).toContain('extract');
-    expect(result.errors[0]).toMatchObject({ code: 'staging_disk_full', stage: 'extract' });
+    expect(result.errors[0]).toMatchObject({ code: 'STAGING_DISK_FULL', stage: 'extract' });
     expect(spawned.some((entry) => entry.kind === 'run')).toBe(false);
   });
 
@@ -556,7 +565,7 @@ describe('staged runs through runProjectPipeline', () => {
       {},
       { freeDiskBytes: free }
     );
-    expect(stopped.errors[0]).toMatchObject({ code: 'staging_disk_full', stage: 'extract' });
+    expect(stopped.errors[0]).toMatchObject({ code: 'STAGING_DISK_FULL', stage: 'extract' });
 
     const allowed = harness();
     const result = await run(

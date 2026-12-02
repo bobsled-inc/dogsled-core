@@ -37,15 +37,15 @@ export interface PipelineRunMetrics {
 
 export interface PipelineRunError {
   /**
-   * `staging_disk_full` and `staging_deadline` (`STAGING_DISK_FULL` and `STAGING_DEADLINE`) mean
-   * a staged run stopped for disk or time before it published anything; the message says why.
+   * `STAGING_DISK_FULL` and `STAGING_DEADLINE` mean a staged run stopped for disk or time before
+   * it published anything; the message says why.
    */
   code:
     | 'PIPELINE_FAILED'
     | 'RUNTIME_ERROR'
     | 'STATE_READ_FAILED'
-    | 'staging_disk_full'
-    | 'staging_deadline';
+    | 'STAGING_DISK_FULL'
+    | 'STAGING_DEADLINE';
   message: string;
   stage?: PipelineExecutionStage;
   resource?: string;
