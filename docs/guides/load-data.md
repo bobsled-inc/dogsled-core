@@ -313,13 +313,16 @@ than three days old.
 
 Each warehouse publishes its own way. A publish that fails after it sent its commit
 reads the staging table again, and an empty one counts as published, so the run is not
-loaded twice. Dropping the staging table after the commit never fails a publish:
-a failed drop is logged, and the empty table expires or falls to a later sweep.
+loaded twice. A failed drop of the staging table after the commit is logged and does
+not fail the publish: the empty table expires or falls to a later sweep. A replace of a
+drifted Snowflake target is the exception (below). If the warehouse cannot say whether a
+publish committed, and staging cannot be read either, the publish fails, and the next run
+may load the same rows again.
 
 - **BigQuery.** The staging table takes the stream's columns but no partitions, so a
   staging load never meets the limit of 4,000 changed partitions per job, and it
   expires after three days. Publish within that time: a later publish finds no staging
-  table, reads it as published, and reports no rows. Publish runs one transaction that
+  table, reads it as published, and reports the rows the run staged. Publish runs one transaction that
   truncates the target for a full refresh, inserts the staged rows and empties staging.
   Each try sends the script under one job ID, so a resend after a lost reply meets the
   same job, and BigQuery runs it once. The transaction also does nothing when staging is
