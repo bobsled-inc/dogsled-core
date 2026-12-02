@@ -45,6 +45,8 @@ export interface CreateDatabaseDestinationOptions {
   queryTag?: string;
   /** Trusted physical warehouse override for a materialized Snowflake destination. */
   destinationWarehouse?: string;
+  /** How long a statement may wait for its reply, in ms. Only ClickHouse takes it. */
+  requestTimeoutMs?: number;
   /**
    * When the attempt must have published by. It bounds how long a failed publish waits for its
    * job before it cancels it. BigQuery only.
@@ -202,8 +204,9 @@ export async function createDefaultDatabaseDestination(
   }
 
   if (config.dest === 'databricks') {
-    const { DatabricksDestination } = await import('../runtime/destinations/databricks.js');
-    return new DatabricksDestination({
+    const { DatabricksStagingDestination } =
+      await import('../runtime/destinations/databricks-staging.js');
+    return new DatabricksStagingDestination({
       serverHostname: config.serverHostname,
       httpPath: config.httpPath,
       accessToken: config.accessToken,
@@ -236,8 +239,9 @@ export async function createDefaultDatabaseDestination(
   }
 
   if (config.dest === 'clickhouse') {
-    const { ClickHouseDestination } = await import('../runtime/destinations/clickhouse.js');
-    return new ClickHouseDestination({
+    const { ClickHouseStagingDestination } =
+      await import('../runtime/destinations/clickhouse-staging.js');
+    return new ClickHouseStagingDestination({
       host: config.host,
       port: config.port,
       database: config.database,
@@ -246,6 +250,7 @@ export async function createDefaultDatabaseDestination(
       ssl: config.ssl,
       vectorIndex: config.vectorIndex,
       logger: options?.logger,
+      requestTimeoutMs: options?.requestTimeoutMs,
     });
   }
 
