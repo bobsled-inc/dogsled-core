@@ -714,6 +714,14 @@ export async function runDatabaseLoader(
               message.schema.columns,
               streamTableOwnershipMarkerOverrides.get(safeStream)
             );
+            await stagedTables?.prepare(
+              targetSchema,
+              safeStream,
+              message.stream,
+              loadStrategy,
+              message.schema.columns,
+              streamTableOwnershipMarkerOverrides.get(safeStream)
+            );
           } catch (error) {
             throw formatDatabaseError(error, rawConfig.dest, safeStream, message.schema.columns);
           }
