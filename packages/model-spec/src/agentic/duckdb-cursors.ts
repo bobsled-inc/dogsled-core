@@ -1,5 +1,6 @@
 import { AgenticCursorKeySchema, CursorRecordSchema, updateCursorRecord } from './cursor.js';
 import type {
+  AgenticRetryEntry,
   AgenticCursorStore,
   AgenticCursorKey,
   AgenticCursorValues,
@@ -33,9 +34,10 @@ export function createDuckDbCursorStore(
     signature: string,
     runId: string,
     values?: AgenticCursorValues,
-    previousRunId?: string
+    previousRunId?: string,
+    retry?: AgenticRetryEntry[]
   ) =>
-    operation(async (db) => {
+    operation(async (db): Promise<CursorRecord> => {
       await db.run(`CREATE SCHEMA IF NOT EXISTS ${q(PUBLICATION_SCHEMA)}`);
       await db.run(
         `CREATE TABLE IF NOT EXISTS ${table} (key VARCHAR PRIMARY KEY, record VARCHAR NOT NULL)`
@@ -47,24 +49,26 @@ export function createDuckDbCursorStore(
         const previous = rows.length
           ? CursorRecordSchema.parse(JSON.parse(String(rows[0]!.record)))
           : null;
-        const next = updateCursorRecord(previous, signature, runId, values, previousRunId);
+        const next = updateCursorRecord(previous, signature, runId, values, previousRunId, retry);
         await db.query(
           `INSERT INTO ${table} VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET record = excluded.record`,
           [hash, JSON.stringify(next)]
         );
         await db.run('COMMIT');
-        return next.values;
+        return next;
       } catch (error) {
         await db.run('ROLLBACK');
         throw error;
       }
     });
   return {
-    supersede: (key, signature, previousRunId, runId) =>
-      mutate(key, signature, runId, undefined, previousRunId),
-    begin: (key, signature, runId) => mutate(key, signature, runId),
-    async commit(key, signature, runId, values) {
-      await mutate(key, signature, runId, values);
+    supersede: async (key, signature, previousRunId, runId) =>
+      (await mutate(key, signature, runId, undefined, previousRunId)).values,
+    begin: async (key, signature, runId) => (await mutate(key, signature, runId)).values,
+    // Reserving again for the owner changes nothing and returns the list that it holds.
+    retries: async (key, signature, runId) => (await mutate(key, signature, runId)).retry ?? [],
+    async commit(key, signature, runId, values, retry) {
+      await mutate(key, signature, runId, values, undefined, retry ?? []);
     },
   };
 }

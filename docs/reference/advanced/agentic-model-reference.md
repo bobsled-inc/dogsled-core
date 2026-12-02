@@ -129,7 +129,7 @@ default. For more information, see [Rows that fail](#rows-that-fail).
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
 | `on_row_failure`  | `skip` (default) leaves a failed row out and publishes the rest. `stop` stops the run, as before.         |
 | `max_failed_rows` | The most rows that may fail in one step: a count such as `20`, or a percentage such as `"10%"` (default). |
-| `row_retry_runs`  | Reserved for incremental models, from 1 to 10. Default: 3.                                                |
+| `row_retry_runs`  | Incremental models: how many runs in a row a key may fail before it's given up, from 1 to 10. Default: 3. |
 
 ### How the caps work
 
@@ -225,9 +225,18 @@ is broken:
   and then resume with `--agent-resume --agent-retry-failed`, or raise
   `limits.max_failed_rows` and resume.
 
-Models with an incremental source still stop on a failed row, because the next run
-reads only rows past the cursor and wouldn't try the row again. When such a model sets
-`on_row_failure: skip`, the run prints a warning that says so.
+**Incremental models.** The next run of a model with an incremental source reads only rows
+past the cursor, so Dogsled saves the failed keys with the cursor, in the same write. The
+next run reads the new rows and the rows of those keys, and calls the executor only for
+them. A key that fails `row_retry_runs` runs in a row, 3 by default, is given up: later
+runs don't ask for it, and the warning says how many keys were given up. A given-up key
+comes back when its source row changes and its cursor moves past the last batch. A run
+stops with `too_many_failed_rows` before it publishes when the keys to carry would be
+more than 1,000 or 96 KiB.
+
+A host that can't read keys to retry, or a cursor store that can't save them, makes an
+incremental model stop on a failed row as before. The run then prints a warning that
+says why. The built-in host and cursor stores support both.
 
 To keep the earlier behavior, where one failed row stops the run, set the following:
 

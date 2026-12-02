@@ -12,12 +12,43 @@ export const AgenticCursorKeySchema = z
   })
   .strict();
 export type AgenticCursorKey = z.infer<typeof AgenticCursorKeySchema>;
+/** The most keys one cursor record carries to the next run. */
+export const AGENTIC_MAX_RETRY_ENTRIES = 1000;
+/** The most bytes those keys take as JSON. A warehouse cursor record is read up to 256 KiB and
+ * sent twice as a literal in one statement, so the list leaves room for both. */
+export const AGENTIC_MAX_RETRY_BYTES = 96 * 1024;
+/** One key that failed for good in the run that committed it, tried again by the next. */
+export const AgenticRetryEntrySchema = z
+  .object({
+    key: z
+      .record(
+        z.string().min(1).max(256),
+        z.union([z.string().max(4096), z.number().finite(), z.boolean()])
+      )
+      .refine((key) => Object.keys(key).length >= 1 && Object.keys(key).length <= 256),
+    /** Runs in a row in which the key failed. */
+    runs: z.number().int().min(1).max(10),
+    step_id: z.string().min(1).max(1024),
+    kind: z.string().min(1).max(64),
+    code: z.string().min(1).max(256),
+  })
+  .strict();
+export type AgenticRetryEntry = z.infer<typeof AgenticRetryEntrySchema>;
+export const AgenticRetryListSchema = z
+  .array(AgenticRetryEntrySchema)
+  .max(AGENTIC_MAX_RETRY_ENTRIES)
+  .refine(
+    (list) => Buffer.byteLength(JSON.stringify(list)) <= AGENTIC_MAX_RETRY_BYTES,
+    'The retry list is too large'
+  );
 export const CursorRecordSchema = z
   .object({
     signature: z.string().length(64),
     values: CursorValuesSchema,
     activeRun: z.string().max(1024).nullable(),
     committedRun: z.string().max(1024).nullable(),
+    /** Keys the committing run left out. Absent when there are none, as older records are. */
+    retry: AgenticRetryListSchema.min(1).optional(),
   })
   .strict();
 export type CursorRecord = z.infer<typeof CursorRecordSchema>;
@@ -38,11 +69,17 @@ export interface AgenticCursorStore {
     runId: string
   ): Promise<AgenticCursorValues>;
   begin(key: AgenticCursorKey, signature: string, runId: string): Promise<AgenticCursorValues>;
+  /** The keys the last committed run left to retry, read for the run that owns the key. Optional:
+   * without it, an incremental model stops on a row that fails for good. */
+  retries?(key: AgenticCursorKey, signature: string, runId: string): Promise<AgenticRetryEntry[]>;
+  /** Moves the cursor. A store with `retries` saves `retry` in the same atomic write, replacing
+   * the list; an empty or omitted list clears it. */
   commit(
     key: AgenticCursorKey,
     signature: string,
     runId: string,
-    values: AgenticCursorValues
+    values: AgenticCursorValues,
+    retry?: AgenticRetryEntry[]
   ): Promise<void>;
 }
 export function updateCursorRecord(
@@ -50,11 +87,14 @@ export function updateCursorRecord(
   signature: string,
   runId: string,
   values?: AgenticCursorValues,
-  previousRunId?: string
+  previousRunId?: string,
+  retry?: AgenticRetryEntry[]
 ): CursorRecord {
   z.string().length(64).parse(signature);
   z.string().min(1).max(1024).parse(runId);
   if (values) CursorValuesSchema.parse(values);
+  if (retry !== undefined && !values) throw new AgenticStateError('conflict');
+  const retried = retry?.length ? { retry: AgenticRetryListSchema.parse(retry) } : {};
   if (previousRunId !== undefined) {
     z.string().min(1).max(1024).parse(previousRunId);
     if (values || previousRunId === runId || !previous || previous.signature !== signature) {
@@ -88,14 +128,16 @@ export function updateCursorRecord(
         throw new AgenticStateError('conflict');
       }
     }
-    return { signature, values: next, activeRun: null, committedRun: runId };
+    return { signature, values: next, activeRun: null, committedRun: runId, ...retried };
   }
   if (previous?.committedRun === runId) return previous;
+  // A new owner keeps the list: it is what that run reads and then replaces.
   return {
     signature,
     values: previous?.values ?? {},
     activeRun: runId,
     committedRun: previous?.committedRun ?? null,
+    ...(previous?.retry ? { retry: previous.retry } : {}),
   };
 }
 /** Preserve sub-millisecond precision and reject ambiguous timestamp ordering. */

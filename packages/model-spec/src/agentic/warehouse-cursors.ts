@@ -11,7 +11,13 @@ import {
   publicationType,
 } from './sql-publication-dialect.js';
 import { AgenticCursorKeySchema, CursorRecordSchema, updateCursorRecord } from './cursor.js';
-import type { AgenticCursorStore, AgenticCursorKey, AgenticCursorValues } from './cursor.js';
+import type {
+  AgenticCursorStore,
+  AgenticCursorKey,
+  AgenticCursorValues,
+  AgenticRetryEntry,
+  CursorRecord,
+} from './cursor.js';
 import type { WarehouseCheckpointOptions } from './warehouse-state.js';
 import { AgenticStateError, digestAgenticState } from './state.js';
 
@@ -76,8 +82,9 @@ export function createWarehouseAgenticCursorStore(
     signature: string,
     runId: string,
     values?: AgenticCursorValues,
-    previousRunId?: string
-  ) => {
+    previousRunId?: string,
+    retry?: AgenticRetryEntry[]
+  ): Promise<CursorRecord> => {
     throwIfCancelled(options.signal);
     const runner = await openLimitedRunner(integration, options);
     try {
@@ -116,8 +123,8 @@ export function createWarehouseAgenticCursorStore(
       }
       const previous =
         raw === undefined ? null : CursorRecordSchema.parse(JSON.parse(raw as string));
-      const next = updateCursorRecord(previous, signature, runId, values, previousRunId);
-      if (JSON.stringify(next) === raw) return next.values;
+      const next = updateCursorRecord(previous, signature, runId, values, previousRunId, retry);
+      if (JSON.stringify(next) === raw) return next;
       const token = randomUUID();
       const expected =
         raw === undefined
@@ -142,7 +149,7 @@ export function createWarehouseAgenticCursorStore(
         }
         throw error;
       }
-      return next.values;
+      return next;
     } finally {
       await runner.close?.();
     }
@@ -183,11 +190,13 @@ export function createWarehouseAgenticCursorStore(
     }
   };
   return {
-    supersede: (key, signature, previousRunId, runId) =>
-      mutate(key, signature, runId, undefined, previousRunId),
-    begin: (key, signature, runId) => mutate(key, signature, runId),
-    async commit(key, signature, runId, values) {
-      await mutate(key, signature, runId, values);
+    supersede: async (key, signature, previousRunId, runId) =>
+      (await mutate(key, signature, runId, undefined, previousRunId)).values,
+    begin: async (key, signature, runId) => (await mutate(key, signature, runId)).values,
+    // Reserving again for the owner writes nothing and returns the list that it holds.
+    retries: async (key, signature, runId) => (await mutate(key, signature, runId)).retry ?? [],
+    async commit(key, signature, runId, values, retry) {
+      await mutate(key, signature, runId, values, undefined, retry ?? []);
     },
   };
 }

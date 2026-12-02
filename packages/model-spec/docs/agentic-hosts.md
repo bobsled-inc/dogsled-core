@@ -112,6 +112,11 @@ For custom input preparation, follow these rules:
   Return incremental rows ordered by the cursor field, including at least one row past
   the row or byte limit when more rows exist. Dogsled keeps the ordered prefix that
   fits.
+- If the host sets `incrementalRetryKeys: true`, it receives `context.incremental.retry_keys`,
+  a list of materialization-key values. Return the rows past the cursor and the rows whose
+  key columns equal one of those keys, whatever their cursor, in the same order and limits.
+  Quote the key columns and values for the dialect. Without this flag, an incremental model
+  stops on a row that fails for good.
 
 Source adapters show the executor the message of a `CommandError`, so keep those
 messages free of credentials and row data.

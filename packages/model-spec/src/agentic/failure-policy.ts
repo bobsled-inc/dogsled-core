@@ -63,9 +63,10 @@ export function resolveAgenticRowFailurePolicy(
 }
 
 /**
- * The policy of one invocation: the run option, else the model's limits, else the defaults. An
- * incremental cursor moves past the whole batch, so a skipped row of an incremental model would
- * never come back: such a model stops instead, and says so when skipping was asked for.
+ * The policy of one invocation: the run option, else the model's limits, else the defaults. The
+ * cursor of an incremental model moves past the whole batch, so such a model skips a row only
+ * when its host and cursor store can carry the row's key to the next run. Otherwise it stops,
+ * and says why when skipping was asked for.
  */
 export function agenticRunRowFailurePolicy(
   model: {
@@ -74,7 +75,8 @@ export function agenticRunRowFailurePolicy(
     sources: Record<string, { incremental?: unknown }>;
   },
   override: AgenticRowFailureMode | undefined,
-  isRunFailure: AgenticRowFailurePolicy['isRunFailure']
+  isRunFailure: AgenticRowFailurePolicy['isRunFailure'],
+  retry: { host: boolean; cursors: boolean } = { host: false, cursors: false }
 ): { policy: AgenticRowFailurePolicy; warnings: string[] } {
   if (override !== undefined && override !== 'skip' && override !== 'stop') {
     throw new AgenticStateError('limit', {
@@ -83,17 +85,18 @@ export function agenticRunRowFailurePolicy(
     });
   }
   const policy = resolveAgenticRowFailurePolicy(model.limits, { override, isRunFailure });
-  if (!Object.values(model.sources).some((source) => source.incremental)) {
+  const incremental = Object.values(model.sources).some((source) => source.incremental);
+  if (!incremental || policy.mode === 'stop' || (retry.host && retry.cursors)) {
     return { policy, warnings: [] };
   }
+  const missing = retry.host
+    ? 'its cursor store cannot save keys to retry'
+    : 'its host cannot read keys to retry (incrementalRetryKeys)';
   return {
     policy: { ...policy, mode: 'stop' },
-    warnings:
-      (override ?? model.limits.on_row_failure) === 'skip'
-        ? [
-            `Agentic model "${model.name}" reads incremental input, so a row that fails for good still stops the run. limits.on_row_failure: skip applies to models without incremental sources.`,
-          ]
-        : [],
+    warnings: [
+      `Agentic model "${model.name}" reads incremental input and ${missing}, so a row that fails for good stops the run instead of being tried again on the next run.`,
+    ],
   };
 }
 

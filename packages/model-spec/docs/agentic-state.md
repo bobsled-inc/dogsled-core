@@ -72,8 +72,28 @@ assignment does. With `skip`, the default, the coordinator leaves it out and kee
 unless its failure is run-level (`auth`, `cancellation`, `rate_limited`, or what
 `AgenticHost.isRunFailure` names) or its step reaches `too_many_failed_rows`. These rules
 read only saved state, so group commit and a resumed run decide as one command at a time
-does. Models with an incremental source use `stop` for now. With `stop`, the first terminal
-assignment stops the run, as before.
+does. With `stop`, the first terminal assignment stops the run, as before.
+
+An incremental model skips a row only when its host sets `incrementalRetryKeys` and its cursor
+store implements `retries`; otherwise it uses `stop` and returns a warning. At preparation the
+coordinator reads the retry list that the cursor record holds for the run that owns the key,
+passes its keys to the host as `context.incremental.retry_keys`, and freezes the list with the
+batch as `retry_carried` on `seal_work`. Rows of carried keys pass the cursor filter and never
+move the cursor down. When the run commits its cursor, it passes the next list to
+`AgenticCursorStore.commit` as a fifth argument, worked out only from the frozen run: each key
+that failed this run, with `runs` one more than its carried count, until it reaches
+`limits.row_retry_runs`. Keys that succeeded, and carried keys that the source no longer
+returned, leave the list; when the batch stopped short, a carried key it didn't reach stays.
+The list holds at most 1,000 entries and 96 KiB; a run whose list would be larger stops with
+`too_many_failed_rows` before `complete`. A repeated commit saves the same list.
+
+A cursor store that supports retries must save `retry` in the same atomic write that moves the
+cursor, replace it on commit (an empty list removes the field), keep it when `begin` or
+`supersede` changes the owner, and return it from `retries` only to the owning run. The shared
+`updateCursorRecord` does all of this for a store that keeps the record as JSON. A row store
+also keeps `retry_carried` out of the header summary: it travels in the `seal_work` input item.
+An older release reads a cursor record with a `retry` list as invalid, so a downgrade stops
+instead of skipping rows.
 
 The shared transition lets `complete` save a run whose unaccepted work is all terminal at
 that revision, and `append_step` seal a step after earlier work that is accepted or

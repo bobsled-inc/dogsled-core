@@ -83,6 +83,8 @@ export function checkpointIsConsistent(run: AgenticRunSnapshot): boolean {
     }
   }
   if ((run.plan_inputs === undefined) !== (run.sealed_steps === undefined)) return false;
+  // Only an incremental batch carries keys from the run before it.
+  if (run.retry_carried && !run.cursor_values) return false;
   const revisions = new Set<number>();
   const windowIds = new Set<string>();
   const phases = ['preparing', 'running', 'execution_complete'];

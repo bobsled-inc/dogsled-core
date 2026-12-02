@@ -11,7 +11,12 @@ import {
 } from '../../src/agentic/state.js';
 import { AGENTIC_ROW_STORE_LIMITS } from '../../src/agentic/store-limits.js';
 import type { AgenticPublisher } from '../../src/agentic/publication.js';
-import type { AgenticCursorStore } from '../../src/agentic/cursor.js';
+import type {
+  AgenticCursorKey,
+  AgenticCursorStore,
+  AgenticCursorValues,
+  AgenticRetryEntry,
+} from '../../src/agentic/cursor.js';
 import { updateCursorRecord, type CursorRecord } from '../../src/agentic/cursor.js';
 import { MemoryStateStore, runFixture } from '../unit/agentic/state-fixture.js';
 
@@ -75,19 +80,31 @@ const publisher: AgenticPublisher = {
 
 function memoryCursors(): AgenticCursorStore {
   const records = new Map<string, CursorRecord>();
-  const update: AgenticCursorStore['commit'] = async (key, signature, runId, values) => {
+  const mutate = (
+    key: AgenticCursorKey,
+    signature: string,
+    runId: string,
+    values?: AgenticCursorValues,
+    retry?: AgenticRetryEntry[]
+  ) => {
     const name = JSON.stringify(key);
-    const record = updateCursorRecord(records.get(name) ?? null, signature, runId, values);
+    const record = updateCursorRecord(
+      records.get(name) ?? null,
+      signature,
+      runId,
+      values,
+      undefined,
+      retry
+    );
     records.set(name, record);
+    return record;
   };
   return {
-    begin: async (key, signature, runId) => {
-      const name = JSON.stringify(key);
-      const record = updateCursorRecord(records.get(name) ?? null, signature, runId);
-      records.set(name, record);
-      return record.values;
+    begin: async (key, signature, runId) => mutate(key, signature, runId).values,
+    retries: async (key, signature, runId) => mutate(key, signature, runId).retry ?? [],
+    commit: async (key, signature, runId, values, retry) => {
+      mutate(key, signature, runId, values, retry ?? []);
     },
-    commit: update,
   };
 }
 
@@ -128,7 +145,7 @@ export function mapScenario(assignments = 3): Promise<AgenticStoreScenario> {
  * frozen inputs and cursor values, `append_step`, attempts, `complete`, both publication
  * commands and `confirm_cursors`.
  */
-export async function planScenario(): Promise<AgenticStoreScenario> {
+export async function planScenario(retry = false): Promise<AgenticStoreScenario> {
   const fixture = runFixture(4);
   fixture.model.limits = {};
   const first = fixture.model.plan.steps[0]!;
@@ -179,10 +196,49 @@ export async function planScenario(): Promise<AgenticStoreScenario> {
     ...fixture.context(),
     resolved: resolveAgenticModel(fixture.model, fixture.host),
   };
-  return recorded('conformance-plan', fixture.host, context, {
+  if (!retry) {
+    return recorded('conformance-plan', fixture.host, context, {
+      publisher,
+      cursorStore: memoryCursors(),
+    });
+  }
+  // A first run fails p1 for good and carries it with the cursor. The recorded second run reads
+  // two new rows and p1, so its seal freezes the carried entry.
+  const cursorStore = memoryCursors();
+  const succeed = fixture.host.executeAgent;
+  fixture.host.incrementalRetryKeys = true;
+  fixture.host.executeAgent = async (request) =>
+    request.assignment.step_id === first.id && request.assignment.group_key.pair_id === 'p1'
+      ? {
+          contract_version: 2 as const,
+          attempt_id: request.assignment.attempt_id,
+          status: 'failed' as const,
+          usage: {
+            status: 'measured' as const,
+            input_tokens: 1,
+            output_tokens: 1,
+            total_tokens: 2,
+          },
+          error: { kind: 'provider' as const, code: 'bad_request', retryable: false },
+        }
+      : succeed(request);
+  await executeAgenticRun(fixture.host, context, {
+    projectDirectory: '/unused',
+    stateStore: new MemoryStateStore(),
+    run: { id: 'conformance-retry-first', mode: 'start' },
     publisher,
-    cursorStore: memoryCursors(),
+    cursorStore,
   });
+  fixture.host.executeAgent = succeed;
+  fixture.host.prepare = async (prepared) => {
+    const after = prepared.incremental?.after as number;
+    const keys = new Set(prepared.incremental?.retry_keys?.map((key) => key.pair_id));
+    return Array.from({ length: 6 }, (_, index) => ({
+      pair_id: `p${index}`,
+      updated_at: index + 1,
+    })).filter((row) => row.updated_at > after || keys.has(row.pair_id));
+  };
+  return recorded('conformance-retry', fixture.host, context, { publisher, cursorStore });
 }
 
 /**

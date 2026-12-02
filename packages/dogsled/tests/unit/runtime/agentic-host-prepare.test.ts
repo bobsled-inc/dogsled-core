@@ -32,6 +32,7 @@ vi.mock('../../../src/runner/config/loader.js', () => ({
   findDogsledProject: vi.fn().mockReturnValue(null),
 }));
 import { createCliAgenticHost } from '../../../src/runtime/cli-agentic-host.js';
+import { incrementalFilter } from '../../../src/runtime/agentic-host.js';
 import type { AgenticProbeContext } from '@bobsled-inc/model-spec/agentic';
 
 let directory: string;
@@ -124,6 +125,53 @@ describe('bounded agent input preparation', () => {
       undefined,
       { signal: expect.any(AbortSignal) }
     );
+  });
+  it('also reads the rows of keys an earlier run left to retry', async () => {
+    await (
+      await host()
+    ).prepare(
+      context({
+        incremental: {
+          cursor_field: 'updated_at',
+          after: 42,
+          batch: true,
+          retry_keys: [{ pair_id: "o'brien" }, { pair_id: 'p7' }],
+        },
+      })
+    );
+    expect(mocks.query).toHaveBeenCalledWith(
+      `SELECT "pair_id" FROM "main"."prepared" WHERE "updated_at" > 42 OR ("pair_id" = 'o''brien') OR ("pair_id" = 'p7') ORDER BY "updated_at" LIMIT 3`,
+      undefined,
+      { signal: expect.any(AbortSignal) }
+    );
+  });
+  it.each([
+    [
+      'duckdb',
+      `"c" > 5 OR ("pair_id" = 'o''brien' AND "region" = 7 AND "active" = TRUE) OR ("pair_id" = 'p\\2' AND "region" = 1.5 AND "active" = FALSE)`,
+    ],
+    [
+      'postgres',
+      `"c" > 5 OR ("pair_id" = 'o''brien' AND "region" = 7 AND "active" = TRUE) OR ("pair_id" = 'p\\2' AND "region" = 1.5 AND "active" = FALSE)`,
+    ],
+    [
+      'snowflake',
+      `"c" > 5 OR ("PAIR_ID" = 'o''brien' AND "REGION" = 7 AND "ACTIVE" = TRUE) OR ("PAIR_ID" = 'p\\\\2' AND "REGION" = 1.5 AND "ACTIVE" = FALSE)`,
+    ],
+    [
+      'bigquery',
+      "\"c\" > 5 OR (`pair_id` = 'o\\'brien' AND `region` = 7 AND `active` = TRUE) OR (`pair_id` = 'p\\\\2' AND `region` = 1.5 AND `active` = FALSE)",
+    ],
+    [
+      'databricks',
+      "\"c\" > 5 OR (`pair_id` = 'o''brien' AND `region` = 7 AND `active` = TRUE) OR (`pair_id` = 'p\\\\2' AND `region` = 1.5 AND `active` = FALSE)",
+    ],
+  ] as const)('quotes retry keys for %s', (dialect, expected) => {
+    const keys = [
+      { pair_id: "o'brien", region: 7, active: true },
+      { pair_id: 'p\\2', region: 1.5, active: false },
+    ];
+    expect(incrementalFilter('"c"', 5, keys, dialect)).toBe(expected);
   });
   it('reads incremental batches in cursor order and returns one row past the limit', async () => {
     mocks.query.mockResolvedValue([{ pair_id: '1' }, { pair_id: '2' }, { pair_id: '3' }]);

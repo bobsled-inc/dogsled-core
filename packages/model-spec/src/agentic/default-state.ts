@@ -248,8 +248,11 @@ export function createDefaultAgenticStateStore(
       supersede: async (key, signature, previousRunId, runId) =>
         (await resolveCursors()).supersede!(key, signature, previousRunId, runId),
       begin: async (key, signature, runId) => (await resolveCursors()).begin(key, signature, runId),
-      commit: async (key, signature, runId, values) =>
-        (await resolveCursors()).commit(key, signature, runId, values),
+      // Both stores behind this one carry retry lists.
+      retries: async (key, signature, runId) =>
+        (await resolveCursors()).retries!(key, signature, runId),
+      commit: async (key, signature, runId, values, retry) =>
+        (await resolveCursors()).commit(key, signature, runId, values, retry),
     },
     async acquire(rawKey) {
       throwIfCancelled(signal);

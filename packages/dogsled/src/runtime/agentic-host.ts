@@ -10,6 +10,7 @@ import {
   quoteIdentifier,
   quoteLiteral,
   resolveRef,
+  type SupportedDialect,
 } from '@bobsled-inc/model-spec';
 import {
   AgenticColumnsSchema,
@@ -119,6 +120,7 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
     minDispatchIntervalMs: options.minDispatchIntervalMs ?? 0,
     supportedDialects: ['duckdb', 'postgres', 'snowflake', 'bigquery', 'databricks'],
     incrementalBatches: true,
+    incrementalRetryKeys: true,
     async prepare(context) {
       throwIfCancelled(context.signal);
       const integration = contexts.find(
@@ -139,7 +141,7 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
       const filter =
         context.incremental?.after === undefined
           ? ''
-          : ` WHERE ${cursor} > ${quoteLiteral(context.incremental.after, integration.dialect)}`;
+          : ` WHERE ${incrementalFilter(cursor!, context.incremental.after, context.incremental.retry_keys ?? [], integration.dialect)}`;
       // In batch mode Dogsled keeps the longest ordered prefix that fits and leaves the
       // rest for the next run, so read in cursor order and one row past the limit.
       const batch = context.incremental?.batch === true;
@@ -201,4 +203,22 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
       }
     },
   };
+}
+
+/** Rows past the cursor, and the rows of keys an earlier run left to retry, whatever their cursor. */
+export function incrementalFilter(
+  cursor: string,
+  after: string | number,
+  retryKeys: readonly Record<string, string | number | boolean>[],
+  dialect: SupportedDialect
+): string {
+  const literal = (value: string | number | boolean) =>
+    typeof value === 'boolean' ? (value ? 'TRUE' : 'FALSE') : quoteLiteral(value, dialect);
+  const keys = retryKeys.map(
+    (key) =>
+      `(${Object.entries(key)
+        .map(([name, value]) => `${quoteIdentifier(name, dialect)} = ${literal(value)}`)
+        .join(' AND ')})`
+  );
+  return [`${cursor} > ${quoteLiteral(after, dialect)}`, ...keys].join(' OR ');
 }

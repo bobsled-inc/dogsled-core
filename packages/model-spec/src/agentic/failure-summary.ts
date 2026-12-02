@@ -60,8 +60,14 @@ export function agenticFailedKeys(
   return failed;
 }
 
-/** The failures of a completed run. Without a retry list, every failed key is read again next run. */
-export function summarizeAgenticFailures(run: AgenticRunSnapshot): AgenticRowFailures {
+/**
+ * The failures of a completed run. Without a retry list, every failed key is read again next run;
+ * with one, the list says which keys the next run tries and how many were given up.
+ */
+export function summarizeAgenticFailures(
+  run: AgenticRunSnapshot,
+  retry?: { retryNextRun: number; givenUp: number }
+): AgenticRowFailures {
   const failed = agenticFailedKeys(run);
   if (!failed.length) return { ...AGENTIC_NO_ROW_FAILURES, reasons: [], keys: [] };
   return {
@@ -71,8 +77,8 @@ export function summarizeAgenticFailures(run: AgenticRunSnapshot): AgenticRowFai
       (reason) => `${reason.step_id}\0${reason.kind}\0${reason.code}`
     ),
     keys: failed.slice(0, AGENTIC_MAX_REPORTED_FAILED_KEYS).map((item) => item.key),
-    retry_next_run: failed.length,
-    given_up: 0,
+    retry_next_run: retry ? retry.retryNextRun : failed.length,
+    given_up: retry ? retry.givenUp : 0,
   };
 }
 

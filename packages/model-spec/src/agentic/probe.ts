@@ -29,7 +29,16 @@ export interface AgenticProbeContext {
    * `batch` is set only for hosts with `incrementalBatches`: order rows by the cursor
    * field and return at least one row past the limits when more rows exist.
    */
-  incremental?: { cursor_field: string; after?: string | number; batch?: true };
+  incremental?: {
+    cursor_field: string;
+    after?: string | number;
+    batch?: true;
+    /**
+     * Only for hosts with `incrementalRetryKeys`: also return the rows with these key values,
+     * whatever their cursor, ordered with the rest. Keys name the model's materialization keys.
+     */
+    retry_keys?: Record<string, string | number | boolean>[];
+  };
   signal: AbortSignal;
   maxRows: number;
   maxBytes: number;
@@ -61,6 +70,12 @@ export interface ExperimentalAgenticProbe {
    * fit. Dogsled then processes a large backlog in batches instead of failing.
    */
   incrementalBatches?: boolean;
+  /**
+   * The host returns the rows named by `incremental.retry_keys` as well as those past the cursor.
+   * Without it, an incremental model stops on a row that fails for good, because the cursor
+   * would move past that row.
+   */
+  incrementalRetryKeys?: true;
   /**
    * Whether an assignment failure means the whole run is broken, such as a configuration error,
    * so the run stops instead of skipping the row. Called with the saved kind and code only; never
