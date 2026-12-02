@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { VqSpecSchema, extractVqSqlTokens, mapVqSqlReferences } from '../entities/vq.js';
+import {
+  VqSpecSchema,
+  extractVqSqlTokens,
+  mapVqSqlReferences,
+  type VqSpec,
+} from '../entities/vq.js';
 import type { OssieSemanticModel } from '../ossie/profile-types.js';
 import {
   assertBounded,
@@ -33,6 +38,18 @@ export class VerifiedQueryFailure extends Error {
   }
 }
 
+/** A query's parameter names. A `{name}` token for one, such as `{city}`, is a value. */
+function parameterNames(query: VqSpec): Set<string> {
+  return new Set((query.parameters ?? []).map((parameter) => parameter.name));
+}
+
+/** The datasets that VQ SQL refers to: every token except a parameter. */
+function datasetReferences(sql: string, parameters: ReadonlySet<string>): string[] {
+  return extractVqSqlTokens(sql)
+    .map((token) => token.segments.join('.'))
+    .filter((reference) => !parameters.has(reference));
+}
+
 export function exportVerifiedQueries(
   request: ExportOssieDocumentRequest,
   selected: Set<string>,
@@ -62,9 +79,7 @@ export function exportVerifiedQueries(
     })
     .sort((a, b) => a.name.localeCompare(b.name))
     .filter((query) => {
-      const references = [
-        ...new Set(extractVqSqlTokens(query.sql).map((token) => token.segments.join('.'))),
-      ];
+      const references = [...new Set(datasetReferences(query.sql, parameterNames(query)))];
       if (!references.length) return 'all' in request.selection && request.selection.all === true;
       const count = references.filter((reference) => selected.has(reference)).length;
       if (count === references.length) return true;
@@ -146,7 +161,9 @@ export function importVerifiedQueries(
       );
     }
     identities.add(key);
+    const parameters = parameterNames(query);
     const sql = mapVqSqlReferences(query.sql, (reference) => {
+      if (parameters.has(reference)) return reference;
       const mapped = references.get(reference);
       if (mapped) return mapped;
       const dot = reference.indexOf('.');
@@ -166,7 +183,7 @@ export function importVerifiedQueries(
         : (connections?.connectionAliases?.[query.connection] ?? query.connection)
       : undefined;
     const known = new Set(references.values());
-    const missing = extractVqSqlTokens(sql).filter((token) => !known.has(token.segments.join('.')));
+    const missing = datasetReferences(sql, parameters).filter((reference) => !known.has(reference));
     if (missing.length || reboundConnections.size > 1) {
       result.diagnostics.push(
         diagnostic(

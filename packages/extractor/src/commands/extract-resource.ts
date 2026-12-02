@@ -80,6 +80,7 @@ export interface ExtractResourceParams {
   stateStore: StateStore;
   batchDir: string;
   opts: ExtractOptions;
+  signal?: AbortSignal;
   onRecord?: (record: Record<string, unknown>) => void;
   /** Called as each page arrives, before its records are read. */
   onPage?: () => void;
@@ -117,6 +118,7 @@ export async function extractResource({
   stateStore,
   batchDir,
   opts,
+  signal,
   onRecord,
   onPage,
   inputOverrides,
@@ -127,6 +129,7 @@ export async function extractResource({
   skipState,
   deferStateEmission,
 }: ExtractResourceParams): Promise<ExtractResourceResult> {
+  signal?.throwIfAborted();
   const resolvedIntegrationName = integrationName ?? resource.integration ?? integrationSpec.name;
   if (!skipSchema) {
     await emitter.emitSchema(resource, { fullRefresh: opts.fullRefresh });
@@ -206,8 +209,10 @@ export async function extractResource({
   ) {
     const mcpClient = client as McpExtractorClient;
     const mcpFetcher = async (argumentOverrides?: Record<string, unknown>) => {
+      signal?.throwIfAborted();
       apiCalls += 1;
       return mcpClient.callTool({
+        ...(signal ? { signal } : {}),
         operation: resource as {
           input: ApiResourceSpec['input'];
           tool: NonNullable<ApiResourceSpec['tool']>;
@@ -259,8 +264,10 @@ export async function extractResource({
       }
       isFirstRequest = false;
 
+      signal?.throwIfAborted();
       apiCalls += 1;
       return httpClient.request({
+        ...(signal ? { signal } : {}),
         operation: { api: resourceApi, input: resource.input },
         queryParams: nextQueryParams,
         url,
@@ -331,6 +338,7 @@ export async function extractResource({
 
     for await (const page of pageIterator) {
       onPage?.();
+      signal?.throwIfAborted();
       const resolvedInputs =
         page.input ??
         (isMcp ? (client as McpExtractorClient).resolveInput(resource.input, requestInputs) : {});
@@ -541,6 +549,7 @@ export async function extractResource({
 
   let durableBookmark: StreamBookmark | undefined;
 
+  signal?.throwIfAborted();
   if (!skipState) {
     if (!deferStateEmission) {
       await emitter.emitState(resource.name, bookmarkData, partition);

@@ -134,9 +134,10 @@ sets the `bronze` schema. To build models on API data, load the data into a tabl
 ## Run a verified query
 
 A verified query pairs a question with SQL that answers it, and declares typed
-parameters. In the SQL, refer to an API-backed source as `sources.SOURCE`, such as
-`sources.users`, and to a parameter as `{PARAMETER}`. Dogsled checks each
-parameter value against its type and escapes it.
+parameters. In the SQL, refer to an API-backed source as `{CONNECTION.SOURCE}`, where
+`CONNECTION` is the source's `connection` field, such as `{warehouse.users}`. Refer to
+a parameter as `{PARAMETER}`. Dogsled checks each parameter value against its type and
+escapes it.
 
 To add and run a verified query, follow these steps:
 
@@ -147,7 +148,7 @@ To add and run a verified query, follow these steps:
    type: vq
    name: users_in_city
    nlq: Which users live in a given city?
-   sql: SELECT id, name FROM sources.users WHERE city = {city} ORDER BY id
+   sql: SELECT id, name FROM {warehouse.users} WHERE city = {city} ORDER BY id
    parameters:
      - name: city
        type: string

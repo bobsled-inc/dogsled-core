@@ -10,12 +10,13 @@ import { CommandError } from '@bobsled-inc/protocol';
 import { createDestination } from '../runtime/destinations/index.js';
 import { isStagingDestination } from '../runtime/destinations/database.js';
 import { createLogger, type LoaderLogger } from '../runtime/logger.js';
-import { formatBytes } from '../runtime/staged/limits.js';
+import { formatBytes, publishRequestTimeoutMs } from '../runtime/staged/limits.js';
 import { readStagedManifest, type StagedManifest } from '../runtime/staged/manifest.js';
 import {
   discardStaged,
   publishStagedFiles,
   publishStagedTables,
+  StagedPublishOutcomeUnknownError,
   type PublishGate,
   type PublishOutcome,
   type PublishedUnit,
@@ -28,7 +29,7 @@ import {
   type DatabaseDestConfig,
 } from './run-database-destination.js';
 import { handleRunError } from './run-errors.js';
-import { addLoadOptions, addStagedRunOptions } from './run-options.js';
+import { addLoadOptions, addStagedRunOptions, parseStagedDeadline } from './run-options.js';
 import { resolveRunConfig, resolveRunOptions } from './run-reconciliation.js';
 import { createStdinFence } from './staged-gate.js';
 
@@ -38,7 +39,10 @@ import type { FileDestConfig } from '../schemas/config.js';
 
 export interface StagedCommandDependencies {
   createDestination?: (config: FileDestConfig) => FileDestination;
-  createDatabaseDestination?: (config: DatabaseDestConfig) => DatabaseDestination;
+  createDatabaseDestination?: (
+    config: DatabaseDestConfig,
+    options?: { requestTimeoutMs?: number; publishDeadlineAt?: Date }
+  ) => DatabaseDestination;
   stdin?: Readable;
   stdout?: Writable;
   stderr?: Writable;
@@ -51,6 +55,8 @@ export interface PublishStagedLoadOptions {
   gate?: PublishGate;
   /** Why the gate closed, for the END line. */
   stopReason?: () => string | undefined;
+  /** The publish deadline, used to bound request and job waits. */
+  deadlineAt?: Date;
 }
 
 function describe(error: unknown): string {
@@ -124,12 +130,29 @@ export async function publishStagedLoad(
     onStart: (unit: PublishUnitRef) => emit({ type: 'START', ...unit }),
     onPublished: (unit: PublishedUnit) => emit({ type: 'DONE', ...unit }),
     onFailed: (unit: PublishUnitRef, error: unknown) =>
-      emit({ type: 'FAIL', ...unit, error: describe(error).slice(0, 500) }),
+      emit({
+        type: 'FAIL',
+        ...unit,
+        error: describe(error).slice(0, 500),
+        ...(error instanceof StagedPublishOutcomeUnknownError
+          ? { outcome: 'unknown', jobId: error.jobId, location: error.location }
+          : {}),
+      }),
   };
   let outcome: PublishOutcome;
   if (isDatabaseDestConfig(config)) {
-    outcome = await withDatabaseDestination(config, dependencies, logger, async (destination) =>
-      publishStagedTables(manifest, destination, hooks)
+    // The ClickHouse client takes its request timeout when it is created, so that is set once,
+    // from the time left when publish starts. The BigQuery destination works its wait for a job
+    // out from the deadline when it starts to wait.
+    outcome = await withDatabaseDestination(
+      config,
+      dependencies,
+      logger,
+      async (destination) => publishStagedTables(manifest, destination, hooks),
+      {
+        requestTimeoutMs: publishRequestTimeoutMs(options.deadlineAt),
+        publishDeadlineAt: options.deadlineAt,
+      }
     );
   } else {
     const destination = dependencies.createDestination?.(config) ?? createDestination(config);
@@ -155,7 +178,7 @@ export async function publishStagedLoad(
       : `its host stopped it (${reason ?? 'stop'})`;
   logger.error(
     `Publish stopped after ${outcome.published.length} of ${manifest.files.length + manifest.tables.length} ` +
-      `parts, because ${why}. What was published stays; nothing else was published.`,
+      `parts, because ${why}. What was published stays.`,
     {
       published: outcome.published.length,
       failed: outcome.failed.length,
@@ -192,16 +215,18 @@ async function withDatabaseDestination<T>(
   config: DatabaseDestConfig,
   dependencies: StagedCommandDependencies,
   logger: LoaderLogger,
-  run: (destination: DatabaseDestination & StagingDestination) => Promise<T>
+  run: (destination: DatabaseDestination & StagingDestination) => Promise<T>,
+  destinationOptions: { requestTimeoutMs?: number; publishDeadlineAt?: Date } = {}
 ): Promise<T> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dogsled-publish-'));
   try {
     const destination =
-      dependencies.createDatabaseDestination?.(config) ??
+      dependencies.createDatabaseDestination?.(config, destinationOptions) ??
       (await createDefaultDatabaseDestination(config, {
         tempDir,
         logger,
         queryTag: dependencies.queryTag,
+        ...destinationOptions,
       }));
     if (!isStagingDestination(destination)) {
       throw new CommandError(`Staged mode does not support ${config.dest}.`, 2);
@@ -219,6 +244,7 @@ async function withDatabaseDestination<T>(
 
 interface StagedCommandOptions {
   stagedDir: string;
+  stagedDeadline?: string;
   fence?: string;
   logFormat?: string;
   queryTag?: string;
@@ -284,8 +310,10 @@ async function runFencedPublish(
   dependencies: StagedCommandDependencies
 ): Promise<number> {
   const commandDependencies = { ...dependencies, queryTag: options.queryTag };
+  const deadlineAt = parseStagedDeadline(options.stagedDeadline);
+  const base = { dir: options.stagedDir, ...(deadlineAt ? { deadlineAt } : {}) };
   if (options.fence === undefined) {
-    return publishStagedLoad(config, { dir: options.stagedDir }, commandDependencies);
+    return publishStagedLoad(config, base, commandDependencies);
   }
   const fence = createStdinFence(dependencies.stdin ?? process.stdin);
   const stdout = dependencies.stdout ?? process.stdout;
@@ -297,7 +325,7 @@ async function runFencedPublish(
   try {
     return await publishStagedLoad(
       config,
-      { dir: options.stagedDir, gate: fence.gate, stopReason: () => fence.stopReason },
+      { ...base, gate: fence.gate, stopReason: () => fence.stopReason },
       commandDependencies
     );
   } finally {

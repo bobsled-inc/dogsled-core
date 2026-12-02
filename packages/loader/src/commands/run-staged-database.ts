@@ -8,6 +8,7 @@ import {
   type DatabaseDestination,
   type LoadResult,
   type StagingDestination,
+  type StagingPrepared,
 } from '../runtime/destinations/database.js';
 import { PendingReplacements } from '../runtime/replace-scope.js';
 import {
@@ -108,8 +109,9 @@ export class StagedTables {
       bytes: 0,
       ...(ownershipMarker !== undefined ? { ownershipMarker } : {}),
     };
+    let prepared: StagingPrepared | void;
     try {
-      await this.destination.prepareStagingTable(entry, columns);
+      prepared = await this.destination.prepareStagingTable(entry, columns);
     } catch (error) {
       if (!(error instanceof StagingNotPermittedError) || existing) throw error;
       this.direct.add(table);
@@ -120,11 +122,16 @@ export class StagedTables {
       );
       return;
     }
+    const replaceTarget = prepared?.replaceTarget;
+    const replacing =
+      replaceTarget !== undefined &&
+      JSON.stringify(replaceTarget) !== JSON.stringify(entry.replaceTarget);
+    if (replacing) entry.replaceTarget = replaceTarget;
     if (!existing) {
       entry.created = true;
       this.tables.set(table, entry);
-      await this.writeManifest(false);
     }
+    if (!existing || replacing) await this.writeManifest(false);
   }
 
   /** Load a flushed file into the stream's staging table. */
@@ -153,19 +160,22 @@ export class StagedTables {
 
   /**
    * Finish the manifest. A full refresh that loaded nothing keeps the target's rows, as a load
-   * without staged mode does, and an empty staging table with nothing to delete is dropped now.
+   * without staged mode does. A staging table that loaded nothing is dropped now, so a staging
+   * table publish finds empty or gone was always emptied by a publish that committed. A stream
+   * with REPLACE deletes keeps its entry for them.
    */
   async finish(): Promise<void> {
     for (const [table, entry] of this.tables) {
       const replace = this.replacements.take(table);
       if (replace) entry.replace = replace;
-      if (!this.loaded.has(table)) {
-        if (entry.strategy === 'full_refresh') entry.strategy = 'append';
-        if (entry.created && !entry.replace) {
-          await this.destination.dropStagingTable(entry);
-          this.tables.delete(table);
-        }
+      if (this.loaded.has(table)) continue;
+      if (entry.strategy === 'full_refresh') entry.strategy = 'append';
+      delete entry.replaceTarget;
+      if (entry.created) {
+        await this.destination.dropStagingTable(entry);
+        entry.created = false;
       }
+      if (!entry.replace) this.tables.delete(table);
     }
     await this.writeManifest(true);
     this.logger.info(

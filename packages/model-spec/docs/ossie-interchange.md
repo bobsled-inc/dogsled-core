@@ -325,9 +325,9 @@ Export includes a query only when every dataset that it refers to is selected:
 
 - A query whose `{MODEL}` or `{CONNECTION.SOURCE}` tokens are all selected is included.
 - A query with only some of its datasets selected is left out, with a warning.
-- A query with no tokens is included only with `--all`.
-- Export counts a `{PARAMETER}` token as a dataset reference, so it leaves out a query
-  that uses parameters.
+- A query that refers to no dataset is included only with `--all`.
+- A `{PARAMETER}` token that names one of the query's parameters isn't a reference, and
+  import leaves it unchanged.
 - Tokens inside SQL strings and comments aren't references.
 
 Import checks the DOGSLED extension and writes one native file for each query under

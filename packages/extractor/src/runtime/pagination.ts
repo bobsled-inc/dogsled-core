@@ -6,10 +6,16 @@ import { isSameOrigin } from '../framework/core/index.js';
 
 import type { ApiIntegrationSpec, HttpApiResourceSpec } from '../types/index.js';
 import type { ClientResponse } from './client.js';
+import {
+  createCycleDetector,
+  createEmptyPageCounter,
+  failPagination,
+  type WarnFn,
+} from './page-progress.js';
 import { extractCursorValue, extractNumberValue, extractRecords } from './response-mapper.js';
 
-const MAX_PAGES = 10_000;
-const CYCLE_DETECTION_WINDOW = 3;
+export type { WarnFn } from './page-progress.js';
+
 const INPUT_TEMPLATE_RE = /^\s*\$\{\{\s*input\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}\s*$/;
 
 export interface PageResult {
@@ -24,8 +30,6 @@ export type PageFetcher = (
   params?: Record<string, string | number | boolean>,
   url?: string
 ) => Promise<ClientResponse>;
-
-export type WarnFn = (message: string) => Promise<void>;
 
 export interface PaginateOptions {
   baseUrl?: string;
@@ -53,20 +57,8 @@ function getDefaultPageSize(resource: HttpApiResourceSpec, paramName: string): n
   return Number.isFinite(numericValue) ? numericValue : 100;
 }
 
-/**
- * Detect pagination cycles by checking if the last N values are all identical.
- */
-function isCycleDetected(recentValues: string[]): boolean {
-  if (recentValues.length < CYCLE_DETECTION_WINDOW) {
-    return false;
-  }
-  const last = recentValues[recentValues.length - 1];
-  for (let i = recentValues.length - CYCLE_DETECTION_WINDOW; i < recentValues.length - 1; i++) {
-    if (recentValues[i] !== last) {
-      return false;
-    }
-  }
-  return true;
+function pageOf(response: ClientResponse, records: unknown[]): PageResult {
+  return { data: response.data, headers: response.headers, status: response.status, records };
 }
 
 function getHttpBaseUrl(integration: ApiIntegrationSpec): string {
@@ -105,20 +97,26 @@ export async function* paginate(
 
   switch (pagination.type) {
     case 'link_header':
-      yield* paginateLinkHeader(fetcher, options?.baseUrl ?? getHttpBaseUrl(integration), warn);
+      yield* paginateLinkHeader(
+        resource,
+        fetcher,
+        options?.baseUrl ?? getHttpBaseUrl(integration),
+        warn
+      );
       break;
     case 'cursor':
-      yield* paginateCursor(pagination, fetcher, warn);
+      yield* paginateCursor(pagination, resource, fetcher, warn);
       break;
     case 'offset':
-      yield* paginateOffset(pagination, resource, fetcher, warn, options?.recordLimit);
+      yield* paginateOffset(pagination, resource, fetcher, options?.recordLimit);
       break;
     case 'page_number':
-      yield* paginatePageNumber(pagination, resource, fetcher, warn, options?.recordLimit);
+      yield* paginatePageNumber(pagination, resource, fetcher, options?.recordLimit);
       break;
     case 'next_url':
       yield* paginateNextUrl(
         pagination,
+        resource,
         options?.baseUrl ?? getHttpBaseUrl(integration),
         fetcher,
         warn
@@ -154,73 +152,68 @@ function parseLinkHeader(headers: Headers): string | null {
 }
 
 async function* paginateByUrl(
+  resource: HttpApiResourceSpec,
   fetcher: PageFetcher,
   baseUrl: string,
   warn: WarnFn,
   nextUrlResolver: (response: ClientResponse) => string | null
 ): AsyncGenerator<PageResult> {
+  const isCycle = createCycleDetector();
+  const tooManyEmptyPages = createEmptyPageCounter();
   let response = await fetcher();
-  yield { data: response.data, headers: response.headers, status: response.status };
+  while (true) {
+    const nextUrl = nextUrlResolver(response);
+    const records = extractRecords(response.data, resource);
+    if (tooManyEmptyPages(records.length) && nextUrl) {
+      await failPagination(warn, 'Pagination continued after 10,000 consecutive empty pages.');
+    }
+    yield pageOf(response, records);
+    if (!nextUrl) return;
 
-  let pageCount = 1;
-  const recentUrls: string[] = [];
-  let nextUrl = nextUrlResolver(response);
-  while (nextUrl) {
     const absoluteNextUrl = new URL(nextUrl, baseUrl).toString();
     if (!isSameOrigin(absoluteNextUrl, baseUrl)) {
-      break;
+      await failPagination(warn, 'The pagination URL has a different origin.');
     }
-    recentUrls.push(absoluteNextUrl);
-    if (isCycleDetected(recentUrls)) {
-      await warn(
-        `Pagination cycle detected — next URL unchanged for ${CYCLE_DETECTION_WINDOW} consecutive pages: ${absoluteNextUrl}`
-      );
-      break;
-    }
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
-      break;
+    if (isCycle(absoluteNextUrl)) {
+      await failPagination(warn, 'Pagination repeated an HTTP next URL.');
     }
     response = await fetcher(undefined, absoluteNextUrl);
-    yield { data: response.data, headers: response.headers, status: response.status };
-    nextUrl = nextUrlResolver(response);
   }
 }
 
 async function* paginateLinkHeader(
+  resource: HttpApiResourceSpec,
   fetcher: PageFetcher,
   baseUrl: string,
   warn: WarnFn
 ): AsyncGenerator<PageResult> {
-  yield* paginateByUrl(fetcher, baseUrl, warn, (response) => parseLinkHeader(response.headers));
+  yield* paginateByUrl(resource, fetcher, baseUrl, warn, (response) =>
+    parseLinkHeader(response.headers)
+  );
 }
 
 async function* paginateCursor(
   pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'cursor' }>,
+  resource: HttpApiResourceSpec,
   fetcher: PageFetcher,
   warn: WarnFn
 ): AsyncGenerator<PageResult> {
+  const isCycle = createCycleDetector();
+  const tooManyEmptyPages = createEmptyPageCounter();
   let response = await fetcher();
-  yield { data: response.data, headers: response.headers, status: response.status };
-
-  let pageCount = 1;
-  const recentCursors: string[] = [];
-  let cursor = extractCursorValue(response.data, pagination.cursor_path);
-  while (cursor) {
-    recentCursors.push(cursor);
-    if (isCycleDetected(recentCursors)) {
-      await warn(
-        `Pagination cycle detected — cursor value unchanged for ${CYCLE_DETECTION_WINDOW} consecutive pages: ${cursor}`
-      );
-      break;
+  while (true) {
+    const cursor = extractCursorValue(response.data, pagination.cursor_path);
+    const records = extractRecords(response.data, resource);
+    if (tooManyEmptyPages(records.length) && cursor) {
+      await failPagination(warn, 'Pagination continued after 10,000 consecutive empty pages.');
     }
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
-      break;
+    yield pageOf(response, records);
+    if (!cursor) return;
+
+    if (isCycle(cursor)) {
+      await failPagination(warn, 'Pagination repeated an HTTP cursor.');
     }
     response = await fetcher({ [pagination.cursor_param]: cursor });
-    yield { data: response.data, headers: response.headers, status: response.status };
-    cursor = extractCursorValue(response.data, pagination.cursor_path);
   }
 }
 
@@ -228,7 +221,6 @@ async function* paginateOffset(
   pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'offset' }>,
   resource: HttpApiResourceSpec,
   fetcher: PageFetcher,
-  warn: WarnFn,
   recordLimit?: number
 ): AsyncGenerator<PageResult> {
   const offsetParam = pagination.offset_param ?? 'offset';
@@ -239,20 +231,14 @@ async function* paginateOffset(
   let offset = 0;
 
   const response = await fetcher({ [offsetParam]: offset, [limitParam]: limit });
-  const firstRecords =
-    recordLimit === undefined ? undefined : extractRecords(response.data, resource);
-  yield {
-    data: response.data,
-    headers: response.headers,
-    status: response.status,
-    ...(firstRecords !== undefined ? { records: firstRecords } : {}),
-  };
+  const firstRecords = extractRecords(response.data, resource);
+  yield pageOf(response, firstRecords);
 
   const total = pagination.total_path
     ? extractNumberValue(response.data, pagination.total_path)
     : undefined;
 
-  if (firstRecords !== undefined && recordLimit !== undefined) {
+  if (recordLimit !== undefined) {
     remainingRecords = Math.max(0, recordLimit - firstRecords.length);
     if (firstRecords.length === 0 || firstRecords.length < limit || remainingRecords === 0) {
       return;
@@ -260,13 +246,8 @@ async function* paginateOffset(
   }
 
   offset += limit;
-  let pageCount = 1;
   while (true) {
     if (total !== undefined && offset >= total) {
-      break;
-    }
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
       break;
     }
 
@@ -276,13 +257,7 @@ async function* paginateOffset(
     if (records.length === 0) {
       break;
     }
-
-    yield {
-      data: nextResponse.data,
-      headers: nextResponse.headers,
-      status: nextResponse.status,
-      records,
-    };
+    yield pageOf(nextResponse, records);
     remainingRecords =
       remainingRecords === undefined ? undefined : Math.max(0, remainingRecords - records.length);
     offset += limit;
@@ -297,7 +272,6 @@ async function* paginatePageNumber(
   pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'page_number' }>,
   resource: HttpApiResourceSpec,
   fetcher: PageFetcher,
-  warn: WarnFn,
   recordLimit?: number
 ): AsyncGenerator<PageResult> {
   const pageParam = pagination.page_param ?? 'page';
@@ -312,20 +286,14 @@ async function* paginatePageNumber(
     [pageParam]: page,
     ...(perPageParam && perPage !== undefined ? { [perPageParam]: perPage } : {}),
   });
-  const firstRecords =
-    recordLimit === undefined ? undefined : extractRecords(response.data, resource);
-  yield {
-    data: response.data,
-    headers: response.headers,
-    status: response.status,
-    ...(firstRecords !== undefined ? { records: firstRecords } : {}),
-  };
+  const firstRecords = extractRecords(response.data, resource);
+  yield pageOf(response, firstRecords);
 
   const totalPages = pagination.total_pages_path
     ? extractNumberValue(response.data, pagination.total_pages_path)
     : undefined;
 
-  if (firstRecords !== undefined && recordLimit !== undefined) {
+  if (recordLimit !== undefined) {
     remainingRecords = Math.max(0, recordLimit - firstRecords.length);
     if (
       firstRecords.length === 0 ||
@@ -337,13 +305,8 @@ async function* paginatePageNumber(
   }
 
   page += 1;
-  let pageCount = 1;
   while (true) {
     if (totalPages !== undefined && page > totalPages) {
-      break;
-    }
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
       break;
     }
 
@@ -357,13 +320,7 @@ async function* paginatePageNumber(
     if (records.length === 0) {
       break;
     }
-
-    yield {
-      data: nextResponse.data,
-      headers: nextResponse.headers,
-      status: nextResponse.status,
-      records,
-    };
+    yield pageOf(nextResponse, records);
     remainingRecords =
       remainingRecords === undefined ? undefined : Math.max(0, remainingRecords - records.length);
     page += 1;
@@ -376,11 +333,12 @@ async function* paginatePageNumber(
 
 async function* paginateNextUrl(
   pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'next_url' }>,
+  resource: HttpApiResourceSpec,
   baseUrl: string,
   fetcher: PageFetcher,
   warn: WarnFn
 ): AsyncGenerator<PageResult> {
-  yield* paginateByUrl(fetcher, baseUrl, warn, (response) =>
+  yield* paginateByUrl(resource, fetcher, baseUrl, warn, (response) =>
     extractCursorValue(response.data, pagination.next_url_path)
   );
 }

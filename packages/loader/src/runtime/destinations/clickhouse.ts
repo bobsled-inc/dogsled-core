@@ -35,6 +35,12 @@ export interface ClickHouseClientLike {
   }>;
   command?(options: { query: string; query_params?: Record<string, unknown> }): Promise<void>;
   exec(options: { query: string; query_params?: Record<string, unknown> }): Promise<void>;
+  /**
+   * Run a statement that takes no FORMAT clause, such as CHECK GRANT, and return its reply as
+   * text. `query` cannot: the client adds a FORMAT clause to every query. A client that does not
+   * have it, such as a custom `connectionFactory`'s, cannot be asked about privileges.
+   */
+  execText?(options: { query: string }): Promise<string>;
   insert(options: {
     table: string;
     values: Array<Record<string, unknown>>;
@@ -42,6 +48,14 @@ export interface ClickHouseClientLike {
     clickhouse_settings?: Record<string, string | number | boolean | undefined>;
   }): Promise<void>;
   close(): Promise<void>;
+}
+
+/** The part of the ClickHouse client's `exec` that `execText` uses: it answers with a stream. */
+interface TextExecClient {
+  exec(options: {
+    query: string;
+    clickhouse_settings?: Record<string, string | number | boolean>;
+  }): Promise<{ stream: AsyncIterable<Buffer | string> }>;
 }
 
 export interface ClickHouseDestinationOptions {
@@ -54,10 +68,19 @@ export interface ClickHouseDestinationOptions {
   vectorIndex?: boolean;
   connectionFactory?: () => Promise<ClickHouseClientLike>;
   logger?: LoaderLogger;
+  /**
+   * How long a statement may wait for its reply, in ms (default 60,000). A staged publish asks for
+   * more: its statements move parts, and a client that gives up while the server still works
+   * reads staging before the move lands.
+   */
+  requestTimeoutMs?: number;
 }
 
 /** Values per DELETE statement for REPLACE. */
 const DELETE_BATCH_SIZE = 500;
+
+/** How long a statement may wait for its reply, unless the caller asks for more. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 
 async function executeLegacyClickHouseCommand(
   client: unknown,
@@ -140,13 +163,13 @@ function normalizeClickHouseType(type: string): string {
   return upper;
 }
 
-function quoteIdentifier(identifier: string): string {
+export function quoteIdentifier(identifier: string): string {
   assertBacktickIdentifier(identifier, 'ClickHouse identifier');
   const escaped = identifier.replace(/`/g, '``');
   return `\`${escaped}\``;
 }
 
-function escapeStringLiteral(value: string): string {
+export function escapeStringLiteral(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\0/g, '');
 }
 
@@ -184,7 +207,8 @@ export class ClickHouseDestination implements DatabaseDestination {
   private readonly password: string;
   private readonly ssl: boolean;
   private readonly vectorIndex: boolean;
-  private readonly logger?: LoaderLogger;
+  private readonly requestTimeoutMs: number;
+  protected readonly logger?: LoaderLogger;
   private readonly connectionFactory: () => Promise<ClickHouseClientLike>;
   private client: ClickHouseClientLike | null = null;
   private truncatedTables = new Set<string>();
@@ -198,6 +222,7 @@ export class ClickHouseDestination implements DatabaseDestination {
     this.password = options.password ?? '';
     this.ssl = options.ssl ?? false;
     this.vectorIndex = options.vectorIndex ?? false;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.logger = options.logger;
     this.connectionFactory = options.connectionFactory ?? this.defaultConnectionFactory.bind(this);
   }
@@ -210,7 +235,7 @@ export class ClickHouseDestination implements DatabaseDestination {
         database: this.database,
         username: this.username,
         password: this.password,
-        request_timeout: 60_000,
+        request_timeout: this.requestTimeoutMs,
       });
       return {
         async query(options) {
@@ -232,6 +257,15 @@ export class ClickHouseDestination implements DatabaseDestination {
             await executeLegacyClickHouseCommand(client, options);
           }
         },
+        async execText(options) {
+          const { stream } = await (client as unknown as TextExecClient).exec({
+            query: options.query,
+            clickhouse_settings: { default_format: 'TabSeparated' },
+          });
+          let reply = '';
+          for await (const chunk of stream) reply += chunk.toString();
+          return reply;
+        },
         async insert(options) {
           await client.insert(options);
         },
@@ -247,7 +281,7 @@ export class ClickHouseDestination implements DatabaseDestination {
     }
   }
 
-  private getClient(): ClickHouseClientLike {
+  protected getClient(): ClickHouseClientLike {
     if (!this.client) {
       throw new Error('ClickHouseDestination not initialized — call initialize() first');
     }
@@ -755,7 +789,7 @@ const CLICKHOUSE_INSERT_SETTINGS = {
   date_time_input_format: 'best_effort',
 };
 
-async function insertBatchNoRetry(
+export async function insertBatchNoRetry(
   client: ClickHouseClientLike,
   table: string,
   batch: Array<Record<string, unknown>>
@@ -768,7 +802,7 @@ async function insertBatchNoRetry(
   });
 }
 
-function buildClickHouseRow(
+export function buildClickHouseRow(
   record: Record<string, unknown>,
   columns: SchemaColumn[],
   loadedAt: string

@@ -832,7 +832,7 @@ schema:
 type: vq
 name: open_issues
 nlq: Which issues match the requested status?
-sql: SELECT id FROM {github.issues} WHERE state = {status}
+sql: SELECT id FROM {github_prod.issues} WHERE state = {status}
 parameters:
   - name: status
     type: string
@@ -1017,7 +1017,7 @@ parameters:
     ).rejects.toThrow('VQ parameter "count" must be an integer');
   });
 
-  it('rejects VQ source tokens whose qualifier does not match the source integration', async () => {
+  it('rejects VQ source tokens whose qualifier names neither the connection nor the integration', async () => {
     const root = await mkdtemp(join(tmpdir(), 'q-'));
     await seed(
       root,
@@ -1053,7 +1053,71 @@ sql: SELECT id FROM {stripe.issues}
         queryResourceImpl: vi.fn(),
         integrationSpecLoader: () => ({ integration: {} as never, resource: {} as never }),
       })
-    ).rejects.toThrow('source token {stripe.issues} targets sources.issues');
+    ).rejects.toThrow(
+      'source token {stripe.issues} names no API-backed source; did you mean {github_prod.issues}?'
+    );
+  });
+
+  it('runs a VQ over one of two sources that share a name', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'q-'));
+    for (const [connection, state] of [
+      ['github_prod', 'open'],
+      ['github_dev', 'closed'],
+    ]) {
+      await seed(
+        root,
+        `${connection}_issues.yml`,
+        `spec_version: '0.2'
+name: issues
+type: source
+source_type: api_resource
+integration: github
+resource: issues
+connection: ${connection}
+mode: live
+filter:
+  state: ${state}
+schema:
+  columns:
+    - { name: id, type: INTEGER }
+    - { name: state, type: STRING }
+`
+      );
+    }
+    await seedVq(
+      root,
+      'dev_issues.yml',
+      `spec_version: '0.2'
+type: vq
+name: dev_issues
+nlq: Which issues are in the dev project?
+sql: SELECT id FROM {github_dev.issues}
+`
+    );
+    const queryResourceImpl = vi.fn().mockResolvedValue({
+      records: [{ id: 2, state: 'closed' }],
+      limitReached: false,
+    });
+
+    const result = await runVqCommand({
+      projectRoot: root,
+      name: 'dev_issues',
+      queryResourceImpl,
+      integrationSpecLoader: () => ({
+        integration: {} as never,
+        resource: {
+          name: 'issues',
+          query: { filters: { state: { operators: ['eq'] } } },
+        } as never,
+      }),
+    });
+
+    expect(result.sql).toMatch(/^SELECT id FROM sources\.__dogsled_source_[0-9a-f]+$/);
+    expect(queryResourceImpl).toHaveBeenCalledTimes(1);
+    expect(queryResourceImpl).toHaveBeenCalledWith(
+      expect.objectContaining({ filter: { state: 'closed' } })
+    );
+    expect(result.rows).toEqual([{ id: 2n }]);
   });
 
   it('validates and canonicalizes VQ date and timestamp parameters', async () => {

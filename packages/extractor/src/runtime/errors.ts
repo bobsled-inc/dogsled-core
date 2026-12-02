@@ -310,6 +310,9 @@ export function classifyFailureReason(error: unknown): FailureReason {
   return 'transient_error';
 }
 
+/** A listing failed before every page could be read. */
+export class ExtractorPaginationError extends ExtractorDataError {}
+
 /** An error's message, with the provider's HTTP status when the error carries one. */
 export function describeFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -327,6 +330,13 @@ export function describeFailure(error: unknown): string {
  * an input that fails validation, belong to that one item.
  */
 export function isUnreadDataFailure(error: unknown): boolean {
+  if (
+    error instanceof ExtractorPaginationError ||
+    (error instanceof DOMException &&
+      (error.name === 'AbortError' || error.name === 'TimeoutError'))
+  ) {
+    return true;
+  }
   if (!(error instanceof DogsledRuntimeError)) return error instanceof ExtractorTransientError;
   if (error.kind === 'timeout' || error.kind === 'auth' || error.kind === 'cancellation') {
     return true;
