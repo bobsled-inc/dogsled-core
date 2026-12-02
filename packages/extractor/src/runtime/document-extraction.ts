@@ -149,6 +149,31 @@ const ACL_OUTPUT: FileResourceSpec['output'] = {
   captured_at: { type: 'timestamp' },
 };
 
+const pdfIsolationWarnings = new Set<string>();
+
+/**
+ * Logs once per process how PDFs are isolated, when it is weaker than a
+ * locked-down child process with network isolation.
+ */
+async function logPdfIsolationOnce(parser: unknown, logger: ControlLogger): Promise<void> {
+  const isolation = (
+    parser as { isolation?: () => Promise<{ mode: string; networkIsolated: boolean }> }
+  ).isolation;
+  if (!isolation) return;
+  const { mode, networkIsolated } = await isolation.call(parser);
+  let warning: string | undefined;
+  if (mode === 'worker') {
+    warning =
+      'PDF files are parsed in a worker thread of this process, because a locked-down child process could not be started or was not chosen';
+  } else if (!networkIsolated) {
+    warning =
+      'PDF parser processes are not isolated from the network on this Node.js version; Node.js 25 or later isolates them';
+  }
+  if (!warning || pdfIsolationWarnings.has(warning)) return;
+  pdfIsolationWarnings.add(warning);
+  await logger.warn(warning);
+}
+
 export async function extractDocumentResource(
   opts: DocumentExtractOptions
 ): Promise<DocumentExtractResult> {
@@ -160,7 +185,13 @@ export async function extractDocumentResource(
   }
   const source = resource.source;
 
-  const registry = createDefaultRegistry();
+  const pdfTimeoutMs = (source.parse?.pdf?.timeout_seconds ?? 0) * 1000;
+  const registry = createDefaultRegistry({
+    ...(pdfTimeoutMs > 0
+      ? { pdfLimits: { timeoutMs: pdfTimeoutMs, timeoutMsPerMb: 0, maxTimeoutMs: pdfTimeoutMs } }
+      : {}),
+    ...(source.parse?.pdf?.isolation ? { pdfIsolation: source.parse.pdf.isolation } : {}),
+  });
   const chunkOpts = chunkOptionsFromResource(source);
   const cfgHash = chunkerConfigHash(chunkOpts);
   const maxBytes = (source.parse?.max_file_size_mb ?? DEFAULT_MAX_FILE_SIZE_MB) * 1024 * 1024;
@@ -313,6 +344,7 @@ export async function extractDocumentResource(
       });
 
       const parser = registry.parserForUri(file.uri);
+      if (parser?.format === 'pdf') await logPdfIsolationOnce(parser, logger);
       let result: ParseResult;
       if (parser && allowedFormatSet && !allowedFormatSet.has(parser.format)) {
         result = {
@@ -378,6 +410,24 @@ export async function extractDocumentResource(
           extractedAt
         );
         documentsEmitted += 1;
+        const warnings = result.metadata['warnings'];
+        if (Array.isArray(warnings)) {
+          for (const warning of warnings) {
+            if (typeof warning !== 'string') continue;
+            await logger.warn(`${sanitizeUriForError(file.uri)}: ${warning}`);
+            // The document loaded, but part of its text is missing: keep a durable record.
+            await emitParseError(emitter, parseErrorsStream, {
+              document_id: docId,
+              source_uri: sanitizeUriForError(file.uri),
+              format: result.format,
+              error_code: 'partial_text',
+              error_message: warning,
+              parser_version: result.parserVersion,
+              failed_at: extractedAt,
+            });
+            parseErrorsEmitted += 1;
+          }
+        }
 
         const chunks = chunkText(result.text, chunkOpts);
         let limitTruncated = false;

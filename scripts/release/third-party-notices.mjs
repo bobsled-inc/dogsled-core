@@ -26,6 +26,10 @@ const COPYRIGHT_FALLBACKS = {
 const METAFILES = [
   { file: 'packages/ai/dist/metafile-esm.json', cwd: 'packages/ai' },
   { file: 'packages/dogsled/dist/metafile-esm.json', cwd: 'packages/dogsled' },
+  {
+    file: 'packages/document-parsers/dist/metafile-pdf-worker.json',
+    cwd: 'packages/document-parsers',
+  },
 ];
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const readText = (file) => readFileSync(file, 'utf8').replaceAll('\r\n', '\n').trim();
@@ -127,6 +131,18 @@ function embeddedLicenseDocuments(directory, manifest, supplements, inputs) {
   }
   for (const file of Object.keys(supplement?.files ?? {}))
     if (!visited.has(file)) throw new Error(`Stale reviewed per-file license: ${id}/${file}`);
+  if (supplement?.bundledFiles) {
+    const bundled = new Set();
+    for (const file of inputs) {
+      const relative = path.relative(directory, file).split(path.sep).join('/');
+      const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
+      if (supplement.bundledFiles[relative] !== digest)
+        throw new Error(`Unreviewed bundled file: ${id}/${relative}`);
+      bundled.add(relative);
+    }
+    for (const file of Object.keys(supplement.bundledFiles))
+      if (!bundled.has(file)) throw new Error(`Stale reviewed bundled file: ${id}/${file}`);
+  }
   return { documents: supplement?.notices ?? [], licenses: supplement?.licenses ?? [] };
 }
 
@@ -156,6 +172,7 @@ export function collectBundledPackages({
             ? manifest.license
             : (manifest.license?.type ?? 'See license text'),
         embeddedLicenses: embedded.licenses,
+        vendored: supplement?.vendored ?? [],
         documents: [...documents, ...embedded.documents],
       };
     }
@@ -169,7 +186,7 @@ export function collectBundledPackages({
 
 export function renderThirdPartyNotices(packages) {
   return (
-    '# Third-party notices\n\nGenerated from the bundled AI and CLI metafile inputs and upstream source maps. Regenerate with\n`node scripts/release/third-party-notices.mjs` after building.\n\n' +
+    '# Third-party notices\n\nGenerated from the bundled AI, CLI and PDF worker metafile inputs and upstream source maps. Regenerate with\n`node scripts/release/third-party-notices.mjs` after building.\n\n' +
     packages
       .map((pkg) => {
         if (!pkg.documents.length || pkg.documents.some((doc) => !doc.text.trim()))
