@@ -382,7 +382,9 @@ run gets only the time that is left.
   fewer once some partitions moved, and the engines that merge rows
   (`ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, the collapsing ones)
   collapse them as they arrive, so their staging can hold fewer rows than the run staged.
-  An empty table moves nothing. A new run that finds its staging table already there, left
+  A batch that a resent insert loaded twice can pass the count there, and publish doubled
+  sums, as a direct load would. An empty table moves nothing. A new run that finds its
+  staging table already there, left
   by an earlier try of the same attempt, drops it and makes it again. It first gives the
   target its own comment back if a swap marker on it names that table, even when the table
   is already gone. Publish is not one
