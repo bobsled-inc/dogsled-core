@@ -48,6 +48,7 @@ import type { ProposedSurface, SurfaceProposalCall } from './surface-proposer.js
 export type ExtractChunkMode = 'primary' | 'fallback';
 type ProposalFailure = 'schema_violation' | 'budget_exceeded' | 'provider_error';
 export type MentionFallbackMode = 'compromise' | 'none';
+type MentionLookup = 'profile_aliases' | 'candidate_retrieval';
 
 export interface MentionExtractionDiagnostics {
   surface_proposer_failures: Partial<Record<ProposalFailure, number>>;
@@ -55,6 +56,37 @@ export interface MentionExtractionDiagnostics {
   dropped_generic_spans: number;
   dropped_surface_spans: Partial<Record<SurfaceDropReason, number>>;
   profile_alias_matches: number;
+  /**
+   * Failed lookups by kind: the profile alias read counts once per spec, and
+   * candidate retrieval once per span. Extraction continues without their
+   * candidates, so a profile table that can't be read shows up here.
+   */
+  lookup_failures?: Partial<Record<MentionLookup, number>>;
+  /**
+   * The first non-empty error message for each failed lookup, on one line and
+   * truncated. It is raw text from the runner and can quote profile data.
+   * `mentions extract` prints it with `--json` or `--yaml`; library callers
+   * decide whether to show or store it.
+   */
+  lookup_errors?: Partial<Record<MentionLookup, string>>;
+}
+
+const MAX_LOOKUP_ERROR_CHARS = 300;
+
+export function recordLookupFailure(
+  diagnostics: MentionExtractionDiagnostics | undefined,
+  lookup: MentionLookup,
+  error: unknown
+): void {
+  if (!diagnostics) return;
+  const failures = (diagnostics.lookup_failures ??= {});
+  failures[lookup] = (failures[lookup] ?? 0) + 1;
+  const errors = (diagnostics.lookup_errors ??= {});
+  const message = (error instanceof Error ? error.message : String(error))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_LOOKUP_ERROR_CHARS);
+  if (message && !errors[lookup]) errors[lookup] = message;
 }
 
 export interface ExtractChunkInput {
@@ -340,8 +372,8 @@ export async function extractChunk(
   for (const i of inputs) {
     // Fallback mode is deliberately best-effort: candidate retrieval is
     // only used for exact-match promotion, so a backend error here MUST
-    // not abort the chunk. Degrade to "no candidates" and still emit
-    // the compromise_ner row.
+    // not abort the chunk. Degrade to "no candidates", record the error in
+    // diagnostics, and still emit the compromise_ner row.
     let candidates: Awaited<ReturnType<typeof options.strategy.retrieve>> = [];
     const searchText = normalizeMentionSurface(i.entity_name);
     try {
@@ -359,7 +391,8 @@ export async function extractChunk(
           options.allowedEntityTypes.length === 0 ||
           options.allowedEntityTypes.includes(candidate.entity_type)
       );
-    } catch {
+    } catch (error) {
+      recordLookupFailure(options.diagnostics, 'candidate_retrieval', error);
       candidates = [];
     }
     const top = candidates[0];
