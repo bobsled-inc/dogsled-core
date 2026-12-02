@@ -91,6 +91,8 @@ describe.skipIf(!url)('staged mode on Postgres', () => {
       stdout: new BufferingWritable(),
       stderr,
       staged: { dir: stagedDir, attempt, diskReserveBytes: DEFAULT_STAGED_DISK_RESERVE_BYTES },
+      // The buffers check the disk; a test should not depend on how full this machine is.
+      freeDiskBytes: async () => Number.MAX_SAFE_INTEGER,
     });
     return stderr.toString();
   };
@@ -187,6 +189,44 @@ describe.skipIf(!url)('staged mode on Postgres', () => {
     expect(await count('id IN (20, 21)')).toBe(2);
     expect(await count("note = 'later'")).toBe(1);
     expect(await count("doc = 'b'")).toBe(2);
+  });
+
+  it('refuses a staging table that a crash emptied, and leaves the target as it is', async () => {
+    await stage([schemaLine('full_refresh'), ...rows(5, 'old')], 'attempt-0');
+    await publish();
+    await stage([schemaLine('full_refresh'), ...rows(3, 'new')], 'attempt-1');
+    const [staging] = await stagingTables();
+    // What crash recovery does to an UNLOGGED table: it keeps the table and empties it.
+    await client.query(`TRUNCATE "${schema}"."${staging}"`);
+    await expect(publish()).rejects.toThrow(/holds 0 rows, but the run staged 3/);
+    expect(await count()).toBe(5);
+    expect(await count("doc = 'old'")).toBe(5);
+    expect(await stagingTables()).toHaveLength(1);
+  });
+
+  it('stages into a target with a default, an identity and a generated column, as a direct load does', async () => {
+    await client.query(
+      `CREATE TABLE "${schema}".orders (
+         id bigint, doc text,
+         created_at timestamptz NOT NULL DEFAULT now(),
+         seq bigint GENERATED ALWAYS AS IDENTITY,
+         doc_length integer GENERATED ALWAYS AS (length(doc)) STORED,
+         _time_extracted timestamptz,
+         _dogsled_loaded_at timestamptz DEFAULT now())`
+    );
+    await stage([schemaLine(), ...rows(3, 'abc')], 'attempt-0');
+    expect(await count()).toBe(0);
+    expect(await publish()).toBe(0);
+    expect(await count()).toBe(3);
+    expect(await count('created_at IS NOT NULL AND seq IS NOT NULL AND doc_length = 3')).toBe(3);
+    expect(await stagingTables()).toEqual([]);
+  });
+
+  it('removes the manifest when it discards, so a later publish has nothing to report', async () => {
+    await stage([schemaLine(), ...rows(3)], 'attempt-0');
+    expect(await discard()).toBe(0);
+    await expect(publish()).rejects.toThrow(/holds no manifest/);
+    expect(await count()).toBe(0);
   });
 
   it('loads straight into the target when the role cannot create a table', async () => {

@@ -96,6 +96,38 @@ export class StagingDiskGuard {
   }
 }
 
+/** Buffers grow record by record, so the free disk is read once for this many new bytes. */
+const BUFFER_CHECK_EVERY_BYTES = 64 * 1024 ** 2;
+
+/**
+ * Stops a staged warehouse load before its disk buffers fill the disk. It reads the free disk for
+ * the first record and then once for every 64 MiB the buffers take, and fails when less than the
+ * reserve is left.
+ */
+export function createBufferDiskGuard(
+  folder: string,
+  reserveBytes: number,
+  freeBytes: FreeDiskBytes = freeDiskBytes
+): (addedBytes: number, bufferedBytes: () => number) => Promise<void> {
+  let sinceCheck = 0;
+  let checked = false;
+  return async (addedBytes, bufferedBytes) => {
+    sinceCheck += addedBytes;
+    if (checked && sinceCheck < BUFFER_CHECK_EVERY_BYTES) return;
+    checked = true;
+    sinceCheck = 0;
+    if ((await freeBytes(folder)) >= reserveBytes) return;
+    throw new CommandError(
+      `Stopped before publishing: this run's rows need more disk than this machine has free. ` +
+        `It buffered ${formatBytes(bufferedBytes())}, and ${formatBytes(reserveBytes)} must stay ` +
+        `free. Nothing was published, so the next run starts from the same place. Split the ` +
+        `pipeline's resources across more pipelines, or have each run read less.`,
+      1,
+      { code: STAGING_DISK_FULL }
+    );
+  };
+}
+
 /** Upload lanes per file destination at publish. */
 export const FILE_PUBLISH_LANES = 16;
 /** Table lanes per warehouse destination at publish. */

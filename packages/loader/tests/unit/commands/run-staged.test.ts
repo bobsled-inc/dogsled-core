@@ -208,6 +208,28 @@ describe('staged file loads', () => {
     ).rejects.toThrow(/did not finish/);
   });
 
+  it('refuses a publish after a discard, which left nothing to publish', async () => {
+    const out = path.join(tempDir, 'out');
+    const config = localConfig(out, 'jsonl');
+    await runFileLoader(config, {
+      input: input(),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      staged: staged(),
+      freeDiskBytes: roomyDisk,
+    });
+    expect(await discardStagedLoad(config, stagedDir, { stderr: new BufferingWritable() })).toBe(0);
+    // With the manifest gone, publish used to find every file missing and report it published.
+    await expect(
+      publishStagedLoad(
+        config,
+        { dir: stagedDir },
+        { stdout: new BufferingWritable(), stderr: new BufferingWritable() }
+      )
+    ).rejects.toThrow(/holds no manifest/);
+    await expect(fs.readdir(out)).rejects.toThrow();
+  });
+
   it('stops with staging_disk_full before the disk fills', async () => {
     let free = 1_000_000;
     const error = await runFileLoader(
@@ -252,6 +274,7 @@ describe('staged database loads', () => {
       stdout: new BufferingWritable(),
       stderr,
       staged: staged({ attempt }),
+      freeDiskBytes: roomyDisk,
     });
     return stderr;
   }
@@ -296,6 +319,44 @@ describe('staged database loads', () => {
       expect.stringMatching(/ 25000$/),
     ]);
     expect(warehouse.calls.some((call) => call.startsWith('load '))).toBe(false);
+  });
+
+  it('stops with staging_disk_full when its buffers would leave too little disk', async () => {
+    const warehouse = new StagingWarehouse();
+    const error = await runDatabaseLoader(config, {
+      createDatabaseDestination: () => warehouse,
+      input: Readable.from([schema('orders'), ...records('orders', 5)]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      staged: staged(),
+      freeDiskBytes: async () => 1_000,
+    }).catch((caught: unknown) => caught);
+    expect((error as { payload?: unknown }).payload).toEqual({ code: STAGING_DISK_FULL });
+    expect((error as Error).message).toMatch(/rows need more disk.*Nothing was published/);
+    expect(warehouse.calls.some((call) => call.startsWith('stage '))).toBe(false);
+    expect(warehouse.staging.size).toBe(0);
+  });
+
+  it('lets buffers grow while the disk keeps its reserve', async () => {
+    const warehouse = new StagingWarehouse();
+    await runDatabaseLoader(config, {
+      createDatabaseDestination: () => warehouse,
+      input: Readable.from([schema('orders'), ...records('orders', 5)]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      staged: staged(),
+      freeDiskBytes: roomyDisk,
+    });
+    expect(warehouse.staging.size).toBe(1);
+  });
+
+  it('refuses a publish after a discard, since the staging is gone', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders'), ...records('orders', 3)]);
+    expect(await discard(warehouse)).toBe(0);
+    // The tables are gone, so publish used to read each as already published and exit 0.
+    await expect(publish(warehouse)).rejects.toThrow(/holds no manifest/);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(0);
   });
 
   it('never empties a fully refreshed target before publish', async () => {

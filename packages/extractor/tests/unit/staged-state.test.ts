@@ -509,9 +509,18 @@ output:
     );
   }
 
-  it('holds back the state of an API source as well', async () => {
+  it('leaves other sources as they are', async () => {
     writeApiSource();
-    await extract('--advance-state', '--staged-state', stagedPath);
+    // A pipeline with an embed stage passes --staged-state for its file sources only: an API source
+    // saves as it extracts, so a run that fails later does not read its records a second time.
+    await extract('--advance-state', '--staged-state', path.join(root, 'missing', 'state.json'));
+    const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
+    expect(streams['files/docs']).toMatchObject({ cursor_value: '2026-01-01T00:00:00Z' });
+  });
+
+  it('holds back the state of an API source with --hold-all-state', async () => {
+    writeApiSource();
+    await extract('--advance-state', '--hold-all-state', '--staged-state', stagedPath);
     expect(fs.existsSync(statePath())).toBe(false);
     await commit('--staged-state', stagedPath);
     const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
@@ -526,7 +535,7 @@ output:
     expect(fs.existsSync(statePath())).toBe(false);
   });
 
-  it('holds back the state of a warehouse as well', async () => {
+  function writeWarehouseSource(): void {
     write(
       'integrations/files.yml',
       `spec_version: '1'
@@ -555,7 +564,18 @@ output:
     vi.stubEnv('EXAMPLE_DB_USER', 'example');
     vi.stubEnv('EXAMPLE_DB_PASSWORD', 'synthetic-password');
     vi.mocked(createWarehouseClient).mockResolvedValue(warehouseClient());
-    await extract('--advance-state', '--staged-state', stagedPath);
+  }
+
+  it('leaves a warehouse as it is', async () => {
+    writeWarehouseSource();
+    await extract('--advance-state', '--staged-state', path.join(root, 'missing', 'state.json'));
+    const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;
+    expect(streams['files/docs']).toMatchObject({ cursor_value: '2026-01-01T00:00:00.000Z' });
+  });
+
+  it('holds back the state of a warehouse with --hold-all-state', async () => {
+    writeWarehouseSource();
+    await extract('--advance-state', '--hold-all-state', '--staged-state', stagedPath);
     expect(fs.existsSync(statePath())).toBe(false);
     await commit('--staged-state', stagedPath);
     const { streams } = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState;

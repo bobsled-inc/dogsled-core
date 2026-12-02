@@ -51,7 +51,10 @@ export type StagedPublishEvent =
 export interface StagedPublishOptions {
   /**
    * Start a file or table only under a lease from `grant`. Without it, publish starts at once
-   * and runs to the end, which suits a host that cannot lose the right to publish.
+   * and runs to the end, which suits a host that cannot lose the right to publish. An unfenced
+   * publish has no way to stop gently: when one destination fails, the others finish what they
+   * had queued, so more of a failed publish can be visible than in a fenced one, where `stop`
+   * and a failed unit end new work in every destination.
    */
   fenced?: boolean;
   /** Each file or table as it starts, reaches its readers or fails. */

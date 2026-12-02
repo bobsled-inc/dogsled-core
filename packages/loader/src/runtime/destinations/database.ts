@@ -136,6 +136,12 @@ export interface StagedTablePublish extends StagingTableRef {
   created: boolean;
   replace?: { key: string; values: string[] };
   replaceTarget?: StagedTargetReplacement;
+  /**
+   * The rows the run staged, from its manifest. A destination whose staging table can lose rows
+   * (a Postgres UNLOGGED table that a crash emptied) or hold extra ones (an insert sent twice, a
+   * leftover from an earlier try) refuses to publish a table that holds another count.
+   */
+  rows?: number;
 }
 
 /**

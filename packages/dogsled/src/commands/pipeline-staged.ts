@@ -1,13 +1,22 @@
+import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { once } from 'node:events';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 
-import { isStagedDestination, STAGED_DESTINATIONS } from '@bobsled-inc/loader';
+import {
+  DEFAULT_STAGED_DISK_RESERVE_BYTES,
+  formatBytes,
+  freeDiskBytes,
+  isStagedDestination,
+  STAGED_DESTINATIONS,
+  STAGING_DISK_FULL,
+} from '@bobsled-inc/loader';
 import { CommandError } from '@bobsled-inc/protocol';
 
 import type { NamedDestination } from '../runner/config/schema.js';
+import type { PipelineSummary } from './pipeline-summary.js';
 
 /**
  * Staged mode for a pipeline run: every loader writes only to staging under one private folder,
@@ -111,4 +120,58 @@ export function assertStagedPipelineDestinations(
       2
     );
   }
+}
+
+/** How often a staged run with several destinations reads the free disk of its capture folder. */
+const CAPTURE_DISK_CHECK_MS = 2_000;
+
+/**
+ * A run with several destinations writes everything the extractor sends into a capture file before
+ * a loader starts. A staged run keeps the same disk free as its loaders do: when less than the
+ * reserve is left, it records why on the summary, in plain words, and stops the extractor, so the
+ * host reads the reason instead of a full disk. Returns the function that ends the watch.
+ */
+export function watchCaptureDisk(
+  folder: string,
+  summary: PipelineSummary,
+  producers: readonly ChildProcess[],
+  dependencies: {
+    freeDiskBytes?: (folder: string) => Promise<number>;
+    diskCheckIntervalMs?: number;
+  } = {}
+): () => void {
+  const free = dependencies.freeDiskBytes ?? freeDiskBytes;
+  const reserve = DEFAULT_STAGED_DISK_RESERVE_BYTES;
+  let ended = false;
+  const check = async (): Promise<void> => {
+    if (ended || summary.stop) return;
+    let available: number;
+    try {
+      available = await free(folder);
+    } catch {
+      return;
+    }
+    if (ended || available >= reserve) return;
+    summary.stop = {
+      code: STAGING_DISK_FULL,
+      message:
+        `Stopped before publishing: the rows this run extracted need more disk than this ` +
+        `machine has free, and ${formatBytes(reserve)} must stay free. Nothing was published, ` +
+        `so the next run starts from the same place. Split the pipeline's resources across ` +
+        `more pipelines, or have each run read less.`,
+    };
+    for (const child of producers) {
+      if (child.exitCode == null) child.kill('SIGTERM');
+    }
+  };
+  void check();
+  const timer = setInterval(
+    () => void check(),
+    dependencies.diskCheckIntervalMs ?? CAPTURE_DISK_CHECK_MS
+  );
+  timer.unref();
+  return () => {
+    ended = true;
+    clearInterval(timer);
+  };
 }

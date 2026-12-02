@@ -37,6 +37,29 @@ describe('handleRunError', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('carries the code of a failure that has one, and no other', () => {
+    const writes: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      writes.push(String(chunk));
+      return true;
+    });
+
+    handleRunError(
+      new CommandError('Stopped before publishing: not enough disk.', 1, {
+        code: 'staging_disk_full',
+      }),
+      'json'
+    );
+    handleRunError(new CommandError('invalid schema', 2), 'json');
+
+    expect(JSON.parse(writes[0] ?? '')).toMatchObject({
+      level: 'error',
+      event: 'Stopped before publishing: not enough disk.',
+      error_code: 'staging_disk_full',
+    });
+    expect(JSON.parse(writes[1] ?? '')).not.toHaveProperty('error_code');
+  });
+
   it('preserves controlled validation exit codes in JSON mode', () => {
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 

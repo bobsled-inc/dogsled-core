@@ -28,7 +28,9 @@ export class DiskBufferPool {
   constructor(
     private readonly tempDir: string,
     private readonly flushBytes: number = STAGED_FLUSH_BYTES,
-    private readonly capBytes: number = STAGED_BUFFER_CAP_BYTES
+    private readonly capBytes: number = STAGED_BUFFER_CAP_BYTES,
+    /** Asked after each record with the bytes it added; throws when the disk is too full. */
+    private readonly guard?: (addedBytes: number, bufferedBytes: () => number) => Promise<void>
   ) {}
 
   get(stream: string): DiskRecordBuffer | undefined {
@@ -60,7 +62,9 @@ export class DiskBufferPool {
    */
   async add(stream: string, record: Record<string, unknown>): Promise<FlushedBuffer[]> {
     const buffer = this.getOrCreate(stream);
+    const before = buffer.bytes;
     await buffer.add(record);
+    await this.guard?.(buffer.bytes - before, () => this.totalBytes);
     const flushed: FlushedBuffer[] = [];
     if (buffer.bytes >= this.flushBytes) {
       const done = await buffer.flush();
