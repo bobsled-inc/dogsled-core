@@ -56,6 +56,7 @@ function fakeDatabricks(
     denyDrop?: boolean;
     hideCatalog?: boolean;
     conflicts?: number;
+    changeOwnershipOnConflict?: boolean;
     /** A new staging table holds no rows, so only a load puts rows in it. */
     emptyOnCreate?: boolean;
     logger?: LoaderLogger;
@@ -75,6 +76,7 @@ function fakeDatabricks(
       { id: 10, doc: 'z', at: OLD },
     ] as TargetRow[],
     conflicts: options.conflicts ?? 0,
+    ownership: 'dataset-marker',
   };
   const insertHead = `INSERT INTO ${TARGET_SQL} REPLACE WHERE `;
   const effect = (sql: string): Record<string, unknown>[] => {
@@ -107,6 +109,12 @@ function fakeDatabricks(
         state.stagingRows.push({ id: Number(tuple[1]), doc: tuple[2]! });
       }
     }
+    if (sql.includes('information_schema.tables') && sql.includes('table_type')) {
+      return [{ table_type: 'MANAGED' }];
+    }
+    if (sql.startsWith('SHOW TBLPROPERTIES') && sql.includes('dogsled_temp_dataset')) {
+      return [{ key: 'dogsled_temp_dataset', value: state.ownership }];
+    }
     if (sql.startsWith('SHOW TBLPROPERTIES')) {
       return [
         {
@@ -131,6 +139,7 @@ function fakeDatabricks(
     if (sql.startsWith(insertHead)) {
       if (state.conflicts > 0) {
         state.conflicts -= 1;
+        if (options.changeOwnershipOnConflict) state.ownership = 'another-dataset';
         throw new Error(CONFLICT);
       }
       const predicate = sql.slice(insertHead.length, sql.indexOf(' SELECT '));
@@ -400,6 +409,21 @@ describe('Databricks staged loads', () => {
     expect(fake.state.staging).toBeUndefined();
   });
 
+  it('checks target ownership again before writing after a Delta conflict', async () => {
+    const fake = await staged({ conflicts: 1, changeOwnershipOnConflict: true });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const publishing = fake.destination.publishStagedTable(
+      unit({ ownershipMarker: 'dataset-marker' })
+    );
+    const rejected = expect(publishing).rejects.toThrow(/not owned by the requested dataset/);
+
+    await vi.advanceTimersByTimeAsync(200_000);
+    await rejected;
+    expect(inserts(fake)).toHaveLength(1);
+    expect(fake.state.target.map((row) => row.id)).toEqual([9, 10]);
+    expect(fake.state.staging).toBeDefined();
+  });
+
   it('gives up on a Delta write conflict that does not clear, and keeps staging', async () => {
     const fake = await staged({ conflicts: 10 });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -568,13 +592,15 @@ describe('Databricks staged loads', () => {
     expect(fake.state.target.map((row) => row.id)).toEqual([1, 2, 3]);
   });
 
-  it('changes nothing when staging is already gone, and reports the rows the run staged', async () => {
+  it('changes nothing when staging is already gone and reports it', async () => {
     const fake = fakeDatabricks();
     await fake.destination.initialize();
     fake.statements.length = 0;
-    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(0);
-    expect((await fake.destination.publishStagedTable(unit({ rows: 3 }))).rowsAffected).toBe(3);
-    expect(fake.statements).toHaveLength(2);
+    expect(await fake.destination.publishStagedTable(unit({ rows: 3 }))).toEqual({
+      rowsAffected: 0,
+      alreadyPublished: true,
+    });
+    expect(fake.statements).toHaveLength(1);
     expect(fake.statements.every((sql) => sql.includes('information_schema.columns'))).toBe(true);
   });
 

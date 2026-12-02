@@ -289,10 +289,10 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
 - Files wait in the private folder and upload at publish, to the same keys and with
   the same bytes as a load without staging.
 - Appended and fully refreshed rows wait in a staging table per stream and run, named
-  `_dogsled_stg_<date>_<hash>_<table>`, beside the target. Publish moves each table's
-  rows into the target in one transaction, so a full refresh switches at once and its
-  readers see the old rows until then. Running publish again changes nothing. A
-  Postgres staging table is `UNLOGGED`, which a crash empties without dropping it, so
+  `_dogsled_stg_<date>_<hash>_<table>`, beside the target. Publication guarantees
+  depend on the destination. PostgreSQL moves a table's rows in one transaction.
+  Readers see the previous table contents until the transaction commits. A
+  PostgreSQL staging table is `UNLOGGED`, which a crash empties without dropping it, so
   publish refuses a staging table that holds another number of rows than the run
   staged, and a table that holds extra rows from a rerun of one attempt. It holds only
   the columns the loader writes, so a target column with a default, an identity or a
@@ -383,7 +383,9 @@ run gets only the time that is left.
   (`ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, the collapsing ones)
   collapse them as they arrive, so their staging can hold fewer rows than the run staged.
   A batch that a resent insert loaded twice can pass the count there, and publish doubled
-  sums, as a direct load would. An empty table moves nothing. A new run that finds its
+  sums, as a direct load would. A full refresh whose staged rows collapse to zero
+  replaces the target with an empty result. An append with no rows moves nothing.
+  A new run that finds its
   staging table already there, left
   by an earlier try of the same attempt, drops it and makes it again. It first gives the
   target its own comment back if a swap marker on it names that table, even when the table

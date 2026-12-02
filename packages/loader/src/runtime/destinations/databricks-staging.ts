@@ -43,6 +43,7 @@ import { withRetry } from '../retry.js';
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
 import type {
   LoadResult,
+  StagedPublishResult,
   StagedTablePublish,
   StagingDestination,
   StagingTableRef,
@@ -258,7 +259,7 @@ export class DatabricksStagingDestination
    * replaces the same rows. If the statement fails, the target is read for that time: exactly the
    * staged rows mean the statement committed although no reply came, and the publish is done.
    */
-  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+  async publishStagedTable(unit: StagedTablePublish): Promise<StagedPublishResult> {
     const schema = sanitizeSchemaName(unit.schema);
     const table = sanitizeTableName(unit.table);
     if (unit.ownershipMarker !== undefined) {
@@ -271,7 +272,7 @@ export class DatabricksStagingDestination
       return { rowsAffected: 0 };
     }
     const stagingColumns = await this.columns(schema, unit.staging);
-    if (stagingColumns.length === 0) return { rowsAffected: unit.rows ?? 0 };
+    if (stagingColumns.length === 0) return { rowsAffected: 0, alreadyPublished: true };
     const staging = this.qualified(schema, unit.staging);
     const publishAt = await this.publishTime(staging);
     const [counted] = await this.query(`SELECT COUNT(*) AS staged FROM ${staging}`);
@@ -284,7 +285,6 @@ export class DatabricksStagingDestination
       return { rowsAffected: unit.rows ?? 0 };
     }
     assertStagedRows(unit, staged);
-    await this.assertOwnershipBeforeMutation(schema, table);
     const qualifiedTarget = this.qualified(schema, table);
     try {
       // The statement reads the target, so a write that lands meanwhile can fail it. The target's
@@ -292,6 +292,7 @@ export class DatabricksStagingDestination
       await withRetry(
         async () => {
           const targetColumns = (await this.columns(schema, table)).map(([name]) => name);
+          await this.assertOwnershipBeforeMutation(schema, table);
           await this.query(
             buildDatabricksPublishSql({
               target: qualifiedTarget,

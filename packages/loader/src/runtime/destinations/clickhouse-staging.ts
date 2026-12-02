@@ -19,7 +19,7 @@
  * run's: a rerun of an append finds fewer once some partitions moved, and the other MergeTree
  * engines (Replacing, Summing, Aggregating, Collapsing) merge rows as they arrive, so their
  * staging can hold fewer rows than the run staged. Nothing staged moves nothing, as a swap or a
- * replace by partitions would empty the target.
+ * replacement by partitions uses the same result as a swap.
  *
  * A move that fails after it may have run, as a lost reply does, is settled by reading staging
  * again: an append has moved everything when staging is empty. After an EXCHANGE, staging holds the
@@ -55,6 +55,7 @@ import { withRetry } from '../retry.js';
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
 import type {
   LoadResult,
+  StagedPublishResult,
   StagedTablePublish,
   StagingDestination,
   StagingTableRef,
@@ -288,7 +289,7 @@ export class ClickHouseStagingDestination
    * Move one staging table into its target. A missing staging table means an earlier publish
    * finished. Slice deletes run once: staging's comment records them before the first move.
    */
-  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+  async publishStagedTable(unit: StagedTablePublish): Promise<StagedPublishResult> {
     const database = sanitizeSchemaName(unit.schema);
     const target = sanitizeTableName(unit.table);
     const values = unit.replace?.values ?? [];
@@ -308,17 +309,28 @@ export class ClickHouseStagingDestination
       if (swapped?.staging === unit.staging) {
         await this.restoreComment(qualifiedTarget, swapped.original);
       }
-      return { rowsAffected: unit.rows ?? 0 };
+      return { rowsAffected: 0, alreadyPublished: true };
     }
     // After a swap, the staging name holds the old rows, and the new ones are in the target.
     const counted = await this.rows(
       `SELECT count() AS staged FROM ${swapped?.staging === unit.staging ? qualifiedTarget : qualifiedStaging}`
     );
-    const staged = Number(counted[0]?.['staged'] ?? 0);
-    if (unit.strategy === 'full_refresh' && staged === 0 && swapped?.staging !== unit.staging) {
-      // Nothing is staged, and a swap or a replace by partitions would empty the target.
+    const count = counted[0]?.['staged'];
+    const staged =
+      typeof count === 'number' || (typeof count === 'string' && /^\d+$/.test(count))
+        ? Number(count)
+        : NaN;
+    if (!Number.isSafeInteger(staged) || staged < 0) {
+      throw new Error('ClickHouse did not return a valid staging row count.');
+    }
+    if (
+      unit.strategy === 'full_refresh' &&
+      staged === 0 &&
+      (unit.rows ?? 0) === 0 &&
+      swapped?.staging !== unit.staging
+    ) {
       await this.dropStagingAfterPublish(database, unit.staging);
-      return { rowsAffected: unit.rows ?? 0 };
+      return { rowsAffected: 0 };
     }
     // A full refresh of a plain MergeTree leaves its rows where the count reads them, so the count
     // is the run's. Any other table can hold fewer: an append moves partitions out of staging, and

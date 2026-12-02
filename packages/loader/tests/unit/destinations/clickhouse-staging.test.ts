@@ -671,14 +671,14 @@ describe('ClickHouse staged loads', () => {
   );
 
   it.each(['Atomic', 'Ordinary'])(
-    'moves nothing from an empty staging table, which a swap or a replace would turn into an empty target (%s)',
+    'preserves the target when the run staged no rows (%s)',
     async (databaseEngine) => {
       const fake = fakeClickHouse({ databaseEngine });
       await staged(fake, []);
       const published = await fake.destination.publishStagedTable(
-        unit({ strategy: 'full_refresh', rows: 20 })
+        unit({ strategy: 'full_refresh', rows: 0 })
       );
-      expect(published.rowsAffected).toBe(20);
+      expect(published.rowsAffected).toBe(0);
       expect(
         fake.statements.some(
           (statement) => statement.startsWith('EXCHANGE') || statement.includes('PARTITION')
@@ -688,6 +688,43 @@ describe('ClickHouse staged loads', () => {
       expect(fake.tables.has(STAGING)).toBe(false);
     }
   );
+
+  it.each(['Atomic', 'Ordinary'])(
+    'replaces a target when the staged full refresh collapses to zero rows (%s)',
+    async (databaseEngine) => {
+      const fake = fakeClickHouse({ databaseEngine, engine: 'CollapsingMergeTree' });
+      await staged(fake, []);
+
+      const result = await fake.destination.publishStagedTable(
+        unit({ strategy: 'full_refresh', rows: 20 })
+      );
+
+      expect(result.rowsAffected).toBe(0);
+      expect(fake.tables.get('orders')?.partitions).toEqual([]);
+      expect(fake.tables.has(STAGING)).toBe(false);
+    }
+  );
+
+  it('keeps the target when a full refresh loses rows in an exact-count staging engine', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake, []);
+    await expect(
+      fake.destination.publishStagedTable(unit({ strategy: 'full_refresh', rows: 20 }))
+    ).rejects.toThrow(/holds 0 rows, but the run staged 20/);
+    expect(fake.tables.get('orders')?.partitions).toEqual(['202609', '202610']);
+    expect(fake.tables.has(STAGING)).toBe(true);
+  });
+
+  it('keeps the target when the staging count cannot be read as an integer', async () => {
+    const fake = fakeClickHouse({ engine: 'CollapsingMergeTree' });
+    await staged(fake, []);
+    fake.tables.get(STAGING)!.rows = NaN;
+    await expect(
+      fake.destination.publishStagedTable(unit({ strategy: 'full_refresh', rows: 20 }))
+    ).rejects.toThrow('ClickHouse did not return a valid staging row count.');
+    expect(fake.tables.get('orders')?.partitions).toEqual(['202609', '202610']);
+    expect(fake.tables.has(STAGING)).toBe(true);
+  });
 
   it('finishes a swap on a rerun when the target holds the rows the run staged', async () => {
     const fake = fakeClickHouse();
@@ -904,10 +941,13 @@ describe('ClickHouse staged loads', () => {
     expect(fake.tables.get('orders')!.comment).toBe('kept');
   });
 
-  it('reports the rows the run staged when staging is already gone', async () => {
+  it('reports that staging is already gone', async () => {
     const fake = fakeClickHouse();
     await fake.destination.initialize();
-    expect((await fake.destination.publishStagedTable(unit({ rows: 30 }))).rowsAffected).toBe(30);
+    expect(await fake.destination.publishStagedTable(unit({ rows: 30 }))).toEqual({
+      rowsAffected: 0,
+      alreadyPublished: true,
+    });
     expect(
       fake.statements.some((sql) => /MOVE PARTITION|EXCHANGE|REPLACE PARTITION/.test(sql))
     ).toBe(false);
