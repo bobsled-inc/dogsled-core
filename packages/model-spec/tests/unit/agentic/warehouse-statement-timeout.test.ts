@@ -5,7 +5,10 @@ import { createSqlAgenticPublisher } from '../../../src/agentic/sql-publisher.js
 import { AgenticStateError } from '../../../src/agentic/state-errors.js';
 import { createWarehouseAgenticCursorStore } from '../../../src/agentic/warehouse-cursors.js';
 import { createWarehouseCheckpointStore } from '../../../src/agentic/warehouse-state.js';
-import { warehouseStatementLimits } from '../../../src/agentic/warehouse-statement-limit.js';
+import {
+  limitRunner,
+  warehouseStatementLimits,
+} from '../../../src/agentic/warehouse-statement-limit.js';
 import { checkpointIntegrations, checkpointTransport } from '../../support/checkpoint-transport.js';
 import { MemoryStateStore, runFixture } from './state-fixture.js';
 
@@ -116,6 +119,27 @@ describe('warehouseStatementLimits', () => {
     expect(warehouseStatementLimits(1)).toEqual(warehouseStatementLimits(10_000));
     expect(warehouseStatementLimits(9_000_000)).toEqual(warehouseStatementLimits(600_000));
   });
+});
+
+it('stops using a streaming runner after an unanswered append', async () => {
+  const appendRows = vi.fn(() => never<void>());
+  const run = vi.fn(async () => ({}));
+  const onTimeout = vi.fn();
+  const limited = limitRunner({ appendRows, run }, warehouseStatementLimits(leaseMs), {
+    retryAfterMs: leaseMs,
+    onTimeout,
+  });
+  const target = { project: 'test-project', dataset: 'checkpoints', table: 'log' };
+  const rows = [{ id: 'row', data: { kind: 'commit' } }];
+  const started = Date.now();
+  expect(await settle(limited.appendRows!(target, rows))).toMatchObject(timedOut);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(deadlineMs);
+  expect(Date.now() - started).toBeLessThan(leaseMs);
+  await expect(limited.appendRows!(target, rows)).rejects.toMatchObject(timedOut);
+  await expect(limited.run('SELECT 1')).rejects.toMatchObject(timedOut);
+  expect(appendRows).toHaveBeenCalledOnce();
+  expect(run).not.toHaveBeenCalled();
+  expect(onTimeout).toHaveBeenCalledOnce();
 });
 
 describe.each(checkpointIntegrations)('statement timeout: $source_type', (integration) => {

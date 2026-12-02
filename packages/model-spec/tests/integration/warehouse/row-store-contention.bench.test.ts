@@ -8,9 +8,14 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { resolveRunner, type IntegrationFile } from '@bobsled-inc/connections';
 import { snowflakeRowDialect } from '../../../src/agentic/warehouse-row-dialects.js';
+import { createBigQueryCheckpointStore } from '../../../src/agentic/bigquery-checkpoint-store.js';
 import { createWarehouseRowStore } from '../../../src/agentic/warehouse-row-state.js';
 import { caseName, quoteIdentifier } from '../../../src/compiler/dialect.js';
-import { runContention, type ContentionRunResult } from '../../support/row-store-contention-run.js';
+import {
+  runContention,
+  type ContentionRunOptions,
+  type ContentionRunResult,
+} from '../../support/row-store-contention-run.js';
 import type { ContentionWorkerOptions } from '../../support/row-store-contention-worker.js';
 import {
   bigQueryCheckpointDataset,
@@ -30,6 +35,7 @@ const env = process.env;
 const enabled = env.CHECKPOINT_BENCHMARK === '1';
 const number = (value: string | undefined, fallback: number) => Number(value ?? fallback);
 const list = (value: string | undefined, fallback: string) => (value ?? fallback).split(',');
+const storeOption = env.CHECKPOINT_BENCHMARK_STORE;
 const settings = {
   runs: list(env.CHECKPOINT_BENCHMARK_RUNS, '1,4,8,16').map(Number),
   assignments: number(env.CHECKPOINT_BENCHMARK_ASSIGNMENTS, 100),
@@ -43,8 +49,9 @@ const settings = {
   headerTables: number(env.CHECKPOINT_BENCHMARK_HEADER_TABLES, 0),
   /** Emulator only: the spread of statement times outside the table queues. See slow-snowflake.ts. */
   latencyTail: number(env.CHECKPOINT_BENCHMARK_LATENCY_TAIL, 0),
-  store:
-    env.CHECKPOINT_BENCHMARK_STORE === 'warehouse' ? ('warehouse' as const) : ('rows' as const),
+  store: (storeOption === 'warehouse' || storeOption === 'append'
+    ? storeOption
+    : 'rows') satisfies ContentionRunOptions['store'],
 };
 if (settings.headerTables) {
   Object.assign(snowflakeRowDialect, { headerTables: [settings.headerTables] });
@@ -54,25 +61,33 @@ const worker = fileURLToPath(
 );
 const bigquery =
   enabled && bigQueryCheckpointEnabled ? await bigQueryCheckpointDataset() : undefined;
-if (bigquery && (settings.store !== 'warehouse' || settings.groupCommit.includes(true))) {
+if (bigquery && settings.store === 'rows') {
+  throw new Error('Use the append or warehouse store for the BigQuery benchmark');
+}
+if (bigquery && settings.store === 'warehouse' && settings.groupCommit.includes(true)) {
   throw new Error(
     'The BigQuery warehouse benchmark requires the warehouse store and group commit off'
   );
 }
-const snowflake = enabled ? await snowflakeIntegration() : undefined;
+if (enabled && settings.store === 'append' && !bigquery) {
+  throw new Error('The append checkpoint benchmark requires the guarded BigQuery connection');
+}
+const snowflake = enabled && settings.store !== 'append' ? await snowflakeIntegration() : undefined;
 const runners = enabled ? await hostRunners() : {};
 type Engine = {
   engine: 'postgres' | 'snowflake' | 'bigquery' | 'emulator';
   integration: () => IntegrationFile;
 };
 const engines: Engine[] = [
-  ...(enabled && env.DOGSLED_MODEL_SPEC_INTEGRATION_WAREHOUSE?.split(',').includes('postgres')
+  ...(enabled &&
+  settings.store !== 'append' &&
+  env.DOGSLED_MODEL_SPEC_INTEGRATION_WAREHOUSE?.split(',').includes('postgres')
     ? [{ engine: 'postgres' as const, integration: postgresIntegration }]
     : []),
   ...(snowflake ? [{ engine: 'snowflake' as const, integration: () => snowflake }] : []),
   ...(bigquery ? [{ engine: 'bigquery' as const, integration: () => bigquery.integration }] : []),
   // Snowflake's timing on the emulator, fitted to one real sample. A prediction, not a proof.
-  ...(enabled && env.CHECKPOINT_BENCHMARK_EMULATOR === '1'
+  ...(enabled && settings.store !== 'append' && env.CHECKPOINT_BENCHMARK_EMULATOR === '1'
     ? [{ engine: 'emulator' as const, integration: () => ({}) as IntegrationFile }]
     : []),
 ];
@@ -130,7 +145,7 @@ async function measure(engine: Engine, scenario: Scenario) {
   const directory = mkdtempSync(join(tmpdir(), 'row-contention-'));
   const storeRunners = slow ? { customRunners: slow.customRunners } : runners;
   try {
-    // Create the tables first, so that the runs measure work rather than setup.
+    // Warm up the shared tables. Each BigQuery worker still places its own run and shard.
     if (!bigQueryScope) {
       const first = await createWarehouseRowStore(integration, { schema, ...storeRunners }).acquire(
         {
@@ -139,6 +154,12 @@ async function measure(engine: Engine, scenario: Scenario) {
           id: 'setup',
         }
       );
+      await first.release();
+    } else if (settings.store === 'append' && integration.source_type === 'bigquery') {
+      const first = await createBigQueryCheckpointStore(integration, {
+        schema,
+        customRunners: bigQueryScope.customRunners,
+      }).acquire({ scope: 'bench', model: 'setup', id: 'setup' });
       await first.release();
     }
     const options = (index: number) => ({
@@ -199,7 +220,10 @@ async function measure(engine: Engine, scenario: Scenario) {
       Math.min(...results.map((result) => result.startedAt));
     const assignments = scenario.runs * settings.assignments;
     const calls = results.reduce((sum, result) => sum + result.calls.length, 0);
-    const total = Object.values(statements).reduce((sum, kind) => sum + kind.count, 0);
+    const appendOperations =
+      (statements.stream_rows?.count ?? 0) + (statements.stream_commit?.count ?? 0);
+    const total =
+      Object.values(statements).reduce((sum, kind) => sum + kind.count, 0) - appendOperations;
     const header = statements.header_update;
     const commits = results.reduce((sum, result) => sum + result.commits, 0);
     return {
@@ -207,6 +231,10 @@ async function measure(engine: Engine, scenario: Scenario) {
       calls,
       callsPerMinute: round((calls * 60_000) / elapsedMs),
       statementsPerCall: calls ? round(total / calls) : null,
+      appendOperations,
+      streamedRows: results.reduce((sum, result) => sum + result.streamedRows, 0),
+      statementErrors: results.reduce((sum, result) => sum + result.errors, 0),
+      statementRetries: results.reduce((sum, result) => sum + result.retries, 0),
       statementsPerAssignment: round(total / assignments),
       rowInsertsPerAssignment: round((statements.row_insert?.count ?? 0) / assignments),
       headerUpdatesPerAssignment: round((header?.count ?? 0) / assignments),

@@ -223,9 +223,10 @@ catalog. The final model output still goes to its configured destination.
 
 For BigQuery, use pre-created datasets to run with dataset-scoped access. Grant the
 connection permission to read table metadata and write tables in the datasets it uses,
-and to run jobs in the billing project. On BigQuery, concurrent lease takeover and
-concurrent incremental cursor starts can fail with table update rate limits or
-transaction aborts.
+and to run jobs in the billing project. BigQuery checkpoints use a streaming log with
+group commit and hold up to 10,000 rows and 16 MiB per batch. After a stop, up to the
+number of calls in flight can repeat. Finish unfinished legacy checkpoint runs before
+upgrading. See [BigQuery append log](../../../packages/model-spec/docs/agentic-state.md#bigquery-append-log).
 
 After a lease loss, Dogsled cancels active work and can try to recover twice, by
 acquiring ownership and reloading the saved state. It doesn't take a live lease from

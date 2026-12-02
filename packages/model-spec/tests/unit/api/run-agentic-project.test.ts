@@ -12,10 +12,13 @@ import {
   validateProject,
 } from '../../../src/api/index.js';
 import type { AgenticPublisher, ExperimentalAgenticProbe } from '../../../src/agentic/index.js';
-import { validateProject } from '../../../src/api/validate-project.js';
 
 import { checkpointIntegrations } from '../../support/checkpoint-transport.js';
 import { MemoryStateStore } from '../agentic/state-fixture.js';
+const bigQueryFactory = vi.hoisted(() => vi.fn());
+vi.mock('../../../src/agentic/bigquery-checkpoint-store.js', () => ({
+  createBigQueryCheckpointStore: bigQueryFactory,
+}));
 const warehouseFactory = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/agentic/warehouse-state.js', () => ({
   createWarehouseCheckpointStore: warehouseFactory,
@@ -26,6 +29,7 @@ const roots: string[] = [];
 afterEach(() => {
   roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true }));
   factory.mockReset();
+  bigQueryFactory.mockReset();
   warehouseFactory.mockReset();
 });
 function fixture() {
@@ -575,6 +579,29 @@ describe('mixed agentic dispatch probe', () => {
     });
     expect(warehouseFactory).not.toHaveBeenCalled();
     expect(acquire).toHaveBeenCalled();
+  });
+
+  it('opens the append store for a configured BigQuery checkpoint dataset', async () => {
+    const f = fixture();
+    const integration = checkpointIntegrations.find((item) => item.source_type === 'bigquery')!;
+    writeFileSync(
+      join(f.root, 'integrations/checkpoints.yml'),
+      stringify({ ...integration, name: 'checkpoints' })
+    );
+    writeFileSync(
+      join(f.root, 'model-spec.yml'),
+      stringify({ checkpoint_store: { integration: 'checkpoints', schema: 'system_store' } })
+    );
+    const store = new MemoryStateStore();
+    bigQueryFactory.mockReturnValue(store);
+    const result = await runProject(f.root, f.options);
+    expect(result.ok).toBe(true);
+    expect(bigQueryFactory).toHaveBeenCalledWith(
+      expect.objectContaining({ source_type: 'bigquery', name: 'checkpoints' }),
+      expect.objectContaining({ schema: 'system_store', customRunners: f.options.customRunners })
+    );
+    expect(warehouseFactory).not.toHaveBeenCalled();
+    expect(store.runs.size).toBe(1);
   });
 
   it('never falls back to local checkpoints for an explicit checkpoint_store', async () => {

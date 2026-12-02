@@ -118,6 +118,10 @@ export function limitRunner(
       query: (...args: Parameters<SqlQueryRunner>) =>
         limit(args[2]?.signal, () => runner.query!(...args)),
     }),
+    ...(runner.appendRows && {
+      appendRows: (...args: Parameters<NonNullable<SqlRunnerModule['appendRows']>>) =>
+        limit(args[2]?.signal, () => runner.appendRows!(...args)),
+    }),
     ...(runner.close && {
       close: async () => {
         // A connection that will not close must not hold up the outcome of the run.

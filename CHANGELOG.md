@@ -6,6 +6,8 @@ Each section lists the changes that first shipped in that version. A version wit
 
 ## Unreleased
 
+- BigQuery agentic checkpoints use a streaming append log with group commit. They hold 10,000 rows and 16 MiB per batch. Finish unfinished warehouse-store runs before upgrading. The append store carries completed incremental cursor values into its cursor table on first use.
+
 - Agentic checkpoints, incremental cursors, and publication can use pre-created BigQuery datasets with dataset-scoped access. Dogsled checks dataset metadata before asking BigQuery to create a dataset.
 
 - A source token in a verified query now means the same in `dogsled vq` as in `dogsled model validate`, and Ossie export keeps queries that have parameters.

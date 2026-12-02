@@ -5,6 +5,7 @@ import {
   CustomRunnerRegistry,
   type BigQueryIntegration,
   type RunnerFactoryContext,
+  type SqlParams,
   type SqlRunnerModule,
 } from '@bobsled-inc/connections';
 import { quoteIdentifier } from '../../src/compiler/dialect.js';
@@ -14,8 +15,10 @@ const env = process.env;
 export const bigQueryCheckpointEnabled = env.DOGSLED_MODEL_SPEC_BIGQUERY_CHECKPOINT === '1';
 
 const q = (name: string) => quoteIdentifier(name, 'bigquery');
-const systemTable =
-  /`(__dogsled_(?:cp_[a-f0-9]{48}_[cp]|cursors)|_dogsled_pub_[a-f0-9]+_(?:control|stages|receipts))`/g;
+const systemName =
+  /__dogsled_(?:cp_[a-f0-9]{48}_[cp]|bq_checkpoint_(?:log|cursors|header_\d{1,2}|guard_\d{1,2})|cursors)|_dogsled_pub_[a-f0-9]+_(?:control|stages|receipts)/;
+const systemTable = new RegExp('`(' + systemName.source + ')`', 'g');
+const wholeSystemName = new RegExp('^(?:' + systemName.source + ')$');
 
 export function bigQueryTableContention(error: unknown): boolean {
   for (let depth = 0; depth < 8 && error instanceof Error; depth++, error = error.cause) {
@@ -117,12 +120,38 @@ export function scopeBigQueryCheckpointTables(
       sql.startsWith(references, offset - references.length) ? q(prefix + name) : match
     );
   }
+  function scopedParams(sql: string, params?: SqlParams) {
+    if (!sql.includes('INFORMATION_SCHEMA') || !Array.isArray(params)) return params;
+    return params.map((value) =>
+      typeof value === 'string' && wholeSystemName.test(value) ? prefix + value : value
+    );
+  }
   async function open(context?: RunnerFactoryContext) {
     const runner = await dataset.open(context);
     return {
       ...runner,
       run: (sql, options) => runner.run(scopedSql(sql), options),
-      query: (sql, params, options) => runner.query!(scopedSql(sql), params, options),
+      query: async (sql, params, options) => {
+        const rows = await runner.query!(scopedSql(sql), scopedParams(sql, params), options);
+        if (!sql.includes('INFORMATION_SCHEMA')) return rows;
+        return rows.map((row) =>
+          typeof row.table_name === 'string' && row.table_name.startsWith(prefix)
+            ? { ...row, table_name: row.table_name.slice(prefix.length) }
+            : row
+        );
+      },
+      ...(runner.appendRows && {
+        appendRows: (target, rows, options) => {
+          if (
+            target.project !== dataset.integration.connection.project_id ||
+            target.dataset !== dataset.schema ||
+            !wholeSystemName.test(target.table)
+          ) {
+            throw new Error('BigQuery test streaming target is outside the guarded scope');
+          }
+          return runner.appendRows!({ ...target, table: prefix + target.table }, rows, options);
+        },
+      }),
     } satisfies SqlRunnerModule;
   }
   const customRunners = new CustomRunnerRegistry();
@@ -141,16 +170,17 @@ export function scopeBigQueryCheckpointTables(
     const runner = await dataset.open();
     try {
       const tables = await runner.query!(
-        `SELECT table_name FROM ${dataset.namespace}.INFORMATION_SCHEMA.TABLES WHERE STARTS_WITH(table_name, ?)`,
+        `SELECT table_name, table_type FROM ${dataset.namespace}.INFORMATION_SCHEMA.TABLES WHERE STARTS_WITH(table_name, ?)`,
         [prefix]
       );
-      for (const { table_name: name } of tables) {
+      for (const { table_name: name, table_type: type } of tables) {
         if (typeof name !== 'string' || !name.startsWith(prefix) || !/^\w+$/.test(name)) {
           throw new Error('Unexpected BigQuery table in test cleanup');
         }
+        const object = type === 'VIEW' ? 'VIEW' : 'TABLE';
         for (let attempt = 0; ; attempt++) {
           try {
-            await runner.run(`DROP TABLE IF EXISTS ${dataset.namespace}.${q(name)}`);
+            await runner.run(`DROP ${object} IF EXISTS ${dataset.namespace}.${q(name)}`);
             break;
           } catch (error) {
             if (attempt === 3 || !bigQueryTableContention(error)) throw error;

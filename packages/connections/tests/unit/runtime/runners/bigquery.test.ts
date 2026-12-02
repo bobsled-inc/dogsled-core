@@ -72,6 +72,73 @@ function mockBigQueryClient() {
 // ---------------------------------------------------------------------------
 
 describe('buildBigQueryRunner — adc auth', () => {
+  it('uses the completed response to count rows from asynchronous DML', async () => {
+    const client = {
+      createQueryJob: async () => [
+        { getQueryResults: async () => [[], null, { numDmlAffectedRows: '1' }] },
+      ],
+    };
+    const runner = await buildBigQueryRunner(adcIntegration(), { client });
+    await expect(runner.run('UPDATE t SET value = 2 WHERE id = 1')).resolves.toEqual({
+      rowCount: 1,
+    });
+  });
+
+  it('streams bounded requests with the supplied insert IDs', async () => {
+    const insert = vi.fn(async (_rows: unknown[]) => []);
+    const table = vi.fn(() => ({ insert }));
+    const dataset = vi.fn(() => ({ table }));
+    const runner = await buildBigQueryRunner(adcIntegration(), {
+      client: { ...mockBigQueryClient().client, dataset },
+    });
+    const target = { project: 'my-project', dataset: 'checkpoints', table: 'run_log' };
+    const data = { value: 'あ'.repeat(1_100_000) };
+    const rows = Array.from({ length: 3 }, (_, index) => ({ id: `row-${index}`, data }));
+
+    await runner.appendRows!(target, rows);
+
+    expect(dataset).toHaveBeenCalledWith('checkpoints', { projectId: 'my-project' });
+    expect(table).toHaveBeenCalledWith('run_log');
+    expect(insert.mock.calls.map(([batch]) => batch)).toEqual([
+      [
+        { insertId: 'row-0', json: data },
+        { insertId: 'row-1', json: data },
+      ],
+      [{ insertId: 'row-2', json: data }],
+    ]);
+  });
+
+  it('propagates partial streaming errors and stops before the next request', async () => {
+    const partial = new Error('partial streaming write');
+    const insert = vi.fn().mockRejectedValue(partial);
+    const dataset = () => ({ table: () => ({ insert }) });
+    const runner = await buildBigQueryRunner(adcIntegration(), {
+      client: { ...mockBigQueryClient().client, dataset },
+    });
+    const target = { project: 'my-project', dataset: 'checkpoints', table: 'run_log' };
+    const rows = Array.from({ length: 501 }, (_, index) => ({ id: `row-${index}`, data: {} }));
+
+    await expect(runner.appendRows!(target, rows)).rejects.toBe(partial);
+    expect(insert).toHaveBeenCalledOnce();
+    expect(insert.mock.calls[0]![0]).toHaveLength(500);
+  });
+
+  it('stops submitting streaming batches when the caller cancels an append', async () => {
+    const controller = new AbortController();
+    const insert = vi.fn(async () => controller.abort());
+    const dataset = () => ({ table: () => ({ insert }) });
+    const runner = await buildBigQueryRunner(adcIntegration(), {
+      client: { ...mockBigQueryClient().client, dataset },
+    });
+    const target = { project: 'my-project', dataset: 'checkpoints', table: 'run_log' };
+    const rows = Array.from({ length: 501 }, (_, index) => ({ id: `row-${index}`, data: {} }));
+
+    await expect(
+      runner.appendRows!(target, rows, { signal: controller.signal })
+    ).rejects.toBeInstanceOf(SqlCancelledError);
+    expect(insert).toHaveBeenCalledOnce();
+  });
+
   it('run() executes SQL and returns rowCount from DML metadata', async () => {
     const { client } = mockBigQueryClient();
     const runner = await buildBigQueryRunner(adcIntegration(), { client });

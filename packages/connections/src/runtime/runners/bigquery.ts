@@ -19,6 +19,7 @@ import {
   type BigQueryTokenProvider,
 } from '../refreshable-token.js';
 import type {
+  SqlAppendRows,
   SqlExecOptions,
   SqlParams,
   SqlRunnerModule,
@@ -32,7 +33,14 @@ import type {
 // ---------------------------------------------------------------------------
 
 interface BigQueryJobLike {
-  getQueryResults(): Promise<[Record<string, unknown>[], ...unknown[]]>;
+  getQueryResults(): Promise<
+    [
+      Record<string, unknown>[],
+      unknown?,
+      { numDmlAffectedRows?: string | number | null }?,
+      ...unknown[],
+    ]
+  >;
   /**
    * Requests server-side cancellation of the running job — this is what stops
    * BigQuery burning slots after the caller aborts. `Job.cancel(): Promise<CancelResponse>`
@@ -62,7 +70,22 @@ interface BigQueryClientLike {
     dryRun?: boolean;
     useQueryCache?: boolean;
   }): Promise<[BigQueryJobLike, ...unknown[]]>;
+  dataset?(
+    name: string,
+    options: { projectId: string }
+  ): {
+    table(name: string): {
+      insert(
+        rows: { insertId: string; json: Readonly<Record<string, unknown>> }[],
+        options: { raw: true; partialRetries: number }
+      ): Promise<unknown>;
+    };
+  };
 }
+
+// Keep headroom beneath BigQuery's 10 MB limit, including the JSON envelope.
+const appendRequestBytes = 8_000_000;
+const appendRequestRows = 500;
 
 // ---------------------------------------------------------------------------
 // Driver loader
@@ -238,19 +261,20 @@ export async function buildBigQueryRunner(
   // create-then-abort race (abort landing between the pre-flight guard and the
   // job handle existing) without a hand-rolled re-check.
   const run = async (sql: string, options?: SqlExecOptions): Promise<SqlRunResult> => {
-    const job = await runCancellable(options?.signal, async (register) => {
+    const rc = await runCancellable(options?.signal, async (register) => {
       const [created] = await authRetry(
         () => client.createQueryJob({ query: sql, location, ...jobLimit }),
         options?.signal
       );
       register(() => cancelBigQueryJob(created));
-      await authRetry(() => created.getQueryResults(), options?.signal);
-      return created;
+      const [, , completed] = await authRetry(() => created.getQueryResults(), options?.signal);
+      return (
+        completed?.numDmlAffectedRows ?? created.metadata?.statistics?.query?.numDmlAffectedRows
+      );
     });
-    const rc = job.metadata?.statistics?.query?.numDmlAffectedRows;
     if (rc !== undefined) {
-      const n = parseInt(rc, 10);
-      if (Number.isFinite(n)) return { rowCount: n };
+      const n = Number(rc);
+      if (Number.isSafeInteger(n) && n >= 0) return { rowCount: n };
     }
     return {};
   };
@@ -333,5 +357,49 @@ export async function buildBigQueryRunner(
     };
   };
 
-  return { run, dryRun, query, unload, supportsBindings: true, close };
+  const appendRows: SqlAppendRows = async (target, rows, options) => {
+    const signal = options?.signal;
+    throwIfCancelled(signal);
+    if (
+      !(target.project === projectId || connection.project_ids?.includes(target.project)) ||
+      !/^[a-zA-Z0-9_]{1,1024}$/.test(target.dataset) ||
+      !/^[a-zA-Z0-9_-]{1,1024}$/.test(target.table)
+    ) {
+      throw new CommandError('Invalid BigQuery streaming target', 2);
+    }
+    if (rows.length === 0) return;
+    const table = client.dataset!(target.dataset, { projectId: target.project }).table(
+      target.table
+    );
+    let batch: { insertId: string; json: Readonly<Record<string, unknown>> }[] = [];
+    let bytes = 0;
+    const send = async () => {
+      await authRetry(() => table.insert(batch, { raw: true, partialRetries: 0 }), signal);
+      throwIfCancelled(signal);
+      batch = [];
+      bytes = 0;
+    };
+    for (const { id, data } of rows) {
+      if (!id || id.length > 128) throw new CommandError('Invalid BigQuery insert ID', 2);
+      const row = { insertId: id, json: data };
+      const size = Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (size > appendRequestBytes) {
+        throw new CommandError('BigQuery streaming row exceeds the request limit', 2);
+      }
+      if (batch.length === appendRequestRows || bytes + size > appendRequestBytes) await send();
+      batch.push(row);
+      bytes += size;
+    }
+    if (batch.length) await send();
+  };
+
+  return {
+    run,
+    dryRun,
+    query,
+    unload,
+    supportsBindings: true,
+    close,
+    ...(client.dataset ? { appendRows } : {}),
+  };
 }

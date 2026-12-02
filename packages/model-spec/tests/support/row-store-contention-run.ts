@@ -16,6 +16,8 @@ import {
   type SqlRunnerModule,
 } from '@bobsled-inc/connections';
 import { executeAgenticRun } from '../../src/agentic/run.js';
+import { createBigQueryCheckpointStore } from '../../src/agentic/bigquery-checkpoint-store.js';
+import { isBigQueryCheckpointContention } from '../../src/agentic/bigquery-checkpoint-backend.js';
 import type {
   AgenticCheckpointCommand,
   AgenticStateSession,
@@ -27,14 +29,14 @@ import { benchmarkWorkload } from './agentic-benchmark.js';
 
 export interface ContentionRunOptions {
   /** The row store, or the store it replaces, for a before and after on one account. */
-  store: 'rows' | 'warehouse';
+  store: 'rows' | 'warehouse' | 'append';
   schema: string;
   run: string;
   assignments: number;
   modelMs: number;
   /** Model calls in flight. Default 1. */
   concurrency?: number;
-  /** Commit the waiting starts and finishes together. Row store only. */
+  /** Commit the waiting starts and finishes together. */
   groupCommit?: boolean;
 }
 export interface ContentionCall {
@@ -46,8 +48,11 @@ export interface ContentionCall {
 export interface ContentionRunResult {
   /** Milliseconds per statement, by kind. */
   samples: Record<string, number[]>;
-  /** Header updates that set a revision, which is what commits commands. */
+  /** Successful streamed commits or header updates that set a revision. */
   commits: number;
+  errors: number;
+  retries: number;
+  streamedRows: number;
   calls: ContentionCall[];
   /** Epoch milliseconds, comparable across processes. */
   startedAt: number;
@@ -56,8 +61,10 @@ export interface ContentionRunResult {
 }
 
 const kindOf = (sql: string): string => {
-  if (/^\s*UPDATE\b[^;]*__dogsled_agentic_runs/i.test(sql)) return 'header_update';
+  if (/^\s*UPDATE\b[^;]*__dogsled_(?:agentic_runs|bq_checkpoint_header_)/i.test(sql))
+    return 'header_update';
   if (/^\s*INSERT\b[^;]*__dogsled_agentic_rows/i.test(sql)) return 'row_insert';
+  if (/^SELECT 1 AS held FROM .*checkpoint_header_/i.test(sql)) return 'confirm_read';
   return /^\s*(\w+)/.exec(sql)?.[1]?.toLowerCase() ?? 'other';
 };
 const isCommit = (sql: string): boolean =>
@@ -68,14 +75,25 @@ export function timedRunners(
   sourceType: IntegrationFile['source_type'],
   authType: string,
   base: (integration: IntegrationFile, context: RunnerFactoryContext) => Promise<SqlRunnerModule>,
-  result: Pick<ContentionRunResult, 'samples' | 'commits'>
+  result: Pick<ContentionRunResult, 'samples' | 'commits' | 'errors' | 'retries' | 'streamedRows'>
 ): CustomRunnerRegistry {
-  const measure = async <T>(sql: string, statement: () => Promise<T>): Promise<T> => {
-    const kind = kindOf(sql);
-    if (isCommit(sql)) result.commits++;
+  const failed = new Set<string>();
+  const measure = async <T>(
+    key: string,
+    kind: string,
+    statement: () => Promise<T>,
+    commit: boolean
+  ): Promise<T> => {
+    if (failed.delete(key)) result.retries++;
     const started = performance.now();
     try {
-      return await statement();
+      const value = await statement();
+      if (commit) result.commits++;
+      return value;
+    } catch (error) {
+      result.errors++;
+      if (isBigQueryCheckpointContention(error)) failed.add(key);
+      throw error;
     } finally {
       (result.samples[kind] ??= []).push(performance.now() - started);
     }
@@ -86,9 +104,17 @@ export function timedRunners(
     return {
       ...runner,
       run: (...args: Parameters<SqlRunnerModule['run']>) =>
-        measure(args[0], () => runner.run(...args)),
+        measure(args[0], kindOf(args[0]), () => runner.run(...args), isCommit(args[0])),
       query: (...args: Parameters<SqlQueryRunner>) =>
-        measure(args[0], () => runner.query!(...args)),
+        measure(args[0], kindOf(args[0]), () => runner.query!(...args), isCommit(args[0])),
+      ...(runner.appendRows && {
+        appendRows: async (...args: Parameters<NonNullable<SqlRunnerModule['appendRows']>>) => {
+          const commit = args[1][0]?.data.kind === 'commit';
+          const kind = commit ? 'stream_commit' : 'stream_rows';
+          await measure(kind, kind, () => runner.appendRows!(...args), commit);
+          result.streamedRows += args[1].length;
+        },
+      }),
     };
   });
   return registry;
@@ -130,9 +156,15 @@ export async function runContention(
   integration: IntegrationFile,
   base: (integration: IntegrationFile, context: RunnerFactoryContext) => Promise<SqlRunnerModule>
 ): Promise<ContentionRunResult> {
+  if (options.store === 'append' && integration.source_type !== 'bigquery') {
+    throw new Error('The append checkpoint benchmark requires BigQuery');
+  }
   const result: ContentionRunResult = {
     samples: {},
     commits: 0,
+    errors: 0,
+    retries: 0,
+    streamedRows: 0,
     calls: [],
     startedAt: 0,
     finishedAt: 0,
@@ -162,7 +194,13 @@ export async function runContention(
           customRunners,
           ...(options.groupCommit ? { groupCommit: true } : {}),
         })
-      : createWarehouseCheckpointStore(integration, { schema: options.schema, customRunners });
+      : options.store === 'append' && integration.source_type === 'bigquery'
+        ? createBigQueryCheckpointStore(integration, {
+            schema: options.schema,
+            customRunners,
+            groupCommit: options.groupCommit === true,
+          })
+        : createWarehouseCheckpointStore(integration, { schema: options.schema, customRunners });
   const directory = mkdtempSync(join(tmpdir(), 'row-contention-'));
   result.startedAt = Date.now();
   try {

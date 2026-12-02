@@ -78,6 +78,10 @@ Run conformance and the benchmark separately.
 pnpm exec vitest run tests/integration/warehouse/bigquery-store-conformance.test.ts
 ```
 
+Run `bigquery-append-store-conformance.test.ts` with the same settings to exercise
+the streaming append store and group commit. The host runner for that suite
+requires the `appendRows` capability.
+
 `row-store-contention.bench.test.ts` measures statements per assignment, latency per statement
 and how header updates behave as runs are added. It runs with
 `CHECKPOINT_BENCHMARK=1`, on PostgreSQL with the settings below, on Snowflake with the same two
@@ -88,6 +92,8 @@ of them together. See the
 
 For the BigQuery baseline, use the same guarded connection and set
 `CHECKPOINT_BENCHMARK_STORE=warehouse` and `CHECKPOINT_BENCHMARK_GROUP_COMMIT=off`.
+For the streaming store, set `CHECKPOINT_BENCHMARK_STORE=append` and
+`CHECKPOINT_BENCHMARK_GROUP_COMMIT=on`.
 
 `../agentic-row-limits.bench.test.ts` measures one run at the row store's limits, up to 10,000
 assignments: checkpoint cost, setup, completion, resume and peak memory. It runs the same way, and

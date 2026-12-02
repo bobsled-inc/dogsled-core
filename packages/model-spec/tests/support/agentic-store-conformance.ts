@@ -65,6 +65,8 @@ export interface StoreAdapter {
   plantLowerMacro?(handle: StoreHandle, key: AgenticRunKey): Promise<void>;
   /** A view of this storage whose runs expire after `retentionMs`. */
   withRetention?(handle: StoreHandle, retentionMs: number): AgenticStateStore;
+  /** Ages stored fixtures and returns another run key that visits the same retention shard. */
+  ageForRetention?(handle: StoreHandle, key: AgenticRunKey): Promise<AgenticRunKey>;
   /** Stores that accept any valid snapshot in `create`, not only a new one. */
   createAcceptsStartedRun?: boolean;
   /** Per test and per hook, for an engine where a statement takes a noticeable time. */
@@ -864,14 +866,18 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
       });
 
       const expiring = adapter.withRetention;
+      const another = async (handle: StoreHandle, key: AgenticRunKey) => {
+        if (adapter.ageForRetention) return adapter.ageForRetention(handle, key);
+        await delay(20);
+        return { ...key, id: 'other' };
+      };
       it.skipIf(!expiring)('removes a finished run after the retention window', async () => {
         const handle = await open();
         const store = expiring!(handle, 1);
         const first = await acquire(store, map.key);
         await replay(first, map);
         await first.release();
-        await delay(20);
-        const other = await acquire(expiring!(handle, 1), { ...map.key, id: 'other' });
+        const other = await acquire(expiring!(handle, 1), await another(handle, map.key));
         await other.release();
         const later = await acquire(expiring!(handle, 1), map.key);
         expect(await later.read()).toBeNull();
@@ -884,7 +890,7 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         const first = await acquire(expiring!(handle, days), map.key);
         const final = await replay(first, map);
         await first.release();
-        const other = await acquire(expiring!(handle, days), { ...map.key, id: 'other' });
+        const other = await acquire(expiring!(handle, days), await another(handle, map.key));
         await other.release();
         const later = await acquire(expiring!(handle, days), map.key);
         expect(await later.read()).toEqual(final);
@@ -894,8 +900,7 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         const handle = await open();
         const owner = await acquire(expiring!(handle, 1), map.key);
         const final = await replay(owner, map);
-        await delay(20);
-        const other = await acquire(expiring!(handle, 1), { ...map.key, id: 'other' });
+        const other = await acquire(expiring!(handle, 1), await another(handle, map.key));
         await other.release();
         expect(await owner.read()).toEqual(final);
       });
@@ -908,8 +913,7 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         const first = await acquire(expiring!(handle, 1), plan.key);
         const final = await replay(first, plan, prepared + 1);
         await first.release();
-        await delay(20);
-        const other = await acquire(expiring!(handle, 1), { ...plan.key, id: 'other' });
+        const other = await acquire(expiring!(handle, 1), await another(handle, plan.key));
         await other.release();
         const later = await acquire(expiring!(handle, 1), plan.key);
         expect(await later.read()).toEqual(final);
@@ -925,8 +929,7 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         await store.cursors!.commit(key, signature, 'earlier', { pairs: 1 });
         await store.cursors!.begin(key, signature, plan.key.id);
         await first.release();
-        await delay(20);
-        const other = await acquire(expiring!(handle, 1), { ...plan.key, id: 'other' });
+        const other = await acquire(expiring!(handle, 1), await another(handle, plan.key));
         await other.release();
         const fresh = expiring!(handle, 1);
         expect(
@@ -941,8 +944,7 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         const first = await acquire(expiring!(handle, 1), plan.key);
         const final = await replay(first, plan, 3);
         await first.release();
-        await delay(20);
-        const other = await acquire(expiring!(handle, 1), { ...plan.key, id: 'other' });
+        const other = await acquire(expiring!(handle, 1), await another(handle, plan.key));
         await other.release();
         const later = await acquire(expiring!(handle, 1), plan.key);
         expect(await later.read()).toEqual(final);
