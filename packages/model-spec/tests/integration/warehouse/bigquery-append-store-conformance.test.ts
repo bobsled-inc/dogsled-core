@@ -49,6 +49,8 @@ vi.mock('../../../src/agentic/bigquery-checkpoint-retention.js', async (importOr
 const enabled = bigQueryCheckpointEnabled && process.env.CHECKPOINT_BENCHMARK !== '1';
 const dataset = enabled ? await bigQueryCheckpointDataset() : undefined;
 const headerFor = (key: AgenticRunKey) => bigQueryCheckpointShard(digestAgenticState(key)).header;
+// BigQuery can retain legacy streamed rows for up to 90 minutes.
+const streamingBufferWaitMs = 95 * 60_000;
 type Scope = ReturnType<typeof scopeBigQueryCheckpointTables>;
 
 const waitForSweeps = () => Promise.all([...sweeps]);
@@ -404,8 +406,8 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
 
   it(
     'defers a streamed run in the buffer and removes it on a later sweep',
-    { timeout: 45 * 60_000 },
-    async () => {
+    { timeout: streamingBufferWaitMs + 5 * 60_000 },
+    async ({ annotate }) => {
       const scope = scopeBigQueryCheckpointTables(dataset!);
       const customRunners = new CustomRunnerRegistry();
       let bufferDeferrals = 0;
@@ -464,9 +466,9 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
         expect(bufferDeferrals).toBeGreaterThan(0);
         expect(await remaining()).toEqual([old]);
 
-        const deadline = Date.now() + 40 * 60_000;
+        const deadline = Date.now() + streamingBufferWaitMs;
         while ((await remaining()).length > 0 && Date.now() < deadline) {
-          await delay(45_000);
+          await delay(60_000);
           await visit();
         }
         expect(await remaining()).toEqual([]);
@@ -476,6 +478,7 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
             [String(old?.log_hash)]
           )
         ).toEqual([]);
+        await annotate(`Retention finished after ${bufferDeferrals} streaming buffer deferrals.`);
       } finally {
         try {
           await runner.close?.();

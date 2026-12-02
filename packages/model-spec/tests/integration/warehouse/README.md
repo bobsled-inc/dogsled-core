@@ -89,7 +89,9 @@ pnpm exec vitest run tests/integration/warehouse/bigquery-store-conformance.test
 
 Run `bigquery-append-store-conformance.test.ts` with the same settings to exercise
 the streaming append store and group commit. The host runner for that suite
-requires the `appendRows` capability.
+requires the `appendRows` capability. The retention test waits for the real streaming
+buffer to clear before verifying deletion. Allow up to 100 minutes for this test.
+For more information, see [DML statements on tables with a streaming buffer](https://docs.cloud.google.com/bigquery/docs/troubleshoot-queries#dml-statements-on-tables-with-a-streaming-buffer).
 
 `row-store-contention.bench.test.ts` measures statements per assignment, latency per statement
 and how header updates behave as runs are added. It runs with
