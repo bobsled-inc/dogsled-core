@@ -180,6 +180,16 @@ export class StagingNotPermittedError extends Error {
   }
 }
 
+/** What publishing one staged table reports. */
+export interface StagedPublishResult extends LoadResult {
+  /**
+   * The destination found no staging table, so it moved nothing. An earlier publish may have moved
+   * the rows, or something else may have dropped the table, such as the sweep of a later staged
+   * load: the destination cannot tell which.
+   */
+  alreadyPublished?: boolean;
+}
+
 /**
  * A database destination that can hold appended and fully refreshed rows in a staging table and
  * publish them later. Publish moves one table in one transaction and drops or empties the staging
@@ -205,7 +215,7 @@ export interface StagingDestination {
     sourceEncoding?: BatchEncoding
   ): Promise<LoadResult>;
   /** Move the staged rows into the target in one transaction. Safe to run again. */
-  publishStagedTable(unit: StagedTablePublish): Promise<LoadResult>;
+  publishStagedTable(unit: StagedTablePublish): Promise<StagedPublishResult>;
   /** Drop a staging table if it exists. */
   dropStagingTable(ref: Pick<StagingTableRef, 'stagingSchema' | 'staging'>): Promise<void>;
   /** Names of the staged-mode staging tables in a schema, from one catalog query. */

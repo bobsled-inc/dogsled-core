@@ -30,6 +30,7 @@ import type {
   EnsureTableOptions,
   LoadResult,
   SchemaComparisonResult,
+  StagedPublishResult,
   StagedTablePublish,
   StagingDestination,
   StagingTableRef,
@@ -860,7 +861,7 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
     );
   }
 
-  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+  async publishStagedTable(unit: StagedTablePublish): Promise<StagedPublishResult> {
     const safeSchema = sanitizeSchemaName(unit.schema);
     const safeTable = sanitizeTableName(unit.table);
     if (unit.ownershipMarker !== undefined) {
