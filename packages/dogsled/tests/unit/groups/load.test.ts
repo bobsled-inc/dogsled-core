@@ -9,6 +9,8 @@ describe('createLoadGroup', () => {
     expect(group.name()).toBe('load');
     expect(group.commands.map((command) => command.name())).toEqual([
       'run',
+      'publish',
+      'discard',
       'assert',
       'check',
       'query',

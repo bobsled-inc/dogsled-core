@@ -22,7 +22,14 @@ export function handleRunError(error: unknown, logFormat: 'text' | 'json' = 'tex
   const exitCode =
     error instanceof CommandError ? error.exitCode : error instanceof ZodError ? 2 : 1;
   if (logFormat === 'json') {
-    createLogger(process.stderr, 'json').error(message);
+    // A failure with a code, such as a staged load that stopped for disk or time, carries it, so
+    // the pipeline that runs this loader can name the reason instead of an exit code.
+    const payload = (error instanceof CommandError ? error.payload : undefined) as
+      { code?: unknown } | undefined;
+    createLogger(process.stderr, 'json').error(
+      message,
+      typeof payload?.code === 'string' ? { error_code: payload.code } : undefined
+    );
   } else {
     process.stderr.write(`${message}\n`);
   }

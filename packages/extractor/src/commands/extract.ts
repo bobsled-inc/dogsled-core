@@ -13,11 +13,11 @@ import { runExtractIntentPlan } from './extract-plan.js';
 import { ControlLogger } from '../runtime/control.js';
 import { Emitter } from '../runtime/emitter.js';
 import { billablePlanUsage, isBillableResource } from '../runtime/extract-intents.js';
-import { isFileStorageSource } from '../runtime/file-storage-extractor.js';
 import { hasExplicitForEachInputs, normalizeForEachConfig } from '../runtime/for-each.js';
 import { orderResourcesForExtraction } from '../runtime/resource-order.js';
 import { resolveStateStore } from '../runtime/state-backend.js';
 import { openStagedState } from '../runtime/staged-state.js';
+import { isFileStorageSource } from '../runtime/file-storage-extractor.js';
 import type { StateStore } from '../runtime/state.js';
 import { isSnowflakeWarehouseSource, isWarehouseResource } from '../runtime/warehouse-extractor.js';
 import { ResourceCircuitBreaker } from '../runtime/errors.js';
@@ -148,6 +148,7 @@ export function registerExtractCommand(program: Command): void {
       'Name of env var holding the Bearer token for the HTTP state backend.'
     )
     .addOption(new Option('--staged-state <path>').hideHelp())
+    .addOption(new Option('--hold-all-state').hideHelp())
     .option('--warehouse <selector>', 'Pipeline-scoped Snowflake warehouse selector')
     .option('--query-tag <tag>', 'Snowflake query tag for this execution')
     .action(async (resourceNames: string[], rawOpts: ExtractCommandOptions) => {
@@ -302,9 +303,14 @@ export function registerExtractCommand(program: Command): void {
             await logger.warn(warning);
           }
           const integration = applyDefaultViaOverride(integrationResult.spec, opts.defaultVia);
-          // Other sources keep their own order: a CDC slot moves with the saved state.
+          // Staged state holds a file source's state until the pipeline commits it, after the
+          // load. A staged run, which discards its staging when it fails, passes --hold-all-state
+          // to hold every source's state, and a Postgres change-tracking slot waits for the
+          // commit too. Without it, other sources save as they always did: a run that fails
+          // late then reads their records again, and its append loads would repeat them.
           const runStateStore =
-            opts.stagedState !== undefined && isFileStorageSource(integration)
+            opts.stagedState !== undefined &&
+            (opts.holdAllState === true || isFileStorageSource(integration))
               ? openStagedState(ctx.cwd, stateStore, state, opts)
               : stateStore;
           let hostEnvNames: string[] | undefined;

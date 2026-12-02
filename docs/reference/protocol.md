@@ -269,6 +269,39 @@ Dogsled's protocol definitions include two more types that no Dogsled command wr
 ignores it. A `PROGRESS` control message carries a progress event, and `dogsled pipeline`
 reads its `resource_skip` events.
 
+## Publishing a staged load
+
+`dogsled load publish --staged-dir <dir> --fence stdin` lets the program that runs it
+decide when files and tables may start. It is a command that program runs, not a stage
+of a pipeline. Its standard input takes one JSON line per message:
+
+- `{"type":"LEASE","ttl_ms":30000}`: files and tables may start for that many
+  milliseconds, at most 60,000, from when the line arrives. A lease only moves forward.
+- `{"type":"STOP","reason":"..."}`: nothing starts again.
+
+End of input, a line it cannot read, a lapsed lease, `SIGTERM` and `SIGINT` stop new
+work too. Work already started runs to its end: a table's transaction commits or rolls
+back, so it is never cut off by a stop. Without `--fence`, publish starts everything at
+once.
+
+Standard output gets one JSON line per event:
+
+- `{"type":"START","unit":"table:public.orders","stream":"orders"}` before a file or
+  table starts. File units are named `file:<key>`.
+- `{"type":"DONE","unit":"...","target":"...","bytes":0,"rows":0,"ms":0}` once it is
+  visible; files have no `rows`. A table's `rows` is what the run staged. If the
+  destination found no staging table and moved nothing, the line adds
+  `"alreadyPublished":true`: an earlier try may have published the table, or something
+  else, such as the sweep of a later staged load, may have dropped it, and the
+  destination cannot tell which.
+- `{"type":"FAIL","unit":"...","error":"..."}` when it failed. Nothing starts after a
+  failure.
+- `{"type":"END","status":"complete","done":0,"failed":0,"left":0}` last. `status` is
+  `complete`, `stopped` or `failed`, and a stopped publish adds `reason`.
+
+It exits `0` only when everything was published. Standard error carries `LOG` and
+`METRIC` messages as usual.
+
 ## Column types
 
 A column's `type` is `string`, `integer`, `number`, `boolean`, `timestamp`, `array`,
