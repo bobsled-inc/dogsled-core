@@ -9,7 +9,10 @@
  * write conflict can fail it; the kept publish time makes it safe to send again. A statement that
  * fails after it may have committed, as a lost reply does, is settled by reading the target: rows
  * with the publish time mean it committed. The drop of staging after it only logs, so a publish
- * that committed never reports failure. A schema whose tables `system.information_schema` does
+ * that committed never reports failure. Before the statement, staging is counted: none means
+ * nothing to move, and a count that is not the run's is refused, because a publish never empties
+ * staging and a leftover of an earlier try, or a file loaded twice, would otherwise be published
+ * with the rest. A schema whose tables `system.information_schema` does
  * not list, such as `hive_metastore`, loads directly: there, a missing staging table could not be
  * told from a published one.
  */
@@ -17,6 +20,7 @@
 import { randomInt } from 'node:crypto';
 
 import {
+  assertStagedRows,
   sanitizeSchemaName,
   sanitizeTableName,
   StagingNotPermittedError,
@@ -242,6 +246,14 @@ export class DatabricksStagingDestination
     const publishAt = await this.publishTime(staging);
     const [counted] = await this.query(`SELECT COUNT(*) AS staged FROM ${staging}`);
     const staged = Number(counted?.['staged'] ?? counted?.['STAGED'] ?? 0);
+    if (staged === 0) {
+      // A publish never empties staging, so an empty table holds nothing to move. The statement
+      // would still delete the rows of an earlier publish (REPLACE WHERE) or empty the target
+      // (INSERT OVERWRITE).
+      await this.dropStagingAfterPublish(staging, unit.staging);
+      return { rowsAffected: unit.rows ?? 0 };
+    }
+    assertStagedRows(unit, staged);
     await this.assertOwnershipBeforeMutation(schema, table);
     const qualifiedTarget = this.qualified(schema, table);
     try {

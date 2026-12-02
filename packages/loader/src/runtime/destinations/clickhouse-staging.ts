@@ -10,6 +10,13 @@
  * replicated, has an engine other than a MergeTree (only those have partitions to move), or is
  * one that the user lacks the privileges to publish to.
  *
+ * A staging table that exists when a new run first prepares it is dropped and made again: the
+ * attempt fixes its name, so it is a leftover of an earlier try, which can still carry a swap
+ * marker or the comment that says a delete is done, and no count of rows shows that. Before a
+ * publish moves anything, staging is counted. A full refresh needs the run's count, and an append
+ * at most that: a rerun after some partitions moved finds fewer. Nothing staged moves nothing, as
+ * a swap or a replace by partitions would empty the target.
+ *
  * A move that fails after it may have run, as a lost reply does, is settled by reading staging
  * again: an append has moved everything when staging is empty. After an EXCHANGE, staging holds the
  * old rows, so empty staging means nothing there; the marker on the target tells instead. Cleanup
@@ -19,7 +26,12 @@
  * stops a rerun from swapping the tables back.
  */
 
-import { sanitizeSchemaName, sanitizeTableName, StagingNotPermittedError } from './database.js';
+import {
+  assertStagedRows,
+  sanitizeSchemaName,
+  sanitizeTableName,
+  StagingNotPermittedError,
+} from './database.js';
 import {
   buildClickHouseRow,
   ClickHouseDestination,
@@ -130,12 +142,19 @@ export class ClickHouseStagingDestination
   implements StagingDestination
 {
   readonly maxTableNameLength = CLICKHOUSE_MAX_TABLE_NAME_LENGTH;
+  /** Staging tables this process has prepared, by name. */
+  private readonly prepared = new Set<string>();
 
   async prepareStagingTable(ref: StagingTableRef, _columns: SchemaColumn[]): Promise<void> {
     const database = sanitizeSchemaName(ref.schema);
     const target = sanitizeTableName(ref.table);
     const staging = this.qualified(database, ref.staging);
     const tables = await this.tables(database, [target, ref.staging]);
+    if (tables.has(ref.staging) && !this.prepared.has(ref.staging)) {
+      await this.dropLeftover(database, target, ref.staging, tables.get(target)?.comment ?? '');
+      tables.delete(ref.staging);
+    }
+    this.prepared.add(ref.staging);
     if (tables.has(ref.staging)) {
       await this.matchColumns(database, target, ref.staging);
       return;
@@ -176,6 +195,35 @@ export class ClickHouseStagingDestination
       await this.run(`DROP TABLE IF EXISTS ${staging}`);
       throw new StagingNotPermittedError(
         `ClickHouse did not give the staging table the keys of ${database}.${target}.`
+      );
+    }
+  }
+
+  /**
+   * A staging table that exists when a new run first prepares it is a leftover of an earlier try
+   * of the same attempt, which fixes the name. A drop that failed after a publish left it: with the
+   * rows that a replace by partitions copied, with the old rows of a swap, or with the comment that
+   * says an append deleted its REPLACE slices. A new load starts from nothing, so it goes. If the
+   * try swapped, the marker on the target says staging holds the old table; the target gets its own
+   * comment back first, or this run's publish would read the marker as a swap already done.
+   */
+  private async dropLeftover(
+    database: string,
+    target: string,
+    staging: string,
+    targetComment: string
+  ): Promise<void> {
+    try {
+      const swapped = parseExchangeComment(targetComment);
+      if (swapped?.staging === staging) {
+        await this.comment(this.qualified(database, target), swapped.original);
+      }
+      await this.run(`DROP TABLE IF EXISTS ${this.qualified(database, staging)}`);
+    } catch (error) {
+      if (!isClickHousePermissionDenied(error)) throw error;
+      throw new StagingNotPermittedError(
+        `The ClickHouse user cannot drop the staging table ${staging} that an earlier try left.`,
+        { cause: error }
       );
     }
   }
@@ -237,6 +285,19 @@ export class ClickHouseStagingDestination
       `SELECT count() AS staged FROM ${swapped?.staging === unit.staging ? qualifiedTarget : qualifiedStaging}`
     );
     const staged = Number(counted[0]?.['staged'] ?? 0);
+    if (unit.strategy === 'full_refresh') {
+      if (staged === 0 && swapped?.staging !== unit.staging) {
+        // Nothing is staged, and a swap or a replace by partitions would empty the target.
+        await this.dropStagingAfterPublish(database, unit.staging);
+        return { rowsAffected: unit.rows ?? 0 };
+      }
+      // A full refresh leaves its rows where the count reads them, so the count is the run's.
+      assertStagedRows(unit, staged);
+    } else if (unit.rows !== undefined && staged > unit.rows) {
+      // An append moves partitions out of staging, so a rerun finds fewer rows than the run
+      // staged. More means rows that the run did not stage.
+      assertStagedRows(unit, staged);
+    }
 
     if (unit.strategy === 'full_refresh') {
       const [engine] = await this.rows(

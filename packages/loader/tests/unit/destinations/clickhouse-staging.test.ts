@@ -69,6 +69,8 @@ function fakeClickHouse(
   const loseReply = new Set<string>();
   /** A statement that runs, and whose reply then fails with an error that is not a network one. */
   const applyThenFail = new Set<string>();
+  /** A statement that the server refuses for lack of a privilege, before it changes anything. */
+  const accessDenied = new Set<string>();
   const denied = new Set(options.denied ?? []);
   const tables = new Map<string, FakeTable>([
     [
@@ -190,6 +192,12 @@ function fakeClickHouse(
     },
     exec: async ({ query }) => {
       statements.push(query);
+      if ([...accessDenied].some((prefix) => query.startsWith(prefix))) {
+        throw Object.assign(new Error('ACCESS_DENIED: Not enough privileges'), {
+          code: '497',
+          type: 'ACCESS_DENIED',
+        });
+      }
       apply(query);
       const lost = [...loseReply].find((prefix) => query.startsWith(prefix));
       if (lost) {
@@ -218,13 +226,25 @@ function fakeClickHouse(
     },
     close: async () => undefined,
   };
-  const destination = new ClickHouseStagingDestination({
-    host: 'localhost',
-    database: 'analytics',
-    connectionFactory: async () => client,
-    ...(options.logger ? { logger: options.logger } : {}),
-  });
-  return { destination, statements, grantChecks, tables, failOnce, loseReply, applyThenFail };
+  /** A destination of its own over the same server, as a new process of the same run makes. */
+  const build = () =>
+    new ClickHouseStagingDestination({
+      host: 'localhost',
+      database: 'analytics',
+      connectionFactory: async () => client,
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+  return {
+    destination: build(),
+    restart: build,
+    statements,
+    grantChecks,
+    tables,
+    failOnce,
+    loseReply,
+    applyThenFail,
+    accessDenied,
+  };
 }
 
 function fakeLogger() {
@@ -446,6 +466,88 @@ describe('ClickHouse staged loads', () => {
     expect(fake.tables.has(STAGING)).toBe(false);
   });
 
+  it('does not stack a repeated attempt on the staging table a failed drop left after a replace by partitions', async () => {
+    const fake = fakeClickHouse({ databaseEngine: 'Ordinary' });
+    await staged(fake, ['202610', '202611', '202612']);
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    const first = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(first.rowsAffected).toBe(30);
+    // The partitions were copied, not moved, so the published ones are still in staging.
+    expect(fake.tables.get(STAGING)!.partitions).toEqual(['202610', '202611', '202612']);
+
+    // The host died before it saved its state, so the same attempt runs again in a new process,
+    // and this time its source holds two partitions.
+    const repeat = fake.restart();
+    await repeat.initialize();
+    await repeat.prepareStagingTable(ref, columns);
+    expect(fake.tables.get(STAGING)!.partitions).toEqual([]);
+    fake.tables.get(STAGING)!.partitions = ['202610', '202611'];
+    expect((await repeat.publishStagedTable(unit({ strategy: 'full_refresh' }))).rowsAffected).toBe(
+      20
+    );
+    expect(fake.tables.get('orders')!.partitions).toEqual(['202610', '202611']);
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('swaps again for a repeated attempt, not into the old table a failed drop left', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    // The old table is under the staging name, and the target keeps the marker.
+    expect(fake.tables.has(STAGING)).toBe(true);
+    expect(parseExchangeComment(fake.tables.get('orders')!.comment)?.staging).toBe(STAGING);
+
+    const repeat = fake.restart();
+    await repeat.initialize();
+    await repeat.prepareStagingTable(ref, columns);
+    // The marker went with the leftover: read as a swap already done, it would drop the new rows.
+    expect(fake.tables.get('orders')!.comment).toBe("orders' table");
+    expect(fake.tables.get(STAGING)!.partitions).toEqual([]);
+    fake.tables.get(STAGING)!.partitions = ['202610', '202611', '202612'];
+    expect((await repeat.publishStagedTable(unit({ strategy: 'full_refresh' }))).rowsAffected).toBe(
+      30
+    );
+    expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toHaveLength(2);
+    expect(fake.tables.get('orders')).toMatchObject({
+      comment: "orders' table",
+      partitions: ['202610', '202611', '202612'],
+    });
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('deletes the REPLACE slices again for a repeated attempt that finds the staging table a failed drop left', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    const replace = { key: 'doc', values: ['a'] };
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    await fake.destination.publishStagedTable(unit({ replace }));
+    // The staging table is empty, and still says that the slices were deleted.
+    expect(fake.tables.get(STAGING)!.comment).toBe(SLICES_DELETED_COMMENT);
+
+    const repeat = fake.restart();
+    await repeat.initialize();
+    await repeat.prepareStagingTable(ref, columns);
+    expect(fake.tables.get(STAGING)!.comment).toBe('');
+    fake.tables.get(STAGING)!.partitions = ['202611'];
+    await repeat.publishStagedTable(unit({ replace }));
+    expect(fake.statements.filter((statement) => statement.includes('DELETE WHERE'))).toHaveLength(
+      2
+    );
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('loads straight into the target when the user cannot drop the staging table a try left', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    const repeat = fake.restart();
+    await repeat.initialize();
+    fake.accessDenied.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    await expect(repeat.prepareStagingTable(ref, columns)).rejects.toBeInstanceOf(
+      StagingNotPermittedError
+    );
+  });
+
   it('fails with its own error when staging cannot be read again after a failed move', async () => {
     const { logger, warn } = fakeLogger();
     const fake = fakeClickHouse({ logger });
@@ -520,6 +622,74 @@ describe('ClickHouse staged loads', () => {
     expect(fake.statements.some((statement) => statement.includes('PARTITION'))).toBe(false);
     expect(fake.tables.get('orders')!.partitions).toEqual(['202609', '202610']);
     expect(fake.tables.has(STAGING)).toBe(true);
+  });
+
+  it.each(['Atomic', 'Ordinary'])(
+    'refuses a staging table that holds more rows than the run staged, before it changes the target (%s)',
+    async (databaseEngine) => {
+      const fake = fakeClickHouse({ databaseEngine });
+      await staged(fake, ['202610', '202611', '202612']);
+      await expect(
+        fake.destination.publishStagedTable(unit({ strategy: 'full_refresh', rows: 20 }))
+      ).rejects.toThrow(/holds 30 rows, but the run staged 20, so nothing was published/);
+      expect(
+        fake.statements.some(
+          (statement) => statement.startsWith('EXCHANGE') || statement.includes('PARTITION')
+        )
+      ).toBe(false);
+      expect(fake.tables.get('orders')!.partitions).toEqual(['202609', '202610']);
+      expect(fake.tables.has(STAGING)).toBe(true);
+    }
+  );
+
+  it.each(['Atomic', 'Ordinary'])(
+    'moves nothing from an empty staging table, which a swap or a replace would turn into an empty target (%s)',
+    async (databaseEngine) => {
+      const fake = fakeClickHouse({ databaseEngine });
+      await staged(fake, []);
+      const published = await fake.destination.publishStagedTable(
+        unit({ strategy: 'full_refresh', rows: 20 })
+      );
+      expect(published.rowsAffected).toBe(20);
+      expect(
+        fake.statements.some(
+          (statement) => statement.startsWith('EXCHANGE') || statement.includes('PARTITION')
+        )
+      ).toBe(false);
+      expect(fake.tables.get('orders')!.partitions).toEqual(['202609', '202610']);
+      expect(fake.tables.has(STAGING)).toBe(false);
+    }
+  );
+
+  it('finishes a swap on a rerun when the target holds the rows the run staged', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh', rows: 20 }));
+    // The staging name holds the old table now. The count that matters is the new target's.
+    const rerun = await fake.destination.publishStagedTable(
+      unit({ strategy: 'full_refresh', rows: 20 })
+    );
+    expect(rerun.rowsAffected).toBe(20);
+    expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toHaveLength(1);
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('refuses an append whose staging holds more rows than the run staged, and lets a rerun find fewer', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    await expect(fake.destination.publishStagedTable(unit({ rows: 10 }))).rejects.toThrow(
+      /holds 20 rows, but the run staged 10, so nothing was published/
+    );
+    expect(fake.statements.some((statement) => statement.includes('MOVE PARTITION'))).toBe(false);
+
+    // A rerun after the first partition moved finds 10 of the run's 20 rows.
+    fake.failOnce.add(`ALTER TABLE ${STAGING_SQL} MOVE PARTITION ID '202611'`);
+    await expect(fake.destination.publishStagedTable(unit({ rows: 20 }))).rejects.toThrow(
+      'lost connection'
+    );
+    expect((await fake.destination.publishStagedTable(unit({ rows: 20 }))).rowsAffected).toBe(10);
+    expect(fake.tables.has(STAGING)).toBe(false);
   });
 
   it('loads straight into a target that feeds materialized views', async () => {

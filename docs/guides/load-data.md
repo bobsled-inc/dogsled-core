@@ -342,7 +342,9 @@ a failed drop is logged, and the empty table expires or falls to a later sweep.
   from every file. The insert reads the target, so a Delta write conflict with another
   writer is tried again with the same publish time. If the statement fails after it may
   have committed, as a lost reply does, publish counts the rows of its publish time in
-  the target and finishes when it finds them. A schema that
+  the target and finishes when it finds them. Publish counts staging first, moves
+  nothing from an empty table, and refuses a count that is not the run's, because a
+  publish never empties staging. A schema that
   `system.information_schema` does not list, such as one in `hive_metastore`, loads
   directly: there, a missing staging table could not be told from a published one.
 - **ClickHouse.** The staging table is made `AS` the target. An append moves each
@@ -353,7 +355,10 @@ a failed drop is logged, and the empty table expires or falls to a later sweep.
   marker comment on the target shows whether it happened, and it stays until the old
   table is dropped, so a rerun does not swap back. A move that fails after it may have run
   is settled by reading staging: an append has moved everything when staging is empty.
-  Dropping staging after the last move only logs when it fails. Publish is not one
+  Dropping staging after the last move only logs when it fails. Publish counts staging
+  first: a full refresh needs the run's count, an append at most that, and an empty table
+  moves nothing. A new run that finds its staging table already there, left by an earlier
+  try of the same attempt, drops it and makes it again. Publish is not one
   transaction: REPLACE slices are deleted before their new rows move in, and partitions
   appear one at a time, so readers can see a slice missing, or old and new partitions
   together, until publish ends. A target loads directly, with a warning, when it feeds a

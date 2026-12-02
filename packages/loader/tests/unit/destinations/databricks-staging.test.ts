@@ -54,6 +54,8 @@ function fakeDatabricks(
     denyCreate?: boolean;
     hideCatalog?: boolean;
     conflicts?: number;
+    /** A new staging table holds no rows, so only a load puts rows in it. */
+    emptyOnCreate?: boolean;
     logger?: LoaderLogger;
   } = {}
 ) {
@@ -88,11 +90,18 @@ function fakeDatabricks(
         );
       }
       state.staging = TARGET_COLUMNS.filter(([name]) => name !== 'note');
-      state.stagingRows = [
-        { id: 1, doc: 'a' },
-        { id: 2, doc: 'b' },
-        { id: 3, doc: 'c' },
-      ];
+      state.stagingRows = options.emptyOnCreate
+        ? []
+        : [
+            { id: 1, doc: 'a' },
+            { id: 2, doc: 'b' },
+            { id: 3, doc: 'c' },
+          ];
+    }
+    if (sql.startsWith(`INSERT INTO ${STAGING_SQL} (`)) {
+      for (const tuple of sql.matchAll(/\((-?\d+), '([^']*)'/g)) {
+        state.stagingRows.push({ id: Number(tuple[1]), doc: tuple[2]! });
+      }
     }
     if (sql.startsWith('SHOW TBLPROPERTIES')) {
       return [
@@ -156,16 +165,18 @@ function fakeDatabricks(
     }),
     close: async () => undefined,
   };
-  const destination = new DatabricksStagingDestination({
-    serverHostname: 'example.cloud.databricks.com',
-    httpPath: '/sql/1.0/warehouses/example',
-    accessToken: 'synthetic-token',
-    catalog: 'main',
-    schema: 'analytics',
-    clientFactory: async () => connection,
-    ...(options.logger ? { logger: options.logger } : {}),
-  });
-  return { destination, statements, state, failOnce, loseReply };
+  /** A destination of its own over the same warehouse, as a new process of the same run makes. */
+  const build = () =>
+    new DatabricksStagingDestination({
+      serverHostname: 'example.cloud.databricks.com',
+      httpPath: '/sql/1.0/warehouses/example',
+      accessToken: 'synthetic-token',
+      catalog: 'main',
+      schema: 'analytics',
+      clientFactory: async () => connection,
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+  return { destination: build(), restart: build, statements, state, failOnce, loseReply };
 }
 
 function fakeLogger() {
@@ -383,6 +394,67 @@ describe('Databricks staged loads', () => {
     expect(inserts(fake)).toHaveLength(4);
     expect(fake.state.staging).toBeDefined();
     expect(fake.state.target.map((row) => row.id)).toEqual([9, 10]);
+  });
+
+  it.each(['append', 'full_refresh'] as const)(
+    'refuses a repeated attempt that loaded on top of the staging table a failed drop left (%s)',
+    async (strategy) => {
+      const fake = fakeDatabricks({ emptyOnCreate: true });
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbx-repeat-'));
+      tempDirs.push(dir);
+      const file = path.join(dir, 'orders-1.jsonl');
+      fs.writeFileSync(
+        file,
+        ['a', 'b', 'c'].map((doc, index) => JSON.stringify({ id: index + 1, doc })).join('\n')
+      );
+      const attempt = async (destination: DatabricksStagingDestination) => {
+        await destination.initialize();
+        await destination.prepareStagingTable(ref, columns);
+        await destination.loadStagingFile(ref, file, columns);
+      };
+
+      await attempt(fake.destination);
+      fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+      const first = await fake.destination.publishStagedTable(unit({ strategy, rows: 3 }));
+      expect(first.rowsAffected).toBe(3);
+      const published = structuredClone(fake.state.target);
+      // A publish never empties staging, so the failed drop left the published rows in it.
+      expect(fake.state.stagingRows).toHaveLength(3);
+
+      // The host died before it saved its state, so the same attempt runs again in a new process,
+      // and its load goes on top of the rows that are there.
+      const repeat = fake.restart();
+      await attempt(repeat);
+      expect(fake.state.stagingRows).toHaveLength(6);
+      await expect(repeat.publishStagedTable(unit({ strategy, rows: 3 }))).rejects.toThrow(
+        /holds 6 rows, but the run staged 3, so nothing was published/
+      );
+      expect(fake.state.target).toEqual(published);
+      expect(fake.state.staging).toBeDefined();
+    }
+  );
+
+  it('publishes a staging table that holds the rows the run staged', async () => {
+    const fake = await staged();
+    expect((await fake.destination.publishStagedTable(unit({ rows: 3 }))).rowsAffected).toBe(3);
+    expect(inserts(fake)).toHaveLength(1);
+  });
+
+  it('moves nothing from an empty staging table, and reports the rows the run staged', async () => {
+    const fake = await staged();
+    fake.state.stagingRows = [];
+    const published = await fake.destination.publishStagedTable(
+      unit({ strategy: 'full_refresh', rows: 3 })
+    );
+    expect(published.rowsAffected).toBe(3);
+    // INSERT OVERWRITE of no rows would empty the target.
+    expect(
+      fake.statements.some(
+        (sql) => sql.startsWith('INSERT OVERWRITE') || sql.startsWith(`INSERT INTO ${TARGET_SQL}`)
+      )
+    ).toBe(false);
+    expect(fake.state.target.map((row) => row.id)).toEqual([9, 10]);
+    expect(fake.state.staging).toBeUndefined();
   });
 
   it('does not send the insert again after an error that is not a write conflict', async () => {
