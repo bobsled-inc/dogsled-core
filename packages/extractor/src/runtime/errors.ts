@@ -320,9 +320,9 @@ export function describeFailure(error: unknown): string {
 
 /**
  * True when a failed request left records unread that the provider still has:
- * a timeout, a dropped connection, an authentication failure, a cancelled run,
- * an HTTP 401, 407, 408, 429 or 5xx status that outlasts the read retries
- * (HTTP or MCP), or an HTTP response that came back too large or not as valid
+ * a timeout, a dropped connection, failure to obtain credentials, a cancelled
+ * run, a missing MCP transport endpoint, an HTTP 401, 407, 408, 429 or 5xx
+ * status after retries, or an HTTP response that came back too large or not as valid
  * JSON. Other failures, such as a 404 for one parent that no longer exists or
  * an input that fails validation, belong to that one item.
  */
@@ -331,9 +331,17 @@ export function isUnreadDataFailure(error: unknown): boolean {
   if (error.kind === 'timeout' || error.kind === 'auth' || error.kind === 'cancellation') {
     return true;
   }
+  if (error.code === 'EXTRACTOR_HTTP_AUTH_PROVIDER_FAILURE') return true;
   const status = error.providerStatus;
   if (status !== undefined) {
-    return status === 401 || status === 407 || status === 408 || status === 429 || status >= 500;
+    return (
+      status === 401 ||
+      status === 407 ||
+      status === 408 ||
+      status === 429 ||
+      status >= 500 ||
+      (error.operation === 'extractor.mcp.call_tool' && isMissingHttpStatus(status))
+    );
   }
   switch (error.kind) {
     case 'provider':
@@ -349,13 +357,17 @@ export function isUnreadDataFailure(error: unknown): boolean {
   }
 }
 
-/**
- * True for an HTTP or MCP 404 or 410: the provider says it has no such
- * records for that item, as for a sub-resource that some parents lack.
- */
+function isMissingHttpStatus(status: number | undefined): boolean {
+  return status === 404 || status === 410;
+}
+
+/** A missing response from the child Resource's own HTTP endpoint. */
 export function isAbsentFailure(error: unknown): boolean {
-  if (!(error instanceof DogsledRuntimeError)) return false;
-  return error.providerStatus === 404 || error.providerStatus === 410;
+  return (
+    error instanceof DogsledRuntimeError &&
+    error.code === 'EXTRACTOR_HTTP_STATUS_FAILURE' &&
+    isMissingHttpStatus(error.providerStatus)
+  );
 }
 
 // ── Circuit breaker ──

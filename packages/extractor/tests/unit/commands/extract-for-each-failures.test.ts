@@ -13,6 +13,7 @@ import {
   isAbsentFailure,
   isUnreadDataFailure,
   ResourceCircuitBreaker,
+  toExtractorHttpRuntimeError,
   toExtractorRuntimeError,
 } from '../../../src/runtime/errors.js';
 import { EMPTY_FAN_OUT_CONTEXT } from '../../../src/runtime/for-each.js';
@@ -136,9 +137,9 @@ function stubPagedDeliveryApi(failures: Record<string, number>) {
 
 async function extractDeliveries(
   resource = deliveryRowsResource(),
-  deliveries: readonly string[] = DELIVERIES
+  deliveries: readonly string[] = DELIVERIES,
+  integration = makeProvider('https://api.example.com/')
 ) {
-  const integration = makeProvider('https://api.example.com/');
   const client = new ExtractorClient({ integration });
   const harness = makeHarness();
   const resourceResults: ResourceResult[] = [];
@@ -344,6 +345,29 @@ describe('for_each iteration failures', () => {
     expect(run.warnings).toHaveLength(3);
   });
 
+  it.each([404, 410])('fails the Resource when the token endpoint returns %i', async (status) => {
+    const tokenUrl = 'https://auth.example.com/token';
+    const integration = makeProvider('https://api.example.com/', {
+      auth: { type: 'custom-token', token_url: tokenUrl, token_request: { method: 'POST' } },
+    });
+    const fetcher = vi.fn(async (url: string | URL | Request) => {
+      expect(String(url)).toBe(tokenUrl);
+      return new Response(null, { status });
+    });
+    vi.stubGlobal('fetch', fetcher);
+
+    const run = await extractDeliveries(deliveryRowsResource(), DELIVERIES, integration);
+
+    expect(fetcher).toHaveBeenCalled();
+    expect(run.result.failedResources).toBe(1);
+    expect(run.resourceResults[0]).toMatchObject({
+      status: 'error',
+      error: expect.stringContaining(`(HTTP ${status})`),
+    });
+    expect(run.records).toHaveLength(0);
+    expect(run.states).toHaveLength(0);
+  });
+
   it('fails the Resource when the only parent fails for a reason other than absence', async () => {
     stubDeliveryApi({ '2026-11-01': 400 });
 
@@ -406,12 +430,18 @@ describe('describeFailure', () => {
 describe('isUnreadDataFailure', () => {
   const runtimeError = (
     kind: 'auth' | 'validation' | 'provider' | 'timeout' | 'cancellation' | 'internal',
-    options: { providerStatus?: number; retryable?: boolean; code?: string; cause?: Error } = {}
+    options: {
+      providerStatus?: number;
+      retryable?: boolean;
+      code?: string;
+      cause?: Error;
+      operation?: 'extractor.http.request' | 'extractor.mcp.call_tool';
+    } = {}
   ) =>
     toExtractorRuntimeError({
       kind,
       code: options.code ?? 'TEST',
-      operation: 'extractor.http.request',
+      operation: options.operation ?? 'extractor.http.request',
       retryable: options.retryable ?? false,
       ...(options.providerStatus !== undefined ? { providerStatus: options.providerStatus } : {}),
       ...(options.cause !== undefined ? { cause: options.cause } : {}),
@@ -434,6 +464,10 @@ describe('isUnreadDataFailure', () => {
       runtimeError('validation', { providerStatus: 401 }),
     ],
     ['an authentication failure that carries a 403', runtimeError('auth', { providerStatus: 403 })],
+    [
+      'a missing MCP transport endpoint',
+      runtimeError('validation', { operation: 'extractor.mcp.call_tool', providerStatus: 404 }),
+    ],
     [
       'an HTTP response over the size limit',
       runtimeError('validation', { code: 'EXTRACTOR_HTTP_RESPONSE_BODY_LIMIT' }),
@@ -459,10 +493,6 @@ describe('isUnreadDataFailure', () => {
     ['a response that fails validation', runtimeError('validation')],
     ['an internal failure', runtimeError('internal')],
     ['an unclassified error', new Error('unexpected')],
-    [
-      'an MCP 404, which arrives as a validation error',
-      runtimeError('validation', { providerStatus: 404 }),
-    ],
     [
       'an HTTP request whose input fails validation',
       runtimeError('validation', {
@@ -492,18 +522,18 @@ describe('isAbsentFailure', () => {
       ...(providerStatus !== undefined ? { providerStatus } : {}),
     });
 
-  it.each([
-    ['HTTP 404', runtimeError('provider', 404)],
-    ['HTTP 410', runtimeError('provider', 410)],
-    ['an MCP 404, which arrives as a validation error', runtimeError('validation', 404)],
-  ])('treats %s as a parent without such records', (_label, error) => {
-    expect(isAbsentFailure(error)).toBe(true);
+  it.each([404, 410])('treats a child HTTP %i as absent', (status) => {
+    const failure = toExtractorHttpRuntimeError(
+      Object.assign(new Error('Unavailable'), { status })
+    );
+    expect(isAbsentFailure(failure)).toBe(true);
   });
 
   it.each([
     ['HTTP 400', runtimeError('provider', 400)],
     ['HTTP 403', runtimeError('auth', 403)],
     ['HTTP 503', runtimeError('provider', 503)],
+    ['a validation failure carrying HTTP 404', runtimeError('validation', 404)],
     ['a provider failure without a status', runtimeError('provider')],
     ['an unclassified error', new Error('not found')],
   ])('does not treat %s as an absence', (_label, error) => {

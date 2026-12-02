@@ -205,10 +205,10 @@ the integration's `rate_limit` still has headroom — the global token bucket
 remains the absolute rps cap. A failing iteration does not cancel its
 siblings. One that leaves records unread (a timeout, a dropped connection,
 JSON-RPC error -32603 or an unlisted error code, a 429 or 5xx after the
-retries, or any failure after its first page) fails the Resource once the
-others finish. One that fails before its first page for its own reason, such
-as a 404, logs a warning and is skipped. If every iteration fails, the
-Resource fails, unless each failure was a 404 or 410 before any page.
+retries, a missing MCP endpoint, or any failure after its first page) fails
+the Resource once the others finish. An input validation failure before its
+first page logs a warning and skips that iteration. If every iteration fails,
+the Resource fails.
 
 If the tool response omits the parent key, keep it as a typed field in the
 child's canonical output schema:

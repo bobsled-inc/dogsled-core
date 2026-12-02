@@ -73,8 +73,8 @@ export interface IterationFailure {
  * one whose error says so (`isUnreadDataFailure`), or one that fails after it
  * received a page, since the rest of its listing stays unread. A run in which
  * every iteration failed fails the Resource too, unless each failure was a
- * 404 or 410 before any page (`isAbsentFailure`): those parents have no such
- * records, as with a sub-resource that some accounts lack.
+ * 404 or 410 from the child HTTP endpoint before any page (`isAbsentFailure`).
+ * Those parents have no such records, as with a sub-resource that some accounts lack.
  */
 export function createIterationFailures() {
   let count = 0;
