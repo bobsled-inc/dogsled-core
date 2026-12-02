@@ -95,6 +95,18 @@ describe('staged folder and manifest', () => {
     expect(await readStagedManifest(path.join(dir, 'never-opened'))).toBeUndefined();
   });
 
+  it('lets only one fresh load claim the same empty directory', async () => {
+    const folder = path.join(dir, 'shared');
+    const results = await Promise.allSettled([openStagedFolder(folder), openStagedFolder(folder)]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results).toContainEqual({
+      status: 'rejected',
+      reason: expect.objectContaining({
+        message: 'A staged load requires a new or empty --staged-dir.',
+      }),
+    });
+  });
+
   it('refuses destinations staged mode does not support', () => {
     expect(() => assertStagedDestination('s3')).not.toThrow();
     expect(() => assertStagedDestination('postgres')).not.toThrow();
@@ -114,7 +126,9 @@ describe('disk guard', () => {
     expect(error).toBeInstanceOf(CommandError);
     expect(isStagingLimitError(error)).toBe(true);
     expect((error as CommandError).payload).toEqual({ code: STAGING_DISK_FULL });
-    expect((error as Error).message).toMatch(/^Stopped before publishing: .*Nothing was published/);
+    expect((error as Error).message).toMatch(
+      /^Stopped before publishing: .*Staged data remains unpublished/
+    );
   });
 });
 
@@ -144,7 +158,9 @@ describe('publish reserve', () => {
       }
     })();
     expect((error as CommandError).payload).toEqual({ code: STAGING_DEADLINE });
-    expect((error as Error).message).toMatch(/staged 48\.0 GB in 1 files.*Nothing was published/);
+    expect((error as Error).message).toMatch(
+      /staged 48\.0 GB in 1 files.*Staged data remains unpublished/
+    );
   });
 });
 

@@ -36,6 +36,7 @@ function fakeSnowflake(
   options: {
     denyCreate?: boolean;
     failInsert?: boolean;
+    deleteCount?: number;
     targetColumns?: string[];
     /** The COMMIT's reply is lost and the connection dies: `applied` says the server ran it. */
     loseCommit?: 'applied' | 'rolled-back';
@@ -98,7 +99,11 @@ function fakeSnowflake(
     if (sql.startsWith('INSERT') && options.failInsert) throw new Error('insert failed');
     if (sql === 'BEGIN') atBegin = state.staged;
     if (sql === 'ROLLBACK') state.staged = atBegin;
-    if (sql === `DELETE FROM ${QUALIFIED_STAGING}`) state.staged = 0;
+    if (sql === `DELETE FROM ${QUALIFIED_STAGING}`) {
+      const deleted = options.deleteCount ?? state.staged;
+      state.staged = 0;
+      return result([{ 'number of rows deleted': deleted }], deleted);
+    }
     if (sql === `DROP TABLE IF EXISTS ${QUALIFIED_STAGING}`) {
       if (options.failDrop) throw new Error('drop failed');
       state.staging = undefined;
@@ -275,10 +280,26 @@ describe('Snowflake staged loads', () => {
     expect(fake.state.staging).toEqual(STAGED_COLUMNS);
   });
 
+  it('rolls back its target write when another publisher drains staging first', async () => {
+    const fake = fakeSnowflake({ deleteCount: 0 });
+    await fake.destination.initialize();
+    fake.state.staging = [...STAGED_COLUMNS];
+
+    await expect(fake.destination.publishStagedTable(unit({ rows: 3 }))).rejects.toThrow(
+      'Snowflake staging rows changed during publish.'
+    );
+    expect(fake.allSql().some((sql) => sql.startsWith('INSERT INTO'))).toBe(true);
+    expect(fake.allSql()).toContain('ROLLBACK');
+    expect(fake.allSql()).not.toContain('COMMIT');
+  });
+
   it('changes nothing when the staging table is already gone', async () => {
     const fake = fakeSnowflake();
     await fake.destination.initialize();
-    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(0);
+    expect(await fake.destination.publishStagedTable(unit({ rows: 3 }))).toEqual({
+      rowsAffected: 0,
+      alreadyPublished: true,
+    });
     expect(fake.connections[1]!.sql).toEqual([
       expect.stringContaining('INFORMATION_SCHEMA.COLUMNS'),
     ]);

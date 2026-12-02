@@ -122,6 +122,19 @@ export async function runFileLoader(
   rawConfig: FileDestConfig,
   dependencies: RunLoaderDependencies = {}
 ): Promise<RunLoaderResult> {
+  // Staged mode keeps each converted file in a private folder until `load publish`. A copy (FILE)
+  // still writes at once: its key is fixed, so a run that fails rewrites the same object.
+  let staged: StagedFiles | undefined;
+  if (dependencies.staged) {
+    assertStagedDestination(rawConfig.dest);
+    const dir = await openStagedFolder(dependencies.staged.dir);
+    staged = new StagedFiles(
+      { ...dependencies.staged, dir },
+      rawConfig.dest,
+      dependencies.freeDiskBytes
+    );
+  }
+
   const destination = dependencies.createDestination?.(rawConfig) ?? createDestination(rawConfig);
   let duckdb: DuckDbWriter;
   if (dependencies.createDuckDbWriter) {
@@ -151,19 +164,6 @@ export async function runFileLoader(
   const outputRootDir = path.join(ownedTempDir, 'output');
   await fs.mkdir(bufferRootDir, { recursive: true });
   await fs.mkdir(outputRootDir, { recursive: true });
-
-  // Staged mode keeps each converted file in a private folder until `load publish`. A copy (FILE)
-  // still writes at once: its key is fixed, so a run that fails rewrites the same object.
-  let staged: StagedFiles | undefined;
-  if (dependencies.staged) {
-    assertStagedDestination(rawConfig.dest);
-    const dir = await openStagedFolder(dependencies.staged.dir);
-    staged = new StagedFiles(
-      { ...dependencies.staged, dir },
-      rawConfig.dest,
-      dependencies.freeDiskBytes
-    );
-  }
 
   const schemas = new Map<string, SchemaMessage['schema']>();
   const buffers = new Map<string, RecordBuffer>();

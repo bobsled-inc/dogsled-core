@@ -100,7 +100,12 @@ interface Spawned {
 }
 
 /** A publish child: waits for its first lease, publishes one unit per lease line until STOP. */
-function publishChild(spawned: Spawned, units: string[], gone: string[] = []): ChildProcess {
+function publishChild(
+  spawned: Spawned,
+  units: string[],
+  gone: string[],
+  unresolved = false
+): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -113,11 +118,27 @@ function publishChild(spawned: Spawned, units: string[], gone: string[] = []): C
   let left = [...units];
   let done = 0;
   const end = (status: string) => {
-    write({ type: 'END', status, done, failed: 0, left: left.length });
+    write({ type: 'END', status, done, failed: unresolved ? 1 : 0, left: left.length });
     stdout.end();
     (child.stderr as PassThrough).end();
     setImmediate(() => child.emit('close', status === 'complete' ? 0 : 1, null));
   };
+  if (unresolved) {
+    setImmediate(() => {
+      const unit = left.shift();
+      write({ type: 'START', unit, stream: 'items' });
+      write({
+        type: 'FAIL',
+        unit,
+        stream: 'items',
+        outcome: 'unknown',
+        jobId: 'dogsled-publish-example',
+        error: 'BigQuery publish outcome is unknown for job dogsled-publish-example.',
+      });
+      end('failed');
+    });
+    return child;
+  }
   const publishNext = () => {
     const unit = left.shift();
     if (!unit) return;
@@ -217,6 +238,7 @@ function harness(
     extractExitCode?: number;
     units?: string[];
     failLoadFor?: string;
+    failDiscard?: boolean;
     /** What a failed load prints on stderr before it exits. */
     failLoadLines?: string[];
     /** The state the extractor holds back, by stream, at the path `--staged-state` names. */
@@ -225,6 +247,7 @@ function harness(
     hangingExtract?: boolean;
     /** Units whose DONE line says the destination found no staging table. */
     gone?: string[];
+    unresolved?: boolean;
   } = {}
 ) {
   const spawned: Spawned[] = [];
@@ -246,7 +269,12 @@ function harness(
     const entry: Spawned = { kind, args: [...args], stdinLines: [], env: spawnOptions?.env };
     spawned.push(entry);
     if (kind === 'publish') {
-      return publishChild(entry, options.units ?? ['file:a', 'file:b'], options.gone ?? []);
+      return publishChild(
+        entry,
+        options.units ?? ['file:a', 'file:b'],
+        options.gone ?? [],
+        options.unresolved
+      );
     }
     if (kind === 'extract') {
       const held = argValue(args, '--staged-state');
@@ -273,7 +301,8 @@ function harness(
       return simpleChild(0, false);
     }
     const failed =
-      kind === 'run' && options.failLoadFor !== undefined && args.includes(options.failLoadFor);
+      (kind === 'discard' && options.failDiscard) ||
+      (kind === 'run' && options.failLoadFor !== undefined && args.includes(options.failLoadFor));
     return simpleChild(failed ? 1 : 0, kind === 'run', failed ? options.failLoadLines : undefined);
   };
   return { spawned, spawn, killed };
@@ -407,6 +436,30 @@ describe('staged runs through runProjectPipeline', () => {
     expect(spawned.some((entry) => entry.kind === 'commit')).toBe(false);
   });
 
+  it('retains the staging directory and job diagnostic when publish is unresolved', async () => {
+    const unit = 'table:public.orders';
+    const { spawned, spawn } = harness({ units: [unit], unresolved: true });
+    const result = await run(makeProject(LANDING, ['landing']), spawn);
+    const load = spawned.find((entry) => entry.kind === 'run')!;
+    const root = path.dirname(flag(load.args, '--staged-dir')!);
+    try {
+      const outcome = await result.staged!.publish().done;
+      expect(outcome).toMatchObject({
+        status: 'failed',
+        failed: [],
+        unknown: [{ destination: 'default', unit }],
+      });
+      expect(outcome.errors).toContain(
+        'BigQuery publish outcome is unknown for job dogsled-publish-example.'
+      );
+      expect(outcome.errors).toContain(`Staging retained in ${root} for recovery.`);
+      expect(spawned.some((entry) => entry.kind === 'discard')).toBe(false);
+      expect(fs.existsSync(root)).toBe(true);
+    } finally {
+      fs.rmSync(root, { force: true, recursive: true });
+    }
+  });
+
   it('discards a run that failed before it returns, and hands back no handle', async () => {
     const { spawned, spawn } = harness({ extractExitCode: 1 });
     const result = await run(makeProject(LANDING, ['landing']), spawn);
@@ -417,6 +470,28 @@ describe('staged runs through runProjectPipeline', () => {
     expect(flag(discard.args, '--staged-dir')).toBe(flag(load.args, '--staged-dir'));
     expect(fs.existsSync(path.dirname(flag(load.args, '--staged-dir')!))).toBe(false);
   });
+
+  it.each([0, 1])(
+    'keeps recovery files after a failed discard (extract exit %i)',
+    async (extractExitCode) => {
+      const { spawned, spawn } = harness({ extractExitCode, failDiscard: true });
+      const result = await run(makeProject(LANDING, ['landing']), spawn);
+      const load = spawned.find((entry) => entry.kind === 'run')!;
+      const root = path.dirname(flag(load.args, '--staged-dir')!);
+      try {
+        const diagnostics = result.staged
+          ? (await result.staged.discard()).errors
+          : result.warnings;
+        expect(diagnostics).toContain(`Staging retained in ${root} for recovery.`);
+        expect(diagnostics).toContain(
+          `Discarding staging for default failed. Use ${flag(load.args, '--staged-dir')} as --staged-dir to retry.`
+        );
+        expect(fs.existsSync(root)).toBe(true);
+      } finally {
+        fs.rmSync(root, { force: true, recursive: true });
+      }
+    }
+  );
 
   it('leaves every destination of a fan-out unpublished when one of them fails', async () => {
     const { spawned, spawn } = harness({ failLoadFor: 'example-archive' });
@@ -435,7 +510,7 @@ describe('staged runs through runProjectPipeline', () => {
   it('returns a staged load that stopped for disk in plain words, not an exit code', async () => {
     const message =
       "Stopped before publishing: this run's files need more disk than this machine has free. " +
-      'Nothing was published, so the next run starts from the same place.';
+      'Staged data remains unpublished. Direct writes may remain.';
     const { spawn } = harness({
       failLoadFor: 'example-bucket',
       failLoadLines: [
@@ -456,7 +531,7 @@ describe('staged runs through runProjectPipeline', () => {
   it('returns a staged load that stopped for time in plain words', async () => {
     const message =
       'Stopped before publishing: this run staged 3 rows in 1 tables, which needs about 11 min to ' +
-      'publish, and the run must end by 2026-12-01T22:00:00.000Z. Nothing was published.';
+      'publish, and the run must end by 2026-12-01T22:00:00.000Z. Staged data remains unpublished.';
     const { spawn } = harness({
       failLoadFor: 'example-bucket',
       failLoadLines: [
@@ -505,7 +580,7 @@ describe('staged runs through runProjectPipeline', () => {
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toMatchObject({ code: 'STAGING_DISK_FULL', stage: 'extract' });
     expect(result.errors[0]!.message).toMatch(
-      /rows this run extracted need more disk.*Nothing was published/
+      /rows this run extracted need more disk.*Staged data remains unpublished/
     );
     expect(spawned.some((entry) => entry.kind === 'run')).toBe(false);
     expect(result.staged).toBeUndefined();

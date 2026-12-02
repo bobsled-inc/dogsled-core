@@ -23,6 +23,7 @@
   },
   "files": [
     "dist/",
+    "!dist/metafile-*.json",
     "README.md",
     "LICENSE",
     "NOTICE"
@@ -42,9 +43,11 @@
     "@typescript-eslint/eslint-plugin": "catalog:eslint",
     "@typescript-eslint/parser": "catalog:eslint",
     "@vitest/coverage-v8": "catalog:testing",
+    "esbuild": "catalog:cli",
     "eslint": "catalog:eslint",
     "tsup": "catalog:cli",
     "typescript": "catalog:dev-packages",
+    "unpdf": "catalog:",
     "vitest": "catalog:testing"
   },
   "description": "Deterministic document parsers, chunkers, and identity helpers for Dogsled ingestion.",

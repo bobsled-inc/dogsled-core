@@ -19,15 +19,15 @@ import type { NamedDestination } from '../runner/config/schema.js';
 import type { PipelineSummary } from './pipeline-summary.js';
 
 /**
- * Staged mode for a pipeline run: every loader writes only to staging under one private folder,
- * and the extractor's state waits there too. The run's host publishes or discards it later.
+ * Staged pipeline data and held extractor state wait under one private folder. The host
+ * publishes or discards that data later.
  */
 export interface PipelineStagedOptions {
   /** Private folder for every destination's staging and the state the run holds back. */
   root: string;
-  /** The attempt this run belongs to; staging table names carry a hash of it. */
+  /** The attempt label. Each loader also uses a unique value for its staging table names. */
   attempt: string;
-  /** ISO 8601 time publish must finish by. */
+  /** ISO 8601 deadline used to estimate whether publish fits. */
   deadlineAt?: string;
   /**
    * Bytes of disk a staged run leaves free: each loader stops before its files or buffered rows
@@ -166,8 +166,8 @@ export function watchCaptureDisk(
       code: STAGING_DISK_FULL,
       message:
         `Stopped before publishing: the rows this run extracted need more disk than this ` +
-        `machine has free, and ${formatBytes(reserve)} must stay free. Nothing was published, ` +
-        `so the next run starts from the same place. Split the pipeline's resources across ` +
+        `machine has free, and ${formatBytes(reserve)} must stay free. Staged data remains unpublished. ` +
+        `The next run starts from the same place. Split the pipeline's resources across ` +
         `more pipelines, or have each run read less.`,
     };
     for (const child of producers) {

@@ -674,7 +674,9 @@ describe('BigQuery staged loads', () => {
       pollError: { error: new Error('job lookup failed'), applied: false },
     });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
-    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('job lookup failed');
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow(
+      'BigQuery publish outcome is unknown'
+    );
     expect(fake.queries.some((entry) => entry.query.startsWith('DROP TABLE'))).toBe(false);
     expect(fake.staged.rows).toBe(3);
     expect(fake.warehouse.target).toBe(5);
@@ -707,7 +709,7 @@ describe('BigQuery staged loads', () => {
     });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
-    const failure = expect(publishing).rejects.toThrow('job lookup failed');
+    const failure = expect(publishing).rejects.toThrow('BigQuery publish outcome is unknown');
     await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 1_000);
     await failure;
     expect(warn).toHaveBeenCalledWith(
@@ -924,7 +926,7 @@ describe('BigQuery staged loads', () => {
     expect(fake.warehouse.target).toBe(5);
   });
 
-  it('fails with its own error, after reading staging, when BigQuery refuses the cancel', async () => {
+  it('returns an unknown outcome with the job identity when BigQuery refuses cancellation', async () => {
     useFakeClock();
     const { logger, warn } = fakeLogger();
     const fake = fakeBigQuery({
@@ -935,7 +937,10 @@ describe('BigQuery staged loads', () => {
     });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
-    const failure = expect(publishing).rejects.toThrow('job lookup failed');
+    const failure = expect(publishing).rejects.toMatchObject({
+      message: expect.stringContaining('Check the job before retrying or discarding staging.'),
+      jobId: expect.stringMatching(/^dogsled-publish-/),
+    });
     await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 10_000);
     await failure;
     expect(warn).toHaveBeenCalledWith(
