@@ -25,7 +25,11 @@ used by extractor document resources.
   flag and an empty environment. The command is passed as positional parameters, never
   in the script text. The program comes on stdin; the request and the result are
   length-prefixed frames on a plain pipe at fd 3 (`pdf-child-protocol.ts`), never Node
-  IPC. One parse at a time per process by default.
+  IPC. Frames are read into one buffer sized from the prefix, and the result is a fixed
+  binary layout (`encodeResponse`/`decodeResponse`), never `v8.deserialize` or JSON from
+  the child. The child calls `blockSignalListeners()` first, so it can't catch SIGXCPU;
+  the script also sets `ulimit -c 0`, and the child runs in `os.tmpdir()`. Three failed
+  memory reads in a row fail the parse. One parse at a time per process by default.
 - A child is used only where its resident memory can be read (`/proc` or `/bin/ps`).
   Otherwise, or when no child can start, parsing falls back to a worker thread, one at a
   time; a failed probe is retried after a minute, and a file never decides the mode.

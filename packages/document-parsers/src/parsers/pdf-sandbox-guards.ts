@@ -99,6 +99,16 @@ function loadBuiltin(
 }
 
 /**
+ * In a child process only: removes Node's own `newListener` hook, which is
+ * what starts watching a signal when a listener is added. Signal listeners
+ * added afterwards never run, so the kernel's CPU-time signal (SIGXCPU,
+ * the only one macOS sends at the limit) always ends the process.
+ */
+export function blockSignalListeners(): void {
+  process.removeAllListeners('newListener');
+}
+
+/**
  * Replaces every outward entry point that code in this thread or process can
  * reach. `process.getBuiltinModule` goes last, because the built-ins are
  * reached through it.

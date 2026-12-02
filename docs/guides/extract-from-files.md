@@ -330,12 +330,15 @@ as described above.
 #### How a PDF is isolated
 
 On Linux and macOS, Dogsled starts a new Node.js child process for each PDF through
-`/bin/sh`, which sets a kernel CPU-time limit (the file's time limit plus 5 seconds) and
-then runs Node. Node runs with its permission model on and no permissions, SQLite
+`/bin/sh`, which turns off core dumps, sets a kernel CPU-time limit (the file's time limit
+plus 5 seconds) and then runs Node in the system's temporary folder. Node runs with its permission model on and no permissions, SQLite
 turned off, an empty environment, and the parser program on its standard input, so no
 extra file is needed next to Dogsled or a bundle that contains it. The bytes and the text
-travel over a plain pipe as length-prefixed messages. Dogsled kills the child at any limit,
-and the CPU-time limit also stops a child if the application dies without killing it.
+travel over a plain pipe as length-prefixed messages, and the result is a fixed binary
+layout that Dogsled reads field by field. Dogsled kills the child at any limit, and the
+CPU-time limit also stops a child if the application dies without killing it. The child
+switches off signal listeners before pdf.js loads, so code inside it can't catch the
+CPU-time signal.
 
 The permission model blocks file system calls, child processes, worker threads, native
 addons and the inspector. It doesn't cover everything: on every Node.js line it leaves
@@ -351,7 +354,9 @@ connections.
 
 Dogsled measures the child's memory by reading it from the operating system every 100
 milliseconds. This is best effort: code that ran inside the child could allocate faster
-than that. Where the memory can't be read, such as on Windows, Dogsled doesn't use a child.
+than that. Where the memory can't be read, such as on Windows, Dogsled doesn't use a child,
+and if three reads in a row fail during a parse, Dogsled stops the child and fails the file
+with `parser_internal_error`.
 
 When the application can't start a measured child, Dogsled parses PDFs one at a time in a
 worker thread of its own process instead, with the same limits and replacements but

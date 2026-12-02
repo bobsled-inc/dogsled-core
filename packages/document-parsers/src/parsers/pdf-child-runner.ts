@@ -3,14 +3,19 @@ import type { ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { Duplex } from 'node:stream';
-import { deserialize } from 'node:v8';
+import { tmpdir } from 'node:os';
 
-import { frameLength, maxResponseBytes, PDF_CHILD_FLAG } from './pdf-child-protocol.js';
+import {
+  decodeResponse,
+  FrameReader,
+  frameLength,
+  maxResponseBytes,
+  PDF_CHILD_FLAG,
+} from './pdf-child-protocol.js';
 import type { ChildRequestHeader } from './pdf-child-protocol.js';
 import { MB, MIN_HEAP_MB, timeLimitMs } from './pdf-limits.js';
 import type { PdfParserLimits } from './pdf-limits.js';
 import { PDF_SANDBOX_PROGRAM } from './pdf-sandbox-source.js';
-import { validatePdfWorkerMessage } from './pdf-worker-message.js';
 import type { PdfRunOutcome } from './pdf-worker-message.js';
 
 /**
@@ -20,8 +25,9 @@ import type { PdfRunOutcome } from './pdf-worker-message.js';
  * its permission model on and no grant, SQLite disabled, a heap limit and an
  * empty environment. The program arrives on stdin, so no file is needed next
  * to a bundle. The request and the result are length-prefixed frames on a
- * plain pipe; Node's IPC channel is not used, so nothing the child writes is
- * parsed before the parent checks its size. The parent measures the child's
+ * plain pipe; Node's IPC channel is not used. The parent checks a result's
+ * size before reading it into one buffer, and reads fixed binary fields from
+ * it, never an object graph the child chose. The parent measures the child's
  * resident memory by pid and kills it at any limit. The CPU-time limit also
  * stops a child whose parent died without killing it.
  */
@@ -41,8 +47,14 @@ const pipe = new (process.getBuiltinModule('net').Socket)({ fd: 3, readable: tru
 pipe.write('ready');
 setInterval(() => {}, 1000);
 `;
-/** `$1` is the CPU limit in seconds; the rest is the command, never part of the script text. */
-const LIMIT_SCRIPT = 'ulimit -t "$1" || exit 97; shift; exec "$@"';
+/**
+ * `$1` is the CPU limit in seconds; the rest is the command, never part of
+ * the script text. Core dumps are off, so a child that aborts at its heap
+ * limit writes no core file.
+ */
+const LIMIT_SCRIPT = 'ulimit -c 0; ulimit -t "$1" || exit 97; shift; exec "$@"';
+/** Memory reads that may fail in a row before the child is stopped. */
+const MAX_FAILED_MEMORY_READS = 3;
 
 export interface PdfChildSupport {
   /** Whether a locked-down child process can be started and measured in this process. */
@@ -84,6 +96,7 @@ function startChild(heapMb: number, cpuSeconds: number, command?: string): Child
   return spawn(command ?? child.command, [...child.args], {
     stdio: ['pipe', 'ignore', 'ignore', 'pipe'],
     env: {},
+    cwd: tmpdir(),
     windowsHide: true,
   });
 }
@@ -216,6 +229,7 @@ export function runPdfChild(
     let settled = false;
     let killedByParent = false;
     let measuring = false;
+    let failedReads = 0;
     const memoryLimit: PdfRunOutcome = {
       status: 'limit',
       message: `PDF parsing exceeded the ${limits.maxMemoryMb} MB memory limit`,
@@ -240,7 +254,12 @@ export function runPdfChild(
       measuring = true;
       void residentBytes(child.pid).then((bytes) => {
         measuring = false;
-        if (bytes !== undefined && bytes > memoryLimitBytes) finish(memoryLimit);
+        failedReads = bytes === undefined ? failedReads + 1 : 0;
+        if (failedReads >= MAX_FAILED_MEMORY_READS) {
+          finish({ status: 'failed', message: 'The PDF parser process memory could not be read' });
+        } else if (bytes !== undefined && bytes > memoryLimitBytes) {
+          finish(memoryLimit);
+        }
       });
     }, MEMORY_CHECK_INTERVAL_MS);
 
@@ -249,36 +268,20 @@ export function runPdfChild(
       finish({ status: 'failed', message: 'Could not start the PDF parser process' });
       return;
     }
-    let expected = -1;
-    let received = 0;
-    const chunks: Buffer[] = [];
+    const reader = new FrameReader(responseCap);
+    const invalid: PdfRunOutcome = {
+      status: 'failed',
+      message: 'The PDF parser process sent an invalid result',
+    };
     pipe.on('data', (chunk: Buffer) => {
       if (settled) return;
-      chunks.push(chunk);
-      received += chunk.byteLength;
-      if (expected < 0) {
-        if (received < 4) return;
-        expected = Buffer.concat(chunks).readUInt32BE(0);
-        if (expected > responseCap) {
-          finish({ status: 'failed', message: 'The PDF parser process sent an invalid result' });
-          return;
-        }
-      }
-      if (received > 4 + expected) {
-        finish({ status: 'failed', message: 'The PDF parser process sent an invalid result' });
+      const frame = reader.push(chunk);
+      if (frame === 'more') return;
+      if (frame === 'invalid') {
+        finish(invalid);
         return;
       }
-      if (received < 4 + expected) return;
-      let message: unknown;
-      try {
-        message = deserialize(Buffer.concat(chunks).subarray(4));
-      } catch {
-        message = undefined;
-      }
-      const response = validatePdfWorkerMessage(message, limits.maxExtractedTextChars);
-      finish(
-        response ?? { status: 'failed', message: 'The PDF parser process sent an invalid result' }
-      );
+      finish(decodeResponse(frame, limits.maxExtractedTextChars) ?? invalid);
     });
     pipe.on('error', () => undefined);
     child.once('error', () =>

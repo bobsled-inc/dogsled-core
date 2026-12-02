@@ -18,6 +18,11 @@ import {
   runPdfChild,
 } from '../src/parsers/pdf-child-runner.js';
 import {
+  decodeResponse,
+  encodeResponse,
+  maxResponseBytes,
+} from '../src/parsers/pdf-child-protocol.js';
+import {
   createPdfParser,
   pdfParseConcurrency,
   PDF_SECURITY_LIMITS,
@@ -714,7 +719,8 @@ async function guardedProbe(probe: string): Promise<string> {
   const result = await build({
     stdin: {
       contents: `
-        import { blockOutsideAccess } from './src/parsers/pdf-sandbox-guards.ts';
+        import { blockOutsideAccess, blockSignalListeners } from './src/parsers/pdf-sandbox-guards.ts';
+        blockSignalListeners();
         const net = process.getBuiltinModule('net');
         const pipe = new net.Socket({ fd: 3, readable: true, writable: true });
         blockOutsideAccess();
@@ -760,7 +766,7 @@ describe('pdfParser child process boundaries', () => {
         pdf,
         limits,
         respondingChild(
-          "const v8 = process.getBuiltinModule('v8'); const b = v8.serialize({ status: 'error', reason: 'corrupt' }); const h = Buffer.alloc(4); h.writeUInt32BE(b.length); pipe.end(Buffer.concat([h, b, Buffer.from('more')]));"
+          "const b = Buffer.from([2, 2]); const h = Buffer.alloc(4); h.writeUInt32BE(b.length); pipe.end(Buffer.concat([h, b, Buffer.from('more')]));"
         )
       );
       expect(extra).toMatchObject({ status: 'failed' });
@@ -768,6 +774,102 @@ describe('pdfParser child process boundaries', () => {
       expect(silent).toMatchObject({ status: 'failed' });
       expect(flat(await parseText(pdf))).toBe('Hostile child');
     }
+  );
+
+  it.skipIf(!permissionModel)(
+    'keeps host memory near the frame size when a child sends its result one byte at a time',
+    async () => {
+      const size = 4 * 1024 * 1024;
+      const before = process.memoryUsage().rss;
+      let peak = before;
+      const sample = setInterval(() => {
+        peak = Math.max(peak, process.memoryUsage().rss);
+      }, 20);
+      const outcome = await runPdfChild(
+        pdf,
+        { ...limits, timeoutMs: 60_000 },
+        respondingChild(`
+          const h = Buffer.alloc(4); h.writeUInt32BE(${size}); pipe.write(h);
+          const one = Buffer.alloc(1, 0x61); let sent = 0;
+          const drip = () => { while (sent < ${size}) { sent += 1; if (!pipe.write(one)) return pipe.once('drain', drip); } pipe.end(); };
+          drip();
+        `)
+      );
+      clearInterval(sample);
+      expect(outcome).toMatchObject({ status: 'failed' });
+      expect(peak - before).toBeLessThan(64 * 1024 * 1024);
+    },
+    60_000
+  );
+
+  it('reads only well-formed binary results', () => {
+    const parsed = {
+      status: 'parsed',
+      text: 'Héllo',
+      pageCount: 2,
+      unreadableChars: 3,
+      missingCMaps: ['UniJIS-UCS2-H'],
+      guarded: true,
+    } as const;
+    const frame = encodeResponse(parsed);
+    expect(decodeResponse(frame, 100)).toEqual(parsed);
+    expect(decodeResponse(encodeResponse({ status: 'error', reason: 'pages' }), 100)).toEqual({
+      status: 'error',
+      reason: 'pages',
+    });
+    const hostile = [
+      frame.subarray(0, frame.length - 1),
+      frame.subarray(0, 12),
+      Buffer.concat([frame, Buffer.from('x')]),
+      Buffer.from([1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 200]),
+      (() => {
+        const copy = Buffer.from(frame);
+        copy[10] = 6;
+        return copy;
+      })(),
+      (() => {
+        const copy = Buffer.from(frame);
+        copy.writeUInt32BE(0xffffffff, copy.length - Buffer.byteLength('Héllo') - 4);
+        return copy;
+      })(),
+      (() => {
+        const copy = Buffer.from(frame);
+        copy[11] = 200;
+        return copy;
+      })(),
+      Buffer.from([2, 9]),
+      Buffer.from([3]),
+    ];
+    for (const bytes of hostile) expect(decodeResponse(bytes, 100)).toBeUndefined();
+    expect(decodeResponse(frame, 2)).toBeUndefined();
+  });
+
+  it('keeps the response cap within a 4-byte length for any text limit', () => {
+    expect(maxResponseBytes(8 * 1024 * 1024)).toBe(8 * 1024 * 1024 * 4 + 64 * 1024);
+    expect(maxResponseBytes(2_000_000_000)).toBe(2 ** 31);
+  });
+
+  it.skipIf(!permissionModel)(
+    'ends a spinning child at the CPU limit even if it listens for SIGXCPU',
+    async () => {
+      const program = await guardedProbe(`
+        process.on('SIGXCPU', () => {});
+        for (;;) {}
+      `);
+      const { command, args } = pdfChildCommand(64, 1);
+      const child = spawn(command, [...args], {
+        stdio: ['pipe', 'ignore', 'ignore', 'pipe'],
+        env: {},
+      });
+      child.stdin.end(program);
+      const started = performance.now();
+      const signal = await new Promise<NodeJS.Signals | null>((resolve) =>
+        child.once('exit', (_code, exitSignal) => resolve(exitSignal))
+      );
+      expect(['SIGXCPU', 'SIGKILL']).toContain(signal);
+      expect(performance.now() - started).toBeLessThan(8_000);
+    },
+    15_000
   );
 
   it.skipIf(!permissionModel)('bounds a child by the kernel even if nothing kills it', async () => {
