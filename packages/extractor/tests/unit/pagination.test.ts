@@ -104,17 +104,15 @@ describe('paginate', () => {
     expect(pages).toEqual([[{ id: 1 }], [{ id: 2 }]]);
   });
 
-  it('rejects link_header URLs with different origin (SSRF)', async () => {
+  it('fails a listing whose next link is outside the configured origin', async () => {
     const fetcher = vi.fn().mockResolvedValueOnce({
       data: [{ id: 1 }],
       headers: new Headers({
-        link: '<https://evil.com/steal>; rel="next"',
+        link: '<https://other.example.com/next>; rel="next"',
       }),
       status: 200,
     });
-
-    const pages = [];
-    for await (const page of paginate(
+    const pages = paginate(
       makeProvider(),
       makeResource({
         extract: {
@@ -124,12 +122,11 @@ describe('paginate', () => {
       }),
       fetcher,
       warn
-    )) {
-      pages.push(page.data);
-    }
+    );
 
-    // Should only yield the first page, rejecting the cross-origin next link
-    expect(pages).toHaveLength(1);
+    await expect(collectRecords(pages)).rejects.toThrow(
+      'The pagination URL has a different origin.'
+    );
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
@@ -329,6 +326,259 @@ describe('paginate', () => {
 
     // Only first page yielded; empty second page terminates without being yielded
     expect(pages).toHaveLength(1);
+  });
+});
+
+/** More pages than the 10,000-page stop that pagination used to apply. */
+const PAGES_PAST_OLD_CAP = 10_005;
+
+/** Fails a test fast, instead of letting it spin, if pagination never stops. */
+const CALL_LIMIT = PAGES_PAST_OLD_CAP + 10;
+
+function countCall(calls: number): number {
+  if (calls >= CALL_LIMIT) throw new Error(`pagination did not stop after ${CALL_LIMIT} calls`);
+  return calls + 1;
+}
+
+type Params = Record<string, string | number | boolean> | undefined;
+
+function page(data: unknown, headers: Headers = new Headers()) {
+  return { data, headers, status: 200 };
+}
+
+function cursorResource() {
+  return makeResource({
+    extract: {
+      record_path: '$.items',
+      pagination: { type: 'cursor', cursor_path: '$.next_cursor', cursor_param: 'cursor' },
+    },
+  });
+}
+
+function offsetResource(limit: string) {
+  return makeResource({
+    api: { endpoint: '/issues', method: 'GET', query_params: { limit } },
+    extract: {
+      record_path: '$',
+      pagination: { type: 'offset', offset_param: 'offset', limit_param: 'limit' },
+    },
+  });
+}
+
+function pageNumberResource(perPage: string, startPage?: number) {
+  return makeResource({
+    api: { endpoint: '/issues', method: 'GET', query_params: { per_page: perPage } },
+    extract: {
+      record_path: '$',
+      pagination: {
+        type: 'page_number',
+        page_param: 'page',
+        per_page_param: 'per_page',
+        ...(startPage === undefined ? {} : { start_page: startPage }),
+      },
+    },
+  });
+}
+
+async function collectRecords(pages: AsyncIterable<{ records?: unknown[] }>): Promise<unknown[]> {
+  const records: unknown[] = [];
+  for await (const result of pages) records.push(...(result.records ?? []));
+  return records;
+}
+
+describe('paginate reads every page', () => {
+  it('follows a cursor past 10,000 pages', async () => {
+    const pageWarn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async (params: Params) => {
+      calls = countCall(calls);
+      const index = params?.['cursor'] === undefined ? 0 : Number(params['cursor']);
+      const next = index + 1 < PAGES_PAST_OLD_CAP ? String(index + 1) : null;
+      return page({ items: [{ id: index }], next_cursor: next });
+    };
+
+    let pages = 0;
+    for await (const result of paginate(makeProvider(), cursorResource(), fetcher, pageWarn)) {
+      expect(result.data).toMatchObject({ items: [{ id: pages }] });
+      pages += 1;
+    }
+
+    expect(pages).toBe(PAGES_PAST_OLD_CAP);
+    expect(calls).toBe(PAGES_PAST_OLD_CAP);
+    expect(pageWarn).not.toHaveBeenCalled();
+  });
+
+  it('follows next_url links past 10,000 pages', async () => {
+    const pageWarn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async (_params: Params, url?: string) => {
+      calls = countCall(calls);
+      const index = url === undefined ? 0 : Number(new URL(url).searchParams.get('page'));
+      const next = index + 1 < PAGES_PAST_OLD_CAP ? `/issues?page=${index + 1}` : null;
+      return page({ items: [{ id: index }], next });
+    };
+    const resource = makeResource({
+      extract: {
+        record_path: '$.items',
+        pagination: { type: 'next_url', next_url_path: '$.next' },
+      },
+    });
+
+    const records = await collectRecords(paginate(makeProvider(), resource, fetcher, pageWarn));
+
+    expect(records).toHaveLength(PAGES_PAST_OLD_CAP);
+    expect(calls).toBe(PAGES_PAST_OLD_CAP);
+    expect(pageWarn).not.toHaveBeenCalled();
+  });
+
+  it('follows link headers past 10,000 pages', async () => {
+    const pageWarn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async (_params: Params, url?: string) => {
+      calls = countCall(calls);
+      const index = url === undefined ? 0 : Number(new URL(url).searchParams.get('page'));
+      const headers =
+        index + 1 < PAGES_PAST_OLD_CAP
+          ? new Headers({ link: `<https://api.example.com/issues?page=${index + 1}>; rel="next"` })
+          : new Headers();
+      return page([{ id: index }], headers);
+    };
+    const resource = makeResource({
+      extract: { record_path: '$', pagination: { type: 'link_header' } },
+    });
+
+    const records = await collectRecords(paginate(makeProvider(), resource, fetcher, pageWarn));
+
+    expect(records).toHaveLength(PAGES_PAST_OLD_CAP);
+    expect(calls).toBe(PAGES_PAST_OLD_CAP);
+    expect(pageWarn).not.toHaveBeenCalled();
+  });
+
+  it('follows offsets past 10,000 pages', async () => {
+    const pageWarn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async (params: Params) => {
+      calls = countCall(calls);
+      const offset = Number(params?.['offset']);
+      return page(offset < PAGES_PAST_OLD_CAP ? [{ id: offset }] : []);
+    };
+
+    const records = await collectRecords(
+      paginate(makeProvider(), offsetResource('1'), fetcher, pageWarn)
+    );
+
+    expect(records).toHaveLength(PAGES_PAST_OLD_CAP);
+    expect(records.at(-1)).toEqual({ id: PAGES_PAST_OLD_CAP - 1 });
+    // The last call returns the empty page that ends the listing.
+    expect(calls).toBe(PAGES_PAST_OLD_CAP + 1);
+    expect(pageWarn).not.toHaveBeenCalled();
+  });
+
+  it('follows page numbers past 10,000 pages', async () => {
+    const pageWarn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async (params: Params) => {
+      calls = countCall(calls);
+      const pageNumber = Number(params?.['page']);
+      return page(pageNumber <= PAGES_PAST_OLD_CAP ? [{ id: pageNumber }] : []);
+    };
+
+    const records = await collectRecords(
+      paginate(makeProvider(), pageNumberResource('1'), fetcher, pageWarn)
+    );
+
+    expect(records).toHaveLength(PAGES_PAST_OLD_CAP);
+    expect(records.at(-1)).toEqual({ id: PAGES_PAST_OLD_CAP });
+    expect(calls).toBe(PAGES_PAST_OLD_CAP + 1);
+    expect(pageWarn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['once', ['repeat']],
+    ['in a cycle', ['first', 'second']],
+  ])('fails when an HTTP cursor repeats %s', async (_kind, continuations) => {
+    const warn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async () => {
+      if (calls >= 10) throw new Error('Expected pagination to end.');
+      const next_cursor = continuations[calls % continuations.length];
+      calls += 1;
+      return page({ items: [{ id: calls }], next_cursor });
+    };
+
+    await expect(
+      collectRecords(paginate(makeProvider(), cursorResource(), fetcher, warn))
+    ).rejects.toThrow('Pagination repeated an HTTP cursor.');
+    expect(warn).toHaveBeenCalledWith('Pagination repeated an HTTP cursor.');
+  });
+
+  it('fails when an HTTP next URL repeats', async () => {
+    const warn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async () => {
+      if (calls >= 10) throw new Error('Expected pagination to end.');
+      calls += 1;
+      return page({ items: [{ id: calls }], next: '/issues?page=2' });
+    };
+    const resource = makeResource({
+      extract: {
+        record_path: '$.items',
+        pagination: { type: 'next_url', next_url_path: '$.next' },
+      },
+    });
+
+    await expect(collectRecords(paginate(makeProvider(), resource, fetcher, warn))).rejects.toThrow(
+      'Pagination repeated an HTTP next URL.'
+    );
+    expect(warn).toHaveBeenCalledWith('Pagination repeated an HTTP next URL.');
+  });
+
+  it('preserves identical pages with advancing cursors', async () => {
+    const warn = vi.fn(async () => undefined);
+    const responses = [
+      { items: [{ id: 1 }], next_cursor: 'b' },
+      { items: [{ id: 1 }], next_cursor: 'c' },
+      { items: [{ id: 1 }], next_cursor: 'd' },
+      { items: [{ id: 2 }], next_cursor: null },
+    ];
+    let calls = 0;
+    const fetcher = async () => page(responses[calls++]);
+
+    const records = await collectRecords(paginate(makeProvider(), cursorResource(), fetcher, warn));
+
+    expect(records).toEqual([{ id: 1 }, { id: 1 }, { id: 1 }, { id: 2 }]);
+    expect(calls).toBe(4);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([offsetResource('1'), pageNumberResource('1')])(
+    'preserves records when two numbered pages have the same content',
+    async (resource) => {
+      const warn = vi.fn(async () => undefined);
+      const responses = [[{ id: 1 }], [{ id: 1 }], [{ id: 2 }], []];
+      let calls = 0;
+      const fetcher = async () => page(responses[calls++]);
+
+      const records = await collectRecords(paginate(makeProvider(), resource, fetcher, warn));
+
+      expect(records).toEqual([{ id: 1 }, { id: 1 }, { id: 2 }]);
+      expect(calls).toBe(4);
+      expect(warn).not.toHaveBeenCalled();
+    }
+  );
+
+  it('fails when a cursor continues after 10,000 consecutive empty pages', async () => {
+    const warn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async () => {
+      calls = countCall(calls);
+      return page({ items: calls === 1 ? [{ id: 1 }] : [], next_cursor: String(calls) });
+    };
+
+    await expect(
+      collectRecords(paginate(makeProvider(), cursorResource(), fetcher, warn))
+    ).rejects.toThrow('Pagination continued after 10,000 consecutive empty pages.');
+    expect(calls).toBe(10_001);
   });
 });
 

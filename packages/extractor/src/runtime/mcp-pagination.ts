@@ -1,9 +1,8 @@
 import { extractCursorValue, extractNumberValue, extractRecords } from './response-mapper.js';
-import type { PageResult, WarnFn } from './pagination.js';
+import { createEmptyPageCounter, failPagination, type WarnFn } from './page-progress.js';
+import type { PageResult } from './pagination.js';
 
 import type { ApiResourceSpec as ResourceSpec } from '../types/index.js';
-
-const MAX_PAGES = 10_000;
 
 export type McpPageFetcher = (argumentOverrides?: Record<string, unknown>) => Promise<unknown>;
 
@@ -31,10 +30,10 @@ export async function* paginateMcpTool(
       );
       return;
     case 'mcp_offset':
-      yield* paginateMcpOffset(pagination, resource, fetcher, warn);
+      yield* paginateMcpOffset(pagination, resource, fetcher);
       return;
     case 'mcp_page_number':
-      yield* paginateMcpPageNumber(pagination, resource, fetcher, warn);
+      yield* paginateMcpPageNumber(pagination, resource, fetcher);
       return;
     case 'link_header':
     case 'cursor':
@@ -59,9 +58,12 @@ async function* paginateMcpCursor(
   prefetch: boolean
 ): AsyncGenerator<PageResult> {
   let prefetchPromise: Promise<unknown | null> | null = null;
-
+  // Some tools use one cursor as a session handle for all pages.
+  const tooManyEmptyPages = createEmptyPageCounter();
   let data = await fetcher();
+  let records = extractRecords(data, resource);
   let cursor = extractCursorValue(data, pagination.cursor_path);
+  tooManyEmptyPages(records.length);
 
   if (cursor && prefetch) {
     // Prefetch is single-attempt: catch errors and return null so the main
@@ -69,34 +71,31 @@ async function* paginateMcpCursor(
     prefetchPromise = fetcher({ [pagination.cursor_argument]: cursor }).catch(() => null);
   }
 
-  yield { data, headers: new Headers(), status: 200 };
+  yield { data, headers: new Headers(), status: 200, records };
 
-  let pageCount = 1;
   while (cursor) {
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
-      break;
-    }
-
     // If prefetch succeeded, use it; if it failed (null), fall back to a fresh fetch
     const prefetched = prefetchPromise ? await prefetchPromise : null;
     data = prefetched ?? (await fetcher({ [pagination.cursor_argument]: cursor }));
     prefetchPromise = null;
 
+    records = extractRecords(data, resource);
     cursor = extractCursorValue(data, pagination.cursor_path);
+    if (tooManyEmptyPages(records.length) && cursor) {
+      await failPagination(warn, 'Pagination continued after 10,000 consecutive empty pages.');
+    }
     if (cursor && prefetch) {
       prefetchPromise = fetcher({ [pagination.cursor_argument]: cursor }).catch(() => null);
     }
 
-    yield { data, headers: new Headers(), status: 200 };
+    yield { data, headers: new Headers(), status: 200, records };
   }
 }
 
 async function* paginateMcpOffset(
   pagination: Extract<ResourceSpec['extract']['pagination'], { type: 'mcp_offset' }>,
   resource: ResourceSpec,
-  fetcher: McpPageFetcher,
-  warn: WarnFn
+  fetcher: McpPageFetcher
 ): AsyncGenerator<PageResult> {
   const offsetArg = pagination.offset_argument;
   const limitArg = pagination.limit_argument;
@@ -104,18 +103,14 @@ async function* paginateMcpOffset(
   let offset = 0;
 
   const data = await fetcher({ [offsetArg]: offset, [limitArg]: limit });
-  yield { data, headers: new Headers(), status: 200 };
+  const firstRecords = extractRecords(data, resource);
+  yield { data, headers: new Headers(), status: 200, records: firstRecords };
 
   const total = pagination.total_path ? extractNumberValue(data, pagination.total_path) : undefined;
 
   offset += limit;
-  let pageCount = 1;
   while (true) {
     if (total !== undefined && offset >= total) {
-      break;
-    }
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
       break;
     }
 
@@ -124,7 +119,6 @@ async function* paginateMcpOffset(
     if (records.length === 0) {
       break;
     }
-
     yield { data: nextData, headers: new Headers(), status: 200, records };
     offset += limit;
 
@@ -137,8 +131,7 @@ async function* paginateMcpOffset(
 async function* paginateMcpPageNumber(
   pagination: Extract<ResourceSpec['extract']['pagination'], { type: 'mcp_page_number' }>,
   resource: ResourceSpec,
-  fetcher: McpPageFetcher,
-  warn: WarnFn
+  fetcher: McpPageFetcher
 ): AsyncGenerator<PageResult> {
   const pageArg = pagination.page_argument;
   const perPageArg = pagination.per_page_argument;
@@ -146,20 +139,16 @@ async function* paginateMcpPageNumber(
   let currentPage = pagination.start_page;
 
   const data = await fetcher({ [pageArg]: currentPage, [perPageArg]: perPage });
-  yield { data, headers: new Headers(), status: 200 };
+  const firstRecords = extractRecords(data, resource);
+  yield { data, headers: new Headers(), status: 200, records: firstRecords };
 
   const totalPages = pagination.total_pages_path
     ? extractNumberValue(data, pagination.total_pages_path)
     : undefined;
 
   currentPage += 1;
-  let pageCount = 1;
   while (true) {
     if (totalPages !== undefined && currentPage > totalPages) {
-      break;
-    }
-    if (++pageCount > MAX_PAGES) {
-      await warn(`Max page limit (${MAX_PAGES}) reached`);
       break;
     }
 
@@ -168,7 +157,6 @@ async function* paginateMcpPageNumber(
     if (records.length === 0) {
       break;
     }
-
     yield { data: nextData, headers: new Headers(), status: 200, records };
     currentPage += 1;
 

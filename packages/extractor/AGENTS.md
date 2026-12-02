@@ -59,6 +59,7 @@ Condensed steps:
 - **`.strict()` by default**: Zod object schemas for YAML specs use `.strict()` to catch typos
 - **Env var indirection**: Secrets never in YAML. Auth fields use `${{ env.VAR }}` references resolved at call time
 - **Async generators**: Pagination strategies yield pages one at a time for bounded memory
+- **Pagination**: Preserve every returned record, including identical pages at distinct positions. A repeated HTTP continuation or 10,000 consecutive empty pages with a continuation fail the listing before state advances. MCP session cursors may repeat. The extraction CLI passes its `--timeout` signal into active HTTP and MCP calls. Never report a safety stop as a complete listing.
 - **Atomic state writes**: `state.ts` uses write-tmp-then-rename for crash safety
 - **Staged state**: `--staged-state` (a pipeline's own option) keeps what a run saves in a private file until `commit-state` saves it through the backend. File sources only: a CDC slot moves with the saved state. A file source writes the file under `--no-state-write` too, because a pipeline with several destinations cannot read its files from STATE messages
 - **Message protocol**: stdout = data (such as SCHEMA/RECORD/STATE), stderr = control (such as LOG/METRIC). Version field `_v: 1` on every message
