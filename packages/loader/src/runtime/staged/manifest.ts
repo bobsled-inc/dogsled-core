@@ -109,14 +109,23 @@ export const STAGED_MANIFEST_FILE = 'manifest.json';
 export const STAGED_FILES_FOLDER = 'files';
 
 /**
- * Open the folder a staged load writes to. It must belong to this user and let no one else in:
- * the manifest names tables and keys, and publish moves the files in it to their final keys.
+ * Claim a private, empty directory for a fresh staged load. Publish and discard
+ * consume its manifest. Creating the files directory exclusively prevents two loads
+ * from both claiming the same empty directory.
  */
 export async function openStagedFolder(dir: string): Promise<string> {
   const resolved = path.resolve(dir);
   await fs.mkdir(resolved, { recursive: true, mode: 0o700 });
   await assertPrivateFolder(resolved);
-  await fs.mkdir(path.join(resolved, STAGED_FILES_FOLDER), { recursive: true, mode: 0o700 });
+  const alreadyUsed = () =>
+    new CommandError('A staged load requires a new or empty --staged-dir.', 2);
+  if ((await fs.readdir(resolved)).length > 0) throw alreadyUsed();
+  try {
+    await fs.mkdir(path.join(resolved, STAGED_FILES_FOLDER), { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw alreadyUsed();
+    throw error;
+  }
   return resolved;
 }
 

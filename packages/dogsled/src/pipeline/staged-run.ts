@@ -214,6 +214,9 @@ export function createStagedPipelineRun(
   const plannedEnvs = (env: NodeJS.ProcessEnv | undefined) =>
     env && parts.loadEnvs ? parts.loadEnvs(env) : undefined;
 
+  const recoveryLocation = (): string =>
+    `Staging retained in ${parts.redact(parts.staged.root)} for recovery.`;
+
   const discardAll = async (envs?: ReadonlyMap<string, NodeJS.ProcessEnv>): Promise<string[]> => {
     const errors: string[] = [];
     for (const load of parts.loads) {
@@ -224,12 +227,13 @@ export function createStagedPipelineRun(
         errors.push(parts.redact(message(error)));
       }
     }
+    if (errors.length > 0) errors.push(recoveryLocation());
     return errors;
   };
 
-  const finish = async (): Promise<void> => {
+  const finish = async (retainStaging: boolean): Promise<void> => {
     await new Promise<void>((resolve) => (log ? log.end(() => resolve()) : resolve()));
-    fs.rmSync(parts.staged.root, { recursive: true, force: true });
+    if (!retainStaging) fs.rmSync(parts.staged.root, { recursive: true, force: true });
     parts.cleanup();
   };
 
@@ -247,6 +251,7 @@ export function createStagedPipelineRun(
       const children: ChildProcess[] = [];
       let leaseUntil = -Infinity;
       let stopped = false;
+      let retainStaging = false;
 
       const send = (line: Record<string, unknown>): void => {
         for (const child of children) {
@@ -359,12 +364,20 @@ export function createStagedPipelineRun(
               ? 'Publish stopped before every file and table was published.'
               : 'Publish did not finish for every destination.'
           );
-          errors.push(...(await discardAll(envs)));
+          if (unknown.length > 0) {
+            retainStaging = true;
+            errors.push(recoveryLocation());
+          } else {
+            const discardErrors = await discardAll(envs);
+            retainStaging = discardErrors.length > 0;
+            errors.push(...discardErrors);
+          }
           return { status: 'failed', published, failed, unknown, errors };
         }
         const commitExitCode = parts.commit ? await parts.commit() : 0;
         if (commitExitCode !== 0) {
-          errors.push('Publish finished, but the run state was not saved.');
+          retainStaging = true;
+          errors.push('Publish finished, but the run state was not saved.', recoveryLocation());
           return { status: 'failed', published, failed, unknown, errors };
         }
         const state = parts.readState?.();
@@ -381,26 +394,31 @@ export function createStagedPipelineRun(
       options.signal?.addEventListener('abort', kill, { once: true });
       const done = run()
         .catch((error: unknown): StagedPublishResult => {
-          errors.push(parts.redact(message(error)));
+          retainStaging = true;
+          errors.push(parts.redact(message(error)), recoveryLocation());
           return { status: 'failed', published, failed, unknown: [...inFlight.values()], errors };
         })
-        .finally(finish);
+        .finally(() => finish(retainStaging));
       if (options.signal?.aborted) kill();
       return { grant, stop, done };
     },
 
     async discard(options: StagedDiscardOptions = {}): Promise<{ errors: string[] }> {
       claim();
+      let retainStaging = true;
       try {
         let envs: ReadonlyMap<string, NodeJS.ProcessEnv> | undefined;
+        const errors: string[] = [];
         try {
           envs = plannedEnvs(options.env);
         } catch (error) {
-          return { errors: [parts.redact(message(error)), ...(await discardAll())] };
+          errors.push(parts.redact(message(error)));
         }
-        return { errors: await discardAll(envs) };
+        const discardErrors = await discardAll(envs);
+        retainStaging = discardErrors.length > 0;
+        return { errors: [...errors, ...discardErrors] };
       } finally {
-        await finish();
+        await finish(retainStaging);
       }
     },
   };
@@ -408,9 +426,9 @@ export function createStagedPipelineRun(
 
 /** Staged mode for one `runProjectPipeline` call. */
 export interface RunProjectPipelineStagedOptions {
-  /** The attempt the run belongs to; staging table names carry a hash of it. Default: random. */
+  /** The attempt ID recorded in the staging manifests. Default: random. */
   attempt?: string;
-  /** When the attempt must have published by. Staging stops early once publish could not fit. */
+  /** Staging stops when its estimate exceeds the time left before this deadline. */
   deadlineAt?: Date | string;
   /**
    * Bytes of disk the run leaves free. Its staged files, its buffered warehouse rows and, with

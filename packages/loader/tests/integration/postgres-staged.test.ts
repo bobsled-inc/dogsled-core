@@ -85,6 +85,7 @@ describe.skipIf(!url)('staged mode on Postgres', () => {
     } as DatabaseDestConfig;
   };
   const stage = async (lines: string[], attempt: string, user?: string) => {
+    stagedDir = await fs.mkdtemp(path.join(tempDir, 'attempt-'));
     const stderr = new BufferingWritable();
     await runDatabaseLoader(configFor(user), {
       input: Readable.from(lines),
@@ -96,13 +97,13 @@ describe.skipIf(!url)('staged mode on Postgres', () => {
     });
     return stderr.toString();
   };
-  const publish = () =>
+  const publish = (stderr = new BufferingWritable()) =>
     publishStagedLoad(
       config,
       { dir: stagedDir },
       {
         stdout: new BufferingWritable(),
-        stderr: new BufferingWritable(),
+        stderr,
       }
     );
   const discard = () => discardStagedLoad(config, stagedDir, { stderr: new BufferingWritable() });
@@ -125,8 +126,6 @@ describe.skipIf(!url)('staged mode on Postgres', () => {
     client = await connect();
     await client.query(`CREATE SCHEMA "${schema}"`);
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loader-staged-pg-'));
-    stagedDir = path.join(tempDir, 'staged');
-    await fs.mkdir(stagedDir, { mode: 0o700 });
     config = configFor();
   });
   afterEach(async () => {
@@ -198,7 +197,9 @@ describe.skipIf(!url)('staged mode on Postgres', () => {
     const [staging] = await stagingTables();
     // What crash recovery does to an UNLOGGED table: it keeps the table and empties it.
     await client.query(`TRUNCATE "${schema}"."${staging}"`);
-    await expect(publish()).rejects.toThrow(/holds 0 rows, but the run staged 3/);
+    const stderr = new BufferingWritable();
+    expect(await publish(stderr)).toBe(1);
+    expect(stderr.toString()).toMatch(/holds 0 rows, but the run staged 3/);
     expect(await count()).toBe(5);
     expect(await count("doc = 'old'")).toBe(5);
     expect(await stagingTables()).toHaveLength(1);

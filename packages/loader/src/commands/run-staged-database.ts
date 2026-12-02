@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 
 import { CommandError } from '@bobsled-inc/protocol';
@@ -41,6 +42,8 @@ type StagingCapableDestination = DatabaseDestination & StagingDestination;
  */
 export class StagedTables {
   private readonly tables = new Map<string, StagedTable>();
+  private readonly strategies = new Map<string, LoadStrategy>();
+  private readonly stagingId = randomUUID();
   private readonly loaded = new Set<string>();
   private readonly direct = new Set<string>();
   private readonly replacements = new PendingReplacements();
@@ -62,6 +65,18 @@ export class StagedTables {
     return (strategy === 'append' || strategy === 'full_refresh') && !this.direct.has(table);
   }
 
+  /** Validate before schema changes or buffered rows can reach the destination. */
+  recordStrategy(table: string, stream: string, strategy: LoadStrategy): void {
+    const previous = this.strategies.get(table);
+    if (previous !== undefined && previous !== strategy) {
+      throw new CommandError(
+        `Stream "${stream}" changed its load strategy from ${previous} to ${strategy} within one staged run.`,
+        2
+      );
+    }
+    this.strategies.set(table, strategy);
+  }
+
   /**
    * Create a stream's staging table once ensureTable prepared its target, or give the staging
    * table the target's new columns. A role that cannot create the table makes the stream load
@@ -77,13 +92,6 @@ export class StagedTables {
   ): Promise<void> {
     if (!this.stages(table, strategy)) return;
     const existing = this.tables.get(table);
-    if (existing && existing.strategy !== strategy) {
-      throw new CommandError(
-        `Stream "${stream}" changed its load strategy from ${existing.strategy} to ${strategy} ` +
-          'within one staged run.',
-        2
-      );
-    }
     const entry: StagedTable = existing ?? {
       stream,
       schema,
@@ -91,7 +99,7 @@ export class StagedTables {
       stagingSchema: schema,
       staging: stagingTableName(
         table,
-        this.options.attempt,
+        `${this.options.attempt}:${this.stagingId}`,
         this.stagedAt,
         this.destination.maxTableNameLength
       ),

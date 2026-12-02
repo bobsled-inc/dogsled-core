@@ -204,10 +204,13 @@ export function addStagedRunOptions(command: Command): Command {
       '--staged-dir <dir>',
       'Write only to staging, in this private folder; `load publish` makes it visible later (local, gcs, s3, postgres)'
     )
-    .option('--staged-attempt <id>', 'Attempt id that names staging tables (default: random)')
+    .option(
+      '--staged-attempt <id>',
+      'Attempt ID recorded in the staging manifest (default: random)'
+    )
     .option(
       '--staged-deadline <time>',
-      'ISO 8601 time publish must finish by; staging stops early once publish could not fit'
+      'ISO 8601 time used to estimate whether publish fits before the deadline'
     )
     .option(
       '--staged-disk-reserve <size>',

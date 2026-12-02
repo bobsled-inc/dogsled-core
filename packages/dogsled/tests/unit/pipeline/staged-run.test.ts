@@ -217,6 +217,7 @@ function harness(
     extractExitCode?: number;
     units?: string[];
     failLoadFor?: string;
+    failDiscard?: boolean;
     /** What a failed load prints on stderr before it exits. */
     failLoadLines?: string[];
     /** The state the extractor holds back, by stream, at the path `--staged-state` names. */
@@ -273,7 +274,8 @@ function harness(
       return simpleChild(0, false);
     }
     const failed =
-      kind === 'run' && options.failLoadFor !== undefined && args.includes(options.failLoadFor);
+      (kind === 'discard' && options.failDiscard) ||
+      (kind === 'run' && options.failLoadFor !== undefined && args.includes(options.failLoadFor));
     return simpleChild(failed ? 1 : 0, kind === 'run', failed ? options.failLoadLines : undefined);
   };
   return { spawned, spawn, killed };
@@ -417,6 +419,25 @@ describe('staged runs through runProjectPipeline', () => {
     expect(flag(discard.args, '--staged-dir')).toBe(flag(load.args, '--staged-dir'));
     expect(fs.existsSync(path.dirname(flag(load.args, '--staged-dir')!))).toBe(false);
   });
+
+  it.each([0, 1])(
+    'keeps recovery files after a failed discard (extract exit %i)',
+    async (extractExitCode) => {
+      const { spawned, spawn } = harness({ extractExitCode, failDiscard: true });
+      const result = await run(makeProject(LANDING, ['landing']), spawn);
+      const load = spawned.find((entry) => entry.kind === 'run')!;
+      const root = path.dirname(flag(load.args, '--staged-dir')!);
+      try {
+        const diagnostics = result.staged
+          ? (await result.staged.discard()).errors
+          : result.warnings;
+        expect(diagnostics).toContain(`Staging retained in ${root} for recovery.`);
+        expect(fs.existsSync(root)).toBe(true);
+      } finally {
+        fs.rmSync(root, { force: true, recursive: true });
+      }
+    }
+  );
 
   it('leaves every destination of a fan-out unpublished when one of them fails', async () => {
     const { spawned, spawn } = harness({ failLoadFor: 'example-archive' });

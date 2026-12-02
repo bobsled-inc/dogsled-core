@@ -1,6 +1,9 @@
 import { defineConfig } from 'vitest/config';
 
+import { pdfWorkerVitePlugin } from './scripts/pdf-worker-bundle.mjs';
+
 export default defineConfig({
+  plugins: [pdfWorkerVitePlugin()],
   test: {
     include: ['tests/**/*.test.ts'],
     environment: 'node',

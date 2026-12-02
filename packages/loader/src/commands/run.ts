@@ -155,13 +155,16 @@ export async function runDatabaseLoader(
   const stdout = dependencies.stdout ?? process.stdout;
   const stderr = dependencies.stderr ?? process.stderr;
   const logger = createLogger(stderr, rawConfig.logFormat);
-  const staged = dependencies.staged;
-  if (staged) assertStagedDestination(rawConfig.dest);
-  if (staged && reconcileSchemaStreams.size > 0) {
-    throw new CommandError(
-      '--reconcile-schema changes the target before publish, so staged mode cannot run it.',
-      2
-    );
+  let staged = dependencies.staged;
+  if (staged) {
+    assertStagedDestination(rawConfig.dest);
+    if (reconcileSchemaStreams.size > 0) {
+      throw new CommandError(
+        '--reconcile-schema changes the target before publish, so staged mode cannot run it.',
+        2
+      );
+    }
+    staged = { ...staged, dir: await openStagedFolder(staged.dir) };
   }
 
   const providedTempRoot = dependencies.tempRootDir ? path.resolve(dependencies.tempRootDir) : null;
@@ -192,8 +195,7 @@ export async function runDatabaseLoader(
     if (!isStagingDestination(destination)) {
       throw new CommandError(`Staged mode does not support ${rawConfig.dest}.`, 2);
     }
-    const dir = await openStagedFolder(staged.dir);
-    stagedTables = new StagedTables({ ...staged, dir }, destination, rawConfig.dest, logger);
+    stagedTables = new StagedTables(staged, destination, rawConfig.dest, logger);
   }
   // Staged streams buffer on disk and load in large flushes: nothing reads staging before publish.
   const stagedBuffers = new DiskBufferPool(
@@ -327,13 +329,11 @@ export async function runDatabaseLoader(
     streamStrategies.get(stream) ??
     'append';
 
-  /** The strategy a load uses: merge without key properties appends. */
-  const resolveLoadStrategy = (stream: string): LoadStrategy => {
-    const strategy = resolveEffectiveStrategy(stream);
-    return strategy === 'merge' && (keyProperties.get(stream) ?? []).length === 0
-      ? 'append'
-      : strategy;
-  };
+  /** Merge without key properties appends. */
+  const loadStrategyForKeys = (strategy: LoadStrategy, keys: readonly string[]): LoadStrategy =>
+    strategy === 'merge' && keys.length === 0 ? 'append' : strategy;
+  const resolveLoadStrategy = (stream: string): LoadStrategy =>
+    loadStrategyForKeys(resolveEffectiveStrategy(stream), keyProperties.get(stream) ?? []);
 
   /** Whether a stream's rows wait in a staging table until publish. */
   const isStagedStream = (stream: string): boolean =>
@@ -645,6 +645,8 @@ export async function runDatabaseLoader(
           }
           const effectiveStrategy =
             streamStrategyOverrides.get(safeStream) ?? cliLoadStrategy ?? message.load_strategy;
+          const loadStrategy = loadStrategyForKeys(effectiveStrategy, message.key_properties);
+          stagedTables?.recordStrategy(safeStream, message.stream, loadStrategy);
           const effectiveSchemaBehavior =
             streamSchemaBehaviorOverrides.get(safeStream) ??
             cliSchemaBehavior ??
@@ -708,7 +710,7 @@ export async function runDatabaseLoader(
               targetSchema,
               safeStream,
               message.stream,
-              resolveLoadStrategy(safeStream),
+              loadStrategy,
               message.schema.columns,
               streamTableOwnershipMarkerOverrides.get(safeStream)
             );

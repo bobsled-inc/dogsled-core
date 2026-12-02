@@ -227,6 +227,25 @@ describe('staged file loads', () => {
     ).rejects.toThrow(/did not finish/);
   });
 
+  it('preserves the completed files and manifest when a later load reuses the directory', async () => {
+    const config = localConfig(path.join(tempDir, 'output'), 'jsonl');
+    const run = (lines: string[]) =>
+      runFileLoader(config, {
+        input: Readable.from(lines),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        staged: staged(),
+        freeDiskBytes: roomyDisk,
+      });
+
+    await run([schema('orders'), ...records('orders', 3)]);
+    const completed = await tree(stagedDir);
+    await expect(run([schema('orders'), ...records('orders', 3, 'later')])).rejects.toThrow(
+      'A staged load requires a new or empty --staged-dir.'
+    );
+    expect(await tree(stagedDir)).toEqual(completed);
+  });
+
   it('refuses a publish after a discard, which left nothing to publish', async () => {
     const out = path.join(tempDir, 'out');
     const config = localConfig(out, 'jsonl');
@@ -284,7 +303,8 @@ describe('staged database loads', () => {
   async function load(
     warehouse: StagingWarehouse,
     lines: string[],
-    attempt = 'attempt-1'
+    attempt = 'attempt-1',
+    dir = stagedDir
   ): Promise<BufferingWritable> {
     const stderr = new BufferingWritable();
     await runDatabaseLoader(config, {
@@ -292,7 +312,7 @@ describe('staged database loads', () => {
       input: Readable.from(lines),
       stdout: new BufferingWritable(),
       stderr,
-      staged: staged({ attempt }),
+      staged: { ...staged({ attempt }), dir },
       freeDiskBytes: roomyDisk,
     });
     return stderr;
@@ -526,6 +546,40 @@ describe('staged database loads', () => {
         }
       )
     ).rejects.toThrow(/--reconcile-schema changes the target before publish/);
+  });
+
+  it.each([
+    ['full_refresh', 'merge'],
+    ['merge', 'append'],
+  ])('rejects a strategy change from %s to %s before it flushes rows', async (before, after) => {
+    const warehouse = new StagingWarehouse();
+    warehouse.targets.set('public.orders', [{ id: -1 }]);
+    const input = [
+      schema('orders', before, ['id']),
+      record('orders', 1),
+      schema('orders', after, ['id']),
+      record('orders', 2),
+    ];
+
+    await expect(load(warehouse, input)).rejects.toThrow(
+      `changed its load strategy from ${before} to ${after}`
+    );
+    expect(warehouse.rows('public', 'orders')).toEqual([{ id: -1 }]);
+    expect((await readStagedManifest(stagedDir))?.complete).not.toBe(true);
+  });
+
+  it('uses distinct staging tables for separate loads with the same attempt label', async () => {
+    const warehouse = new StagingWarehouse();
+    const otherDir = path.join(tempDir, 'other');
+    const input = [schema('orders'), record('orders', 1)];
+    await load(warehouse, input);
+    await load(warehouse, input, 'attempt-1', otherDir);
+
+    const first = await readStagedManifest(stagedDir);
+    const second = await readStagedManifest(otherDir);
+    expect(first?.attempt).toBe(second?.attempt);
+    expect(first?.tables[0]?.staging).not.toBe(second?.tables[0]?.staging);
+    expect(warehouse.staging.size).toBe(2);
   });
 
   it('loads merge streams as before', async () => {
