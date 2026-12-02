@@ -9,6 +9,14 @@
  * they fire no materialized view. So a target loads directly instead when it feeds one, is
  * replicated, has an engine other than a MergeTree (only those have partitions to move), or is
  * one that the user lacks the privileges to publish to.
+ *
+ * A move that fails after it may have run, as a lost reply does, is settled by reading staging
+ * again: an append has moved everything when staging is empty. After an EXCHANGE, staging holds the
+ * old rows, so empty staging means nothing there; the marker on the target tells instead. Cleanup
+ * after the last move only logs when it fails, so a publish that committed never reports failure:
+ * the drop of staging, and the comment that gives the target its own back. A full refresh that
+ * swapped keeps the marker on the target until the old table is gone, because the marker is what
+ * stops a rerun from swapping the tables back.
  */
 
 import { sanitizeSchemaName, sanitizeTableName, StagingNotPermittedError } from './database.js';
@@ -219,7 +227,9 @@ export class ClickHouseStagingDestination
     const qualifiedStaging = this.qualified(database, unit.staging);
     const swapped = parseExchangeComment(targetInfo?.comment ?? '');
     if (!stagingInfo) {
-      if (swapped?.staging === unit.staging) await this.comment(qualifiedTarget, swapped.original);
+      if (swapped?.staging === unit.staging) {
+        await this.restoreComment(qualifiedTarget, swapped.original);
+      }
       return { rowsAffected: 0 };
     }
     // After a swap, the staging name holds the old rows, and the new ones are in the target.
@@ -238,8 +248,11 @@ export class ClickHouseStagingDestination
           await this.comment(qualifiedStaging, exchangeComment(unit.staging, original));
           await this.exchange(database, target, unit.staging);
         }
-        await this.run(`DROP TABLE IF EXISTS ${qualifiedStaging}`);
-        await this.comment(qualifiedTarget, original);
+        // The marker on the target is all that stops a rerun from swapping the tables back, so it
+        // stays until the old table is gone.
+        if (await this.dropStagingAfterPublish(database, unit.staging)) {
+          await this.restoreComment(qualifiedTarget, original);
+        }
         return { rowsAffected: staged };
       }
       const stagedPartitions = await this.partitions(database, unit.staging);
@@ -261,7 +274,7 @@ export class ClickHouseStagingDestination
           `ALTER TABLE ${qualifiedTarget} DROP PARTITION ID '${escapeStringLiteral(partition)}'`
         );
       }
-      await this.run(`DROP TABLE IF EXISTS ${qualifiedStaging}`);
+      await this.dropStagingAfterPublish(database, unit.staging);
       return { rowsAffected: staged };
     }
 
@@ -269,13 +282,19 @@ export class ClickHouseStagingDestination
       await this.deleteRows(database, target, unit.replace.key, values);
       await this.comment(qualifiedStaging, SLICES_DELETED_COMMENT);
     }
-    for (const partition of await this.partitions(database, unit.staging)) {
-      await this.run(
-        `ALTER TABLE ${qualifiedStaging} MOVE PARTITION ID '${escapeStringLiteral(partition)}' TO TABLE ${qualifiedTarget}`
-      );
+    try {
+      for (const partition of await this.partitions(database, unit.staging)) {
+        await this.run(
+          `ALTER TABLE ${qualifiedStaging} MOVE PARTITION ID '${escapeStringLiteral(partition)}' TO TABLE ${qualifiedTarget}`
+        );
+      }
+    } catch (error) {
+      // A move takes its partition out of staging, so empty staging means every partition moved,
+      // although the reply to the last one was lost.
+      if ((await this.remainingRows(database, unit.staging)) !== 0) throw error;
     }
     await this.assertEmpty(database, unit.staging);
-    await this.run(`DROP TABLE IF EXISTS ${qualifiedStaging}`);
+    await this.dropStagingAfterPublish(database, unit.staging);
     return { rowsAffected: staged };
   }
 
@@ -345,6 +364,56 @@ export class ClickHouseStagingDestination
         `ClickHouse staging table ${database}.${staging} still holds ${remaining} rows after ` +
           'its partitions moved, so it was kept.'
       );
+    }
+  }
+
+  /**
+   * The rows left in staging, or undefined when they cannot be read. After a failed move, zero
+   * means every partition moved; anything else leaves the publish to fail with its own error.
+   */
+  private async remainingRows(database: string, staging: string): Promise<number | undefined> {
+    try {
+      const [row] = await this.rows(
+        `SELECT count() AS remaining FROM ${this.qualified(database, staging)}`
+      );
+      return Number(row?.['remaining'] ?? 0);
+    } catch (error) {
+      this.logger?.warn('publish_recheck_failed', {
+        table: staging,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+  }
+
+  /**
+   * Drop a staging table once the publish has committed. A failure only logs, and says so with
+   * `false`: a unit that reports failure makes the host discard the run and keep its cursor, and
+   * the next run would load the same rows again. A leftover table falls to the sweep of a later
+   * staged load, and a publish run again finds its work done.
+   */
+  private async dropStagingAfterPublish(database: string, staging: string): Promise<boolean> {
+    try {
+      await this.run(`DROP TABLE IF EXISTS ${this.qualified(database, staging)}`);
+      return true;
+    } catch (error) {
+      this.logger?.warn('staging_table_drop_failed', {
+        table: staging,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
+  /** Give a swapped target its own comment back. A failure only logs: the marker stays for a rerun. */
+  private async restoreComment(qualifiedTarget: string, original: string): Promise<void> {
+    try {
+      await this.comment(qualifiedTarget, original);
+    } catch (error) {
+      this.logger?.warn('publish_comment_restore_failed', {
+        table: qualifiedTarget,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 

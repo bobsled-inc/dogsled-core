@@ -198,7 +198,7 @@ export class ClickHouseDestination implements DatabaseDestination {
   private readonly password: string;
   private readonly ssl: boolean;
   private readonly vectorIndex: boolean;
-  private readonly logger?: LoaderLogger;
+  protected readonly logger?: LoaderLogger;
   private readonly connectionFactory: () => Promise<ClickHouseClientLike>;
   private client: ClickHouseClientLike | null = null;
   private truncatedTables = new Set<string>();

@@ -170,7 +170,7 @@ export class DatabricksDestination implements DatabaseDestination {
   private readonly oauthTokenFetcher?: DatabricksDestinationOptions['oauthTokenFetcher'];
   protected readonly catalog: string;
   private readonly schema: string;
-  private readonly logger?: LoaderLogger;
+  protected readonly logger?: LoaderLogger;
   private readonly clientFactory: (
     serverHostname: string,
     httpPath: string,

@@ -336,7 +336,9 @@ a failed drop is logged, and the empty table expires or falls to a later sweep.
   the rows an earlier try inserted. REPLACE slices are deleted in the same commit. On a
   table wider than Delta's 32 indexed columns, that check reads `_dogsled_loaded_at`
   from every file. The insert reads the target, so a Delta write conflict with another
-  writer is tried again with the same publish time. A schema that
+  writer is tried again with the same publish time. If the statement fails after it may
+  have committed, as a lost reply does, publish counts the rows of its publish time in
+  the target and finishes when it finds them. A schema that
   `system.information_schema` does not list, such as one in `hive_metastore`, loads
   directly: there, a missing staging table could not be told from a published one.
 - **ClickHouse.** The staging table is made `AS` the target. An append moves each
@@ -344,7 +346,10 @@ a failed drop is logged, and the empty table expires or falls to a later sweep.
   tables with `EXCHANGE TABLES` on Atomic and Shared databases, and elsewhere replaces
   each partition. Moved rows keep the staging load time in `_dogsled_loaded_at`. The
   swap is sent once, because a second one would swap the tables back; after an error, a
-  marker comment on the target shows whether it happened. Publish is not one
+  marker comment on the target shows whether it happened, and it stays until the old
+  table is dropped, so a rerun does not swap back. A move that fails after it may have run
+  is settled by reading staging: an append has moved everything when staging is empty.
+  Dropping staging after the last move only logs when it fails. Publish is not one
   transaction: REPLACE slices are deleted before their new rows move in, and partitions
   appear one at a time, so readers can see a slice missing, or old and new partitions
   together, until publish ends. A target loads directly, with a warning, when it feeds a

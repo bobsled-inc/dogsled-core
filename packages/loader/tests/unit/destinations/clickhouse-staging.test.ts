@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   ClickHouseStagingDestination,
@@ -15,6 +15,7 @@ import { StagingNotPermittedError } from '../../../src/runtime/destinations/data
 
 import type { ClickHouseClientLike } from '../../../src/runtime/destinations/clickhouse.js';
 import type { StagedTablePublish } from '../../../src/runtime/destinations/database.js';
+import type { LoaderLogger } from '../../../src/runtime/logger.js';
 import type { SchemaColumn } from '@bobsled-inc/protocol';
 
 const columns: SchemaColumn[] = [
@@ -59,12 +60,15 @@ function fakeClickHouse(
     noCheckGrant?: boolean;
     /** MOVE PARTITION leaves the parts in staging, as it would for rows it did not list. */
     stuck?: boolean;
+    logger?: LoaderLogger;
   } = {}
 ) {
   const statements: string[] = [];
   const grantChecks: Array<{ query: string; stagingExisted: boolean }> = [];
   const failOnce = new Set<string>();
   const loseReply = new Set<string>();
+  /** A statement that runs, and whose reply then fails with an error that is not a network one. */
+  const applyThenFail = new Set<string>();
   const denied = new Set(options.denied ?? []);
   const tables = new Map<string, FakeTable>([
     [
@@ -177,6 +181,11 @@ function fakeClickHouse(
   const client: ClickHouseClientLike = {
     query: async ({ query }) => {
       statements.push(query);
+      const failure = [...failOnce].find((prefix) => query.startsWith(prefix));
+      if (failure) {
+        failOnce.delete(failure);
+        throw new Error(`lost connection during ${failure}`);
+      }
       return { json: async () => respond(query) };
     },
     exec: async ({ query }) => {
@@ -186,6 +195,11 @@ function fakeClickHouse(
       if (lost) {
         loseReply.delete(lost);
         throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      }
+      const closed = [...applyThenFail].find((prefix) => query.startsWith(prefix));
+      if (closed) {
+        applyThenFail.delete(closed);
+        throw new Error(`the server closed the connection after ${closed}`);
       }
     },
     execText: async ({ query }) => {
@@ -208,8 +222,15 @@ function fakeClickHouse(
     host: 'localhost',
     database: 'analytics',
     connectionFactory: async () => client,
+    ...(options.logger ? { logger: options.logger } : {}),
   });
-  return { destination, statements, grantChecks, tables, failOnce, loseReply };
+  return { destination, statements, grantChecks, tables, failOnce, loseReply, applyThenFail };
+}
+
+function fakeLogger() {
+  const warn = vi.fn();
+  const logger: LoaderLogger = { info: vi.fn(), warn, error: vi.fn(), metric: vi.fn() };
+  return { logger, warn };
 }
 
 const ref = { schema: 'analytics', table: 'orders', stagingSchema: 'analytics', staging: STAGING };
@@ -292,11 +313,35 @@ describe('ClickHouse staged loads', () => {
   it('swaps a full refresh in once, and gives the target its own comment back', async () => {
     const fake = fakeClickHouse();
     await staged(fake);
+    expect(
+      (await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }))).rowsAffected
+    ).toBe(20);
+    expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toEqual([
+      `EXCHANGE TABLES ${TARGET_SQL} AND ${STAGING_SQL}`,
+    ]);
+    expect(fake.tables.get('orders')).toMatchObject({
+      comment: "orders' table",
+      partitions: ['202610', '202611'],
+    });
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('does not fail a swap when the drop after it fails, and a rerun does not swap back', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeClickHouse({ logger });
+    await staged(fake);
     fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
-    await expect(
-      fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }))
-    ).rejects.toThrow('lost connection');
+    const published = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(published.rowsAffected).toBe(20);
+    expect(warn).toHaveBeenCalledWith(
+      'staging_table_drop_failed',
+      expect.objectContaining({ table: STAGING })
+    );
+    // The old table is still under the staging name, which holds its old rows, not the new ones.
+    // So the marker stays on the target: it alone tells a rerun that the swap happened.
+    expect(fake.tables.has(STAGING)).toBe(true);
     expect(parseExchangeComment(fake.tables.get('orders')!.comment)?.staging).toBe(STAGING);
+
     await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
     expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toEqual([
       `EXCHANGE TABLES ${TARGET_SQL} AND ${STAGING_SQL}`,
@@ -308,16 +353,113 @@ describe('ClickHouse staged loads', () => {
     expect(fake.tables.has(STAGING)).toBe(false);
   });
 
-  it('reports the rows of the new target when a retry finds the tables swapped', async () => {
+  it('reports the rows of the new target when a rerun finds the tables swapped', async () => {
     const fake = fakeClickHouse();
     await staged(fake, ['202610', '202611', '202612']);
     fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
-    await expect(
-      fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }))
-    ).rejects.toThrow('lost connection');
+    const first = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(first.rowsAffected).toBe(30);
     // The staging name holds the old table now, with two partitions; the new rows have three.
-    const retried = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
-    expect(retried.rowsAffected).toBe(30);
+    const rerun = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(rerun.rowsAffected).toBe(30);
+  });
+
+  it('does not fail a swap when giving the target its comment back fails, and a rerun does it', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeClickHouse({ logger });
+    await staged(fake);
+    fake.failOnce.add(`ALTER TABLE ${TARGET_SQL} MODIFY COMMENT`);
+    const published = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(published.rowsAffected).toBe(20);
+    expect(warn).toHaveBeenCalledWith(
+      'publish_comment_restore_failed',
+      expect.objectContaining({ table: TARGET_SQL })
+    );
+    expect(fake.tables.has(STAGING)).toBe(false);
+    expect(parseExchangeComment(fake.tables.get('orders')!.comment)?.staging).toBe(STAGING);
+
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(0);
+    expect(fake.tables.get('orders')!.comment).toBe("orders' table");
+    expect(fake.statements.filter((statement) => statement.startsWith('EXCHANGE'))).toHaveLength(1);
+  });
+
+  it('does not fail a replace by partitions when the drop after it fails, and a rerun finishes', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeClickHouse({ databaseEngine: 'Ordinary', logger });
+    await staged(fake);
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    const published = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(published.rowsAffected).toBe(20);
+    expect(warn).toHaveBeenCalledWith('staging_table_drop_failed', expect.any(Object));
+    expect(fake.tables.get('orders')!.partitions).toEqual(['202610', '202611']);
+    expect(fake.tables.has(STAGING)).toBe(true);
+
+    await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(fake.tables.get('orders')!.partitions).toEqual(['202610', '202611']);
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('does not fail an append when the drop after the moves fails, and a rerun moves nothing', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeClickHouse({ logger });
+    await staged(fake);
+    fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(20);
+    expect(warn).toHaveBeenCalledWith('staging_table_drop_failed', expect.any(Object));
+    expect(fake.tables.get(STAGING)!.partitions).toEqual([]);
+
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(0);
+    expect(
+      fake.statements.filter((statement) => statement.includes('MOVE PARTITION'))
+    ).toHaveLength(2);
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('counts an append as published when the last move ran but its reply failed', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    // Empty staging says every partition moved. A move that ran leaves nothing to send again.
+    fake.applyThenFail.add(`ALTER TABLE ${STAGING_SQL} MOVE PARTITION ID '202611'`);
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(20);
+    expect(fake.tables.get('orders')).toMatchObject({
+      partitions: ['202609', '202610', '202611'],
+      fromStaging: ['202610', '202611'],
+    });
+    expect(
+      fake.statements.filter((statement) => statement.includes('MOVE PARTITION'))
+    ).toHaveLength(2);
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('fails with its own error when a move failed and staging still holds partitions', async () => {
+    const fake = fakeClickHouse();
+    await staged(fake);
+    fake.applyThenFail.add(`ALTER TABLE ${STAGING_SQL} MOVE PARTITION ID '202610'`);
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow(
+      'the server closed the connection'
+    );
+    expect(fake.tables.get(STAGING)!.partitions).toEqual(['202611']);
+    expect(fake.statements.some((statement) => statement.startsWith('DROP TABLE'))).toBe(false);
+
+    await fake.destination.publishStagedTable(unit());
+    expect(fake.tables.get('orders')!.partitions).toEqual(['202609', '202610', '202611']);
+    expect(fake.tables.has(STAGING)).toBe(false);
+  });
+
+  it('fails with its own error when staging cannot be read again after a failed move', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeClickHouse({ logger });
+    await staged(fake);
+    fake.applyThenFail.add(`ALTER TABLE ${STAGING_SQL} MOVE PARTITION ID '202611'`);
+    fake.failOnce.add('SELECT count() AS remaining');
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow(
+      'the server closed the connection'
+    );
+    expect(warn).toHaveBeenCalledWith(
+      'publish_recheck_failed',
+      expect.objectContaining({ table: STAGING })
+    );
+    expect(fake.tables.has(STAGING)).toBe(true);
   });
 
   it('sends EXCHANGE once, and reads a lost reply from the comment of the target', async () => {

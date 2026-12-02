@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  buildDatabricksPublishedSql,
   buildDatabricksPublishSql,
   databricksPublishTime,
   DatabricksStagingDestination,
@@ -14,6 +15,7 @@ import { StagingNotPermittedError } from '../../../src/runtime/destinations/data
 
 import type { StagedTablePublish } from '../../../src/runtime/destinations/database.js';
 import type { DatabricksConnectionLike } from '../../../src/runtime/destinations/databricks.js';
+import type { LoaderLogger } from '../../../src/runtime/logger.js';
 import type { SchemaColumn } from '@bobsled-inc/protocol';
 
 const columns: SchemaColumn[] = [
@@ -48,7 +50,12 @@ interface TargetRow {
  * then lose its reply (`loseReply`), or meet a Delta write conflict (`conflicts` times).
  */
 function fakeDatabricks(
-  options: { denyCreate?: boolean; hideCatalog?: boolean; conflicts?: number } = {}
+  options: {
+    denyCreate?: boolean;
+    hideCatalog?: boolean;
+    conflicts?: number;
+    logger?: LoaderLogger;
+  } = {}
 ) {
   const statements: string[] = [];
   const failOnce = new Set<string>();
@@ -98,6 +105,13 @@ function fakeDatabricks(
     const kept = /SET TBLPROPERTIES \('dogsled_publish_at' = '([^']+)'\)/.exec(sql);
     if (kept) state.publishAt = kept[1];
     if (sql.startsWith('SELECT COUNT(*) AS staged')) return [{ staged: state.stagingRows.length }];
+    const published =
+      /^SELECT COUNT\(\*\) AS published FROM \S+ WHERE `_dogsled_loaded_at` = TIMESTAMP '([^']+)'$/.exec(
+        sql
+      );
+    if (published) {
+      return [{ published: state.target.filter((row) => row.at === published[1]).length }];
+    }
     if (sql.startsWith(insertHead)) {
       if (state.conflicts > 0) {
         state.conflicts -= 1;
@@ -149,8 +163,15 @@ function fakeDatabricks(
     catalog: 'main',
     schema: 'analytics',
     clientFactory: async () => connection,
+    ...(options.logger ? { logger: options.logger } : {}),
   });
   return { destination, statements, state, failOnce, loseReply };
+}
+
+function fakeLogger() {
+  const warn = vi.fn();
+  const logger: LoaderLogger = { info: vi.fn(), warn, error: vi.fn(), metric: vi.fn() };
+  return { logger, warn };
 }
 
 const ref = { schema: 'analytics', table: 'orders', stagingSchema: 'analytics', staging: STAGING };
@@ -204,6 +225,14 @@ describe('Databricks publish SQL', () => {
       /^2026-11-30T12:00:00\.123\d{3}Z$/
     );
   });
+
+  it('counts the rows that carry one publish time', () => {
+    expect(
+      buildDatabricksPublishedSql({ target: TARGET_SQL, publishAt: '2026-11-30T12:00:00.123456Z' })
+    ).toBe(
+      `SELECT COUNT(*) AS published FROM ${TARGET_SQL} WHERE \`_dogsled_loaded_at\` = TIMESTAMP '2026-11-30T12:00:00.123456Z'`
+    );
+  });
 });
 
 describe('Databricks write conflicts', () => {
@@ -244,16 +273,48 @@ describe('Databricks staged loads', () => {
     ).toBe(false);
   });
 
-  it('replaces the rows of a lost insert on a retry, on the publish time it kept', async () => {
+  it('counts an insert whose reply was lost as published, when the target holds its publish time', async () => {
     const fake = await staged();
     fake.loseReply.add(`INSERT INTO ${TARGET_SQL}`);
+    const replace = { key: 'doc', values: ['a'] };
+    expect((await fake.destination.publishStagedTable(unit({ replace }))).rowsAffected).toBe(3);
+    const publishAt = fake.state.publishAt!;
+    // The insert ran, though the caller never heard: the REPLACE slice is gone, the rows are in.
+    expect(fake.state.target).toEqual([
+      { id: 10, doc: 'z', at: OLD },
+      { id: 1, doc: 'a', at: publishAt },
+      { id: 2, doc: 'b', at: publishAt },
+      { id: 3, doc: 'c', at: publishAt },
+    ]);
+    expect(inserts(fake)).toHaveLength(1);
+    expect(fake.state.staging).toBeUndefined();
+  });
+
+  it('counts an INSERT OVERWRITE whose reply was lost as published', async () => {
+    const fake = await staged();
+    fake.loseReply.add(`INSERT OVERWRITE ${TARGET_SQL}`);
+    const published = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(published.rowsAffected).toBe(3);
+    expect(fake.statements.filter((sql) => sql.startsWith('INSERT OVERWRITE'))).toHaveLength(1);
+    expect(fake.state.target.map((row) => row.id)).toEqual([1, 2, 3]);
+    expect(fake.state.staging).toBeUndefined();
+  });
+
+  it('fails with its own error when the target cannot be read again, and a rerun replaces the rows', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = await staged({ logger });
+    fake.loseReply.add(`INSERT INTO ${TARGET_SQL}`);
+    fake.failOnce.add('SELECT COUNT(*) AS published');
     const replace = { key: 'doc', values: ['a'] };
     await expect(fake.destination.publishStagedTable(unit({ replace }))).rejects.toThrow(
       'lost the reply'
     );
+    expect(warn).toHaveBeenCalledWith(
+      'publish_recheck_failed',
+      expect.objectContaining({ table: STAGING })
+    );
     const publishAt = fake.state.publishAt!;
     expect(publishAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
-    // The insert ran, though the caller never heard: the REPLACE slice is gone, the rows are in.
     expect(fake.state.target.map((row) => row.id)).toEqual([10, 1, 2, 3]);
 
     expect((await fake.destination.publishStagedTable(unit({ replace }))).rowsAffected).toBe(3);
@@ -273,10 +334,17 @@ describe('Databricks staged loads', () => {
     expect(fake.state.staging).toBeUndefined();
   });
 
-  it('keeps one publish time when the drop after the insert fails', async () => {
-    const fake = await staged();
+  it('does not fail a publish that committed when dropping staging fails, and a rerun changes nothing', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = await staged({ logger });
     fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
-    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('lost connection');
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(3);
+    expect(warn).toHaveBeenCalledWith(
+      'staging_table_drop_failed',
+      expect.objectContaining({ table: STAGING })
+    );
+    // The drop failed, so staging lingers. A rerun sends the statement on the same publish time.
+    expect(fake.state.staging).toBeDefined();
     const publishAt = fake.state.publishAt!;
     expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(3);
     expect(inserts(fake)).toHaveLength(2);
