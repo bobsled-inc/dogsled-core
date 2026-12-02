@@ -9,9 +9,11 @@
  * of its own, which every resend of that try shares: a resend after a lost reply gets a 409, and
  * the loader waits on the job that exists, so the script runs once. The script also acts only
  * while staging holds rows, as a second line. A failure after the send asks BigQuery how the job
- * ended before it reads staging again. The drop after the commit is best effort, so a failed drop
- * does not fail a publish that committed. One that committed can still fail when BigQuery cannot
- * say how the job ended and staging cannot be read either.
+ * ended, in the location of the staging table, before it reads staging again. A script that still
+ * runs after ten minutes is cancelled, so it cannot commit after the publish has failed. The drop
+ * after the commit is best effort, so a failed drop does not fail a publish that committed. One
+ * that committed can still fail when BigQuery cannot be asked about the job for ten minutes, or
+ * refuses the cancel, and staging still holds rows.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -44,9 +46,13 @@ export const BIGQUERY_MAX_TABLE_NAME_LENGTH = 1_024;
 
 const STAGING_EXPIRY_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1_000;
-/** How long a failed publish waits for BigQuery to say how its job ended: 120 looks, 5 s apart. */
+/**
+ * How long a failed publish waits for BigQuery to say how its job ended: 120 looks, 5 s apart. A
+ * job that still runs then is cancelled, and gets up to 60 looks more to end.
+ */
 export const PUBLISH_SETTLE_INTERVAL_MS = 5_000;
 export const PUBLISH_SETTLE_ATTEMPTS = 120;
+export const PUBLISH_CANCEL_ATTEMPTS = 60;
 
 /**
  * Days of the partition column one INSERT may cover. One job may change at most 4,000 partitions;
@@ -108,12 +114,19 @@ export function isBigQueryJobExists(error: unknown): boolean {
   return typeof candidate?.message === 'string' && /already exists: job/i.test(candidate.message);
 }
 
-/** How a publish job ended, as BigQuery says; `unknown` when it could not be told in time. */
+/**
+ * How a publish job ended, as BigQuery says. `cancelled` is a job that still ran after the wait,
+ * which the loader cancelled. `unknown` is one that BigQuery could not be asked about, or did not
+ * answer for, in time, and then the caller reads staging instead.
+ */
 type PublishJobOutcome =
   | { ended: 'committed' }
-  | { ended: 'failed'; message: string }
-  | { ended: 'never ran' }
+  | { ended: 'failed'; message: string; reason?: string }
+  | { ended: 'cancelled'; message: string }
   | { ended: 'unknown' };
+
+/** One look at a publish job: how it ended, that it still runs, or that it cannot be read. */
+type PublishJobLook = PublishJobOutcome | 'running' | 'unreadable';
 
 /** A transaction BigQuery cancelled because another one changed the same table. */
 export function isConcurrentUpdateAbort(error: unknown): boolean {
@@ -293,6 +306,9 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         await this.assertOwnedTable(safeSchema, safeTable);
         const [targetMetadata] = await this.bqRetry(() => target.getMetadata());
         const [stagingMetadata] = await this.bqRetry(() => staging.getMetadata());
+        // `jobs.get` needs the location of a job outside the US and EU multi-regions, and nothing
+        // else here knows it, so the publish job is sent and looked up in the location of staging.
+        const location = stagingMetadata.location ?? this.location;
         const targetColumns = new Set((targetMetadata.schema?.fields ?? []).map((f) => f.name));
         const stagingColumns = (stagingMetadata.schema?.fields ?? []).map((f) => f.name);
         const partitionColumn = targetMetadata.timePartitioning?.field;
@@ -346,7 +362,7 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         // a concurrent-update abort, is a new job and takes a new ID.
         const jobId = `dogsled-publish-${randomUUID()}`;
         try {
-          const job = await this.sendPublishJob(client, jobId, {
+          const job = await this.sendPublishJob(client, jobId, location, {
             query: script,
             labels: {
               dogsled_stream: bigQueryLabelValue(safeTable),
@@ -360,10 +376,18 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         } catch (error) {
           // The job may still run, or have committed, though no reply came. Ask BigQuery how it
           // ended before anything is read from staging: a script that is still running would show
-          // staging full, and the publish would fail although it commits a moment later.
-          const outcome = await this.settlePublishJob(client, jobId);
+          // staging full, and the publish would fail although it commits a moment later. A script
+          // that runs for longer than the wait is cancelled, so it cannot commit after that.
+          const outcome = await this.settlePublishJob(client, jobId, location);
           if (outcome.ended === 'failed') throw new Error(outcome.message, { cause: error });
-          if (outcome.ended === 'never ran') throw error;
+          if (outcome.ended === 'cancelled' && !(await this.stagingIsSpent(unit))) {
+            throw new Error(
+              `The publish script of ${safeTable} still ran after ` +
+                `${(PUBLISH_SETTLE_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS) / 60_000} minutes, so it ` +
+                `was cancelled and nothing was published. BigQuery said: ${outcome.message}`,
+              { cause: error }
+            );
+          }
           if (outcome.ended === 'unknown' && !(await this.stagingIsSpent(unit))) throw error;
         }
         await this.dropStagingAfterPublish(unit);
@@ -392,47 +416,94 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
   private async sendPublishJob(
     client: BigQueryClientLike,
     jobId: string,
+    location: string | undefined,
     request: { query: string; labels: Record<string, string>; params?: Record<string, unknown> }
   ): Promise<BigQueryJobLike> {
     try {
       const [job] = await this.bqRetry(() =>
-        client.createQueryJob({ ...request, location: this.location, jobId })
+        client.createQueryJob({ ...request, location, jobId })
       );
       return job;
     } catch (error) {
       if (!isBigQueryJobExists(error) || !client.job) throw error;
-      return client.job(jobId, { location: this.location });
+      return client.job(jobId, { location });
     }
   }
 
   /**
-   * Wait, for a bounded time, until BigQuery says how a publish job ended. `committed` and
-   * `failed` settle it. `never ran` means BigQuery has no such job, so the script never started.
-   * `unknown` means it could not be told in time, and the caller reads staging instead.
+   * Wait, for a bounded time, until BigQuery says how a publish job ended. `committed` and `failed`
+   * settle it. A job that still runs when the wait is over is cancelled, so that its script cannot
+   * commit after this publish has failed, and the wait goes on until the job ends. `unknown` means
+   * it could not be told: BigQuery has no such job in this location (a 404, which a job in
+   * another location answers too), or it did not answer in time, or it refused the cancel. The
+   * caller reads staging instead.
    */
   private async settlePublishJob(
     client: BigQueryClientLike,
-    jobId: string
+    jobId: string,
+    location: string | undefined
   ): Promise<PublishJobOutcome> {
-    const job = client.job?.(jobId, { location: this.location });
+    const job = client.job?.(jobId, { location });
     if (!job?.getMetadata) return { ended: 'unknown' };
+    let running = false;
     for (let look = 0; look < PUBLISH_SETTLE_ATTEMPTS; look += 1) {
-      try {
-        const [metadata] = await this.bqRetry(() => job.getMetadata!());
-        const status = metadata?.status;
-        if (status?.state === 'DONE') {
-          return status.errorResult
-            ? {
-                ended: 'failed',
-                message: status.errorResult.message ?? 'The publish script failed.',
-              }
-            : { ended: 'committed' };
+      const seen = await this.lookAtPublishJob(job);
+      if (typeof seen === 'object') return seen;
+      if (seen === 'running') running = true;
+      await new Promise((resolve) => setTimeout(resolve, PUBLISH_SETTLE_INTERVAL_MS));
+    }
+    return running ? this.cancelPublishJob(job) : { ended: 'unknown' };
+  }
+
+  /** One look at a publish job. A 404, or a call that was cancelled, ends the wait as `unknown`. */
+  private async lookAtPublishJob(job: BigQueryJobLike): Promise<PublishJobLook> {
+    try {
+      const [metadata] = await this.bqRetry(() => job.getMetadata!());
+      const status = metadata?.status;
+      if (status?.state === 'DONE') {
+        return status.errorResult
+          ? {
+              ended: 'failed',
+              message: status.errorResult.message ?? 'The publish script failed.',
+              ...(status.errorResult.reason ? { reason: status.errorResult.reason } : {}),
+            }
+          : { ended: 'committed' };
+      }
+      return status?.state === 'RUNNING' || status?.state === 'PENDING' ? 'running' : 'unreadable';
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === 404) return { ended: 'unknown' };
+      if (error instanceof Error && /operation cancelled/i.test(error.message)) {
+        return { ended: 'unknown' };
+      }
+      return 'unreadable';
+    }
+  }
+
+  /**
+   * Ask BigQuery to cancel a publish job that still runs, and wait until it ends. A cancelled job
+   * ends with an error and BigQuery rolls its transaction back. A script that committed first
+   * ends without one, and counts as committed.
+   */
+  private async cancelPublishJob(job: BigQueryJobLike): Promise<PublishJobOutcome> {
+    if (!job.cancel) return { ended: 'unknown' };
+    try {
+      await this.bqRetry(() => job.cancel!());
+    } catch (error) {
+      this.logger?.warn('publish_cancel_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { ended: 'unknown' };
+    }
+    for (let look = 0; look < PUBLISH_CANCEL_ATTEMPTS; look += 1) {
+      const seen = await this.lookAtPublishJob(job);
+      if (typeof seen === 'object') {
+        if (
+          seen.ended === 'failed' &&
+          (seen.reason === 'stopped' || /cancel/i.test(seen.message))
+        ) {
+          return { ended: 'cancelled', message: seen.message };
         }
-      } catch (error) {
-        if ((error as { code?: unknown } | null)?.code === 404) return { ended: 'never ran' };
-        if (error instanceof Error && /operation cancelled/i.test(error.message)) {
-          return { ended: 'unknown' };
-        }
+        return seen;
       }
       await new Promise((resolve) => setTimeout(resolve, PUBLISH_SETTLE_INTERVAL_MS));
     }
