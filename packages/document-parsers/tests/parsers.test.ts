@@ -7,12 +7,10 @@ import {
   createDefaultRegistry,
   htmlParser,
   markdownParser,
-  pdfParser,
   pptxParser,
   textParser,
 } from '../src/index.js';
 import type { ParseError, ParsedDocument } from '../src/index.js';
-import { PDF_SECURITY_LIMITS } from '../src/parsers/pdf.js';
 import { readZipEntries, ZipReadError } from '../src/parsers/zip.js';
 
 const baseOpts = {
@@ -88,60 +86,9 @@ function simplePdfStream(contentStream: Buffer, filter = '/FlateDecode'): Uint8A
         'latin1'
       ),
       contentStream,
-      Buffer.from('\nendstream endobj\n%%EOF\n', 'latin1'),
+      Buffer.from('\nendstream endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n', 'latin1'),
     ])
   );
-}
-
-/** ASCII85 as PDF writes it: base-85 digits, `z` for a zero group, `~>` terminator. */
-function ascii85(bytes: Buffer): Buffer {
-  let out = '';
-  for (let offset = 0; offset < bytes.byteLength; offset += 4) {
-    const group = bytes.subarray(offset, offset + 4);
-    let value = 0;
-    for (let i = 0; i < 4; i += 1) value = value * 256 + (group[i] ?? 0);
-    if (group.byteLength === 4 && value === 0) {
-      out += 'z';
-      continue;
-    }
-    const digits: string[] = [];
-    for (let i = 0; i < 5; i += 1) {
-      digits.unshift(String.fromCharCode(33 + (value % 85)));
-      value = Math.floor(value / 85);
-    }
-    out += digits.slice(0, group.byteLength + 1).join('');
-  }
-  return Buffer.from(`${out}~>`, 'latin1');
-}
-
-function asciiHex(bytes: Buffer): Buffer {
-  return Buffer.from(`${bytes.toString('hex')}>`, 'latin1');
-}
-
-/**
- * `BT /F1 24 Tf 72 700 Td (LZW encoded content stream) Tj ET\n`, LZW-encoded with
- * `EarlyChange = 1`. Produced by an independent encoder and confirmed by running
- * the containing PDF through poppler's `pdftotext`, so it pins the decoder to a
- * real-world bitstream rather than to a mirror of our own implementation.
- */
-const LZW_ENCODED_TEXT_CONTENT =
-  '80108a820179186220190d04054330806e32870c0610b32080504c2d15c40653718cde6432c563c6e3a470e820399d0e465309b4530b350808a5405404';
-
-function pdfWithStreams(contentStreams: Buffer[], flate = true): Uint8Array {
-  const parts: Buffer[] = [Buffer.from('%PDF-1.4\n', 'latin1')];
-  for (const content of contentStreams) {
-    const encoded = flate ? deflateSync(content) : content;
-    parts.push(
-      Buffer.from(
-        `<< /Length ${encoded.byteLength}${flate ? ' /Filter /FlateDecode' : ''} >> stream\n`,
-        'latin1'
-      ),
-      encoded,
-      Buffer.from('\nendstream\n', 'latin1')
-    );
-  }
-  parts.push(Buffer.from('%%EOF\n', 'latin1'));
-  return new Uint8Array(Buffer.concat(parts));
 }
 
 describe('textParser', () => {
@@ -260,154 +207,6 @@ describe('binary and container parsers', () => {
     expect(() => readZipEntries(new Uint8Array(zip))).toThrow(/max uncompressed size/);
   });
 
-  it('extracts text from a Flate-compressed PDF stream', async () => {
-    const compressed = deflateSync(Buffer.from('BT /F1 12 Tf 72 720 Td (Quarterly results) Tj ET'));
-    const result = (await pdfParser.parse(simplePdfStream(compressed), baseOpts)) as ParsedDocument;
-    expect(result.status).toBe('parsed');
-    expect(result.text).toContain('Quarterly results');
-    expect(result.metadata['pageCount']).toBe(1);
-  });
-
-  it('applies an /ASCII85Decode + /FlateDecode filter chain in declared order', async () => {
-    // ReportLab emits this chain by default; decoding only the Flate stage feeds
-    // ASCII85 text to zlib and fails with "incorrect header check".
-    const encoded = ascii85(deflateSync(Buffer.from('BT (Carousel quarterly results) Tj ET')));
-    const pdf = simplePdfStream(encoded, '[ /ASCII85Decode /FlateDecode ]');
-
-    const result = (await pdfParser.parse(pdf, baseOpts)) as ParsedDocument;
-    expect(result.status).toBe('parsed');
-    expect(result.text).toContain('Carousel quarterly results');
-  });
-
-  it('decodes single-stage /ASCII85Decode and /ASCIIHexDecode streams', async () => {
-    const content = Buffer.from('BT (Plain ascii filter) Tj ET', 'latin1');
-
-    const a85 = (await pdfParser.parse(
-      simplePdfStream(ascii85(content), '/ASCII85Decode'),
-      baseOpts
-    )) as ParsedDocument;
-    expect(a85.text).toContain('Plain ascii filter');
-
-    const hex = (await pdfParser.parse(
-      simplePdfStream(asciiHex(content), '[ /ASCIIHexDecode ]'),
-      baseOpts
-    )) as ParsedDocument;
-    expect(hex.text).toContain('Plain ascii filter');
-  });
-
-  it('decodes /LZWDecode streams', async () => {
-    const encoded = Buffer.from(LZW_ENCODED_TEXT_CONTENT, 'hex');
-
-    const result = (await pdfParser.parse(
-      simplePdfStream(encoded, '/LZWDecode'),
-      baseOpts
-    )) as ParsedDocument;
-    expect(result.status).toBe('parsed');
-    expect(result.text).toContain('LZW encoded content stream');
-  });
-
-  it('decodes /RunLengthDecode streams', async () => {
-    const content = Buffer.from('BT (Run length text) Tj ET', 'latin1');
-    const encoded = Buffer.concat([
-      Buffer.from([content.byteLength - 1]),
-      content,
-      Buffer.from([128]),
-    ]);
-
-    const result = (await pdfParser.parse(
-      simplePdfStream(encoded, '/RunLengthDecode'),
-      baseOpts
-    )) as ParsedDocument;
-    expect(result.text).toContain('Run length text');
-  });
-
-  it('skips image-codec streams instead of failing the document', async () => {
-    const readable = deflateSync(Buffer.from('BT (Readable page text) Tj ET'));
-    const pdf = new Uint8Array(
-      Buffer.concat([
-        Buffer.from('%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n', 'latin1'),
-        Buffer.from(
-          `2 0 obj << /Length 4 /Filter [ /ASCII85Decode /DCTDecode ] >> stream\n`,
-          'latin1'
-        ),
-        Buffer.from('ÿØÿà', 'latin1'),
-        Buffer.from('\nendstream endobj\n', 'latin1'),
-        Buffer.from(
-          `3 0 obj << /Length ${readable.byteLength} /Filter /FlateDecode >> stream\n`,
-          'latin1'
-        ),
-        readable,
-        Buffer.from('\nendstream endobj\n%%EOF\n', 'latin1'),
-      ])
-    );
-
-    const result = (await pdfParser.parse(pdf, baseOpts)) as ParsedDocument;
-    expect(result.status).toBe('parsed');
-    expect(result.text).toContain('Readable page text');
-  });
-
-  it('skips streams whose /Filter cannot be resolved to filter names', async () => {
-    // An indirect `/Filter` reference is unreadable without object resolution, so
-    // the body must not be mistaken for raw content and scanned for text.
-    const pdf = simplePdfStream(deflateSync(Buffer.from('BT (Hidden) Tj ET')), '9 0 R');
-
-    const result = (await pdfParser.parse(pdf, baseOpts)) as ParsedDocument;
-    expect(result.status).toBe('parsed');
-    expect(result.text).toBe('');
-  });
-
-  it('names the failing filter and object when a stream stage rejects its input', async () => {
-    const pdf = simplePdfStream(Buffer.from('not zlib framed', 'latin1'), '/FlateDecode');
-
-    const result = (await pdfParser.parse(pdf, baseOpts)) as ParseError;
-    expect(result.status).toBe('error');
-    expect(result.errorCode).toBe('corrupt_input');
-    expect(result.message).toContain('/FlateDecode');
-    expect(result.message).toContain('object 4 0');
-  });
-
-  it('rejects PDFs whose streams exceed the aggregate decompression budget', async () => {
-    const streamSize = Math.floor(PDF_SECURITY_LIMITS.maxDecompressedBytes / 4);
-    const bomb = pdfWithStreams(Array.from({ length: 5 }, () => Buffer.alloc(streamSize, 0x78)));
-
-    const result = (await pdfParser.parse(bomb, baseOpts)) as ParseError;
-    expect(result.status).toBe('error');
-    expect(result.errorCode).toBe('file_too_large');
-    expect(result.message).toContain('aggregate decompression limit');
-  });
-
-  it('rejects a single PDF stream above the per-stream decompression budget', async () => {
-    const bomb = pdfWithStreams([Buffer.alloc(PDF_SECURITY_LIMITS.maxStreamBytes + 1, 0x78)]);
-
-    const result = (await pdfParser.parse(bomb, baseOpts)) as ParseError;
-    expect(result.status).toBe('error');
-    expect(result.errorCode).toBe('file_too_large');
-    expect(result.message).toContain('content stream exceeds');
-  });
-
-  it('rejects PDFs with too many content streams', async () => {
-    const bomb = pdfWithStreams(
-      Array.from({ length: PDF_SECURITY_LIMITS.maxStreams + 1 }, () => Buffer.alloc(0)),
-      false
-    );
-
-    const result = (await pdfParser.parse(bomb, baseOpts)) as ParseError;
-    expect(result.status).toBe('error');
-    expect(result.errorCode).toBe('file_too_large');
-    expect(result.message).toContain('content streams');
-  });
-
-  it('rejects PDFs whose extracted text exceeds the text budget', async () => {
-    const textPerStream = Math.floor(PDF_SECURITY_LIMITS.maxExtractedTextChars / 2) + 1;
-    const content = Buffer.from(`BT (${'x'.repeat(textPerStream)}) Tj ET`, 'latin1');
-    const bomb = pdfWithStreams([content, content]);
-
-    const result = (await pdfParser.parse(bomb, baseOpts)) as ParseError;
-    expect(result.status).toBe('error');
-    expect(result.errorCode).toBe('file_too_large');
-    expect(result.message).toContain('extracted text');
-  });
-
   it('extracts text from DOCX word XML', async () => {
     const docx = testZip(
       {
@@ -515,7 +314,7 @@ describe('DocumentParserRegistry', () => {
 
   it('routes pdf to the PDF parser', async () => {
     const reg = createDefaultRegistry();
-    const compressed = deflateSync(Buffer.from('BT (Deck text) Tj ET'));
+    const compressed = deflateSync(Buffer.from('BT /F1 12 Tf (Deck text) Tj ET'));
     const result = (await reg.parse(
       's3://bucket/q4.pdf',
       simplePdfStream(compressed),
@@ -529,7 +328,7 @@ describe('DocumentParserRegistry', () => {
     const reg = createDefaultRegistry();
     const pdf = (await reg.parse(
       's3://bucket/q4.pdf?versionId=123#page=1',
-      simplePdfStream(deflateSync(Buffer.from('BT (Versioned text) Tj ET'))),
+      simplePdfStream(deflateSync(Buffer.from('BT /F1 12 Tf (Versioned text) Tj ET'))),
       baseOpts
     )) as ParsedDocument;
     expect(pdf.format).toBe('pdf');

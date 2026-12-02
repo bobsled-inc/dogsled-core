@@ -27,6 +27,7 @@ catalog:
   playwright: 1.65.1
   react-test-renderer: ^19.3.1
   undici: 8.13.1
+  unpdf: 2.2.2
   vite-tsconfig-paths: 6.1.1
   vitest: 4.1.12
 
@@ -123,6 +124,7 @@ catalogs:
     ollama-ai-provider: npm:ollama-ai-provider-v2@3.6.0
   cli:
     chalk: 5.6.2
+    esbuild: 0.28.2
     tsup: 8.5.1
   dev-packages:
     '@types/node': 25.9.9
