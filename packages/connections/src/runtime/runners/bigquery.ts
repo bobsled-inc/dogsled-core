@@ -19,7 +19,6 @@ import {
   type BigQueryTokenProvider,
 } from '../refreshable-token.js';
 import type {
-  SqlAppendRows,
   SqlExecOptions,
   SqlParams,
   SqlRunnerModule,
@@ -27,6 +26,7 @@ import type {
   UnloadOptions,
   UnloadResult,
 } from '../types.js';
+import { bigQueryAppendRows, type BigQueryStreamingDataset } from './bigquery-append.js';
 
 // ---------------------------------------------------------------------------
 // Structural driver interface — compiles without @google-cloud/bigquery
@@ -70,22 +70,8 @@ interface BigQueryClientLike {
     dryRun?: boolean;
     useQueryCache?: boolean;
   }): Promise<[BigQueryJobLike, ...unknown[]]>;
-  dataset?(
-    name: string,
-    options: { projectId: string }
-  ): {
-    table(name: string): {
-      insert(
-        rows: { insertId: string; json: Readonly<Record<string, unknown>> }[],
-        options: { raw: true; partialRetries: number }
-      ): Promise<unknown>;
-    };
-  };
+  dataset?: BigQueryStreamingDataset;
 }
-
-// Keep headroom beneath BigQuery's 10 MB limit, including the JSON envelope.
-const appendRequestBytes = 8_000_000;
-const appendRequestRows = 500;
 
 // ---------------------------------------------------------------------------
 // Driver loader
@@ -272,7 +258,7 @@ export async function buildBigQueryRunner(
         completed?.numDmlAffectedRows ?? created.metadata?.statistics?.query?.numDmlAffectedRows
       );
     });
-    if (rc !== undefined) {
+    if (typeof rc === 'number' || (typeof rc === 'string' && /^\d+$/.test(rc))) {
       const n = Number(rc);
       if (Number.isSafeInteger(n) && n >= 0) return { rowCount: n };
     }
@@ -357,41 +343,13 @@ export async function buildBigQueryRunner(
     };
   };
 
-  const appendRows: SqlAppendRows = async (target, rows, options) => {
-    const signal = options?.signal;
-    throwIfCancelled(signal);
-    if (
-      !(target.project === projectId || connection.project_ids?.includes(target.project)) ||
-      !/^[a-zA-Z0-9_]{1,1024}$/.test(target.dataset) ||
-      !/^[a-zA-Z0-9_-]{1,1024}$/.test(target.table)
-    ) {
-      throw new CommandError('Invalid BigQuery streaming target', 2);
-    }
-    if (rows.length === 0) return;
-    const table = client.dataset!(target.dataset, { projectId: target.project }).table(
-      target.table
+  const appendRows =
+    client.dataset &&
+    bigQueryAppendRows(
+      client.dataset.bind(client),
+      (project) => project === projectId || (connection.project_ids?.includes(project) ?? false),
+      authRetry
     );
-    let batch: { insertId: string; json: Readonly<Record<string, unknown>> }[] = [];
-    let bytes = 0;
-    const send = async () => {
-      await authRetry(() => table.insert(batch, { raw: true, partialRetries: 0 }), signal);
-      throwIfCancelled(signal);
-      batch = [];
-      bytes = 0;
-    };
-    for (const { id, data } of rows) {
-      if (!id || id.length > 128) throw new CommandError('Invalid BigQuery insert ID', 2);
-      const row = { insertId: id, json: data };
-      const size = Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (size > appendRequestBytes) {
-        throw new CommandError('BigQuery streaming row exceeds the request limit', 2);
-      }
-      if (batch.length === appendRequestRows || bytes + size > appendRequestBytes) await send();
-      batch.push(row);
-      bytes += size;
-    }
-    if (batch.length) await send();
-  };
 
   return {
     run,
@@ -400,6 +358,6 @@ export async function buildBigQueryRunner(
     unload,
     supportsBindings: true,
     close,
-    ...(client.dataset ? { appendRows } : {}),
+    ...(appendRows && { appendRows }),
   };
 }

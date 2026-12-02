@@ -145,6 +145,7 @@ export type {
   UnloadOptions,
   UnloadResult,
 } from './runtime/types.js';
+export { redactBigQueryAppendError } from './runtime/runners/bigquery-append.js';
 
 // ── Cooperative cancellation ───────────────────────────────────────────────
 // The runner contract's cancellation half. `runCancellable` is what makes an

@@ -86,8 +86,11 @@ export interface SqlAppendRow {
 }
 
 /**
- * Splits submissions to fit the backend's request limits and resolves after all rows are
- * acknowledged. A failure or cancellation can leave some rows in the table.
+ * Writes only to the supplied target after validating it. Send each id as the provider's
+ * insert ID and split submissions to fit request limits. Resolve only after all requests
+ * are acknowledged without row errors. Reject on any row error, including errors in
+ * a successful HTTP response. A failure or cancellation can leave some rows in the table.
+ * Keep row payloads out of errors and their causes.
  */
 export type SqlAppendRows = (
   target: SqlAppendTarget,

@@ -84,6 +84,16 @@ describe('buildBigQueryRunner — adc auth', () => {
     });
   });
 
+  it('omits a row count when the completed response has no numeric count', async () => {
+    const client = {
+      createQueryJob: async () => [
+        { getQueryResults: async () => [[], null, { numDmlAffectedRows: '' }] },
+      ],
+    };
+    const runner = await buildBigQueryRunner(adcIntegration(), { client });
+    await expect(runner.run('SELECT 1')).resolves.toEqual({});
+  });
+
   it('streams bounded requests with the supplied insert IDs', async () => {
     const insert = vi.fn(async (_rows: unknown[]) => []);
     const table = vi.fn(() => ({ insert }));
@@ -108,8 +118,34 @@ describe('buildBigQueryRunner — adc auth', () => {
     ]);
   });
 
-  it('propagates partial streaming errors and stops before the next request', async () => {
-    const partial = new Error('partial streaming write');
+  it.each([
+    { project: 'another-project', dataset: 'checkpoints', table: 'run_log' },
+    { project: 'my-project', dataset: 'invalid.dataset', table: 'run_log' },
+    { project: 'my-project', dataset: 'checkpoints', table: 'invalid/table' },
+  ])('rejects invalid streaming targets before opening a table handle', async (target) => {
+    const dataset = vi.fn(() => ({ table: vi.fn() }));
+    const runner = await buildBigQueryRunner(adcIntegration(), {
+      client: { ...mockBigQueryClient().client, dataset },
+    });
+
+    await expect(runner.appendRows!(target, [{ id: 'row-1', data: {} }])).rejects.toThrow(
+      'Invalid BigQuery streaming target'
+    );
+    expect(dataset).not.toHaveBeenCalled();
+  });
+
+  it('reports safe partial failure details and stops before the next request', async () => {
+    const payload = 'synthetic review input and output';
+    const partial = Object.assign(new Error(payload), {
+      response: { data: payload },
+      errors: [
+        {
+          row: { json: { value: payload } },
+          errors: [{ reason: 'invalid', message: payload }, { reason: 'unknownValue' }],
+        },
+        { errors: [{ reason: 'stopped' }] },
+      ],
+    });
     const insert = vi.fn().mockRejectedValue(partial);
     const dataset = () => ({ table: () => ({ insert }) });
     const runner = await buildBigQueryRunner(adcIntegration(), {
@@ -118,9 +154,39 @@ describe('buildBigQueryRunner — adc auth', () => {
     const target = { project: 'my-project', dataset: 'checkpoints', table: 'run_log' };
     const rows = Array.from({ length: 501 }, (_, index) => ({ id: `row-${index}`, data: {} }));
 
-    await expect(runner.appendRows!(target, rows)).rejects.toBe(partial);
+    const failure = await runner.appendRows!(target, rows).catch((error: unknown) => error);
+
+    expect(failure).toMatchObject({
+      message: 'BigQuery streaming append failed for 500 rows (invalid, stopped).',
+      rowCount: 500,
+      reasons: ['invalid', 'stopped'],
+    });
+    expect(failure).not.toHaveProperty('cause');
+    expect(failure).not.toHaveProperty('response');
+    expect(failure).not.toHaveProperty('errors');
     expect(insert).toHaveBeenCalledOnce();
     expect(insert.mock.calls[0]![0]).toHaveLength(500);
+  });
+
+  it('does not refresh or replay a partial failure whose row message resembles an auth error', async () => {
+    const failure = Object.assign(new Error('Invalid credentials in the rejected value'), {
+      name: 'PartialFailureError',
+      errors: [{ errors: [{ reason: 'invalid' }] }],
+    });
+    const insert = vi.fn().mockRejectedValueOnce(failure).mockResolvedValueOnce({});
+    const tokenProvider = vi.fn(async () => ({ accessToken: 'tok-1', expiresAt: 10_000 }));
+    const runner = await buildBigQueryRunner(adcIntegration(), {
+      client: { ...mockBigQueryClient().client, dataset: () => ({ table: () => ({ insert }) }) },
+      tokenProvider,
+    });
+
+    await expect(
+      runner.appendRows!({ project: 'my-project', dataset: 'checkpoints', table: 'run_log' }, [
+        { id: 'row-1', data: {} },
+      ])
+    ).rejects.toMatchObject({ name: 'BigQueryAppendError', reasons: ['invalid'] });
+    expect(insert).toHaveBeenCalledOnce();
+    expect(tokenProvider).not.toHaveBeenCalled();
   });
 
   it('stops submitting streaming batches when the caller cancels an append', async () => {
