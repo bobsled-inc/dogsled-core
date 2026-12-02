@@ -27,6 +27,7 @@ catalog:
   playwright: 1.65.1
   react-test-renderer: ^19.3.1
   undici: 8.13.1
+  unpdf: 2.2.2
   vite-tsconfig-paths: 6.1.1
   vitest: 4.1.12
 
@@ -85,7 +86,9 @@ overrides:
   # GHSA-mrwp-f3q8-3g9p: fixed redirect credential-leak fix.
   follow-redirects: 1.16.2
   '@types/request>form-data': 2.5.6
-  thrift>ws: 5.2.5
+  # GHSA-37g9-w4hg-h9qr: bounded automatic pong responses.
+  thrift>ws: 5.2.8
+  jsdom>ws: 8.23.0
   uuid@<11.1.1: 11.1.1
   uuid@13: 13.0.1
   # GHSA-ghv9-86vm-4v8m and GHSA-w3gc-668g-rf8f.
@@ -121,6 +124,7 @@ catalogs:
     ollama-ai-provider: npm:ollama-ai-provider-v2@3.6.0
   cli:
     chalk: 5.6.2
+    esbuild: 0.28.2
     tsup: 8.5.1
   dev-packages:
     '@types/node': 25.9.9

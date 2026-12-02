@@ -42,7 +42,20 @@ describe('published inventory', () => {
       metadata: { component: { 'bom-ref': 'dogsled' } },
     };
     mergeBundledComponents(sbom, packages);
-    expect(sbom.components).toHaveLength(packages.length);
+    const vendored = packages.flatMap((pkg) => pkg.vendored ?? []);
+    expect(sbom.components).toHaveLength(packages.length + vendored.length);
+    expect(sbom.components.find((component) => component.name === 'pdfjs-dist')).toMatchObject({
+      purl: 'pkg:npm/pdfjs-dist@6.5.438',
+      licenses: [{ expression: 'Apache-2.0' }],
+      properties: [
+        { name: 'dogsled:inlined', value: 'true' },
+        { name: 'dogsled:vendored-in', value: 'pkg:npm/unpdf@2.2.2' },
+      ],
+    });
+    expect(sbom.dependencies).toContainEqual({
+      ref: 'pkg:npm/unpdf@2.2.2',
+      dependsOn: ['pkg:npm/pdfjs-dist@6.5.438'],
+    });
     expect(sbom.components.find((component) => component.name === 'commander')).toMatchObject({
       type: 'library',
       purl: expect.stringMatching(/^pkg:npm\/commander@/),
@@ -50,8 +63,11 @@ describe('published inventory', () => {
       licenses: expect.any(Array),
     });
     mergeBundledComponents(sbom, packages);
-    expect(sbom.components).toHaveLength(packages.length);
-    expect(sbom.dependencies[0].dependsOn).toHaveLength(packages.length);
+    expect(sbom.components).toHaveLength(packages.length + vendored.length);
+    const root = sbom.dependencies.find(
+      (entry) => entry.ref === sbom.metadata.component['bom-ref']
+    );
+    expect(root.dependsOn).toHaveLength(packages.length);
     const directory = mkdtempSync(path.join(os.tmpdir(), 'bundled-sbom-'));
     try {
       const file = path.join(directory, 'sbom.json');
