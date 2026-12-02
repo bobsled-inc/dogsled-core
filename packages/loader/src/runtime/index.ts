@@ -17,3 +17,17 @@ export type {
   CreateDatabaseDestinationOptions,
   DatabaseDestConfig,
 } from '../commands/run-database-destination.js';
+export {
+  DEFAULT_STAGED_DISK_RESERVE_BYTES,
+  isStagedDestination,
+  readStagedManifest,
+  STAGED_DESTINATIONS,
+} from './staged/manifest.js';
+export type { StagedDestination, StagedManifest } from './staged/manifest.js';
+export {
+  formatBytes,
+  freeDiskBytes,
+  STAGING_DEADLINE,
+  STAGING_DISK_FULL,
+} from './staged/limits.js';
+export type { FreeDiskBytes } from './staged/limits.js';

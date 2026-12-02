@@ -372,6 +372,33 @@ describe('extractWarehouseResource — PostgreSQL CDC', () => {
     });
   });
 
+  it('leaves the replication slot alone when state is staged for a later commit', async () => {
+    const { client, advanceReplicationSlot } = createPostgresCdcClient({
+      messages: [
+        beginMessage(lsn(0x16, 0xb374d848), 91),
+        relationMessage(),
+        insertMessage('1', 'Ada'),
+        commitMessage(lsn(0x16, 0xb374d848), lsn(0x16, 0xb374d860)),
+      ],
+    });
+    mockClient = client;
+    const stateStore = Object.assign(createMockStateStore(), { defersSideEffects: true });
+
+    const result = await extractWarehouseResource({
+      integration: postgresIntegration(),
+      resource: postgresCdcResource(),
+      integrationName: 'test_postgres',
+      emitter,
+      logger,
+      state: { streams: {} },
+      stateStore,
+    });
+
+    expect(stateStore.save).toHaveBeenCalledTimes(1);
+    expect(advanceReplicationSlot).not.toHaveBeenCalled();
+    expect(result.durableBookmark).toMatchObject({ cursor_value: '16/B374D848' });
+  });
+
   it('treats --limit as preview mode and skips state plus slot advancement', async () => {
     const { client, advanceReplicationSlot } = createPostgresCdcClient({
       messages: [

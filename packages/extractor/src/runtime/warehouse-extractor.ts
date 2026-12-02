@@ -933,7 +933,8 @@ async function extractPostgresChangeTrackingResource(params: {
     if (durableBookmark) {
       state.streams[`${integrationName}/${resource.name}`] = durableBookmark;
       await stateStore.save(state);
-      if (durableBookmark.cursor_value) {
+      // Staged state moves the slot when it commits: a slot that moves cannot move back.
+      if (durableBookmark.cursor_value && !defersSideEffects(stateStore)) {
         await client.advanceReplicationSlot(
           resource.replication.change_tracking.slot_name,
           durableBookmark.cursor_value
@@ -953,6 +954,11 @@ async function extractPostgresChangeTrackingResource(params: {
     bookmark: bookmarkData,
     durableBookmark,
   };
+}
+
+/** Whether a state store holds state for a later commit, which then moves what it would move. */
+function defersSideEffects(stateStore: StateStore): boolean {
+  return (stateStore as { defersSideEffects?: unknown }).defersSideEffects === true;
 }
 
 // ---------------------------------------------------------------------------
