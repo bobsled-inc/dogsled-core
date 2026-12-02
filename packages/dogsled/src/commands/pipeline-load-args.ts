@@ -12,6 +12,7 @@ import {
   validateSnowflakeWorkloadIdentityToken,
 } from '../runner/commands/destination-args.js';
 import { resolveEnvPlaceholder } from '../runner/commands/env-placeholders.js';
+import { SINGLE_DESTINATION_KEY, stagedLoadArgs } from './pipeline-staged.js';
 import type { PipelineOptions } from './pipeline.js';
 
 export interface PreparedPipelineWorkloadIdentity {
@@ -153,6 +154,7 @@ export function buildLoadArgsForDestination(
   if (destination.type === 'snowflake' && options.queryTag !== undefined) {
     args.push('--query-tag', options.queryTag);
   }
+  if (options.staged) args.push(...stagedLoadArgs(options.staged, destination.name));
   args.push('--log-format', 'json');
 
   return args;
@@ -386,6 +388,7 @@ function buildRawLoadArgs(options: PipelineOptions): string[] {
     })
   );
   appendReconcileSchemaArgs(args, destination, options.reconcileSchema);
+  if (options.staged) args.push(...stagedLoadArgs(options.staged, SINGLE_DESTINATION_KEY));
   args.push('--log-format', 'json');
 
   return args;

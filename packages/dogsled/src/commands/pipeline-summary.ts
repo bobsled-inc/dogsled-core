@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 
+import { STAGING_DEADLINE, STAGING_DISK_FULL } from '@bobsled-inc/loader';
 import {
   PIPELINE_SUMMARY_VERSION,
   isObject,
@@ -29,9 +30,17 @@ export interface StreamSummary {
   skipped_reason?: SkippedReason;
 }
 
+/** A staged load that stopped for disk or time, in the loader's plain words. */
+export interface PipelineStop {
+  code: typeof STAGING_DISK_FULL | typeof STAGING_DEADLINE;
+  message: string;
+}
+
 export interface PipelineSummary {
   streams: Map<string, StreamSummary>;
   startTime: number;
+  /** Set when a staged load stopped for disk or time before it published anything. */
+  stop?: PipelineStop;
 }
 
 function mergeStreamError(existingError?: string, nextError?: string): string | undefined {
@@ -78,6 +87,16 @@ function parseStderrLine(summary: PipelineSummary, line: string, loaderRowRegex:
     if (loaderError && loaderErrorStream) {
       const stream = getOrCreateStream(summary, loaderErrorStream);
       stream.error = mergeStreamError(stream.error, loaderError);
+    }
+
+    // A staged load that stopped for disk or time logs its code with its plain message.
+    const stopCode = parsed['error_code'];
+    if (
+      parsed['level'] === 'error' &&
+      typeof parsed['event'] === 'string' &&
+      (stopCode === STAGING_DISK_FULL || stopCode === STAGING_DEADLINE)
+    ) {
+      summary.stop ??= { code: stopCode, message: parsed['event'] };
     }
 
     let message: ReturnType<typeof parseStderrMessage> | null = null;
@@ -181,10 +200,12 @@ export function clonePipelineSummary(summary: PipelineSummary): PipelineSummary 
   return {
     startTime: summary.startTime,
     streams: new Map([...summary.streams.entries()].map(([name, stream]) => [name, { ...stream }])),
+    ...(summary.stop ? { stop: { ...summary.stop } } : {}),
   };
 }
 
 export function mergeSummary(target: PipelineSummary, source: PipelineSummary): void {
+  if (source.stop) target.stop ??= { ...source.stop };
   for (const [name, stream] of source.streams) {
     const existing = target.streams.get(name);
     if (existing) {
