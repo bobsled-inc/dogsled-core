@@ -142,6 +142,37 @@ it('stops using a streaming runner after an unanswered append', async () => {
   expect(onTimeout).toHaveBeenCalledOnce();
 });
 
+it('gives both timeout paths a sanitized error when a streaming rejection arrives late', async () => {
+  const rows = [{ id: 'row', data: { value: 'synthetic rejected checkpoint' } }];
+  const failure = Object.assign(new Error('synthetic rejected checkpoint'), {
+    errors: [{ row: rows[0], reason: 'invalid' }],
+  });
+  const appendRows = () =>
+    new Promise<void>((_, reject) => {
+      setTimeout(() => reject(failure), statementMs + 1);
+    });
+  const onTimeout = vi.fn();
+  const limited = limitRunner(
+    { appendRows, run: async () => ({}) },
+    warehouseStatementLimits(leaseMs),
+    {
+      retryAfterMs: leaseMs,
+      onTimeout,
+    }
+  );
+
+  const observed = await settle(
+    limited.appendRows!({ project: 'test-project', dataset: 'checkpoints', table: 'log' }, rows)
+  );
+  expect(observed).toMatchObject({
+    ...timedOut,
+    cause: { name: 'BigQueryAppendError', reasons: ['invalid'], rowCount: 1 },
+  });
+  expect(observed).not.toHaveProperty('cause.errors');
+  expect(observed).not.toHaveProperty('cause.cause');
+  expect(onTimeout).toHaveBeenCalledWith(observed);
+});
+
 describe.each(checkpointIntegrations)('statement timeout: $source_type', (integration) => {
   const store = () =>
     createWarehouseCheckpointStore(integration, { schema: 'checkpoints', leaseMs });
