@@ -50,8 +50,8 @@ export interface ContentionRunResult {
   samples: Record<string, number[]>;
   /** Successful streamed commits or header updates that set a revision. */
   commits: number;
-  errors: number;
-  retries: number;
+  errors: Record<string, number>;
+  retries: Record<string, number>;
   streamedRows: number;
   calls: ContentionCall[];
   /** Epoch milliseconds, comparable across processes. */
@@ -65,7 +65,13 @@ const kindOf = (sql: string): string => {
     return 'header_update';
   }
   if (/^\s*INSERT\b[^;]*__dogsled_agentic_rows/i.test(sql)) return 'row_insert';
-  if (/^SELECT 1 AS held FROM .*checkpoint_header_/i.test(sql)) return 'confirm_read';
+  if (/^SELECT 1 AS held\b/i.test(sql)) return 'confirm_read';
+  if (/^\s*BEGIN TRANSACTION;\s*UPDATE [^;]*__dogsled_bq_checkpoint_guard_/i.test(sql)) {
+    return 'header_place';
+  }
+  if (/^\s*BEGIN TRANSACTION;\s*DELETE FROM [^;]*__dogsled_bq_checkpoint_header_/i.test(sql)) {
+    return 'retention_delete';
+  }
   return /^\s*(\w+)/.exec(sql)?.[1]?.toLowerCase() ?? 'other';
 };
 const isCommit = (sql: string): boolean =>
@@ -85,14 +91,14 @@ export function timedRunners(
     statement: () => Promise<T>,
     commit: boolean
   ): Promise<T> => {
-    if (failed.delete(key)) result.retries++;
+    if (failed.delete(key)) result.retries[kind] = (result.retries[kind] ?? 0) + 1;
     const started = performance.now();
     try {
       const value = await statement();
       if (commit) result.commits++;
       return value;
     } catch (error) {
-      result.errors++;
+      result.errors[kind] = (result.errors[kind] ?? 0) + 1;
       if (isBigQueryCheckpointContention(error)) failed.add(key);
       throw error;
     } finally {
@@ -163,8 +169,8 @@ export async function runContention(
   const result: ContentionRunResult = {
     samples: {},
     commits: 0,
-    errors: 0,
-    retries: 0,
+    errors: {},
+    retries: {},
     streamedRows: 0,
     calls: [],
     startedAt: 0,

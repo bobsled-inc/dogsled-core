@@ -15,11 +15,13 @@ import {
   type AgenticCursorValues,
   type CursorRecord,
 } from './cursor.js';
-import { parseAgenticCursorRecord } from './row-cursors.js';
+import {
+  AGENTIC_CURSOR_RECORD_LIMIT as recordLimit,
+  parseAgenticCursorRecord,
+} from './row-cursors.js';
 import { sqlPublicationDb, type PublicationDb } from './sql-publication-storage.js';
 import { AgenticStateError, digestAgenticState } from './state.js';
 
-const recordLimit = 256 * 1024;
 const checkedRecord = `IF(BYTE_LENGTH(record) <= ${recordLimit}, record, NULL) AS record`;
 
 async function legacyCursor(
@@ -79,11 +81,11 @@ export function bigQueryCheckpointCursorStore(
           const previous = row
             ? parseAgenticCursorRecord(row.record)
             : await legacyCursor(db, backend, hash);
-          if (!row && previous?.activeRun && previous.activeRun !== runId) {
+          if (!row && previous?.activeRun) {
             throw new AgenticStateError('conflict', {
               reason: 'cursor_held_elsewhere',
               message: 'An unfinished run holds this incremental cursor in the previous store.',
-              hint: 'Finish that run from the previous store before moving to this one.',
+              hint: 'Resume and finish that run with the previous Dogsled version, then upgrade.',
             });
           }
           const next = updateCursorRecord(previous, signature, runId, values, previousRunId);

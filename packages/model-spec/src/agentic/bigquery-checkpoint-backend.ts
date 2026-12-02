@@ -42,14 +42,29 @@ export function bigQueryCheckpointInteger(value: unknown): number {
 export function isBigQueryCheckpointContention(error: unknown): boolean {
   for (let depth = 0; depth < 8 && error instanceof Error; depth++, error = error.cause) {
     if (
-      /too many (?:table (?:update|dml) operations|dml statements outstanding)|could not serialize access|transaction is aborted due to concurrent update|rate limit exceeded/i.test(
+      /too many (?:concurrent (?:queries|query jobs)|table (?:update|dml) operations|dml statements outstanding)|could not serialize access|transaction is aborted due to concurrent update|rate limit exceeded/i.test(
         error.message
       )
     ) {
       return true;
     }
-    const reasons = (error as { errors?: ({ reason?: unknown } | null)[] }).errors;
-    if (Array.isArray(reasons) && reasons.some((item) => item?.reason === 'rateLimitExceeded')) {
+    const { reason, errors } = error as {
+      reason?: unknown;
+      errors?: ({ reason?: unknown } | null)[];
+    };
+    if (
+      reason === 'rateLimitExceeded' ||
+      (Array.isArray(errors) && errors.some((item) => item?.reason === 'rateLimitExceeded'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isBigQueryTableAlreadyCreated(error: unknown): boolean {
+  for (let depth = 0; depth < 8 && error instanceof Error; depth++, error = error.cause) {
+    if (/\balready exists:\s*table\b|\btable\b[^\r\n]*\balready exists\b/i.test(error.message)) {
       return true;
     }
   }
@@ -131,36 +146,40 @@ export function bigQueryCheckpointBackend(
   async function prepare(db: PublicationDb, shapes: readonly TableShape[]) {
     await once('schema', () => ensureWarehouseSchema(db, namespace, 'bigquery'));
     await once(shapes[0]!.name, () =>
-      retryBigQueryCheckpoint(async () => {
-        const metadata = () =>
-          db.query(
-            `SELECT t.table_name, t.table_type, c.column_name, c.data_type, c.column_default
+      retryBigQueryCheckpoint(
+        async () => {
+          const metadata = () =>
+            db.query(
+              `SELECT t.table_name, t.table_type, c.column_name, c.data_type, c.column_default
          FROM ${namespace}.INFORMATION_SCHEMA.TABLES AS t
          LEFT JOIN ${namespace}.INFORMATION_SCHEMA.COLUMNS AS c
          USING (table_catalog, table_schema, table_name)
          WHERE t.table_name IN (${shapes.map(() => '?').join(', ')})`,
-            shapes.map(({ name }) => name)
-          );
-        const rows = await metadata();
-        const missing = shapes.filter(({ name }) => !rows.some((row) => row.table_name === name));
-        for (const { create } of missing) await db.run(create);
-        const verified = missing.length ? await metadata() : rows;
-        for (const { name, columns } of shapes) {
-          const actual = verified.filter((row) => row.table_name === name);
-          if (
-            actual.length !== Object.keys(columns).length ||
-            actual.some(
-              (row) =>
-                row.table_type !== 'BASE TABLE' ||
-                typeof row.column_name !== 'string' ||
-                columns[row.column_name] !== row.data_type ||
-                (row.column_default != null && row.column_default !== 'NULL')
-            )
-          ) {
-            throw agenticTableReplaced();
+              shapes.map(({ name }) => name)
+            );
+          const rows = await metadata();
+          const missing = shapes.filter(({ name }) => !rows.some((row) => row.table_name === name));
+          for (const { create } of missing) await db.run(create);
+          const verified = missing.length ? await metadata() : rows;
+          for (const { name, columns } of shapes) {
+            const actual = verified.filter((row) => row.table_name === name);
+            if (
+              actual.length !== Object.keys(columns).length ||
+              actual.some(
+                (row) =>
+                  row.table_type !== 'BASE TABLE' ||
+                  typeof row.column_name !== 'string' ||
+                  columns[row.column_name] !== row.data_type ||
+                  (row.column_default != null && row.column_default !== 'NULL')
+              )
+            ) {
+              throw agenticTableReplaced();
+            }
           }
-        }
-      }, options.signal)
+        },
+        options.signal,
+        isBigQueryTableAlreadyCreated
+      )
     );
   }
 
@@ -205,6 +224,7 @@ export function bigQueryCheckpointBackend(
             lease_expires: 'INT64',
             touched: 'INT64',
             last_sweep: 'INT64',
+            has_commits: 'BOOL',
           },
           ' CLUSTER BY run_hash'
         ),
@@ -223,9 +243,14 @@ export async function claimBigQueryCheckpoint(
   hash: string,
   owner: string,
   leaseMs: number,
-  readAnchor: (logHash: string) => Promise<BigQueryCheckpointAnchor>,
+  readAnchor: (logHash: string, hasCommits: boolean) => Promise<BigQueryCheckpointAnchor>,
   signal?: AbortSignal
-): Promise<{ logHash: string; epoch: number; anchor: BigQueryCheckpointAnchor | undefined }> {
+): Promise<{
+  logHash: string;
+  epoch: number;
+  hasCommits: boolean;
+  anchor: BigQueryCheckpointAnchor | undefined;
+}> {
   const names = bigQueryCheckpointShard(hash);
   const header = backend.table(names.header);
   const guard = backend.table(names.guard);
@@ -233,7 +258,7 @@ export async function claimBigQueryCheckpoint(
   const read = () =>
     db.query(
       `SELECT SUBSTR(log_hash, 1, 37) AS log_hash, epoch, SUBSTR(lease_owner, 1, 37) AS lease_owner,
-              lease_expires > ${clock} AS held FROM ${header} WHERE run_hash = ? LIMIT 2`,
+              has_commits, lease_expires > ${clock} AS held FROM ${header} WHERE run_hash = ? LIMIT 2`,
       [hash]
     );
   const busy = () =>
@@ -242,46 +267,67 @@ export async function claimBigQueryCheckpoint(
       message: 'Another process owns this agentic run.',
       hint: 'Wait for it to finish or for its lease to expire, then resume.',
     });
+  const changed = new AgenticStateError('conflict', {
+    reason: 'checkpoint_placement_changed',
+    message: 'The BigQuery checkpoint header changed during lease acquisition.',
+    hint: 'Retry the run.',
+  });
   let anchor: BigQueryCheckpointAnchor | undefined;
   const result = (row: Record<string, unknown>) => {
-    if (typeof row.log_hash !== 'string' || !/^[a-f0-9-]{36}$/.test(row.log_hash)) {
+    if (
+      typeof row.log_hash !== 'string' ||
+      !/^[a-f0-9-]{36}$/.test(row.log_hash) ||
+      typeof row.has_commits !== 'boolean'
+    ) {
       throw new AgenticStateError('corrupt');
     }
-    return { logHash: row.log_hash, epoch: bigQueryCheckpointInteger(row.epoch), anchor };
+    return {
+      logHash: row.log_hash,
+      epoch: bigQueryCheckpointInteger(row.epoch),
+      hasCommits: row.has_commits,
+      anchor,
+    };
   };
-  return retryBigQueryCheckpoint(async () => {
-    const existing = await read();
-    if (existing.length > 1) throw new AgenticStateError('corrupt');
-    if (existing[0]?.held === true) {
-      if (existing[0].lease_owner === owner) return result(existing[0]);
-      throw busy();
-    }
-    if (!existing.length) {
-      anchor = undefined;
-      const logHash = randomUUID();
-      await db.query(
-        `BEGIN TRANSACTION;
+  return retryBigQueryCheckpoint(
+    async () => {
+      const existing = await read();
+      if (existing.length > 1) throw new AgenticStateError('corrupt');
+      if (existing[0]?.held === true) {
+        if (existing[0].lease_owner === owner) return result(existing[0]);
+        throw busy();
+      }
+      if (!existing.length) {
+        anchor = undefined;
+        const logHash = randomUUID();
+        await db.query(
+          `BEGIN TRANSACTION;
          UPDATE ${guard} SET token = ? WHERE TRUE;
          ASSERT @@row_count = 1 AS 'Invalid checkpoint placement guard';
-         INSERT INTO ${header} (run_hash, log_hash, lease_owner, epoch, lease_expires, touched, last_sweep)
-         SELECT ?, ?, ?, 1, ${clock} + ?, ${clock}, 0 FROM UNNEST([1])
+         INSERT INTO ${header} (run_hash, log_hash, lease_owner, epoch, lease_expires, touched, last_sweep, has_commits)
+         SELECT ?, ?, ?, 1, ${clock} + ?, ${clock}, 0, FALSE FROM UNNEST([1])
          WHERE NOT EXISTS (SELECT 1 FROM ${header} WHERE run_hash = ?);
          COMMIT TRANSACTION;`,
-        [owner, hash, logHash, owner, leaseMs, hash]
-      );
-    } else {
-      const previous = result(existing[0]!);
-      anchor = existing[0]!.lease_owner ? await readAnchor(previous.logHash) : undefined;
-      await db.query(
-        `UPDATE ${header}
+          [owner, hash, logHash, owner, leaseMs, hash]
+        );
+      } else {
+        const previous = result(existing[0]!);
+        anchor = existing[0]!.lease_owner
+          ? await readAnchor(previous.logHash, previous.hasCommits)
+          : undefined;
+        await db.query(
+          `UPDATE ${header}
          SET lease_owner = ?, epoch = epoch + 1, lease_expires = ${clock} + ?, touched = ${clock}
          WHERE run_hash = ? AND log_hash = ? AND epoch = ? AND lease_expires <= ${clock}`,
-        [owner, leaseMs, hash, previous.logHash, previous.epoch]
-      );
-    }
-    const rows = await read();
-    if (rows.length > 1) throw new AgenticStateError('corrupt');
-    if (rows[0]?.lease_owner !== owner || rows[0].held !== true) throw busy();
-    return result(rows[0]);
-  }, signal);
+          [owner, leaseMs, hash, previous.logHash, previous.epoch]
+        );
+      }
+      const rows = await read();
+      if (rows.length > 1) throw new AgenticStateError('corrupt');
+      if (rows[0]?.held !== true) throw changed;
+      if (rows[0].lease_owner !== owner) throw busy();
+      return result(rows[0]);
+    },
+    signal,
+    (error) => error === changed
+  );
 }

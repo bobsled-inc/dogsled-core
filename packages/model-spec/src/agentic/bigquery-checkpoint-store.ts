@@ -1,20 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import {
   isCancellationError,
+  redactBigQueryAppendError,
+  SqlCancelledError,
   throwIfCancelled,
   type BigQueryIntegration,
   type SqlAppendRow,
 } from '@bobsled-inc/connections';
 import {
   bigQueryCheckpointBackend,
-  bigQueryCheckpointClock,
-  bigQueryCheckpointInteger,
   bigQueryCheckpointShard,
   claimBigQueryCheckpoint,
   retryBigQueryCheckpoint,
   type BigQueryCheckpointAnchor,
 } from './bigquery-checkpoint-backend.js';
 import { bigQueryCheckpointCursorStore } from './bigquery-checkpoint-cursors.js';
+import { bigQueryCheckpointLease } from './bigquery-checkpoint-lease.js';
 import {
   bigQueryCheckpointData,
   bigQueryCommitRecord,
@@ -88,7 +89,7 @@ export function createBigQueryCheckpointStore(
   const backend = bigQueryCheckpointBackend(integration, options);
   const log = backend.table(backend.target.table);
   const sweep = bigQueryCheckpointRetention(backend, retentionMs, signal);
-  const clock = bigQueryCheckpointClock;
+  const leaseMargin = Math.floor(leaseMs / 3);
   const storageError = (error: unknown) =>
     error instanceof AgenticStateError || isCancellationError(error, signal)
       ? error
@@ -109,6 +110,7 @@ export function createBigQueryCheckpointStore(
       let durable: Durable | undefined;
       let uncertain = false;
       let closed = false;
+      let visibilityChecked = false;
       const loseOwnership = (error = new AgenticStateError('lease_lost')) => {
         if (!lost) {
           lost = error;
@@ -126,6 +128,7 @@ export function createBigQueryCheckpointStore(
       let db: ReturnType<typeof sqlPublicationDb>;
       let logHash: string;
       let epoch: number;
+      let hasCommits: boolean;
       let anchor: BigQueryCheckpointAnchor | undefined;
       let extendedAt: number;
       try {
@@ -138,16 +141,15 @@ export function createBigQueryCheckpointStore(
         db = sqlPublicationDb(runner, 'bigquery', signal);
         await backend.prepareLog(db);
         await backend.prepareHeader(db, hash);
-        await sweep(db, header, hash);
         extendedAt = Date.now();
-        ({ logHash, epoch, anchor } = await claimBigQueryCheckpoint(
+        ({ logHash, epoch, anchor, hasCommits } = await claimBigQueryCheckpoint(
           db,
           backend,
           hash,
           owner,
           leaseMs,
-          async (previousLog) => {
-            const commit = await readBigQueryCommit(db, log, previousLog);
+          async (previousLog, previousHasCommits) => {
+            const commit = await readBigQueryCommit(db, log, previousLog, previousHasCommits);
             return {
               commit,
               summary: commit ? await readBigQuerySummary(db, log, previousLog, commit) : '',
@@ -166,74 +168,92 @@ export function createBigQueryCheckpointStore(
         queue = next.catch(() => {});
         return next;
       };
-      const fence = `run_hash = ? AND log_hash = ? AND lease_owner = ? AND epoch = ?`;
-      const active = `${fence} AND lease_expires > ${clock}`;
+      const lease = bigQueryCheckpointLease(db, header, log, signal);
       const identity = () => [hash, logHash, owner, epoch] as const;
-
-      const confirm = async () => {
-        guard();
-        const rows = await db.query(
-          `SELECT 1 AS held FROM ${header} WHERE ${active} LIMIT 2`,
-          identity()
-        );
-        if (!rows.length) throw loseOwnership();
-        if (rows.length !== 1) throw loseOwnership(new AgenticStateError('corrupt'));
+      const readDb: typeof db = {
+        ...db,
+        query: (...args) => retryBigQueryCheckpoint(() => db.query(...args), signal),
       };
 
-      const renew = async () => {
+      const renew = async (raise = uncertain) => {
         guard();
         const started = Date.now();
-        const raise = uncertain;
         try {
-          const rows = await retryBigQueryCheckpoint(
-            () =>
-              db.query(
-                `UPDATE ${header}
-               SET lease_expires = ${clock} + ?, touched = ${clock}${raise ? ', epoch = epoch + 1' : ''}
-               WHERE ${active};
-               SELECT @@row_count AS changed;`,
-                [leaseMs, ...identity()]
-              ),
-            signal
-          );
-          if (rows.length !== 1 || bigQueryCheckpointInteger(rows[0]?.changed) !== 1) {
-            throw loseOwnership();
-          }
+          if (!(await lease.renew(identity(), leaseMs, raise))) throw loseOwnership();
         } catch (error) {
           if (isCancellationError(error, signal)) throw error;
           throw loseOwnership(new AgenticStateError('lease_lost', {}, { cause: error }));
         }
-        if (raise) epoch++;
-        uncertain = false;
+        if (raise) {
+          epoch++;
+          uncertain = false;
+        }
         extendedAt = started;
       };
 
       const renewIfDue = async () => {
         guard();
-        if (Date.now() - extendedAt >= leaseMs / 3) await renew();
+        if (Date.now() - extendedAt >= leaseMargin) await renew();
       };
-      const append = (rows: readonly SqlAppendRow[]) =>
-        signal
-          ? runner.appendRows!(backend.target, rows, { signal })
-          : runner.appendRows!(backend.target, rows);
+      const confirm = async (commitId?: string) => {
+        for (let attempt = 0; ; attempt++) {
+          guard();
+          const rows = await lease.confirm(identity(), leaseMargin, commitId);
+          if (!rows.length) throw loseOwnership();
+          if (rows.length !== 1) throw loseOwnership(new AgenticStateError('corrupt'));
+          if (commitId && rows[0]!.visible !== true) {
+            throw new AgenticStateError('corrupt', {
+              reason: 'missing_streamed_commit',
+              message: 'A BigQuery checkpoint commit was acknowledged but is missing from the log.',
+            });
+          }
+          if (rows[0]!.has_margin === true) return;
+          if (attempt) throw loseOwnership();
+          // Keep the same epoch for this acknowledgement. Recovery fences an uncertain save.
+          await renew(false);
+        }
+      };
+
+      const markCommitted = async () => {
+        if (hasCommits) return;
+        if (!(await lease.markCommitted(identity()))) throw loseOwnership();
+        hasCommits = true;
+      };
+
+      const append = async (rows: readonly SqlAppendRow[]) => {
+        try {
+          if (signal) await runner.appendRows!(backend.target, rows, { signal });
+          else await runner.appendRows!(backend.target, rows);
+        } catch (error) {
+          throwIfCancelled(signal);
+          if (isCancellationError(error, signal)) throw new SqlCancelledError();
+          if (error instanceof AgenticStateError && error.reason === 'statement_timeout') {
+            throw error;
+          }
+          throw new AgenticStateError(
+            'unavailable',
+            { reason: 'streaming_append_failed' },
+            { cause: redactBigQueryAppendError(error, rows.length) }
+          );
+        }
+      };
 
       if (anchor) {
         // A takeover fences the old writer even before the new owner has anything to save.
         // A late child of this checkpoint then loses to the takeover's epoch.
         try {
           await renewIfDue();
-          await append([
-            bigQueryCommitRecord(logHash, {
-              parent: anchor.commit?.id ?? '',
-              head: anchor.commit?.head ?? '',
-              revision: anchor.commit?.revision ?? -1,
-              reclaimable: anchor.commit?.reclaimable ?? true,
-              summary: anchor.summary,
-              epoch,
-              fence: true,
-            }),
-          ]);
-          await confirm();
+          const takeover = bigQueryCommitRecord(logHash, {
+            parent: anchor.commit?.id ?? '',
+            head: anchor.commit?.head ?? '',
+            revision: anchor.commit?.revision ?? -1,
+            reclaimable: anchor.commit?.reclaimable ?? true,
+            summary: anchor.summary,
+            epoch,
+            fence: true,
+          });
+          await append([takeover]);
+          await confirm(takeover.id);
         } catch (error) {
           await runner.close?.();
           throw storageError(error);
@@ -241,20 +261,17 @@ export function createBigQueryCheckpointStore(
       }
 
       let renewing = false;
-      const timer = setInterval(
-        () => {
-          if (renewing || closed || lost || signal?.aborted) return;
-          renewing = true;
-          void serial(renew)
-            .catch(() => {
-              if (!closed && !signal?.aborted) loseOwnership();
-            })
-            .finally(() => {
-              renewing = false;
-            });
-        },
-        Math.floor(leaseMs / 3)
-      );
+      const timer = setInterval(() => {
+        if (renewing || closed || lost || signal?.aborted) return;
+        renewing = true;
+        void serial(() => renew())
+          .catch(() => {
+            if (!closed && !signal?.aborted) loseOwnership();
+          })
+          .finally(() => {
+            renewing = false;
+          });
+      }, leaseMargin);
       timer.unref();
 
       const load = async (): Promise<Durable> => {
@@ -262,13 +279,14 @@ export function createBigQueryCheckpointStore(
         // An append with a lost reply may still arrive. The next write must beat its epoch.
         if (uncertain) await renew();
         await confirm();
-        const commit = await readBigQueryCommit(db, log, logHash);
+        const commit = await readBigQueryCommit(readDb, log, logHash, hasCommits);
         if (!commit) return { snapshot: null, head: '', commit: '' };
         if (commit.epoch > epoch) throw loseOwnership();
         if (commit.revision === -1) return { snapshot: null, head: '', commit: commit.id };
         await renewIfDue();
-        const snapshot = await readBigQuerySnapshot(db, log, logHash, key, commit, renewIfDue);
+        const snapshot = await readBigQuerySnapshot(readDb, log, logHash, key, commit, renewIfDue);
         await renewIfDue();
+        await markCommitted();
         return { snapshot, head: commit.head, commit: commit.id };
       };
       const current = async (): Promise<Durable> => (durable ??= await load());
@@ -298,7 +316,9 @@ export function createBigQueryCheckpointStore(
         durable = undefined;
         uncertain = true;
         await append([commit]);
-        await confirm();
+        await confirm(visibilityChecked ? undefined : commit.id);
+        await markCommitted();
+        visibilityChecked = true;
         uncertain = false;
         durable = { snapshot: next, head, commit: commit.id };
         return next;
@@ -330,6 +350,7 @@ export function createBigQueryCheckpointStore(
           return snapshot;
         });
 
+      void sweep(header, hash);
       return {
         limits,
         ownershipLost: controller.signal,
@@ -365,12 +386,7 @@ export function createBigQueryCheckpointStore(
             durable = undefined;
             try {
               if (!lost && !uncertain) {
-                await retryBigQueryCheckpoint(() =>
-                  sqlPublicationDb(runner, 'bigquery').query(
-                    `UPDATE ${header} SET lease_owner = '', lease_expires = 0, touched = ${clock} WHERE ${fence}`,
-                    identity()
-                  )
-                );
+                await lease.release(sqlPublicationDb(runner, 'bigquery'), identity());
               }
             } finally {
               await runner.close?.();

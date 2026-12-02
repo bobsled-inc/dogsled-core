@@ -75,6 +75,7 @@ export function bigQueryCommitRecord(
   hash: string,
   commit: Omit<BigQueryLogLink, 'summaryHash' | 'fence'> & { summary: string; fence?: boolean }
 ): SqlAppendRow {
+  // The summary fits in one streamed row. Keep large payloads in the shared immutable rows.
   const { summary, fence = false, ...link } = commit;
   const summaryHash = digestAgenticState(summary);
   const id = commitId(hash, { ...link, summaryHash, fence });
@@ -163,7 +164,12 @@ export function latestBigQueryCommit(hash: string, rows: readonly Record<string,
   return current;
 }
 
-export async function readBigQueryCommit(db: PublicationDb, table: string, hash: string) {
+export async function readBigQueryCommit(
+  db: PublicationDb,
+  table: string,
+  hash: string,
+  hasCommits = false
+) {
   const rows = await db.query(
     `SELECT SUBSTR(write_id, 1, 65) AS write_id, SUBSTR(parent, 1, 65) AS parent,
             SUBSTR(head, 1, 65) AS head, SUBSTR(summary_hash, 1, 65) AS summary_hash,
@@ -174,7 +180,15 @@ export async function readBigQueryCommit(db: PublicationDb, table: string, hash:
   if (rows.length > bounds.writes) {
     throw new AgenticStateError('limit', { reason: 'stored_rows_exceeded' });
   }
-  return latestBigQueryCommit(hash, rows);
+  const commit = latestBigQueryCommit(hash, rows);
+  if (hasCommits && (!commit || commit.revision < 0)) {
+    throw new AgenticStateError('corrupt', {
+      reason: 'missing_commit_history',
+      message: 'The BigQuery checkpoint log lost a previously saved run.',
+      hint: 'Restore the checkpoint log before resuming the run.',
+    });
+  }
+  return commit;
 }
 
 export async function readBigQuerySummary(

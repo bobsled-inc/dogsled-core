@@ -226,6 +226,18 @@ async function measure(engine: Engine, scenario: Scenario) {
       Object.values(statements).reduce((sum, kind) => sum + kind.count, 0) - appendOperations;
     const header = statements.header_update;
     const commits = results.reduce((sum, result) => sum + result.commits, 0);
+    const counts = (field: 'errors' | 'retries') => {
+      const byKind: Record<string, number> = {};
+      let total = 0;
+      for (const kind of Object.keys(statements)) {
+        const amount = results.reduce((sum, result) => sum + (result[field][kind] ?? 0), 0);
+        if (amount) byKind[kind] = amount;
+        total += amount;
+      }
+      return { total, byKind };
+    };
+    const errors = counts('errors');
+    const retries = counts('retries');
     return {
       elapsedMs: Math.round(elapsedMs),
       calls,
@@ -233,8 +245,10 @@ async function measure(engine: Engine, scenario: Scenario) {
       statementsPerCall: calls ? round(total / calls) : null,
       appendOperations,
       streamedRows: results.reduce((sum, result) => sum + result.streamedRows, 0),
-      statementErrors: results.reduce((sum, result) => sum + result.errors, 0),
-      statementRetries: results.reduce((sum, result) => sum + result.retries, 0),
+      statementErrors: errors.total,
+      statementRetries: retries.total,
+      errorsByStatement: errors.byKind,
+      retriesByStatement: retries.byKind,
       statementsPerAssignment: round(total / assignments),
       rowInsertsPerAssignment: round((statements.row_insert?.count ?? 0) / assignments),
       headerUpdatesPerAssignment: round((header?.count ?? 0) / assignments),

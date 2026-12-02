@@ -829,7 +829,8 @@ leave ambiguous writes for the state store to recover.
 
 ### BigQuery append log
 
-BigQuery checkpoints use shared tables in the configured dataset. The log table
+Every configured BigQuery checkpoint store uses the append log. It uses shared tables
+in the configured dataset. The log table
 `__dogsled_bq_checkpoint_log` clusters immutable rows by run generation.
 The run key picks one of 32 header shards. Each shard stores leases and has a guard
 table that serializes first placement. The `__dogsled_bq_checkpoint_cursors`
@@ -844,10 +845,17 @@ streaming requests at 500 rows or before their encoded size reaches 8 MB.
 
 Claiming a lease raises its epoch. A takeover records the previous checkpoint
 with the new epoch, which makes a late commit from the prior owner lose its place
-in the chain. Renewal runs every third of the lease. Once the commit is appended,
-the store reads the header once and checks the owner, epoch, and lease on BigQuery's
-clock. An ambiguous commit reply requires an epoch increase before reading again.
-On resume the store follows the highest epoch at each step of the commit chain.
+in the chain. Renewal runs every third of the lease. After a commit, the store checks
+the owner, epoch, and lease against BigQuery's clock in one header read. It renews
+and checks again if less than a third of the lease remains. The first save of a
+session also checks that the commit is visible. An ambiguous commit reply requires
+an epoch increase before reading again. The store records the first acknowledged
+checkpoint in the header, so a previously saved run with missing history reports
+`corrupt`. On resume the store follows the highest epoch at each step of the chain.
+
+Keep the log table as long as its header tables exist. Dropping, truncating, or
+recreating the log can discard checkpoint history. If the store reports missing
+commit history, restore the log before resuming the run.
 
 Group commit saves waiting starts and finishes together. Each paid call starts
 after its start is durable. A stopped run can repeat up to the number of calls
@@ -882,21 +890,28 @@ Also grant `bigquery.jobs.create` in the project that runs the SQL jobs.
 `bigquery.datasets.create` is needed only if Dogsled creates a missing dataset.
 Library hosts can call `createBigQueryCheckpointStore` and supply a runner with
 the optional `appendRows` method. The method receives a target, rows with stable
-insert IDs, and optional cancellation. It splits large submissions to fit the backend's
-request limits and resolves after BigQuery acknowledges all rows.
+insert IDs, and optional cancellation. Validate the target and write only to that
+target. Send the IDs as `insertId` and split requests to fit BigQuery's limits.
+Resolve only after every request is acknowledged. Reject a response with any
+per-row insert errors, including errors in an HTTP 200 response. Keep row payloads
+out of the returned error and its causes.
 
-An acquisition can sweep its header shard once a day per store instance. The
-sweep checks up to 32 runs past the retention interval, which defaults to 30 days.
-The sweep keeps live owners, pending recovery, and the run being opened. It waits
-at least two hours after the last lease activity so streamed rows can leave the
-buffer. The deletion transaction rechecks the epoch and lease.
+After a successful lease claim, the store can sweep the header shard in the background,
+at most once a day per store instance. It checks up to 32 runs and removes finished runs
+after 30 days by default. The older store kept these runs. The sweep keeps live owners,
+runs that still need recovery, and the run being opened. It waits at least two hours
+after the last lease activity so streamed rows can leave the buffer. The deletion
+transaction rechecks the epoch and lease. A failed cleanup does not stop the run.
 
-Finish unfinished runs with the previous store before upgrading. The append log
-starts a new run history. Starting a fresh non-incremental run can repeat calls
-from an unfinished legacy run. The first use of an incremental key carries
-completed values from `__dogsled_cursors` in the same dataset. If a different
-unfinished legacy run still owns that cursor, the append store returns
-`cursor_held_elsewhere` until the older run finishes.
+Finish unfinished runs with the previous Dogsled version before upgrading. After
+the upgrade, an unfinished non-incremental run starts over and repeats paid calls.
+An incremental run whose last legacy run still owns the cursor reports
+`cursor_held_elsewhere`. To recover, use the previous Dogsled version to resume and
+finish that run, then upgrade. The first use of each incremental key carries
+completed values from `__dogsled_cursors` in the same dataset.
+
+For BigQuery DML, the built-in runner's `run()` method reports `rowCount` from the
+completed job's `numDmlAffectedRows` when available.
 
 Cloud support needs live verification for each configured integration. The
 credentialed test is `tests/integration/warehouse/cloud-checkpoint-store.test.ts`.

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { CustomRunnerRegistry, type SqlParamValue } from '@bobsled-inc/connections';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   bigQueryCheckpointLog,
   bigQueryCheckpointIdentifier,
@@ -26,10 +27,38 @@ import {
   verifyBigQueryCheckpointIdentity,
 } from '../../support/bigquery-checkpoint-dataset.js';
 
+const sweeps = vi.hoisted(() => new Set<Promise<void>>());
+vi.mock('../../../src/agentic/bigquery-checkpoint-retention.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../../src/agentic/bigquery-checkpoint-retention.js')>();
+  const bigQueryCheckpointRetention: typeof actual.bigQueryCheckpointRetention = (...args) => {
+    const sweep = actual.bigQueryCheckpointRetention(...args);
+    return (...target) => {
+      const task = sweep(...target);
+      sweeps.add(task);
+      void task.then(
+        () => sweeps.delete(task),
+        () => sweeps.delete(task)
+      );
+      return task;
+    };
+  };
+  return { ...actual, bigQueryCheckpointRetention };
+});
+
 const enabled = bigQueryCheckpointEnabled && process.env.CHECKPOINT_BENCHMARK !== '1';
 const dataset = enabled ? await bigQueryCheckpointDataset() : undefined;
 const headerFor = (key: AgenticRunKey) => bigQueryCheckpointShard(digestAgenticState(key)).header;
 type Scope = ReturnType<typeof scopeBigQueryCheckpointTables>;
+
+const waitForSweeps = () => Promise.all([...sweeps]);
+async function cleanup(scope: Scope) {
+  try {
+    await waitForSweeps();
+  } finally {
+    await scope.cleanup();
+  }
+}
 
 function retentionFixtureRunners(scope: Scope) {
   const log = scope.table(bigQueryCheckpointLog);
@@ -77,7 +106,7 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
         leaseMs,
         customRunners: scope.customRunners,
       });
-    const handle = { store: create(), reopen: create, cleanup: scope.cleanup };
+    const handle = { store: create(), reopen: create, cleanup: () => cleanup(scope) };
     scopeFor.set(handle, scope);
     return handle;
   }
@@ -95,12 +124,21 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
         `UPDATE ${scope.table(headerFor(key))} SET lease_expires = 0 WHERE run_hash = '${digestAgenticState(key)}'`
       );
     },
-    withRetention: (handle, retentionMs) =>
-      createBigQueryCheckpointStore(dataset!.integration, {
+    withRetention: (handle, retentionMs) => {
+      const store = createBigQueryCheckpointStore(dataset!.integration, {
         schema: dataset!.schema,
         retentionMs,
         customRunners: retentionFixtureRunners(scopeFor.get(handle)!),
-      }),
+      });
+      return {
+        ...store,
+        async acquire(key) {
+          const session = await store.acquire(key);
+          await waitForSweeps();
+          return session;
+        },
+      };
+    },
     async ageForRetention(handle, key) {
       await ageHeader(scopeFor.get(handle)!, key);
       return otherKeyInShard(key);
@@ -147,7 +185,9 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
             await runner.appendRows!(target, rows, options);
             if (loseReply && rows[0]?.data.kind === 'commit') {
               loseReply = false;
-              throw new Error('Simulated lost commit reply');
+              throw Object.assign(new Error('Simulated lost commit reply'), {
+                errors: [{ reason: 'backendError', row: rows[0] }],
+              });
             }
           },
         };
@@ -164,6 +204,7 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
         loseReply = true;
         await expect(session.checkpoint(scenario.commands[0]!)).rejects.toMatchObject({
           code: 'unavailable',
+          cause: { name: 'BigQueryAppendError', rowCount: 1, reasons: ['backendError'] },
         });
         expect((await session.read())?.revision).toBe(1);
         const runner = await scope.open();
@@ -180,7 +221,7 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
         try {
           await session?.release();
         } finally {
-          await scope.cleanup();
+          await cleanup(scope);
         }
       }
     }
@@ -210,8 +251,12 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
           code: 'conflict',
           reason: 'cursor_held_elsewhere',
         });
+        await expect(current.begin(unfinished, signature, 'still-running')).rejects.toMatchObject({
+          code: 'conflict',
+          reason: 'cursor_held_elsewhere',
+        });
       } finally {
-        await scope.cleanup();
+        await cleanup(scope);
       }
     }
   );
@@ -258,6 +303,7 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
         }
         await age();
         const trigger = await make().acquire(otherKeyInShard(scenario.key));
+        await waitForSweeps();
         await trigger.release();
         second = await make().acquire(scenario.key);
         expect(await second.read()).toBeNull();
@@ -272,7 +318,169 @@ describe.skipIf(!enabled)('BigQuery append checkpoints', () => {
           await second?.release();
         } finally {
           await runner.close?.();
-          await scope.cleanup();
+          await cleanup(scope);
+        }
+      }
+    }
+  );
+
+  it(
+    'reports a recreated log without its acknowledged run as corrupt',
+    { timeout: 240_000 },
+    async () => {
+      const handle = open();
+      const scope = scopeFor.get(handle)!;
+      const scenario = await mapScenario();
+      try {
+        const first = await handle.store.acquire(scenario.key);
+        try {
+          await first.create(scenario.initial);
+        } finally {
+          await first.release();
+        }
+        await waitForSweeps();
+        await scope.run(`DROP TABLE ${scope.table(bigQueryCheckpointLog)}`);
+        const second = await handle.reopen().acquire(scenario.key);
+        try {
+          await expect(second.read()).rejects.toMatchObject({
+            code: 'corrupt',
+            reason: 'missing_commit_history',
+          });
+        } finally {
+          await second.release();
+        }
+      } finally {
+        await handle.cleanup();
+      }
+    }
+  );
+
+  it('retries throttled commit confirmation and history reads', { timeout: 240_000 }, async () => {
+    const scope = scopeBigQueryCheckpointTables(dataset!);
+    const customRunners = new CustomRunnerRegistry();
+    let armed = false;
+    let confirmThrottled = false;
+    let historyThrottled = false;
+    customRunners.register('bigquery', 'adc', async (_, context) => {
+      const runner = await scope.open(context);
+      return {
+        ...runner,
+        async query(...args) {
+          const [sql] = args;
+          if (armed && !confirmThrottled && sql.startsWith('SELECT 1 AS held')) {
+            confirmThrottled = true;
+            throw new Error('Too many concurrent queries');
+          }
+          if (armed && !historyThrottled && sql.includes("kind = 'commit' LIMIT")) {
+            historyThrottled = true;
+            throw Object.assign(new Error('Retry the read'), { reason: 'rateLimitExceeded' });
+          }
+          return runner.query!(...args);
+        },
+      };
+    });
+    const store = createBigQueryCheckpointStore(dataset!.integration, {
+      schema: dataset!.schema,
+      customRunners,
+    });
+    const scenario = await mapScenario();
+    let session: AgenticStateSession | undefined;
+    try {
+      session = await store.acquire(scenario.key);
+      await session.create(scenario.initial);
+      armed = true;
+      const saved = await session.checkpoint(scenario.commands[0]!);
+      expect(await session.read()).toEqual(saved);
+      expect(confirmThrottled).toBe(true);
+      expect(historyThrottled).toBe(true);
+    } finally {
+      try {
+        await session?.release();
+      } finally {
+        await cleanup(scope);
+      }
+    }
+  });
+
+  it(
+    'defers a streamed run in the buffer and removes it on a later sweep',
+    { timeout: 45 * 60_000 },
+    async () => {
+      const scope = scopeBigQueryCheckpointTables(dataset!);
+      const customRunners = new CustomRunnerRegistry();
+      let bufferDeferrals = 0;
+      customRunners.register('bigquery', 'adc', async (_, context) => {
+        const runner = await scope.open(context);
+        return {
+          ...runner,
+          async query(...args) {
+            try {
+              return await runner.query!(...args);
+            } catch (error) {
+              if (
+                args[0].includes('DELETE FROM') &&
+                error instanceof Error &&
+                /streaming buffer/i.test(error.message)
+              ) {
+                bufferDeferrals++;
+              }
+              throw error;
+            }
+          },
+        };
+      });
+      const make = () =>
+        createBigQueryCheckpointStore(dataset!.integration, {
+          schema: dataset!.schema,
+          customRunners,
+          retentionMs: 1,
+        });
+      const scenario = await mapScenario();
+      const runner = await scope.open();
+      const header = scope.table(headerFor(scenario.key));
+      const hash = digestAgenticState(scenario.key);
+      const remaining = () =>
+        runner.query!(`SELECT log_hash FROM ${header} WHERE run_hash = ? LIMIT 2`, [hash]);
+      const visit = async () => {
+        const trigger = await make().acquire(otherKeyInShard(scenario.key));
+        try {
+          await waitForSweeps();
+        } finally {
+          await trigger.release();
+        }
+      };
+      try {
+        const first = await make().acquire(scenario.key);
+        try {
+          await first.create(scenario.initial);
+        } finally {
+          await first.release();
+        }
+        await waitForSweeps();
+        const [old] = await remaining();
+        expect(old).toBeDefined();
+        await ageHeader(scope, scenario.key);
+        await visit();
+        expect(bufferDeferrals).toBeGreaterThan(0);
+        expect(await remaining()).toEqual([old]);
+
+        const deadline = Date.now() + 40 * 60_000;
+        while ((await remaining()).length > 0 && Date.now() < deadline) {
+          await delay(45_000);
+          await visit();
+        }
+        expect(await remaining()).toEqual([]);
+        expect(
+          await runner.query!(
+            `SELECT 1 FROM ${scope.table(bigQueryCheckpointLog)} WHERE run_hash = ? LIMIT 1`,
+            [String(old?.log_hash)]
+          )
+        ).toEqual([]);
+      } finally {
+        try {
+          await runner.close?.();
+        } finally {
+          await cleanup(scope);
         }
       }
     }
