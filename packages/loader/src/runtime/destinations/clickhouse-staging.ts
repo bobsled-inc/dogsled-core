@@ -20,10 +20,16 @@
  * A move that fails after it may have run, as a lost reply does, is settled by reading staging
  * again: an append has moved everything when staging is empty. After an EXCHANGE, staging holds the
  * old rows, so empty staging means nothing there; the marker on the target tells instead. Cleanup
- * after the last move only logs when it fails, so a publish that committed never reports failure:
- * the drop of staging, and the comment that gives the target its own back. A full refresh that
+ * after the last move only logs when it fails, so a failed drop of staging, or of the comment that
+ * gives the target its own back, does not fail a publish that committed. A full refresh that
  * swapped keeps the marker on the target until the old table is gone, because the marker is what
  * stops a rerun from swapping the tables back.
+ *
+ * Publish is not one transaction. A move that fails on a later partition (a lock timeout,
+ * back-pressure from inserts, `max_parts_to_move`) leaves the earlier partitions published, and
+ * the next run loads them again. Publish statements wait up to ten minutes for a reply, less near
+ * the attempt's deadline, because a client that gave up while the server still moved parts would
+ * read staging before the move landed.
  */
 
 import {
@@ -64,8 +70,10 @@ const MERGE_TREE = /MergeTree$/;
  * ALTER MOVE PARTITION on staging and INSERT on the target; `REPLACE PARTITION ... FROM` needs
  * SELECT on staging, and ALTER DELETE and INSERT on the target; `ALTER ... DELETE` and
  * `DROP PARTITION` need ALTER DELETE; `MODIFY COMMENT` needs ALTER MODIFY COMMENT; `EXCHANGE
- * TABLES` needs SELECT, DROP TABLE, CREATE TABLE and INSERT on both tables. Staging and the
- * target are both held to the whole list, whichever way a table publishes.
+ * TABLES` needs SELECT, DROP TABLE, CREATE TABLE and INSERT on both tables. Staging also takes
+ * a column that the target gained during the run (`matchColumns`), with ADD COLUMN and MODIFY
+ * COLUMN, which need ALTER ADD COLUMN and ALTER MODIFY COLUMN. Staging and the target are both
+ * held to the whole list, whichever way a table publishes.
  */
 const PUBLISH_PRIVILEGES = [
   'SELECT',
@@ -75,6 +83,8 @@ const PUBLISH_PRIVILEGES = [
   'ALTER DELETE',
   'ALTER MOVE PARTITION',
   'ALTER MODIFY COMMENT',
+  'ALTER ADD COLUMN',
+  'ALTER MODIFY COLUMN',
 ] as const;
 
 interface ClickHouseTableInfo {
@@ -278,7 +288,7 @@ export class ClickHouseStagingDestination
       if (swapped?.staging === unit.staging) {
         await this.restoreComment(qualifiedTarget, swapped.original);
       }
-      return { rowsAffected: 0 };
+      return { rowsAffected: unit.rows ?? 0 };
     }
     // After a swap, the staging name holds the old rows, and the new ones are in the target.
     const counted = await this.rows(
@@ -450,8 +460,9 @@ export class ClickHouseStagingDestination
   /**
    * Drop a staging table once the publish has committed. A failure only logs, and says so with
    * `false`: a unit that reports failure makes the host discard the run and keep its cursor, and
-   * the next run would load the same rows again. A leftover table falls to the sweep of a later
-   * staged load, and a publish run again finds its work done.
+   * the next run would load the same rows again. A table that a failed drop leaves is dropped and
+   * made again by the next run of the attempt, or by the sweep of a later staged load after three
+   * days, and a publish run again finds its work done.
    */
   private async dropStagingAfterPublish(database: string, staging: string): Promise<boolean> {
     try {

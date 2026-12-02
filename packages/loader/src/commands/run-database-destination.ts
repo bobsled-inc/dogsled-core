@@ -45,6 +45,8 @@ export interface CreateDatabaseDestinationOptions {
   queryTag?: string;
   /** Trusted physical warehouse override for a materialized Snowflake destination. */
   destinationWarehouse?: string;
+  /** How long a statement may wait for its reply, in ms. Only ClickHouse takes it. */
+  requestTimeoutMs?: number;
 }
 
 function validateSnowflakeWorkloadIdentityConflicts(
@@ -243,6 +245,7 @@ export async function createDefaultDatabaseDestination(
       ssl: config.ssl,
       vectorIndex: config.vectorIndex,
       logger: options?.logger,
+      requestTimeoutMs: options?.requestTimeoutMs,
     });
   }
 

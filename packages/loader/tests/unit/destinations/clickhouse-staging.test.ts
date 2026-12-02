@@ -27,7 +27,8 @@ const TARGET_SQL = '`analytics`.`orders`';
 const STAGING_SQL = `\`analytics\`.\`${STAGING}\``;
 /** What publish asks of the user on each table, as `CHECK GRANT` names it. */
 const PRIVILEGES =
-  'SELECT, INSERT, CREATE TABLE, DROP TABLE, ALTER DELETE, ALTER MOVE PARTITION, ALTER MODIFY COMMENT';
+  'SELECT, INSERT, CREATE TABLE, DROP TABLE, ALTER DELETE, ALTER MOVE PARTITION, ' +
+  'ALTER MODIFY COMMENT, ALTER ADD COLUMN, ALTER MODIFY COLUMN';
 
 interface FakeTable {
   engine: string;
@@ -755,6 +756,20 @@ describe('ClickHouse staged loads', () => {
     expect(created(fake)).toBe(false);
   });
 
+  it('asks for the privileges that give staging a column the target gained', async () => {
+    const fake = fakeClickHouse({ denied: ['ALTER ADD COLUMN', 'ALTER MODIFY COLUMN'] });
+    await fake.destination.initialize();
+    const failure = await fake.destination
+      .prepareStagingTable(ref, columns)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(StagingNotPermittedError);
+    const message = (failure as Error).message;
+    expect(message).toContain('ALTER ADD COLUMN on analytics.orders');
+    expect(message).toContain(`ALTER MODIFY COLUMN on analytics.${STAGING}`);
+    expect(message).not.toContain('SELECT on');
+    expect(created(fake)).toBe(false);
+  });
+
   it('loads straight into the target when the server does not know CHECK GRANT', async () => {
     const fake = fakeClickHouse({ noCheckGrant: true });
     await fake.destination.initialize();
@@ -799,5 +814,14 @@ describe('ClickHouse staged loads', () => {
     fake.tables.get('orders')!.comment = exchangeComment(STAGING, 'kept');
     expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(0);
     expect(fake.tables.get('orders')!.comment).toBe('kept');
+  });
+
+  it('reports the rows the run staged when staging is already gone', async () => {
+    const fake = fakeClickHouse();
+    await fake.destination.initialize();
+    expect((await fake.destination.publishStagedTable(unit({ rows: 30 }))).rowsAffected).toBe(30);
+    expect(
+      fake.statements.some((sql) => /MOVE PARTITION|EXCHANGE|REPLACE PARTITION/.test(sql))
+    ).toBe(false);
   });
 });

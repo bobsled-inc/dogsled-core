@@ -68,10 +68,19 @@ export interface ClickHouseDestinationOptions {
   vectorIndex?: boolean;
   connectionFactory?: () => Promise<ClickHouseClientLike>;
   logger?: LoaderLogger;
+  /**
+   * How long a statement may wait for its reply, in ms (default 60,000). A staged publish asks for
+   * more: its statements move parts, and a client that gives up while the server still works
+   * reads staging before the move lands.
+   */
+  requestTimeoutMs?: number;
 }
 
 /** Values per DELETE statement for REPLACE. */
 const DELETE_BATCH_SIZE = 500;
+
+/** How long a statement may wait for its reply, unless the caller asks for more. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 
 async function executeLegacyClickHouseCommand(
   client: unknown,
@@ -198,6 +207,7 @@ export class ClickHouseDestination implements DatabaseDestination {
   private readonly password: string;
   private readonly ssl: boolean;
   private readonly vectorIndex: boolean;
+  private readonly requestTimeoutMs: number;
   protected readonly logger?: LoaderLogger;
   private readonly connectionFactory: () => Promise<ClickHouseClientLike>;
   private client: ClickHouseClientLike | null = null;
@@ -212,6 +222,7 @@ export class ClickHouseDestination implements DatabaseDestination {
     this.password = options.password ?? '';
     this.ssl = options.ssl ?? false;
     this.vectorIndex = options.vectorIndex ?? false;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.logger = options.logger;
     this.connectionFactory = options.connectionFactory ?? this.defaultConnectionFactory.bind(this);
   }
@@ -224,7 +235,7 @@ export class ClickHouseDestination implements DatabaseDestination {
         database: this.database,
         username: this.username,
         password: this.password,
-        request_timeout: 60_000,
+        request_timeout: this.requestTimeoutMs,
       });
       return {
         async query(options) {

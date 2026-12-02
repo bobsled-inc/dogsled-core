@@ -199,3 +199,23 @@ export function assertPublishFits(
     { code: STAGING_DEADLINE }
   );
 }
+
+/** The longest a publish statement waits for its reply when no deadline bounds it. */
+export const PUBLISH_REQUEST_TIMEOUT_MS = 10 * 60_000;
+/** What a load statement gets, and the least a publish statement does. */
+const MIN_REQUEST_TIMEOUT_MS = 60_000;
+
+/**
+ * How long a publish statement may wait for its reply before its client gives up. A statement
+ * that moves many parts can run longer than a load's, and a client that gives up while the server
+ * still works reads staging before the move lands. The time left before the attempt's deadline,
+ * less the margin kept for completion, bounds it, and it never falls below what a load gets.
+ */
+export function publishRequestTimeoutMs(
+  deadlineAt: Date | undefined,
+  now: Date = new Date()
+): number {
+  if (deadlineAt === undefined) return PUBLISH_REQUEST_TIMEOUT_MS;
+  const left = deadlineAt.getTime() - DEADLINE_MARGIN_MS - now.getTime();
+  return Math.min(PUBLISH_REQUEST_TIMEOUT_MS, Math.max(MIN_REQUEST_TIMEOUT_MS, left));
+}

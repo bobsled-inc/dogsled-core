@@ -7,13 +7,18 @@ import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { runDatabaseLoader, runFileLoader } from '../../../src/commands/run.js';
-import { resolveStagedRunOptions } from '../../../src/commands/run-options.js';
+import { parseStagedDeadline, resolveStagedRunOptions } from '../../../src/commands/run-options.js';
 import { discardStagedLoad, publishStagedLoad } from '../../../src/commands/staged-commands.js';
 import {
   DEFAULT_STAGED_DISK_RESERVE_BYTES,
   readStagedManifest,
 } from '../../../src/runtime/staged/manifest.js';
-import { formatBytes, STAGING_DISK_FULL } from '../../../src/runtime/staged/limits.js';
+import {
+  formatBytes,
+  PUBLISH_REQUEST_TIMEOUT_MS,
+  publishRequestTimeoutMs,
+  STAGING_DISK_FULL,
+} from '../../../src/runtime/staged/limits.js';
 import { StagingWarehouse } from '../../helpers/staging-warehouse.js';
 import { BufferingWritable } from '../../helpers/stream.js';
 
@@ -82,6 +87,31 @@ describe('the staged disk reserve flag', () => {
     ).toBe(4_000_000_000);
     expect(resolveStagedRunOptions({ stagedDir: stagedDir })?.diskReserveBytes).toBe(
       DEFAULT_STAGED_DISK_RESERVE_BYTES
+    );
+  });
+});
+
+describe('the request timeout of a publish', () => {
+  const now = new Date('2026-12-01T12:00:00.000Z');
+  const inMinutes = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+
+  it('waits ten minutes for a reply when no deadline bounds it', () => {
+    expect(PUBLISH_REQUEST_TIMEOUT_MS).toBe(600_000);
+    expect(publishRequestTimeoutMs(undefined, now)).toBe(600_000);
+  });
+
+  it('keeps ten minutes of the time to the deadline for completion, and waits at least a minute', () => {
+    expect(publishRequestTimeoutMs(inMinutes(120), now)).toBe(600_000);
+    expect(publishRequestTimeoutMs(inMinutes(15), now)).toBe(300_000);
+    expect(publishRequestTimeoutMs(inMinutes(5), now)).toBe(60_000);
+    expect(publishRequestTimeoutMs(inMinutes(-5), now)).toBe(60_000);
+  });
+
+  it('reads --staged-deadline as an ISO time, or refuses it', () => {
+    expect(parseStagedDeadline(undefined)).toBeUndefined();
+    expect(parseStagedDeadline('2026-12-01T12:00:00.000Z')).toEqual(now);
+    expect(() => parseStagedDeadline('soon')).toThrow(
+      '--staged-deadline must be an ISO 8601 time.'
     );
   });
 });
@@ -332,6 +362,31 @@ describe('staged database loads', () => {
       expect.stringMatching(/ 25000$/),
     ]);
     expect(warehouse.calls.some((call) => call.startsWith('load '))).toBe(false);
+  });
+
+  it('asks its destination for a request timeout that the deadline bounds', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders'), ...records('orders', 3), state('orders')]);
+    const asked: Array<{ requestTimeoutMs?: number } | undefined> = [];
+    const publishWith = (deadlineAt?: Date) =>
+      publishStagedLoad(
+        config,
+        { dir: stagedDir, ...(deadlineAt ? { deadlineAt } : {}) },
+        {
+          createDatabaseDestination: (_config, options) => {
+            asked.push(options);
+            return warehouse;
+          },
+          stdout: new BufferingWritable(),
+          stderr: new BufferingWritable(),
+        }
+      );
+    expect(await publishWith(new Date(Date.now() + 15 * 60_000))).toBe(0);
+    expect(await publishWith()).toBe(0);
+    // Fifteen minutes to the deadline, ten of them kept for completion: about five to wait.
+    expect(asked[0]?.requestTimeoutMs).toBeGreaterThan(290_000);
+    expect(asked[0]?.requestTimeoutMs).toBeLessThanOrEqual(300_000);
+    expect(asked[1]?.requestTimeoutMs).toBe(PUBLISH_REQUEST_TIMEOUT_MS);
   });
 
   it('stops with staging_disk_full when its buffers would leave too little disk', async () => {

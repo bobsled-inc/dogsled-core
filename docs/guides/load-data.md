@@ -314,7 +314,9 @@ than three days old.
 Each warehouse publishes its own way. A publish that fails after it sent its commit
 reads the staging table again, and an empty one counts as published, so the run is not
 loaded twice. A failed drop of the staging table after the commit is logged and does
-not fail the publish: the empty table expires or falls to a later sweep. A replace of a
+not fail the publish. BigQuery and Snowflake leave an empty table, which expires or falls
+to a later sweep; Databricks and ClickHouse can leave published rows in it, and the next
+run of the same attempt drops it and makes it again (below). A replace of a
 drifted Snowflake target is the exception (below). If the warehouse cannot say whether a
 publish committed, and staging cannot be read either, the publish fails, and the next run
 may load the same rows again.
@@ -345,9 +347,14 @@ may load the same rows again.
   from every file. The insert reads the target, so a Delta write conflict with another
   writer is tried again with the same publish time. If the statement fails after it may
   have committed, as a lost reply does, publish counts the rows of its publish time in
-  the target and finishes when it finds them. Publish counts staging first, moves
-  nothing from an empty table, and refuses a count that is not the run's, because a
-  publish never empties staging. A schema that
+  the target and finishes only when it finds exactly the rows it staged. Publish counts
+  staging first, moves nothing from an empty table, and refuses a count that is not the
+  run's, because a publish never empties staging and a batch that a resent insert loaded
+  twice would otherwise publish twice. A new run that finds its staging table already
+  there, left by an earlier try of the same attempt, drops it and makes it again, so it
+  starts from nothing and publishes under a publish time of its own. A repeat of an
+  attempt whose publish had already committed appends its rows again, as it does in the
+  other warehouses. A schema that
   `system.information_schema` does not list, such as one in `hive_metastore`, loads
   directly: there, a missing staging table could not be told from a published one.
 - **ClickHouse.** The staging table is made `AS` the target. An append moves each
@@ -364,12 +371,17 @@ may load the same rows again.
   try of the same attempt, drops it and makes it again. Publish is not one
   transaction: REPLACE slices are deleted before their new rows move in, and partitions
   appear one at a time, so readers can see a slice missing, or old and new partitions
-  together, until publish ends. A target loads directly, with a warning, when it feeds a
+  together, until publish ends. A move that fails on a later partition (a lock timeout,
+  back-pressure from inserts, or `max_parts_to_move`) leaves the earlier partitions
+  published, and the next run loads them again. Publish statements wait up to ten minutes
+  for a reply, less when `--staged-deadline` is nearer, so a slow move is not given up
+  while the server still works on it. A target loads directly, with a warning, when it feeds a
   materialized view (moved parts fire no view), is replicated, has an engine other than
   a `MergeTree` one, or when the user lacks a privilege that publish needs on the target
   or on the staging table: `SELECT`, `INSERT`, `CREATE TABLE`, `DROP TABLE`,
-  `ALTER DELETE`, `ALTER MOVE PARTITION` and `ALTER MODIFY COMMENT`. Staging checks them
-  with `CHECK GRANT` before it creates anything.
+  `ALTER DELETE`, `ALTER MOVE PARTITION`, `ALTER MODIFY COMMENT`, `ALTER ADD COLUMN` and
+  `ALTER MODIFY COLUMN` (the last two give staging a column that the target gains during
+  the run). Staging checks them with `CHECK GRANT` before it creates anything.
 
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's

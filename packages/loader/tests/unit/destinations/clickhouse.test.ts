@@ -126,6 +126,37 @@ describe('ClickHouseDestination', () => {
       );
       await dest.close();
     });
+
+    it('gives the client the request timeout it is asked for, and 60 seconds without one', async () => {
+      const createClient = vi.fn(() => ({
+        query: vi.fn(),
+        command: vi.fn().mockResolvedValue(undefined),
+        exec: vi.fn().mockResolvedValue(undefined),
+        insert: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+      }));
+      vi.doMock('@clickhouse/client', () => ({ createClient }));
+      const { ClickHouseDestination } =
+        await import('../../../src/runtime/destinations/clickhouse.js');
+
+      const publishing = new ClickHouseDestination({
+        host: 'ch.example.com',
+        database: 'db',
+        requestTimeoutMs: 600_000,
+      });
+      await publishing.initialize();
+      expect(createClient).toHaveBeenLastCalledWith(
+        expect.objectContaining({ request_timeout: 600_000 })
+      );
+      await publishing.close();
+
+      const loading = new ClickHouseDestination({ host: 'ch.example.com', database: 'db' });
+      await loading.initialize();
+      expect(createClient).toHaveBeenLastCalledWith(
+        expect.objectContaining({ request_timeout: 60_000 })
+      );
+      await loading.close();
+    });
   });
 
   describe('ensureTable', () => {

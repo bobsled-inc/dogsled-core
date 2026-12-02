@@ -7,14 +7,19 @@
  * that time: a retry replaces the rows an earlier try inserted. REPLACE slices join the same
  * predicate, so their delete commits with the insert. That insert reads the target, so a Delta
  * write conflict can fail it; the kept publish time makes it safe to send again. A statement that
- * fails after it may have committed, as a lost reply does, is settled by reading the target: rows
- * with the publish time mean it committed. The drop of staging after it only logs, so a publish
- * that committed never reports failure. Before the statement, staging is counted: none means
- * nothing to move, and a count that is not the run's is refused, because a publish never empties
- * staging and a leftover of an earlier try, or a file loaded twice, would otherwise be published
- * with the rest. A schema whose tables `system.information_schema` does
- * not list, such as `hive_metastore`, loads directly: there, a missing staging table could not be
- * told from a published one.
+ * fails after it may have committed, as a lost reply does, is settled by reading the target:
+ * exactly the staged rows with the publish time mean it committed, and any other count does not.
+ * The drop of staging after it only logs, so a failed drop does not fail a publish that committed.
+ * One whose target cannot be read fails with the statement's own error.
+ *
+ * A publish never empties staging, and the attempt fixes the name of the staging table. So a table
+ * that exists when a new run first prepares it is a leftover of an earlier try, with that try's
+ * rows and its publish time, and the recheck could mistake the rows that time stamped for this
+ * run's. It is dropped and made again. Before the statement, staging is counted: none means
+ * nothing to move, and a count that is not the run's is refused, which catches a file loaded
+ * twice. A schema whose tables `system.information_schema` does not list, such as
+ * `hive_metastore`, loads directly: there, a missing staging table could not be told from a
+ * published one.
  */
 
 import { randomInt } from 'node:crypto';
@@ -115,7 +120,7 @@ export function buildDatabricksPublishSql(input: {
 
 /**
  * How many rows of the target carry one publish time. Publish stamps every row it writes with a
- * time that no other publish uses, so a count above zero means the publish statement committed.
+ * time that no other publish uses, so as many rows as were staged means the statement committed.
  */
 export function buildDatabricksPublishedSql(input: { target: string; publishAt: string }): string {
   return (
@@ -130,12 +135,19 @@ export class DatabricksStagingDestination
   implements StagingDestination
 {
   readonly maxTableNameLength = DATABRICKS_MAX_TABLE_NAME_LENGTH;
+  /** Staging tables this process has prepared, by name. */
+  private readonly prepared = new Set<string>();
 
   async prepareStagingTable(ref: StagingTableRef, _columns: SchemaColumn[]): Promise<void> {
     const schema = sanitizeSchemaName(ref.schema);
     const table = sanitizeTableName(ref.table);
     const staging = this.qualified(schema, ref.staging);
-    const known = await this.columns(schema, ref.staging);
+    let known = await this.columns(schema, ref.staging);
+    if (known.length > 0 && !this.prepared.has(ref.staging)) {
+      await this.dropLeftover(staging, ref.staging);
+      known = [];
+    }
+    this.prepared.add(ref.staging);
     if (known.length === 0) {
       try {
         await this.query(
@@ -173,6 +185,24 @@ export class DatabricksStagingDestination
         `ALTER TABLE ${staging} ADD COLUMNS (${missing
           .map(([name, type]) => `${quoteDatabricksIdentifier(name)} ${type}`)
           .join(', ')})`
+      );
+    }
+  }
+
+  /**
+   * A staging table that exists when a new run first prepares it is a leftover of an earlier try
+   * of the same attempt, which fixes its name. A publish never empties staging, so it can hold
+   * that try's rows, and it carries that try's publish time, which the recheck of a failed
+   * statement would take for this run's. A new load starts from nothing, under a time of its own.
+   */
+  private async dropLeftover(staging: string, name: string): Promise<void> {
+    try {
+      await this.query(`DROP TABLE IF EXISTS ${staging}`);
+    } catch (error) {
+      if (!isDatabricksPermissionDenied(error)) throw error;
+      throw new StagingNotPermittedError(
+        `The Databricks principal cannot drop the staging table ${name} that an earlier try left.`,
+        { cause: error }
       );
     }
   }
@@ -225,8 +255,8 @@ export class DatabricksStagingDestination
   /**
    * Publish one staging table in one Delta commit and drop it. A missing staging table means an
    * earlier publish finished. The publish time stays in a staging table property, so a retry
-   * replaces the same rows. If the statement fails, the target is read for that time: rows with
-   * it mean the statement committed although no reply came, and the publish is done.
+   * replaces the same rows. If the statement fails, the target is read for that time: exactly the
+   * staged rows mean the statement committed although no reply came, and the publish is done.
    */
   async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
     const schema = sanitizeSchemaName(unit.schema);
@@ -241,7 +271,7 @@ export class DatabricksStagingDestination
       return { rowsAffected: 0 };
     }
     const stagingColumns = await this.columns(schema, unit.staging);
-    if (stagingColumns.length === 0) return { rowsAffected: 0 };
+    if (stagingColumns.length === 0) return { rowsAffected: unit.rows ?? 0 };
     const staging = this.qualified(schema, unit.staging);
     const publishAt = await this.publishTime(staging);
     const [counted] = await this.query(`SELECT COUNT(*) AS staged FROM ${staging}`);
@@ -281,24 +311,28 @@ export class DatabricksStagingDestination
         }
       );
     } catch (error) {
-      if (!(await this.holdsPublishTime(qualifiedTarget, publishAt, unit.staging))) throw error;
+      if (!(await this.holdsStagedRows(qualifiedTarget, publishAt, staged, unit.staging))) {
+        throw error;
+      }
     }
     await this.dropStagingAfterPublish(staging, unit.staging);
     return { rowsAffected: staged };
   }
 
   /**
-   * Whether the target holds rows of this publish time, which means the statement committed.
-   * False when it holds none or cannot be read, and then the publish fails with its own error.
+   * Whether the target holds exactly the staged rows with this publish time, which means the
+   * statement committed: a full refresh and REPLACE WHERE both leave that many. False when it
+   * holds another count, or cannot be read, and then the publish fails with its own error.
    */
-  private async holdsPublishTime(
+  private async holdsStagedRows(
     target: string,
     publishAt: string,
+    staged: number,
     stagingName: string
   ): Promise<boolean> {
     try {
       const [row] = await this.query(buildDatabricksPublishedSql({ target, publishAt }));
-      return Number(row?.['published'] ?? row?.['PUBLISHED'] ?? 0) > 0;
+      return Number(row?.['published'] ?? row?.['PUBLISHED'] ?? 0) === staged;
     } catch (error) {
       this.logger?.warn('publish_recheck_failed', {
         table: stagingName,
@@ -311,8 +345,10 @@ export class DatabricksStagingDestination
   /**
    * Drop staging once its rows are published. A failure only logs: the publish committed, and a
    * unit that reports failure makes the host discard the run and keep its cursor, so the next run
-   * would load the same rows again. A leftover staging table falls to the sweep of a later staged
-   * load, and a publish run again repeats the statement with the same result.
+   * would load the same rows again. The table a failed drop leaves still holds the published
+   * rows, since a publish never empties staging: the next run of the attempt drops it and makes it
+   * again, the sweep of a later staged load drops it after three days, and a publish run again
+   * repeats the statement with the same publish time.
    */
   private async dropStagingAfterPublish(staging: string, stagingName: string): Promise<void> {
     try {

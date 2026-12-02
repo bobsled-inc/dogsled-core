@@ -52,6 +52,8 @@ interface TargetRow {
 function fakeDatabricks(
   options: {
     denyCreate?: boolean;
+    /** The principal may not drop a table. */
+    denyDrop?: boolean;
     hideCatalog?: boolean;
     conflicts?: number;
     /** A new staging table holds no rows, so only a load puts rows in it. */
@@ -66,6 +68,8 @@ function fakeDatabricks(
     staging: undefined as Array<[string, string]> | undefined,
     stagingRows: [] as Array<{ id: number; doc: string }>,
     publishAt: undefined as string | undefined,
+    /** Every publish time a publish kept, though a drop takes the property with its table. */
+    publishTimes: [] as string[],
     target: [
       { id: 9, doc: 'a', at: OLD },
       { id: 10, doc: 'z', at: OLD },
@@ -112,7 +116,10 @@ function fakeDatabricks(
       ];
     }
     const kept = /SET TBLPROPERTIES \('dogsled_publish_at' = '([^']+)'\)/.exec(sql);
-    if (kept) state.publishAt = kept[1];
+    if (kept) {
+      state.publishAt = kept[1];
+      state.publishTimes.push(kept[1]!);
+    }
     if (sql.startsWith('SELECT COUNT(*) AS staged')) return [{ staged: state.stagingRows.length }];
     const published =
       /^SELECT COUNT\(\*\) AS published FROM \S+ WHERE `_dogsled_loaded_at` = TIMESTAMP '([^']+)'$/.exec(
@@ -137,7 +144,16 @@ function fakeDatabricks(
       const stamp = /TIMESTAMP '([^']+)'/.exec(sql)![1]!;
       state.target = state.stagingRows.map((row) => ({ ...row, at: stamp }));
     }
-    if (sql.startsWith(`DROP TABLE IF EXISTS ${STAGING_SQL}`)) state.staging = undefined;
+    if (sql.startsWith(`DROP TABLE IF EXISTS ${STAGING_SQL}`)) {
+      if (options.denyDrop) {
+        throw new Error(
+          '[INSUFFICIENT_PERMISSIONS] Insufficient privileges: User does not have permission MANAGE on Table'
+        );
+      }
+      state.staging = undefined;
+      state.stagingRows = [];
+      state.publishAt = undefined;
+    }
     return [];
   };
   const respond = (sql: string): Record<string, unknown>[] => {
@@ -289,7 +305,7 @@ describe('Databricks staged loads', () => {
     fake.loseReply.add(`INSERT INTO ${TARGET_SQL}`);
     const replace = { key: 'doc', values: ['a'] };
     expect((await fake.destination.publishStagedTable(unit({ replace }))).rowsAffected).toBe(3);
-    const publishAt = fake.state.publishAt!;
+    const publishAt = fake.state.publishTimes.at(-1)!;
     // The insert ran, though the caller never heard: the REPLACE slice is gone, the rows are in.
     expect(fake.state.target).toEqual([
       { id: 10, doc: 'z', at: OLD },
@@ -372,7 +388,7 @@ describe('Databricks staged loads', () => {
     );
     await vi.advanceTimersByTimeAsync(200_000);
     expect((await publishing).rowsAffected).toBe(3);
-    const publishAt = fake.state.publishAt!;
+    const publishAt = fake.state.publishTimes.at(-1)!;
     expect(inserts(fake)).toHaveLength(3);
     expect(fake.statements.filter((sql) => sql.includes('SET TBLPROPERTIES'))).toHaveLength(1);
     expect(fake.state.target).toEqual([
@@ -397,7 +413,7 @@ describe('Databricks staged loads', () => {
   });
 
   it.each(['append', 'full_refresh'] as const)(
-    'refuses a repeated attempt that loaded on top of the staging table a failed drop left (%s)',
+    'starts a repeated attempt from an empty staging table, under a publish time of its own (%s)',
     async (strategy) => {
       const fake = fakeDatabricks({ emptyOnCreate: true });
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbx-repeat-'));
@@ -415,24 +431,102 @@ describe('Databricks staged loads', () => {
 
       await attempt(fake.destination);
       fake.failOnce.add(`DROP TABLE IF EXISTS ${STAGING_SQL}`);
-      const first = await fake.destination.publishStagedTable(unit({ strategy, rows: 3 }));
-      expect(first.rowsAffected).toBe(3);
-      const published = structuredClone(fake.state.target);
-      // A publish never empties staging, so the failed drop left the published rows in it.
+      expect(
+        (await fake.destination.publishStagedTable(unit({ strategy, rows: 3 }))).rowsAffected
+      ).toBe(3);
+      const earlier = fake.state.publishTimes.at(-1)!;
+      // A publish never empties staging, so the failed drop left the published rows in it, and
+      // the publish time that stamped them.
       expect(fake.state.stagingRows).toHaveLength(3);
+      expect(fake.state.publishAt).toBe(earlier);
 
-      // The host died before it saved its state, so the same attempt runs again in a new process,
-      // and its load goes on top of the rows that are there.
+      // The host died before it saved its state, so the same attempt runs again in a new process.
       const repeat = fake.restart();
       await attempt(repeat);
-      expect(fake.state.stagingRows).toHaveLength(6);
-      await expect(repeat.publishStagedTable(unit({ strategy, rows: 3 }))).rejects.toThrow(
-        /holds 6 rows, but the run staged 3, so nothing was published/
+      expect(fake.state.stagingRows).toHaveLength(3);
+      expect(fake.state.publishAt).toBeUndefined();
+      expect((await repeat.publishStagedTable(unit({ strategy, rows: 3 }))).rowsAffected).toBe(3);
+
+      const later = fake.state.publishTimes.at(-1)!;
+      expect(later).not.toBe(earlier);
+      if (strategy === 'full_refresh') {
+        expect(fake.state.target.map((row) => row.id)).toEqual([1, 2, 3]);
+      } else {
+        // The earlier try had published, so its rows stay beside the repeat's: the host-death
+        // window that staged mode shrinks to the publish step, not one it closes.
+        expect(fake.state.target.filter((row) => row.at === earlier)).toHaveLength(3);
+        expect(fake.state.target.filter((row) => row.at === later)).toHaveLength(3);
+      }
+      expect(fake.state.staging).toBeUndefined();
+    }
+  );
+
+  it.each(['append', 'full_refresh'] as const)(
+    'refuses a staging table that holds a batch twice, as a resent insert can leave it (%s)',
+    async (strategy) => {
+      const fake = fakeDatabricks({ emptyOnCreate: true });
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbx-twice-'));
+      tempDirs.push(dir);
+      const file = path.join(dir, 'orders-1.jsonl');
+      fs.writeFileSync(
+        file,
+        ['a', 'b', 'c'].map((doc, index) => JSON.stringify({ id: index + 1, doc })).join('\n')
       );
-      expect(fake.state.target).toEqual(published);
+      await fake.destination.initialize();
+      await fake.destination.prepareStagingTable(ref, columns);
+      await fake.destination.loadStagingFile(ref, file, columns);
+      await fake.destination.loadStagingFile(ref, file, columns);
+      expect(fake.state.stagingRows).toHaveLength(6);
+
+      await expect(
+        fake.destination.publishStagedTable(unit({ strategy, rows: 3 }))
+      ).rejects.toThrow(/holds 6 rows, but the run staged 3, so nothing was published/);
+      expect(
+        fake.statements.some(
+          (sql) => sql.startsWith('INSERT OVERWRITE') || sql.startsWith(`INSERT INTO ${TARGET_SQL}`)
+        )
+      ).toBe(false);
+      expect(fake.state.target.map((row) => row.id)).toEqual([9, 10]);
       expect(fake.state.staging).toBeDefined();
     }
   );
+
+  it('does not take rows of an earlier try for its own commit when the statement fails', async () => {
+    const fake = await staged();
+    // An earlier try left two rows of this publish time in the target, and kept the time. This
+    // statement fails before it changes anything: those rows are not its commit.
+    const earlier = '2026-11-30T12:00:00.123456Z';
+    fake.state.publishAt = earlier;
+    fake.state.target.push({ id: 1, doc: 'a', at: earlier }, { id: 2, doc: 'b', at: earlier });
+    fake.failOnce.add(`INSERT INTO ${TARGET_SQL}`);
+    await expect(fake.destination.publishStagedTable(unit({ rows: 3 }))).rejects.toThrow(
+      'lost connection'
+    );
+    expect(fake.state.staging).toBeDefined();
+    expect(fake.state.target.filter((row) => row.at === earlier)).toHaveLength(2);
+  });
+
+  it('counts a statement as committed only when the target holds all the rows it staged', async () => {
+    const fake = await staged();
+    const publishAt = '2026-11-30T12:00:00.123456Z';
+    fake.state.publishAt = publishAt;
+    // The statement ran and lost its reply: the target holds the 3 staged rows of that time.
+    fake.loseReply.add(`INSERT INTO ${TARGET_SQL}`);
+    expect((await fake.destination.publishStagedTable(unit({ rows: 3 }))).rowsAffected).toBe(3);
+    expect(fake.state.target.filter((row) => row.at === publishAt)).toHaveLength(3);
+    expect(fake.state.staging).toBeUndefined();
+  });
+
+  it('loads straight into the target when the principal cannot drop the staging table a try left', async () => {
+    const fake = fakeDatabricks({ denyDrop: true });
+    await fake.destination.initialize();
+    await fake.destination.prepareStagingTable(ref, columns);
+    const repeat = fake.restart();
+    await repeat.initialize();
+    const failure = await repeat.prepareStagingTable(ref, columns).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(StagingNotPermittedError);
+    expect((failure as Error).message).toContain(`cannot drop the staging table ${STAGING}`);
+  });
 
   it('publishes a staging table that holds the rows the run staged', async () => {
     const fake = await staged();
@@ -474,13 +568,14 @@ describe('Databricks staged loads', () => {
     expect(fake.state.target.map((row) => row.id)).toEqual([1, 2, 3]);
   });
 
-  it('changes nothing when staging is already gone', async () => {
+  it('changes nothing when staging is already gone, and reports the rows the run staged', async () => {
     const fake = fakeDatabricks();
     await fake.destination.initialize();
     fake.statements.length = 0;
     expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(0);
-    expect(fake.statements).toHaveLength(1);
-    expect(fake.statements[0]).toContain('information_schema.columns');
+    expect((await fake.destination.publishStagedTable(unit({ rows: 3 }))).rowsAffected).toBe(3);
+    expect(fake.statements).toHaveLength(2);
+    expect(fake.statements.every((sql) => sql.includes('information_schema.columns'))).toBe(true);
   });
 
   it('gives staging the columns a later schema added to the target', async () => {
