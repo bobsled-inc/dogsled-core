@@ -59,20 +59,29 @@ Set `DOGSLED_MODEL_SPEC_CHECKPOINT_RUNNERS` to the absolute path of an ES module
 `CustomRunnerRegistry` as `customRunners`, and both this suite and the benchmark below connect
 through it. The module runs as test code, so point it only at code you trust.
 
-For BigQuery, use a service account with job access and write permissions on one
-pre-created test dataset. Source the impersonation guard for that account before
-running either suite. The guard exports `FC_BQ_GUARD=1` and the matching
-`BIGQUERY_PROJECT_ID`, `BIGQUERY_DATASET`, `BIGQUERY_LOCATION`,
-`BIGQUERY_IMPERSONATE_SERVICE_ACCOUNT`, and `BIGQUERY_IMPERSONATED_ADC_FILE`.
-It pins the SDK and CLI to that identity through `GOOGLE_APPLICATION_CREDENTIALS`
-and `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`.
+For BigQuery, impersonate a service account with job access to one project and
+write permissions on one pre-created test dataset. Set these variables before
+running either suite.
 
-Set `DOGSLED_MODEL_SPEC_BIGQUERY_CHECKPOINT=1`, set the integration and schema
-variables below to the guarded BigQuery connection and dataset, and supply a
-guarded factory for `bigquery` with `adc` auth in
-`DOGSLED_MODEL_SPEC_CHECKPOINT_RUNNERS`. The suite checks the runner's identity,
-uses randomly prefixed tables in that dataset, and drops only those tables.
-Run conformance and the benchmark separately.
+- Set `DOGSLED_MODEL_SPEC_BIGQUERY_CHECKPOINT=1` and `DOGSLED_MODEL_SPEC_BIGQUERY_GUARD=1`
+  to enable the suites.
+- Set `BIGQUERY_PROJECT_ID`, `BIGQUERY_DATASET`, and `BIGQUERY_LOCATION` to the test dataset's
+  project, name, and location.
+- Set both `BIGQUERY_IMPERSONATE_SERVICE_ACCOUNT` and
+  `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` to the test service account's email.
+  Set both `BIGQUERY_IMPERSONATED_ADC_FILE` and `GOOGLE_APPLICATION_CREDENTIALS` to the
+  path of its impersonated ADC configuration.
+- Set `DOGSLED_MODEL_SPEC_CHECKPOINT_INTEGRATION` to the path of a BigQuery integration
+  YAML file with `adc` auth and the matching connection settings. Set
+  `DOGSLED_MODEL_SPEC_CHECKPOINT_SCHEMA` to the dataset name.
+- Set `DOGSLED_MODEL_SPEC_CHECKPOINT_RUNNERS` to the path of an ES module that exports a
+  `customRunners` registry with a `bigquery` factory for `adc` auth. Have the factory
+  use the impersonated credentials.
+
+The suite checks the runner's identity, uses randomly prefixed tables in the test dataset,
+and drops only those tables. It reports the expected legacy provider contention count
+separately so you can distinguish it from capability skips. Run conformance and the benchmark
+separately. To run the BigQuery warehouse conformance suite, use:
 
 ```sh
 pnpm exec vitest run tests/integration/warehouse/bigquery-store-conformance.test.ts

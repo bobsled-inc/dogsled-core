@@ -1,4 +1,4 @@
-import { beforeAll, describe, it } from 'vitest';
+import { afterAll, beforeAll, describe, it } from 'vitest';
 import { publicationNames } from '../../../src/agentic/sql-publication-dialect.js';
 import { initPublication, sqlPublicationDb } from '../../../src/agentic/sql-publication-storage.js';
 import { digestAgenticState, type AgenticRunKey } from '../../../src/agentic/state.js';
@@ -22,6 +22,13 @@ const tableFor = (key: AgenticRunKey, suffix: 'c' | 'p') =>
 
 describe.skipIf(!enabled)('BigQuery', () => {
   beforeAll(() => verifyBigQueryCheckpointIdentity(dataset!), 120_000);
+  const contentionCases = new Set<string>();
+  afterAll(() => {
+    const cases = [...contentionCases].sort();
+    process.stderr.write(
+      `BigQuery warehouse conformance: ${cases.length} expected contention cases${cases.length ? ` (${cases.join(', ')})` : ''}\n`
+    );
+  });
 
   const scopes = new WeakMap<StoreHandle, ReturnType<typeof scopeBigQueryCheckpointTables>>();
   describeAgenticStoreConformance({
@@ -29,6 +36,7 @@ describe.skipIf(!enabled)('BigQuery', () => {
     timeoutMs: 600_000,
     expectedContention(operation, errors) {
       if (errors.length === 0 || !errors.every(bigQueryTableContention)) return undefined;
+      contentionCases.add(operation);
       return operation === 'lease_takeover'
         ? 'Expected BigQuery table contention while taking over an expired warehouse-store lease'
         : 'Expected BigQuery table contention while updating the shared warehouse cursor table';
