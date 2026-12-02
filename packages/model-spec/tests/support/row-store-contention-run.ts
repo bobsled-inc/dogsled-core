@@ -61,8 +61,9 @@ export interface ContentionRunResult {
 }
 
 const kindOf = (sql: string): string => {
-  if (/^\s*UPDATE\b[^;]*__dogsled_(?:agentic_runs|bq_checkpoint_header_)/i.test(sql))
+  if (/^\s*UPDATE\b[^;]*__dogsled_(?:agentic_runs|bq_checkpoint_header_)/i.test(sql)) {
     return 'header_update';
+  }
   if (/^\s*INSERT\b[^;]*__dogsled_agentic_rows/i.test(sql)) return 'row_insert';
   if (/^SELECT 1 AS held FROM .*checkpoint_header_/i.test(sql)) return 'confirm_read';
   return /^\s*(\w+)/.exec(sql)?.[1]?.toLowerCase() ?? 'other';

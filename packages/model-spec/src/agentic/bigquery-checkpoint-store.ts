@@ -96,6 +96,7 @@ export function createBigQueryCheckpointStore(
 
   return {
     limits,
+    expiresRuns: true,
     cursors: bigQueryCheckpointCursorStore(backend, signal),
     async acquire(rawKey) {
       throwIfCancelled(signal);

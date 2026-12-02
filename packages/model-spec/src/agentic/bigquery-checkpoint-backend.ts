@@ -45,8 +45,9 @@ export function isBigQueryCheckpointContention(error: unknown): boolean {
       /too many (?:table (?:update|dml) operations|dml statements outstanding)|could not serialize access|transaction is aborted due to concurrent update|rate limit exceeded/i.test(
         error.message
       )
-    )
+    ) {
       return true;
+    }
     const reasons = (error as { errors?: ({ reason?: unknown } | null)[] }).errors;
     if (Array.isArray(reasons) && reasons.some((item) => item?.reason === 'rateLimitExceeded')) {
       return true;
@@ -155,8 +156,9 @@ export function bigQueryCheckpointBackend(
                 columns[row.column_name] !== row.data_type ||
                 (row.column_default != null && row.column_default !== 'NULL')
             )
-          )
+          ) {
             throw agenticTableReplaced();
+          }
         }
       }, options.signal)
     );

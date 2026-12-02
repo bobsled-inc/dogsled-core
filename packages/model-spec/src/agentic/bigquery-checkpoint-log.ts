@@ -115,8 +115,9 @@ function parseLink(hash: string, row: Record<string, unknown>): BigQueryLogCommi
     !digest.test(summaryHash) ||
     typeof reclaimable !== 'boolean' ||
     typeof fence !== 'boolean'
-  )
+  ) {
     throw new AgenticStateError('corrupt');
+  }
   const epoch = bigQueryCheckpointInteger(row.epoch);
   const link = { parent, revision, epoch, head, reclaimable, summaryHash, fence };
   if (epoch === 0 || id !== commitId(hash, link)) throw new AgenticStateError('corrupt');
@@ -170,8 +171,9 @@ export async function readBigQueryCommit(db: PublicationDb, table: string, hash:
      FROM ${table} WHERE run_hash = ? AND kind = 'commit' LIMIT ${bounds.writes + 1}`,
     [hash]
   );
-  if (rows.length > bounds.writes)
+  if (rows.length > bounds.writes) {
     throw new AgenticStateError('limit', { reason: 'stored_rows_exceeded' });
+  }
   return latestBigQueryCommit(hash, rows);
 }
 

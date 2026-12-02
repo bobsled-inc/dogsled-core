@@ -42,8 +42,9 @@ export function bigQueryCheckpointRetention(
         typeof logHash !== 'string' ||
         !/^[a-f0-9]{64}$/.test(hash) ||
         !/^[a-f0-9-]{36}$/.test(logHash)
-      )
+      ) {
         continue;
+      }
 
       let epoch: number | undefined;
       try {
