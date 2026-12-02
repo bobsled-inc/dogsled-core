@@ -39,7 +39,7 @@ import { resolvePipelineEmbed } from './embed.js';
 import { createPipelineRedactor } from './redaction.js';
 import { prepareInvocationState, readInvocationState } from './invocation-state.js';
 import { resolveDefaultPipelineRunProject } from './resolve-project.js';
-import { prepareStagedRun, type StagedPipelineRun } from './staged-run.js';
+import { prepareStagedRun, validateStagedOptions, type StagedPipelineRun } from './staged-run.js';
 import { expandInputMatrix } from '../runner/config/input-matrix.js';
 
 import type { ProjectIndex } from '@bobsled-inc/project-index';
@@ -115,6 +115,7 @@ export async function runProjectPipeline(
   dependencies: RunProjectPipelineDependencies = {}
 ): Promise<RunProjectPipelineResult> {
   validateMaxRecords(options.maxRecords);
+  validateStagedOptions(options.staged);
   const declaredEnvNames = declaredHostEnvironmentNames(options.declaredEnvNames, options.env);
   const resolveDefault = (input: ResolvePipelineRunOptions) =>
     resolveDefaultPipelineRunProject(

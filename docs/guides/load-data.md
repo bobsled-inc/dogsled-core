@@ -315,7 +315,9 @@ state, a PostgreSQL `change_tracking` slot included, then moves only when publis
 saves it, for every kind of source. A staged run that stops for disk or time reports
 it in `result.errors` with the code `staging_disk_full` or `staging_deadline` and a
 message that says nothing was published. With several destinations, the run also stops
-when the capture of the extracted rows would leave less than 8 GB free.
+when the capture of the extracted rows would leave less than 8 GB free. `staged` takes
+`diskReserveBytes` to change that reserve for every loader and for the capture, for
+example to fit a machine whose temp folder is small.
 
 ## Check loaded data
 
