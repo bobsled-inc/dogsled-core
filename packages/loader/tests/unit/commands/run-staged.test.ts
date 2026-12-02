@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Readable } from 'node:stream';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { runDatabaseLoader, runFileLoader } from '../../../src/commands/run.js';
 import { parseStagedDeadline, resolveStagedRunOptions } from '../../../src/commands/run-options.js';
@@ -359,6 +359,15 @@ describe('staged database loads', () => {
       createDatabaseDestination: () => warehouse,
       stderr: new BufferingWritable(),
     });
+
+  it('prepares a staging table once for each SCHEMA message', async () => {
+    const warehouse = new StagingWarehouse();
+    const prepareStagingTable = vi.spyOn(warehouse, 'prepareStagingTable');
+
+    await load(warehouse, [schema('orders'), record('orders', 1)]);
+
+    expect(prepareStagingTable).toHaveBeenCalledTimes(1);
+  });
 
   it('keeps a failed attempt out of the target, and a rerun publishes each row once', async () => {
     const warehouse = new StagingWarehouse();
