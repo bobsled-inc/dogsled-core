@@ -323,8 +323,10 @@ drifted Snowflake target is the exception (below). If the warehouse cannot say w
 publish committed, and staging still holds rows or cannot be read, the publish fails, and
 the next run may load the same rows again. BigQuery cancels a publish script that still
 runs when the publish has waited for it as long as the attempt allows, so a script cannot
-commit after its publish has failed. That wait is the time left before `--staged-deadline`,
-less ten minutes, and never under ten minutes; with no deadline it is thirty minutes.
+commit after its publish has failed. The loader works that wait out when it starts to
+wait: the time left then before `--staged-deadline`, less ten minutes, and never under
+ten minutes; with no deadline it is thirty minutes. A table whose job fails late in the
+run gets only the time that is left.
 
 - **BigQuery.** The staging table takes the stream's columns but no partitions, so a
   staging load never meets the limit of 4,000 changed partitions per job, and it

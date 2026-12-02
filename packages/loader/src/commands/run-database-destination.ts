@@ -47,8 +47,11 @@ export interface CreateDatabaseDestinationOptions {
   destinationWarehouse?: string;
   /** How long a statement may wait for its reply, in ms. Only ClickHouse takes it. */
   requestTimeoutMs?: number;
-  /** How long a failed publish waits for its job before it cancels it, in ms. BigQuery only. */
-  publishWaitMs?: number;
+  /**
+   * When the attempt must have published by. It bounds how long a failed publish waits for its
+   * job before it cancels it. BigQuery only.
+   */
+  publishDeadlineAt?: Date;
 }
 
 function validateSnowflakeWorkloadIdentityConflicts(
@@ -337,7 +340,7 @@ export async function createDefaultDatabaseDestination(
       gcsStagingPrefix: config.gcsStagingPrefix,
       tempDir: options?.tempDir,
       logger: options?.logger,
-      publishWaitMs: options?.publishWaitMs,
+      publishDeadlineAt: options?.publishDeadlineAt,
     });
   }
 

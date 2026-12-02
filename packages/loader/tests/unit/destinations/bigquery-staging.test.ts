@@ -62,8 +62,9 @@ function fakeBigQuery(
     /**
      * Polling the job that a send returned fails with this error. `applied: false` means the job
      * never started, so BigQuery has no such job; otherwise the job exists and runs the script.
+     * `afterMs` is how long the poll runs before it fails, as a poll that fails late does.
      */
-    pollError?: { error: Error; applied: boolean };
+    pollError?: { error: Error; applied: boolean; afterMs?: number };
     /**
      * When a script that BigQuery accepted runs: at once (default), when its job is first polled,
      * or once its metadata has said `RUNNING` this many times.
@@ -80,12 +81,16 @@ function fakeBigQuery(
     location?: string;
     /** Looking a job up answers 404, though the job exists, as it does in the wrong location. */
     lookupsNotFound?: boolean;
-    /** How long the destination waits for a publish job before it cancels it, in ms. */
-    publishWaitMs?: number;
+    /** The deadline that bounds how long the destination waits for a publish job. */
+    publishDeadlineAt?: Date;
+    /** Each look at a job takes this long, in ms. */
+    lookTakesMs?: number;
     /** Asking BigQuery to cancel a job fails. */
     cancelFails?: boolean;
     /** The script commits as the cancel arrives, so the job ends without an error. */
     cancelTooLate?: boolean;
+    /** The script commits as the cancel arrives, and the job still ends as `stopped`. */
+    stoppedAfterCommit?: boolean;
     /** A cancelled job takes this many looks to end. */
     cancelTakes?: number;
     logger?: LoaderLogger;
@@ -168,6 +173,15 @@ function fakeBigQuery(
     executions.count += 1;
     runScript(scriptJob.query, scriptJob.params);
   };
+  /** The transaction commits, and the job still ends as `stopped`, as BigQuery may report it. */
+  const commitThenStop = (scriptJob: ScriptJob) => {
+    if (scriptJob.state === 'DONE') return;
+    executions.count += 1;
+    runScript(scriptJob.query, scriptJob.params);
+    scriptJob.state = 'DONE';
+    scriptJob.error = 'Job execution was cancelled: User requested cancellation';
+    scriptJob.errorReason = 'stopped';
+  };
   /** BigQuery stops the job and rolls its transaction back, so the script never runs. */
   const cancelNow = (scriptJob: ScriptJob) => {
     scriptJob.cancelLooks = undefined;
@@ -179,13 +193,19 @@ function fakeBigQuery(
   /** What a client holds for a publish job; a job that BigQuery never made answers 404. */
   const scriptHandle = (scriptJob: ScriptJob | undefined): BigQueryJobLike => ({
     getQueryResults: async () => {
-      if (options.pollError) throw options.pollError.error;
+      if (options.pollError) {
+        const { afterMs, error } = options.pollError;
+        if (afterMs) await new Promise((resolve) => setTimeout(resolve, afterMs));
+        throw error;
+      }
       if (scriptJob === undefined) throw notFound();
       if (options.scriptRuns === 'at poll') finish(scriptJob);
       if (scriptJob.error !== undefined) throw new Error(scriptJob.error);
       return [[]];
     },
     getMetadata: async () => {
+      const { lookTakesMs } = options;
+      if (lookTakesMs) await new Promise((resolve) => setTimeout(resolve, lookTakesMs));
       if (options.metadataFails) throw new Error('metadata unreachable');
       if (scriptJob === undefined) throw notFound();
       scriptJob.metadataCalls += 1;
@@ -218,6 +238,7 @@ function fakeBigQuery(
       cancels.count += 1;
       if (scriptJob.state === 'DONE') return [{}];
       if (options.cancelTooLate) finish(scriptJob);
+      else if (options.stoppedAfterCommit) commitThenStop(scriptJob);
       else if ((options.cancelTakes ?? 0) > 0) scriptJob.cancelLooks = options.cancelTakes;
       else cancelNow(scriptJob);
       return [{}];
@@ -339,7 +360,7 @@ function fakeBigQuery(
     datasetId: 'ds',
     client,
     stagingFormat: 'jsonl',
-    ...(options.publishWaitMs !== undefined ? { publishWaitMs: options.publishWaitMs } : {}),
+    ...(options.publishDeadlineAt ? { publishDeadlineAt: options.publishDeadlineAt } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   return {
@@ -372,6 +393,17 @@ const unit = (overrides: Partial<StagedTablePublish> = {}): StagedTablePublish =
   created: true,
   ...overrides,
 });
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+/**
+ * The fake clock starts here. A publish takes its wait from the clock, so a test fakes `Date`
+ * as well as the timers, and the wait ends when the fake time says it does.
+ */
+const CLOCK_START = Date.parse('2026-12-01T12:00:00Z');
+function useFakeClock(): void {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: CLOCK_START });
+}
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -539,7 +571,7 @@ describe('BigQuery staged loads', () => {
   });
 
   it('retries a transaction BigQuery cancelled for a concurrent update, under a new job ID', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const fake = fakeBigQuery({ abortScripts: 1 });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
@@ -565,7 +597,7 @@ describe('BigQuery staged loads', () => {
   ])(
     'runs the script once when BigQuery ran it but its reply was lost, for $name',
     async ({ strategy, replace, target }) => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      useFakeClock();
       const fake = fakeBigQuery({ lostReplies: 1, targetRows: 5 });
       fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
       const publishing = fake.destination.publishStagedTable(
@@ -584,7 +616,7 @@ describe('BigQuery staged loads', () => {
   );
 
   it('waits on the job that a resend finds still running, so the script runs once', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const fake = fakeBigQuery({ lostReplies: 1, scriptRuns: 'at poll', targetRows: 5 });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
@@ -597,7 +629,7 @@ describe('BigQuery staged loads', () => {
   });
 
   it('still moves the rows once when a resent script runs as a second job', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     // A client that took no job ID from the send: the IF in the script is the second line.
     const fake = fakeBigQuery({ lostReplies: 1, ignoreJobIds: true, targetRows: 5 });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
@@ -609,7 +641,7 @@ describe('BigQuery staged loads', () => {
   });
 
   it('waits for a script that still runs when polling it fails, and does not fail a publish that then commits', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
       scriptRuns: 2,
@@ -652,7 +684,7 @@ describe('BigQuery staged loads', () => {
   });
 
   it('reads staging when BigQuery cannot say how the job ended, and counts empty staging as published', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
       metadataFails: true,
@@ -665,7 +697,7 @@ describe('BigQuery staged loads', () => {
   });
 
   it('fails with its own error when neither the job nor staging can be read again', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const { logger, warn } = fakeLogger();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
@@ -685,7 +717,7 @@ describe('BigQuery staged loads', () => {
   });
 
   it('looks the job up in the location of the staging table, though none is configured', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const fake = fakeBigQuery({ location: 'us-central1', lostReplies: 1, targetRows: 5 });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
@@ -716,7 +748,7 @@ describe('BigQuery staged loads', () => {
   });
 
   it('cancels a script that still runs after the wait, so it cannot commit after the publish failed', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
       scriptRuns: 1_000_000,
@@ -724,7 +756,7 @@ describe('BigQuery staged loads', () => {
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
     const failure = expect(publishing).rejects.toThrow(
-      /still ran after 30 minutes, so it was cancelled and nothing was published/
+      /still ran after 30 minutes of waiting, so it was cancelled and nothing was published/
     );
     await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 10_000);
     await failure;
@@ -735,44 +767,110 @@ describe('BigQuery staged loads', () => {
     expect(fake.queries.some((entry) => entry.query.startsWith('DROP TABLE'))).toBe(false);
   });
 
-  it('waits as long as it is told before it cancels a job that still runs', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  it('waits thirty minutes from the start of the wait, not from the start of the publish, with no deadline', async () => {
+    useFakeClock();
     const fake = fakeBigQuery({
-      pollError: { error: new Error('job lookup failed'), applied: true },
+      pollError: { error: new Error('job lookup failed'), applied: true, afterMs: HOUR },
       scriptRuns: 1_000_000,
-      publishWaitMs: 15 * 60_000,
     });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
-    const failure = expect(publishing).rejects.toThrow(
-      /still ran after 15 minutes, so it was cancelled and nothing was published/
-    );
-    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    const failure = expect(publishing).rejects.toThrow(/still ran after 30 minutes of waiting/);
+    // The poll failed an hour in, and the wait began then.
+    await vi.advanceTimersByTimeAsync(HOUR + 29 * MINUTE);
     expect(fake.cancels.count).toBe(0);
-    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
     await failure;
     expect(fake.cancels.count).toBe(1);
     expect(fake.executions.count).toBe(0);
   });
 
-  it('waits thirty minutes before it cancels a job, when it is told nothing', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  it('waits for the time left before the deadline, less ten minutes', async () => {
+    useFakeClock();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
       scriptRuns: 1_000_000,
+      publishDeadlineAt: new Date(CLOCK_START + 25 * MINUTE),
     });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
-    const failure = expect(publishing).rejects.toThrow(/was cancelled and nothing was published/);
-    await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS - 60_000);
+    const failure = expect(publishing).rejects.toThrow(
+      /still ran after 15 minutes of waiting, so it was cancelled and nothing was published/
+    );
+    await vi.advanceTimersByTimeAsync(14 * MINUTE);
     expect(fake.cancels.count).toBe(0);
-    await vi.advanceTimersByTimeAsync(70_000);
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    await failure;
+    expect(fake.cancels.count).toBe(1);
+    expect(fake.executions.count).toBe(0);
+  });
+
+  it('gives a job whose poll fails late only the time left before a far deadline', async () => {
+    useFakeClock();
+    // The deadline is three hours off and the poll fails after two. Worked out when the publish
+    // began, the wait would be 2 h 50 min from the failure, and the cancel would come at 4 h 50.
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true, afterMs: 2 * HOUR },
+      scriptRuns: 1_000_000,
+      publishDeadlineAt: new Date(CLOCK_START + 3 * HOUR),
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    const failure = expect(publishing).rejects.toThrow(
+      /still ran after 50 minutes of waiting, so it was cancelled and nothing was published/
+    );
+    await vi.advanceTimersByTimeAsync(2 * HOUR + 49 * MINUTE);
+    expect(fake.cancels.count).toBe(0);
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    await failure;
+    // The cancel came at the deadline less ten minutes (2 h 50), and not at 4 h 50.
+    expect(fake.cancels.count).toBe(1);
+    expect(fake.executions.count).toBe(0);
+    expect(fake.staged.rows).toBe(3);
+  });
+
+  it.each([
+    { name: 'already past', offset: -60 * MINUTE },
+    { name: 'less than the margin away', offset: 5 * MINUTE },
+  ])('waits ten minutes at least, when the deadline is $name', async ({ offset }) => {
+    useFakeClock();
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+      scriptRuns: 1_000_000,
+      publishDeadlineAt: new Date(CLOCK_START + offset),
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    const failure = expect(publishing).rejects.toThrow(/still ran after 10 minutes of waiting/);
+    await vi.advanceTimersByTimeAsync(9 * MINUTE);
+    expect(fake.cancels.count).toBe(0);
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    await failure;
+    expect(fake.cancels.count).toBe(1);
+    expect(fake.executions.count).toBe(0);
+  });
+
+  it('ends the wait by the clock, though each look takes time', async () => {
+    useFakeClock();
+    // A look takes twenty seconds and the pause is five. A count of 360 looks, which is thirty
+    // minutes of pauses, would end at two and a half hours.
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+      scriptRuns: 1_000_000,
+      lookTakesMs: 20_000,
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    const failure = expect(publishing).rejects.toThrow(/still ran after 30 minutes of waiting/);
+    await vi.advanceTimersByTimeAsync(29 * MINUTE);
+    expect(fake.cancels.count).toBe(0);
+    await vi.advanceTimersByTimeAsync(3 * MINUTE);
     await failure;
     expect(fake.cancels.count).toBe(1);
   });
 
   it('counts a script as committed when the cancel arrives after it committed', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
       scriptRuns: 1_000_000,
@@ -788,8 +886,27 @@ describe('BigQuery staged loads', () => {
     expect(fake.queries.at(-1)?.query).toBe(`DROP TABLE IF EXISTS \`ds\`.\`${STAGING}\``);
   });
 
+  it('counts a job that ends as stopped after its transaction committed as published', async () => {
+    useFakeClock();
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+      scriptRuns: 1_000_000,
+      stoppedAfterCommit: true,
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 10_000);
+    // BigQuery ended the job as `stopped`, but the transaction had committed and emptied staging.
+    expect((await publishing).rowsAffected).toBe(3);
+    expect(fake.cancels.count).toBe(1);
+    expect(fake.executions.count).toBe(1);
+    expect(fake.warehouse.target).toBe(8);
+    expect(fake.staged.rows).toBe(0);
+    expect(fake.queries.at(-1)?.query).toBe(`DROP TABLE IF EXISTS \`ds\`.\`${STAGING}\``);
+  });
+
   it('waits for a cancelled job to end before it says that nothing was published', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
       scriptRuns: 1_000_000,
@@ -808,7 +925,7 @@ describe('BigQuery staged loads', () => {
   });
 
   it('fails with its own error, after reading staging, when BigQuery refuses the cancel', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    useFakeClock();
     const { logger, warn } = fakeLogger();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
