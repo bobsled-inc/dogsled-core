@@ -323,7 +323,7 @@ publish committed, and staging still holds rows or cannot be read, the publish f
 the next run may load the same rows again. BigQuery requests cancellation when a job
 continues past the wait. If the loader cannot confirm how the job ended or observe
 staging drained, the failure includes the job ID and location for reconciliation.
-Check the job before retrying or discarding staging. The loader works that wait out when it starts to
+Check the job before retrying or discarding staging. The pipeline retains staging for reconciliation. The loader works that wait out when it starts to
 wait: the time left then before `--staged-deadline`, less ten minutes, and never under
 ten minutes; with no deadline it is thirty minutes. A table whose job fails late in the
 run gets only the time that is left.

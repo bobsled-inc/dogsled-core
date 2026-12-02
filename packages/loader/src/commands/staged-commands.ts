@@ -55,7 +55,7 @@ export interface PublishStagedLoadOptions {
   gate?: PublishGate;
   /** Why the gate closed, for the END line. */
   stopReason?: () => string | undefined;
-  /** When the attempt must have published by. It bounds how long a publish waits for a job. */
+  /** The deadline used to calculate the wait for a publish job. */
   deadlineAt?: Date;
 }
 

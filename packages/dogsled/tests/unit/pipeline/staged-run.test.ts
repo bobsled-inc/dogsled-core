@@ -100,7 +100,12 @@ interface Spawned {
 }
 
 /** A publish child: waits for its first lease, publishes one unit per lease line until STOP. */
-function publishChild(spawned: Spawned, units: string[], gone: string[] = []): ChildProcess {
+function publishChild(
+  spawned: Spawned,
+  units: string[],
+  gone: string[],
+  unresolved = false
+): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -113,11 +118,27 @@ function publishChild(spawned: Spawned, units: string[], gone: string[] = []): C
   let left = [...units];
   let done = 0;
   const end = (status: string) => {
-    write({ type: 'END', status, done, failed: 0, left: left.length });
+    write({ type: 'END', status, done, failed: unresolved ? 1 : 0, left: left.length });
     stdout.end();
     (child.stderr as PassThrough).end();
     setImmediate(() => child.emit('close', status === 'complete' ? 0 : 1, null));
   };
+  if (unresolved) {
+    setImmediate(() => {
+      const unit = left.shift();
+      write({ type: 'START', unit, stream: 'items' });
+      write({
+        type: 'FAIL',
+        unit,
+        stream: 'items',
+        outcome: 'unknown',
+        jobId: 'dogsled-publish-example',
+        error: 'BigQuery publish outcome is unknown for job dogsled-publish-example.',
+      });
+      end('failed');
+    });
+    return child;
+  }
   const publishNext = () => {
     const unit = left.shift();
     if (!unit) return;
@@ -226,6 +247,7 @@ function harness(
     hangingExtract?: boolean;
     /** Units whose DONE line says the destination found no staging table. */
     gone?: string[];
+    unresolved?: boolean;
   } = {}
 ) {
   const spawned: Spawned[] = [];
@@ -247,7 +269,12 @@ function harness(
     const entry: Spawned = { kind, args: [...args], stdinLines: [], env: spawnOptions?.env };
     spawned.push(entry);
     if (kind === 'publish') {
-      return publishChild(entry, options.units ?? ['file:a', 'file:b'], options.gone ?? []);
+      return publishChild(
+        entry,
+        options.units ?? ['file:a', 'file:b'],
+        options.gone ?? [],
+        options.unresolved
+      );
     }
     if (kind === 'extract') {
       const held = argValue(args, '--staged-state');
@@ -407,6 +434,30 @@ describe('staged runs through runProjectPipeline', () => {
     expect(publish.stdinLines.map((line) => JSON.parse(line).type)).toEqual(['LEASE', 'STOP']);
     expect(spawned.some((entry) => entry.kind === 'discard')).toBe(true);
     expect(spawned.some((entry) => entry.kind === 'commit')).toBe(false);
+  });
+
+  it('retains the staging directory and job diagnostic when publish is unresolved', async () => {
+    const unit = 'table:public.orders';
+    const { spawned, spawn } = harness({ units: [unit], unresolved: true });
+    const result = await run(makeProject(LANDING, ['landing']), spawn);
+    const load = spawned.find((entry) => entry.kind === 'run')!;
+    const root = path.dirname(flag(load.args, '--staged-dir')!);
+    try {
+      const outcome = await result.staged!.publish().done;
+      expect(outcome).toMatchObject({
+        status: 'failed',
+        failed: [],
+        unknown: [{ destination: 'default', unit }],
+      });
+      expect(outcome.errors).toContain(
+        'BigQuery publish outcome is unknown for job dogsled-publish-example.'
+      );
+      expect(outcome.errors).toContain(`Staging retained in ${root} for recovery.`);
+      expect(spawned.some((entry) => entry.kind === 'discard')).toBe(false);
+      expect(fs.existsSync(root)).toBe(true);
+    } finally {
+      fs.rmSync(root, { force: true, recursive: true });
+    }
   });
 
   it('discards a run that failed before it returns, and hands back no handle', async () => {
