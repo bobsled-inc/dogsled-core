@@ -81,7 +81,9 @@ export function snowflakeStagingColumns(
  * The rows a COPY INTO loaded: the sum of `rows_loaded` over its result, which has one row per
  * file. The driver's own count is of updated rows, which a COPY is not, so it cannot be trusted
  * to say how many rows a COPY loaded. A COPY that found no file to load answers with its status
- * alone, and loaded none.
+ * alone, and loaded none. Both keys are read in any case. A COPY that the loader sends again after
+ * a lost reply finds its file loaded already, or purged, and so counts none, which leaves the
+ * manifest's count short.
  */
 export function copyLoadedRows(result: SnowflakeStatementResult): number {
   let total = 0;
@@ -97,7 +99,9 @@ export function copyLoadedRows(result: SnowflakeStatementResult): number {
     }
   }
   if (listed) return total;
-  const status = result.getRows()[0]?.['status'];
+  const first: Record<string, unknown> = result.getRows()[0] ?? {};
+  const statusKey = Object.keys(first).find((key) => key.toLowerCase() === 'status');
+  const status = statusKey === undefined ? undefined : first[statusKey];
   if (typeof status === 'string' && /0 files processed/i.test(status)) return 0;
   return result.getAffectedRows();
 }

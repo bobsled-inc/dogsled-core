@@ -338,8 +338,10 @@ runs after ten minutes, so a script cannot commit after its publish has failed.
   replaces the target at publish with `CREATE OR REPLACE ... COPY GRANTS`, not when the
   run starts, and a failed drop of staging after that replace fails the publish, because
   the replace leaves staging full. Publish counts staging first and refuses a count that
-  is not the run's. A staged load refuses `--reconcile-schema`, which changes the target
-  before publish.
+  is not the run's. A `COPY` that the loader sends again after a lost reply finds its file
+  loaded already, or purged, and counts no rows, so the run's count is short and publish
+  refuses the table until a discard and a rerun. A staged load refuses `--reconcile-schema`,
+  which changes the target before publish.
 
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's
