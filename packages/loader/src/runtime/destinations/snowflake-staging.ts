@@ -8,10 +8,14 @@
  * drifted replaces the target instead, with one CREATE OR REPLACE ... COPY GRANTS AS SELECT; a
  * retry repeats it with the same result. DDL commits on its own in Snowflake, so staging is
  * dropped after the commit, and a drop that fails is logged and ignored. A publish that fails
- * after it sent COMMIT reads staging again: empty staging means the commit applied.
+ * after it sent COMMIT reads staging again: empty staging means the commit applied. A replaced
+ * target leaves staging full, so its drop is strict. Before it publishes, a table's staging is
+ * counted: none means an earlier publish moved the rows, the run's count means publish, and any
+ * other count (a file loaded twice, rows of an earlier try) is refused.
  */
 
 import {
+  assertStagedRows,
   buildClusterColumns,
   sanitizeSchemaName,
   sanitizeTableName,
@@ -38,7 +42,7 @@ import type {
   StagingPrepared,
   StagingTableRef,
 } from './database.js';
-import type { SnowflakeConnectionLike } from './snowflake.js';
+import type { SnowflakeConnectionLike, SnowflakeStatementResult } from './snowflake.js';
 
 /** Snowflake identifiers hold up to 255 characters. */
 export const SNOWFLAKE_MAX_TABLE_NAME_LENGTH = 255;
@@ -71,6 +75,31 @@ export function snowflakeStagingColumns(
     [SYSTEM_COLUMNS.TIME_EXTRACTED.toUpperCase(), 'TIMESTAMP_TZ'],
     [SYSTEM_COLUMNS.LOADED_AT.toUpperCase(), 'TIMESTAMP_TZ'],
   ]);
+}
+
+/**
+ * The rows a COPY INTO loaded: the sum of `rows_loaded` over its result, which has one row per
+ * file. The driver's own count is of updated rows, which a COPY is not, so it cannot be trusted
+ * to say how many rows a COPY loaded. A COPY that found no file to load answers with its status
+ * alone, and loaded none.
+ */
+export function copyLoadedRows(result: SnowflakeStatementResult): number {
+  let total = 0;
+  let listed = false;
+  for (const row of result.getRows()) {
+    for (const [key, value] of Object.entries(row)) {
+      if (key.toLowerCase() !== 'rows_loaded') continue;
+      const count = Number(value);
+      if (Number.isFinite(count)) {
+        total += count;
+        listed = true;
+      }
+    }
+  }
+  if (listed) return total;
+  const status = result.getRows()[0]?.['status'];
+  if (typeof status === 'string' && /0 files processed/i.test(status)) return 0;
+  return result.getAffectedRows();
 }
 
 /** Quote a stored column name exactly as Snowflake holds it. */
@@ -269,7 +298,7 @@ export class SnowflakeStagingDestination
         }),
       this.retryOpts('copy_into_staging')
     );
-    return { rowsAffected: result.getAffectedRows() };
+    return { rowsAffected: copyLoadedRows(result) };
   }
 
   /**
@@ -359,7 +388,7 @@ export class SnowflakeStagingDestination
       unit.stagingSchema.toUpperCase(),
       unit.staging.toUpperCase()
     );
-    if (stagingColumns.length === 0) return { rowsAffected: 0 };
+    if (stagingColumns.length === 0) return { rowsAffected: unit.rows ?? 0 };
     const assertOwned = async (): Promise<void> => {
       if (marker === undefined) return;
       await this.assertTableOwnership(conn, target, targetSchema, targetTable, marker);
@@ -370,9 +399,10 @@ export class SnowflakeStagingDestination
       const counted = await run(`SELECT COUNT(*) AS STAGED FROM ${staging}`);
       return Number(counted.getRows()[0]?.['STAGED'] ?? 0);
     };
-    // A drop that fails after the work must not fail the publish: a unit that reports failure
-    // makes the host discard the run and keep its cursor, and the next run loads the rows again.
-    const dropStaging = async (): Promise<void> => {
+    // After the commit the transaction has emptied staging, so a drop that fails must not fail the
+    // publish: a unit that reports failure makes the host discard the run and keep its cursor, and
+    // the next run loads the rows again.
+    const dropStagingAfterCommit = async (): Promise<void> => {
       try {
         await run(`DROP TABLE IF EXISTS ${staging}`);
       } catch (error) {
@@ -384,11 +414,15 @@ export class SnowflakeStagingDestination
     };
 
     if (unit.replaceTarget) {
+      // The replace never empties staging, so its drop is strict: a failed drop fails the unit,
+      // the host discards the run, and a later publish of this folder cannot run the replace again
+      // and put the staged rows back over newer ones. A failed full refresh is harmless.
       const staged = await countStaged();
       if (staged === 0) {
-        await dropStaging();
-        return { rowsAffected: 0 };
+        await run(`DROP TABLE IF EXISTS ${staging}`);
+        return { rowsAffected: unit.rows ?? 0 };
       }
+      assertStagedRows(unit, staged);
       await assertOwned();
       await run(
         buildSnowflakeReplaceTargetSql({
@@ -403,7 +437,7 @@ export class SnowflakeStagingDestination
           `ALTER TABLE ${target} CLUSTER BY (${unit.replaceTarget.clusterBy.map(quoteSnowflakeIdentifier).join(', ')})`
         );
       }
-      await dropStaging();
+      await run(`DROP TABLE IF EXISTS ${staging}`);
       return { rowsAffected: staged };
     }
 
@@ -412,6 +446,7 @@ export class SnowflakeStagingDestination
     try {
       staged = await countStaged();
       if (staged > 0) {
+        assertStagedRows(unit, staged);
         progress.staged = staged;
         await assertOwned();
         const fullRefresh = unit.strategy === 'full_refresh';
@@ -444,8 +479,8 @@ export class SnowflakeStagingDestination
       await run('ROLLBACK').catch(() => undefined);
       throw this.sanitizeError(error);
     }
-    await dropStaging();
-    return { rowsAffected: staged };
+    await dropStagingAfterCommit();
+    return { rowsAffected: staged > 0 ? staged : (unit.rows ?? 0) };
   }
 
   async dropStagingTable(ref: Pick<StagingTableRef, 'stagingSchema' | 'staging'>): Promise<void> {

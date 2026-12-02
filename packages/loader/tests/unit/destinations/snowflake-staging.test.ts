@@ -6,7 +6,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { StagingNotPermittedError } from '../../../src/runtime/destinations/database.js';
 import { SnowflakeDestination } from '../../../src/runtime/destinations/snowflake.js';
-import { SnowflakeStagingDestination } from '../../../src/runtime/destinations/snowflake-staging.js';
+import {
+  copyLoadedRows,
+  SnowflakeStagingDestination,
+} from '../../../src/runtime/destinations/snowflake-staging.js';
 
 import type { StagedTablePublish } from '../../../src/runtime/destinations/database.js';
 import type {
@@ -39,6 +42,8 @@ function fakeSnowflake(
     failDrop?: boolean;
     /** Connections from this index on answer every statement with an error. */
     unreachableFrom?: number;
+    /** What a COPY INTO answers: one row per file loaded, or the status of a COPY with no file. */
+    copyResult?: 'files' | 'no files';
     /** Build the base class, to compare what the staging class asks for. */
     plain?: boolean;
     logger?: LoaderLogger;
@@ -79,7 +84,17 @@ function fakeSnowflake(
       }
       state.staging = [...STAGED_COLUMNS];
     }
-    if (sql.startsWith('COPY INTO')) return result([], 3);
+    if (sql.startsWith('COPY INTO')) {
+      if (options.copyResult === 'files') {
+        return result([
+          { file: 'orders-1.jsonl', status: 'LOADED', rows_parsed: 3, rows_loaded: 3 },
+        ]);
+      }
+      if (options.copyResult === 'no files') {
+        return result([{ status: 'Copy executed with 0 files processed.' }], 1);
+      }
+      return result([], 3);
+    }
     if (sql.startsWith('INSERT') && options.failInsert) throw new Error('insert failed');
     if (sql === 'BEGIN') atBegin = state.staged;
     if (sql === 'ROLLBACK') state.staged = atBegin;
@@ -313,27 +328,34 @@ describe('Snowflake staged loads', () => {
     expect(fake.allSql().filter((sql) => sql.startsWith('INSERT OVERWRITE'))).toHaveLength(1);
   });
 
-  const dropCases: Array<{ name: string; overrides: Partial<StagedTablePublish> }> = [
-    { name: 'a transaction', overrides: {} },
-    {
-      name: 'a replaced target',
-      overrides: { strategy: 'full_refresh', replaceTarget: { clusterBy: [] } },
-    },
-  ];
-  it.each(dropCases)(
-    'does not fail a publish of $name when dropping staging fails',
-    async ({ overrides }) => {
-      const { logger, warn } = fakeLogger();
-      const fake = fakeSnowflake({ failDrop: true, logger });
-      await fake.destination.initialize();
-      fake.state.staging = [...STAGED_COLUMNS];
-      expect((await fake.destination.publishStagedTable(unit(overrides))).rowsAffected).toBe(3);
-      expect(warn).toHaveBeenCalledWith(
-        'staging_table_drop_failed',
-        expect.objectContaining({ table: STAGING })
-      );
-    }
-  );
+  it('does not fail a publish that committed when dropping staging fails', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeSnowflake({ failDrop: true, logger });
+    await fake.destination.initialize();
+    fake.state.staging = [...STAGED_COLUMNS];
+    expect((await fake.destination.publishStagedTable(unit())).rowsAffected).toBe(3);
+    expect(warn).toHaveBeenCalledWith(
+      'staging_table_drop_failed',
+      expect.objectContaining({ table: STAGING })
+    );
+  });
+
+  it('fails a replace of the target when dropping staging fails, and keeps staging', async () => {
+    // The replace never empties staging. Reported as a success with staging left full, it would
+    // let a later publish of this folder run the replace again and put the old rows back over
+    // newer ones. A failed full refresh is harmless: the host discards the run and tries again.
+    const { logger, warn } = fakeLogger();
+    const fake = fakeSnowflake({ failDrop: true, logger });
+    await fake.destination.initialize();
+    fake.state.staging = [...STAGED_COLUMNS];
+    await expect(
+      fake.destination.publishStagedTable(
+        unit({ strategy: 'full_refresh', replaceTarget: { clusterBy: [] } })
+      )
+    ).rejects.toThrow('drop failed');
+    expect(fake.state.staging).toEqual(STAGED_COLUMNS);
+    expect(warn).not.toHaveBeenCalledWith('staging_table_drop_failed', expect.anything());
+  });
 
   it('counts a COMMIT whose reply was lost as published when staging is empty', async () => {
     const fake = fakeSnowflake({ loseCommit: 'applied' });
@@ -369,6 +391,90 @@ describe('Snowflake staged loads', () => {
     expect(warn).toHaveBeenCalledWith(
       'publish_recheck_failed',
       expect.objectContaining({ error: 'unreachable' })
+    );
+  });
+
+  const guarded: Array<{ name: string; overrides: Partial<StagedTablePublish> }> = [
+    { name: 'a transaction', overrides: {} },
+    {
+      name: 'a replaced target',
+      overrides: { strategy: 'full_refresh', replaceTarget: { clusterBy: [] } },
+    },
+  ];
+
+  it.each(guarded)(
+    'refuses a staging table that holds more rows than the run staged, for $name',
+    async ({ overrides }) => {
+      const fake = fakeSnowflake();
+      await fake.destination.initialize();
+      fake.state.staging = [...STAGED_COLUMNS];
+      fake.state.staged = 6;
+      await expect(
+        fake.destination.publishStagedTable(unit({ ...overrides, rows: 3 }))
+      ).rejects.toThrow(/holds 6 rows, but the run staged 3, so nothing was published/);
+      const statements = fake.allSql();
+      expect(statements.some((sql) => /^(INSERT|CREATE OR REPLACE)/.test(sql))).toBe(false);
+      expect(statements).not.toContain('COMMIT');
+      // Nothing moved, so staging stays for a discard.
+      expect(fake.state.staging).toEqual(STAGED_COLUMNS);
+    }
+  );
+
+  it.each(guarded)(
+    'publishes a staging table that holds the rows the run staged, for $name',
+    async ({ overrides }) => {
+      const fake = fakeSnowflake();
+      await fake.destination.initialize();
+      fake.state.staging = [...STAGED_COLUMNS];
+      const published = await fake.destination.publishStagedTable(unit({ ...overrides, rows: 3 }));
+      expect(published.rowsAffected).toBe(3);
+      expect(fake.state.staging).toBeUndefined();
+    }
+  );
+
+  it('reports the rows the run staged when staging is already empty, and moves nothing', async () => {
+    const fake = fakeSnowflake();
+    await fake.destination.initialize();
+    fake.state.staging = [...STAGED_COLUMNS];
+    fake.state.staged = 0;
+    const published = await fake.destination.publishStagedTable(
+      unit({ strategy: 'full_refresh', rows: 3 })
+    );
+    expect(published.rowsAffected).toBe(3);
+    expect(fake.allSql().some((sql) => sql.startsWith('INSERT'))).toBe(false);
+  });
+
+  it('counts the rows of a COPY from the files it loaded, not from the updated rows', async () => {
+    const fake = fakeSnowflake({ copyResult: 'files' });
+    await fake.destination.initialize();
+    await fake.destination.prepareStagingTable(ref, columns);
+    expect((await fake.destination.loadStagingFile(ref, flushedFile(), columns)).rowsAffected).toBe(
+      3
+    );
+  });
+
+  it('counts no rows for a COPY that found no file to load', async () => {
+    const fake = fakeSnowflake({ copyResult: 'no files' });
+    await fake.destination.initialize();
+    await fake.destination.prepareStagingTable(ref, columns);
+    expect((await fake.destination.loadStagingFile(ref, flushedFile(), columns)).rowsAffected).toBe(
+      0
+    );
+  });
+
+  it('sums the rows loaded over the files of a COPY, whatever the case of the column', () => {
+    const answer = (
+      rows: Array<Record<string, unknown>>,
+      affected = 0
+    ): SnowflakeStatementResult => ({
+      getRows: () => rows,
+      getAffectedRows: () => affected,
+      getColumns: () => [],
+    });
+    expect(copyLoadedRows(answer([{ ROWS_LOADED: 2 }, { rows_loaded: '5' }]))).toBe(7);
+    expect(copyLoadedRows(answer([], 4))).toBe(4);
+    expect(copyLoadedRows(answer([{ status: 'Copy executed with 0 files processed.' }], 1))).toBe(
+      0
     );
   });
 });

@@ -321,15 +321,18 @@ a failed drop is logged, and the empty table expires or falls to a later sweep.
   expires after three days. Publish within that time: a later publish finds no staging
   table, reads it as published, and reports no rows. Publish runs one transaction that
   truncates the target for a full refresh, inserts the staged rows and empties staging.
-  The transaction does nothing when staging is already empty, so a script that BigQuery
-  receives twice moves the rows once. A backfill that spans more than 3,999 days is
+  Each try sends the script under one job ID, so a resend after a lost reply meets the
+  same job, and BigQuery runs it once. The transaction also does nothing when staging is
+  already empty. Publish counts staging first and refuses a count that is not the run's. A backfill that spans more than 3,999 days is
   inserted in date slices inside that transaction. A transaction that a concurrent
   update cancelled is tried again after a minute.
 - **Snowflake.** The staging table is `TRANSIENT`. Each table publishes on a connection
   of its own, in one transaction. A full refresh uses `INSERT OVERWRITE`, which keeps
   the target's grants and table type. When the target's schema changed, a full refresh
   replaces the target at publish with `CREATE OR REPLACE ... COPY GRANTS`, not when the
-  run starts. A staged load refuses `--reconcile-schema`, which changes the target
+  run starts, and a failed drop of staging after that replace fails the publish, because
+  the replace leaves staging full. Publish counts staging first and refuses a count that
+  is not the run's. A staged load refuses `--reconcile-schema`, which changes the target
   before publish.
 
 Applications that run whole pipelines can stage them with the `staged` option of
