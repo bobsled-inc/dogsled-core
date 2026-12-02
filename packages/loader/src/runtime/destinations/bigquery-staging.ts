@@ -10,12 +10,12 @@
  * the loader waits on the job that exists, so the script runs once. The script also acts only
  * while staging holds rows, as a second line. A failure after the send asks BigQuery how the job
  * ended, in the location of the staging table, before it reads staging again. It waits as long as
- * the attempt allows: the time left before its deadline, less the margin kept for completion, and
- * at least ten minutes (thirty without a deadline). A script that still runs then is cancelled, so
- * it cannot commit after the publish has failed. The drop after the commit is best effort, so a
- * failed drop does not fail a publish that committed. One that committed can still fail when
- * BigQuery cannot be asked about the job for the whole wait, or refuses the cancel, and staging
- * still holds rows.
+ * the attempt allows, worked out when the wait starts and ended by the clock: the time left
+ * before its deadline then, less the margin kept for completion, and at least ten minutes (thirty
+ * without a deadline). A script that still runs then is cancelled, so it cannot commit after the
+ * publish has failed. The drop after the commit is best effort, so a failed drop does not fail a
+ * publish that committed. One that committed can still fail when BigQuery cannot be asked about
+ * the job for the whole wait, or refuses the cancel, and staging still holds rows.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -32,6 +32,7 @@ import { BigQueryDestination } from './bigquery.js';
 import { bigQueryLabelValue, quoteBqIdentifier } from './bigquery-identifiers.js';
 import { mapBigQueryType, normalizeBqType } from './bigquery-type-mapping.js';
 import { withRetry } from '../retry.js';
+import { publishJobWaitMs } from '../staged/limits.js';
 
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
 import type {
@@ -58,8 +59,6 @@ const DAY_MS = 24 * 60 * 60 * 1_000;
  */
 export const PUBLISH_SETTLE_INTERVAL_MS = 5_000;
 export const PUBLISH_CANCEL_ATTEMPTS = 60;
-/** The wait when the caller gives none: 30 minutes, as `publishJobWaitMs` gives with no deadline. */
-const DEFAULT_PUBLISH_WAIT_MS = 30 * 60_000;
 
 /**
  * Days of the partition column one INSERT may cover. One job may change at most 4,000 partitions;
@@ -123,13 +122,14 @@ export function isBigQueryJobExists(error: unknown): boolean {
 
 /**
  * How a publish job ended, as BigQuery says. `cancelled` is a job that still ran after the wait,
- * which the loader cancelled. `unknown` is one that BigQuery could not be asked about, or did not
- * answer for, in time, and then the caller reads staging instead.
+ * which the loader cancelled, and `waitMs` is the wait it gave the job. `unknown` is one that
+ * BigQuery could not be asked about, or did not answer for, in time, and then the caller reads
+ * staging instead.
  */
 type PublishJobOutcome =
   | { ended: 'committed' }
   | { ended: 'failed'; message: string; reason?: string }
-  | { ended: 'cancelled'; message: string }
+  | { ended: 'cancelled'; message: string; waitMs: number }
   | { ended: 'unknown' };
 
 /** One look at a publish job: how it ended, that it still runs, or that it cannot be read. */
@@ -215,12 +215,12 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
   private readonly stagingColumns = new Map<string, Map<string, string>>();
 
   readonly maxTableNameLength = BIGQUERY_MAX_TABLE_NAME_LENGTH;
-  /** How long a failed publish waits for its job before it cancels the job. */
-  private readonly publishWaitMs: number;
+  /** When the attempt must have published by; it bounds how long a failed publish waits. */
+  private readonly publishDeadlineAt: Date | undefined;
 
   constructor(options: BigQueryDestinationOptions) {
     super(options);
-    this.publishWaitMs = options.publishWaitMs ?? DEFAULT_PUBLISH_WAIT_MS;
+    this.publishDeadlineAt = options.publishDeadlineAt;
   }
 
   async prepareStagingTable(ref: StagingTableRef, columns: SchemaColumn[]): Promise<void> {
@@ -397,7 +397,7 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
           if (outcome.ended === 'cancelled' && !(await this.stagingIsSpent(unit))) {
             throw new Error(
               `The publish script of ${safeTable} still ran after ` +
-                `${Math.round(this.publishWaitMs / 60_000)} minutes, so it ` +
+                `${Math.round(outcome.waitMs / 60_000)} minutes of waiting, so it ` +
                 `was cancelled and nothing was published. BigQuery said: ${outcome.message}`,
               { cause: error }
             );
@@ -445,13 +445,15 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
   }
 
   /**
-   * Wait, for as long as the publish may (`publishWaitMs`), until BigQuery says how a publish job
-   * ended. `committed` and `failed` settle it. A job that still runs when the wait is over is
-   * cancelled, so that its script cannot
-   * commit after this publish has failed, and the wait goes on until the job ends. `unknown` means
-   * it could not be told: BigQuery has no such job in this location (a 404, which a job in
-   * another location answers too), or it did not answer in time, or it refused the cancel. The
-   * caller reads staging instead.
+   * Wait until BigQuery says how a publish job ended, for as long as the attempt allows from now.
+   * The wait is worked out here, when it starts, from the time left before the deadline, and the
+   * clock ends it, not a count of looks: a table whose job fails late in the run gets the time
+   * that is left, and a slow look cannot stretch it. `committed` and `failed` settle it. A job
+   * that still runs when the wait is over is cancelled, so that its script cannot commit after
+   * this publish has failed, and the wait goes on until the job ends. `unknown` means it could not
+   * be told: BigQuery has no such job in this location (a 404, which a job in another location
+   * answers too), or it did not answer in time, or it refused the cancel. The caller reads
+   * staging instead.
    */
   private async settlePublishJob(
     client: BigQueryClientLike,
@@ -460,15 +462,20 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
   ): Promise<PublishJobOutcome> {
     const job = client.job?.(jobId, { location });
     if (!job?.getMetadata) return { ended: 'unknown' };
+    const waitMs = publishJobWaitMs(this.publishDeadlineAt, new Date());
+    const endsAt = Date.now() + waitMs;
     let running = false;
-    const looks = Math.max(1, Math.ceil(this.publishWaitMs / PUBLISH_SETTLE_INTERVAL_MS));
-    for (let look = 0; look < looks; look += 1) {
+    for (;;) {
       const seen = await this.lookAtPublishJob(job);
       if (typeof seen === 'object') return seen;
       if (seen === 'running') running = true;
-      await new Promise((resolve) => setTimeout(resolve, PUBLISH_SETTLE_INTERVAL_MS));
+      const left = endsAt - Date.now();
+      if (left <= 0) break;
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(PUBLISH_SETTLE_INTERVAL_MS, left))
+      );
     }
-    return running ? this.cancelPublishJob(job) : { ended: 'unknown' };
+    return running ? this.cancelPublishJob(job, waitMs) : { ended: 'unknown' };
   }
 
   /** One look at a publish job. A 404, or a call that was cancelled, ends the wait as `unknown`. */
@@ -498,9 +505,10 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
   /**
    * Ask BigQuery to cancel a publish job that still runs, and wait until it ends. A cancelled job
    * ends with an error and BigQuery rolls its transaction back. A script that committed first
-   * ends without one, and counts as committed.
+   * ends without one, and counts as committed. `waitMs` is the wait the job had, which the
+   * message of a publish that fails names.
    */
-  private async cancelPublishJob(job: BigQueryJobLike): Promise<PublishJobOutcome> {
+  private async cancelPublishJob(job: BigQueryJobLike, waitMs: number): Promise<PublishJobOutcome> {
     if (!job.cancel) return { ended: 'unknown' };
     try {
       await this.bqRetry(() => job.cancel!());
@@ -517,7 +525,7 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
           seen.ended === 'failed' &&
           (seen.reason === 'stopped' || /cancel/i.test(seen.message))
         ) {
-          return { ended: 'cancelled', message: seen.message };
+          return { ended: 'cancelled', message: seen.message, waitMs };
         }
         return seen;
       }

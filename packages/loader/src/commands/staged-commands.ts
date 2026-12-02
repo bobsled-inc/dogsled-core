@@ -10,7 +10,7 @@ import { CommandError } from '@bobsled-inc/protocol';
 import { createDestination } from '../runtime/destinations/index.js';
 import { isStagingDestination } from '../runtime/destinations/database.js';
 import { createLogger, type LoaderLogger } from '../runtime/logger.js';
-import { formatBytes, publishJobWaitMs } from '../runtime/staged/limits.js';
+import { formatBytes } from '../runtime/staged/limits.js';
 import { readStagedManifest, type StagedManifest } from '../runtime/staged/manifest.js';
 import {
   discardStaged,
@@ -40,7 +40,7 @@ export interface StagedCommandDependencies {
   createDestination?: (config: FileDestConfig) => FileDestination;
   createDatabaseDestination?: (
     config: DatabaseDestConfig,
-    options?: { publishWaitMs?: number }
+    options?: { publishDeadlineAt?: Date }
   ) => DatabaseDestination;
   stdin?: Readable;
   stdout?: Writable;
@@ -133,13 +133,13 @@ export async function publishStagedLoad(
   };
   let outcome: PublishOutcome;
   if (isDatabaseDestConfig(config)) {
-    // Set once, from the time left when publish starts.
+    // The destination works its wait for a job out from the deadline when it starts to wait.
     outcome = await withDatabaseDestination(
       config,
       dependencies,
       logger,
       async (destination) => publishStagedTables(manifest, destination, hooks),
-      { publishWaitMs: publishJobWaitMs(options.deadlineAt) }
+      { publishDeadlineAt: options.deadlineAt }
     );
   } else {
     const destination = dependencies.createDestination?.(config) ?? createDestination(config);
@@ -203,7 +203,7 @@ async function withDatabaseDestination<T>(
   dependencies: StagedCommandDependencies,
   logger: LoaderLogger,
   run: (destination: DatabaseDestination & StagingDestination) => Promise<T>,
-  destinationOptions: { publishWaitMs?: number } = {}
+  destinationOptions: { publishDeadlineAt?: Date } = {}
 ): Promise<T> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dogsled-publish-'));
   try {

@@ -592,10 +592,10 @@ describe('staged database loads', () => {
     expect(again).toMatchObject({ unit: 'table:public.orders', rows: 3, alreadyPublished: true });
   });
 
-  it('asks its destination for the wait that the deadline gives', async () => {
+  it('hands its destination the deadline, which works out its wait when it starts to wait', async () => {
     const warehouse = new StagingWarehouse();
     await load(warehouse, [schema('orders'), ...records('orders', 3), state('orders')]);
-    const asked: Array<{ publishWaitMs?: number } | undefined> = [];
+    const asked: Array<{ publishDeadlineAt?: Date } | undefined> = [];
     const publishWith = (deadlineAt?: Date) =>
       publishStagedLoad(
         config,
@@ -609,12 +609,13 @@ describe('staged database loads', () => {
           stderr: new BufferingWritable(),
         }
       );
-    expect(await publishWith(new Date(Date.now() + 3 * 60 * 60_000))).toBe(0);
+    const deadline = new Date(Date.now() + 3 * 60 * 60_000);
+    expect(await publishWith(deadline)).toBe(0);
     expect(await publishWith()).toBe(0);
-    // Three hours to the deadline, ten minutes of them kept for completion: two hours fifty.
-    expect(asked[0]?.publishWaitMs).toBeGreaterThan(169 * 60_000);
-    expect(asked[0]?.publishWaitMs).toBeLessThanOrEqual(170 * 60_000);
-    expect(asked[1]?.publishWaitMs).toBe(PUBLISH_WAIT_NO_DEADLINE_MS);
+    // The command hands over the deadline itself. A wait worked out here would be the time left
+    // when publish starts, and a table whose job fails later would get all of it again.
+    expect(asked[0]?.publishDeadlineAt).toEqual(deadline);
+    expect(asked[1]?.publishDeadlineAt).toBeUndefined();
   });
 });
 
