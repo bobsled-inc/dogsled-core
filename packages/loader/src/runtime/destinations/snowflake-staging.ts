@@ -37,6 +37,7 @@ import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
 import type {
   EnsureTableOptions,
   LoadResult,
+  StagedPublishResult,
   StagedTablePublish,
   StagingDestination,
   StagingPrepared,
@@ -312,7 +313,7 @@ export class SnowflakeStagingDestination
    * workload identity loader does not retry, so after such a failure staging is read again on a
    * new connection: empty staging counts as published.
    */
-  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+  async publishStagedTable(unit: StagedTablePublish): Promise<StagedPublishResult> {
     const safeSchema = sanitizeSchemaName(unit.schema);
     const safeTable = sanitizeTableName(unit.table);
     if (unit.ownershipMarker !== undefined) {
@@ -379,7 +380,7 @@ export class SnowflakeStagingDestination
     safeSchema: string,
     safeTable: string,
     progress: PublishProgress
-  ): Promise<LoadResult> {
+  ): Promise<StagedPublishResult> {
     const marker = this.tableOwnershipMarkers.get(`${safeSchema}.${safeTable}`);
     const quoteTarget =
       marker === undefined ? quoteSnowflakeIdentifier : quoteSnowflakeIdentifierPreservingCase;
@@ -392,7 +393,7 @@ export class SnowflakeStagingDestination
       unit.stagingSchema.toUpperCase(),
       unit.staging.toUpperCase()
     );
-    if (stagingColumns.length === 0) return { rowsAffected: unit.rows ?? 0 };
+    if (stagingColumns.length === 0) return { rowsAffected: 0, alreadyPublished: true };
     const assertOwned = async (): Promise<void> => {
       if (marker === undefined) return;
       await this.assertTableOwnership(conn, target, targetSchema, targetTable, marker);
@@ -475,7 +476,20 @@ export class SnowflakeStagingDestination
             overwrite: fullRefresh,
           })
         );
-        await run(`DELETE FROM ${staging}`);
+        // A concurrent publisher can read the same staging snapshot. Only the
+        // transaction that drains those rows may keep its target write.
+        const deletion = await run(`DELETE FROM ${staging}`);
+        const deleted = Object.entries(deletion.getRows()[0] ?? {}).find(
+          ([name]) => name.toLowerCase() === 'number of rows deleted'
+        )?.[1];
+        if (
+          (typeof deleted !== 'number' && typeof deleted !== 'string') ||
+          Number(deleted) !== staged
+        ) {
+          throw new Error(
+            'Snowflake staging rows changed during publish. Its target write was rolled back.'
+          );
+        }
       }
       progress.commitSent = true;
       await run('COMMIT');

@@ -16,6 +16,7 @@ import {
   discardStaged,
   publishStagedFiles,
   publishStagedTables,
+  StagedPublishOutcomeUnknownError,
   type PublishGate,
   type PublishOutcome,
   type PublishedUnit,
@@ -129,7 +130,14 @@ export async function publishStagedLoad(
     onStart: (unit: PublishUnitRef) => emit({ type: 'START', ...unit }),
     onPublished: (unit: PublishedUnit) => emit({ type: 'DONE', ...unit }),
     onFailed: (unit: PublishUnitRef, error: unknown) =>
-      emit({ type: 'FAIL', ...unit, error: describe(error).slice(0, 500) }),
+      emit({
+        type: 'FAIL',
+        ...unit,
+        error: describe(error).slice(0, 500),
+        ...(error instanceof StagedPublishOutcomeUnknownError
+          ? { outcome: 'unknown', jobId: error.jobId, location: error.location }
+          : {}),
+      }),
   };
   let outcome: PublishOutcome;
   if (isDatabaseDestConfig(config)) {
@@ -165,7 +173,7 @@ export async function publishStagedLoad(
       : `its host stopped it (${reason ?? 'stop'})`;
   logger.error(
     `Publish stopped after ${outcome.published.length} of ${manifest.files.length + manifest.tables.length} ` +
-      `parts, because ${why}. What was published stays; nothing else was published.`,
+      `parts, because ${why}. What was published stays.`,
     {
       published: outcome.published.length,
       failed: outcome.failed.length,

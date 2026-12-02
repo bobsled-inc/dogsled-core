@@ -294,8 +294,10 @@ Standard output gets one JSON line per event:
   `"alreadyPublished":true`: an earlier try may have published the table, or something
   else, such as the sweep of a later staged load, may have dropped it, and the
   destination cannot tell which.
-- `{"type":"FAIL","unit":"...","error":"..."}` when it failed. Nothing starts after a
-  failure.
+- `{"type":"FAIL","unit":"...","error":"..."}` when a unit fails. The loader
+  stops starting new units. If BigQuery's job outcome is unresolved, this line
+  adds `"outcome":"unknown"`, the `jobId`, and the `location` when available.
+  Use these fields to reconcile the job before retrying or discarding staging.
 - `{"type":"END","status":"complete","done":0,"failed":0,"left":0}` last. `status` is
   `complete`, `stopped` or `failed`, and a stopped publish adds `reason`.
 

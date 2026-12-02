@@ -317,9 +317,10 @@ loaded twice. A failed drop of the staging table after the commit is logged and 
 not fail the publish: the empty table expires or falls to a later sweep. A replace of a
 drifted Snowflake target is the exception (below). If the warehouse cannot say whether a
 publish committed, and staging still holds rows or cannot be read, the publish fails, and
-the next run may load the same rows again. BigQuery cancels a publish script that still
-runs when the publish has waited for it as long as the attempt allows, so a script cannot
-commit after its publish has failed. The loader works that wait out when it starts to
+the next run may load the same rows again. BigQuery requests cancellation when a job
+continues past the wait. If the loader cannot confirm how the job ended or observe
+staging drained, the failure includes the job ID and location for reconciliation.
+Check the job before retrying or discarding staging. The loader works that wait out when it starts to
 wait: the time left then before `--staged-deadline`, less ten minutes, and never under
 ten minutes; with no deadline it is thirty minutes. A table whose job fails late in the
 run gets only the time that is left.
@@ -337,7 +338,8 @@ run gets only the time that is left.
   inserted in date slices inside that transaction. A transaction that a concurrent
   update cancelled is tried again after a minute.
 - **Snowflake.** The staging table is `TRANSIENT`. Each table publishes on a connection
-  of its own, in one transaction. A full refresh uses `INSERT OVERWRITE`, which keeps
+  of its own, in one transaction. The transaction rolls back its target write if
+  another publisher drained the staging rows first. A full refresh uses `INSERT OVERWRITE`, which keeps
   the target's grants and table type. When the target's schema changed, a full refresh
   replaces the target at publish with `CREATE OR REPLACE ... COPY GRANTS`, not when the
   run starts, and a failed drop of staging after that replace fails the publish, because

@@ -12,10 +12,9 @@
  * ended, in the location of the staging table, before it reads staging again. It waits as long as
  * the attempt allows, worked out when the wait starts and ended by the clock: the time left
  * before its deadline then, less the margin kept for completion, and at least ten minutes (thirty
- * without a deadline). A script that still runs then is cancelled, so it cannot commit after the
- * publish has failed. The drop after the commit is best effort, so a failed drop does not fail a
- * publish that committed. One that committed can still fail when BigQuery cannot be asked about
- * the job for the whole wait, or refuses the cancel, and staging still holds rows.
+ * without a deadline). The loader requests cancellation for a job that still runs. If it cannot
+ * confirm a terminal state or observe staging drained, it reports an unknown outcome with the job
+ * identity for recovery. Dropping staging after a confirmed commit is best effort.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -33,6 +32,7 @@ import { bigQueryLabelValue, quoteBqIdentifier } from './bigquery-identifiers.js
 import { mapBigQueryType, normalizeBqType } from './bigquery-type-mapping.js';
 import { withRetry } from '../retry.js';
 import { publishJobWaitMs } from '../staged/limits.js';
+import { StagedPublishOutcomeUnknownError } from '../staged/publish.js';
 
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
 import type {
@@ -43,6 +43,7 @@ import type {
 import type {
   LoadResult,
   SchemaComparisonResult,
+  StagedPublishResult,
   StagedTablePublish,
   StagingDestination,
   StagingTableRef,
@@ -296,7 +297,7 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
    * run twice. After an error that follows the send, staging is read again, because the script may
    * have committed although no reply came; empty staging counts as published.
    */
-  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+  async publishStagedTable(unit: StagedTablePublish): Promise<StagedPublishResult> {
     const safeSchema = sanitizeSchemaName(unit.schema);
     const safeTable = sanitizeTableName(unit.table);
     if (unit.ownershipMarker !== undefined) {
@@ -316,7 +317,7 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
     return withRetry(
       async () => {
         const [exists] = await this.bqRetry(() => staging.exists());
-        if (!exists) return { rowsAffected: 0 };
+        if (!exists) return { rowsAffected: 0, alreadyPublished: true };
         await this.assertOwnedTable(safeSchema, safeTable);
         const [targetMetadata] = await this.bqRetry(() => target.getMetadata());
         const [stagingMetadata] = await this.bqRetry(() => staging.getMetadata());
@@ -390,8 +391,8 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         } catch (error) {
           // The job may still run, or have committed, though no reply came. Ask BigQuery how it
           // ended before anything is read from staging: a script that is still running would show
-          // staging full, and the publish would fail although it commits a moment later. A script
-          // that runs for longer than the wait is cancelled, so it cannot commit after that.
+          // staging full even though the transaction may commit later. If cancellation cannot
+          // be confirmed, retain the job identity so the caller can reconcile the outcome.
           const outcome = await this.settlePublishJob(client, jobId, location);
           if (outcome.ended === 'failed') throw new Error(outcome.message, { cause: error });
           if (outcome.ended === 'cancelled' && !(await this.stagingIsSpent(unit))) {
@@ -402,7 +403,15 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
               { cause: error }
             );
           }
-          if (outcome.ended === 'unknown' && !(await this.stagingIsSpent(unit))) throw error;
+          if (outcome.ended === 'unknown' && !(await this.stagingIsSpent(unit))) {
+            throw new StagedPublishOutcomeUnknownError(
+              `BigQuery publish outcome is unknown for job ${jobId}` +
+                (location ? ` in ${location}` : '') +
+                '. Check the job before retrying or discarding staging.',
+              jobId,
+              location
+            );
+          }
         }
         await this.dropStagingAfterPublish(unit);
         return { rowsAffected: staged };
@@ -449,8 +458,8 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
    * The wait is worked out here, when it starts, from the time left before the deadline, and the
    * clock ends it, not a count of looks: a table whose job fails late in the run gets the time
    * that is left, and a slow look cannot stretch it. `committed` and `failed` settle it. A job
-   * that still runs when the wait is over is cancelled, so that its script cannot commit after
-   * this publish has failed, and the wait goes on until the job ends. `unknown` means it could not
+   * that still runs when the wait is over receives a cancellation request and another bounded
+   * wait for terminal status. `unknown` means it could not
    * be told: BigQuery has no such job in this location (a 404, which a job in another location
    * answers too), or it did not answer in time, or it refused the cancel. The caller reads
    * staging instead.

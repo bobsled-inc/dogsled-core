@@ -51,7 +51,14 @@ export interface StagedPublishedUnit extends StagedUnitRef {
 export type StagedPublishEvent =
   | ({ type: 'START'; stream: string } & StagedUnitRef)
   | ({ type: 'DONE' } & StagedPublishedUnit)
-  | ({ type: 'FAIL'; stream: string; error?: string } & StagedUnitRef);
+  | ({
+      type: 'FAIL';
+      stream: string;
+      error?: string;
+      outcome?: 'unknown';
+      jobId?: string;
+      location?: string;
+    } & StagedUnitRef);
 
 export interface StagedPublishOptions {
   /**
@@ -305,15 +312,24 @@ export function createStagedPipelineRun(
                 published.push(done);
                 options.onEvent?.({ type: 'DONE', ...done });
               } else if (event['type'] === 'FAIL' && unit) {
-                inFlight.delete(key);
-                failed.push({ destination: load.key, unit });
                 const error = typeof event['error'] === 'string' ? event['error'] : undefined;
+                const unknownOutcome = event['outcome'] === 'unknown';
+                if (unknownOutcome) {
+                  inFlight.set(key, { destination: load.key, unit });
+                  if (error) errors.push(parts.redact(error));
+                } else {
+                  inFlight.delete(key);
+                  failed.push({ destination: load.key, unit });
+                }
                 options.onEvent?.({
                   type: 'FAIL',
                   destination: load.key,
                   unit,
                   stream,
                   ...(error ? { error } : {}),
+                  ...(unknownOutcome ? { outcome: 'unknown' } : {}),
+                  ...(typeof event['jobId'] === 'string' ? { jobId: event['jobId'] } : {}),
+                  ...(typeof event['location'] === 'string' ? { location: event['location'] } : {}),
                 });
                 stop('another destination failed');
               } else if (event['type'] === 'END') {
