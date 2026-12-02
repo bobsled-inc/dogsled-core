@@ -1,16 +1,17 @@
 /**
  * Staged mode for BigQuery. Rows wait in a staging table built from the stream's columns, without
  * partitions, so a staging load never meets the 4,000-partition limit of one job. It expires after
- * three days if nothing drops it, and a publish after that finds no table and reports no rows.
- * Publish runs one multi-statement transaction per table: a full refresh truncates the target,
- * REPLACE slices are deleted, the staged rows are inserted with `_dogsled_loaded_at` set at
- * publish, and the staging table is truncated. Staging only holds rows a run loaded, so an empty
- * staging table means an earlier publish committed. A try sends its script under a job ID of its
- * own, which every resend of that try shares: a resend after a lost reply gets a 409, and the
- * loader waits on the job that exists, so the script runs once. The script also acts only while
- * staging holds rows, as a second line. A failure after the send asks BigQuery how the job ended
- * before it reads staging again, and the drop after the commit is best effort, so a publish that
- * committed never reports failure.
+ * three days if nothing drops it, and a publish after that finds no table and reports the rows the
+ * run staged. Publish runs one multi-statement transaction per table: a full refresh truncates
+ * the target, REPLACE slices are deleted, the staged rows are inserted with `_dogsled_loaded_at`
+ * set at publish, and the staging table is truncated. Staging only holds rows a run loaded, so an
+ * empty staging table means an earlier publish committed. A try sends its script under a job ID
+ * of its own, which every resend of that try shares: a resend after a lost reply gets a 409, and
+ * the loader waits on the job that exists, so the script runs once. The script also acts only
+ * while staging holds rows, as a second line. A failure after the send asks BigQuery how the job
+ * ended before it reads staging again. The drop after the commit is best effort, so a failed drop
+ * does not fail a publish that committed. One that committed can still fail when BigQuery cannot
+ * say how the job ended and staging cannot be read either.
  */
 
 import { randomUUID } from 'node:crypto';
