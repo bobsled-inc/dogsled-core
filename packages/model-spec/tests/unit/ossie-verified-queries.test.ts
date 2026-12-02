@@ -113,6 +113,109 @@ describe('OSI verified queries', () => {
     ).not.toHaveProperty('custom_extensions');
   });
 
+  describe('parameter tokens', () => {
+    const parameterized = {
+      ...query,
+      name: 'order_by_id',
+      sql: 'SELECT * FROM {warehouse.orders} WHERE id = {id}',
+    };
+    const onlyOrders = {
+      selection: { selectors: [{ kind: 'source', connection: 'warehouse', name: 'orders' }] },
+    };
+
+    it.each([
+      ['all datasets', {}],
+      ['the referenced source', onlyOrders],
+    ])('exports a query that uses a parameter when exporting %s', (_label, options) => {
+      const result = exported([parameterized], options);
+      expect(result.files[0]!.document).toHaveProperty('custom_extensions');
+      expect(result.diagnostics).not.toContainEqual(
+        expect.objectContaining({ code: 'export_object_partially_selected' })
+      );
+    });
+
+    it('imports the query as a complete draft', () => {
+      const result = imported({ extension_version: '2', verified_queries: [parameterized] });
+      expect(result.ready).toBe(true);
+      expect(result.diagnostics).not.toContainEqual(
+        expect.objectContaining({ code: 'native_incomplete' })
+      );
+      expect(queries(result)).toHaveLength(1);
+      expect(queries(result)[0]!.document).toEqual(parameterized);
+    });
+
+    it('restores the query unchanged after a round trip', () => {
+      const restored = importOssieDocuments({ documents: exported([parameterized]).files });
+      expect(restored.ready).toBe(true);
+      expect(queries(restored)).toHaveLength(1);
+      expect(queries(restored)[0]!.document).toEqual(parameterized);
+    });
+
+    it('keeps a parameter that has the name of a dataset', () => {
+      // Without a DOGSLED connection, import knows the `country` dataset by its bare name.
+      const dataset = (name: string, connection?: string) => ({
+        name,
+        source: `PUBLIC.${name.toUpperCase()}`,
+        fields: [
+          {
+            name: 'id',
+            expression: { dialects: [{ dialect: 'ANSI_SQL', expression: 'id' }] },
+            datatype: 'Integer',
+            custom_extensions: [
+              { vendor_name: 'DOGSLED', data: JSON.stringify({ sql_type: 'INTEGER' }) },
+            ],
+          },
+        ],
+        custom_extensions: [
+          {
+            vendor_name: 'DOGSLED',
+            data: JSON.stringify({
+              extension_version: '2',
+              kind: 'source',
+              source_type: 'warehouse_table',
+              ...(connection ? { connection } : {}),
+            }),
+          },
+        ],
+      });
+      const inCountry = {
+        ...parameterized,
+        sql: 'SELECT * FROM {warehouse.orders} WHERE country = {country}',
+        parameters: [{ name: 'country', type: 'string', required: true }],
+      };
+      const result = importOssieDocuments({
+        documents: [
+          {
+            path: 'sales.yml',
+            content: stringify({
+              version: '0.2.0.dev0',
+              name: 'sales',
+              datasets: [dataset('orders', 'warehouse'), dataset('country')],
+              custom_extensions: [
+                {
+                  vendor_name: 'DOGSLED',
+                  data: JSON.stringify({ extension_version: '2', verified_queries: [inCountry] }),
+                },
+              ],
+            }),
+          },
+        ],
+        context: { connections: { defaultConnection: 'warehouse' } },
+      });
+      expect(result.ready).toBe(true);
+      expect(queries(result)).toHaveLength(1);
+      expect(queries(result)[0]!.document).toMatchObject({ sql: inCountry.sql });
+    });
+
+    it('includes a query whose only tokens are parameters only when exporting all', () => {
+      const standalone = { ...parameterized, sql: 'SELECT {id} AS id' };
+      expect(exported([standalone]).files[0]!.document).toHaveProperty('custom_extensions');
+      expect(exported([standalone], onlyOrders).files[0]!.document).not.toHaveProperty(
+        'custom_extensions'
+      );
+    });
+  });
+
   it('warns for 0.1.1 and blocks strict export', () => {
     const result = exported([query], { ossieVersion: '0.1.1', strict: true });
     expect(result.ok).toBe(true);

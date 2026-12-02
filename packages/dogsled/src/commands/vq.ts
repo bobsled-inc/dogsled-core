@@ -19,6 +19,7 @@ import type {
 import {
   loadApiResourceEntries,
   sourceNameOf,
+  sourceReferenceOf,
   type ApiResourceEntry,
 } from '../runtime/source-materializer/load-specs.js';
 
@@ -201,7 +202,7 @@ const VQ_TOKEN_RE = /\{([a-zA-Z_][\w]*(?:\.[a-zA-Z_][\w]*)?)\}/y;
 function renderVqSql(
   vq: VqSpec,
   params: Record<string, CoercedParamValue>,
-  sourceIntegrations: Map<string, string>
+  sources: readonly ApiResourceEntry[]
 ): string {
   return transformVqSqlTokens(vq.sql, (token) => {
     if (token.segments.length === 1) {
@@ -212,28 +213,58 @@ function renderVqSql(
     }
 
     if (token.segments.length === 2) {
-      const [integration, sourceName] = token.segments;
-      const expectedIntegration = sourceIntegrations.get(sourceName!);
-      if (!expectedIntegration) {
-        throw new CommandError(
-          `VQ "${vq.name}" contains unknown source token ${token.raw}; no sources.${sourceName} source exists.`,
-          2
-        );
-      }
-      if (expectedIntegration !== integration) {
-        throw new CommandError(
-          `VQ "${vq.name}" source token ${token.raw} targets sources.${sourceName}, but that source uses integration "${expectedIntegration}".`,
-          2
-        );
-      }
-      return `sources.${sourceName}`;
+      return resolveSourceToken(vq, token, sources).fqRef;
     }
 
     throw new CommandError(
-      `VQ "${vq.name}" contains unresolved model token ${token.raw}; dogsled vq run currently supports sources.* SQL and {integration.source} source tokens.`,
+      `VQ "${vq.name}" contains unresolved model token ${token.raw}; dogsled vq currently supports sources.* SQL and {connection.source} source tokens.`,
       2
     );
   });
+}
+
+/**
+ * Finds the API-backed source that a `{qualifier.source}` token names. Model
+ * Spec defines the qualifier as the source's connection, as `dogsled model
+ * validate` checks. Earlier releases matched the source's integration instead,
+ * and only when no other source in the project shared its name. Those tokens
+ * still resolve, with a warning that names the connection form.
+ */
+function resolveSourceToken(
+  vq: VqSpec,
+  token: VqToken,
+  sources: readonly ApiResourceEntry[]
+): ApiResourceEntry {
+  const [qualifier, name] = token.segments as [string, string];
+  const byConnection = sources.find((entry) => sourceReferenceOf(entry) === `${qualifier}.${name}`);
+  if (byConnection) return byConnection;
+
+  // A source whose name another source shares has a runtime alias, so it never matches here.
+  const byIntegration = sources.find(
+    (entry) => sourceNameOf(entry) === name && entry.integration === qualifier
+  );
+  if (byIntegration) {
+    process.emitWarning(
+      `VQ "${vq.name}" source token ${token.raw} names an integration; use {${sourceReferenceOf(byIntegration)}}, as dogsled model validate requires.`,
+      { code: 'DOGSLED_VQ_INTEGRATION_SOURCE_TOKEN' }
+    );
+    return byIntegration;
+  }
+
+  const suggestions = sources
+    .filter((entry) => (entry.sourceName ?? sourceNameOf(entry)) === name)
+    .map((entry) => `{${sourceReferenceOf(entry)}}`)
+    .sort();
+  if (suggestions.length === 0) {
+    throw new CommandError(
+      `VQ "${vq.name}" contains unknown source token ${token.raw}; no API-backed source named "${name}" exists.`,
+      2
+    );
+  }
+  throw new CommandError(
+    `VQ "${vq.name}" source token ${token.raw} names no API-backed source; did you mean ${suggestions.join(' or ')}?`,
+    2
+  );
 }
 
 function transformVqSqlTokens(sql: string, transform: (token: VqToken) => string): string {
@@ -324,14 +355,6 @@ function transformVqSqlTokens(sql: string, transform: (token: VqToken) => string
   return out;
 }
 
-function sourceIntegrationsByName(entries: ApiResourceEntry[]): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const entry of entries) {
-    out.set(sourceNameOf(entry), entry.integration);
-  }
-  return out;
-}
-
 function parseParamAssignment(value: string): [string, string] {
   const index = value.indexOf('=');
   if (index <= 0) {
@@ -366,11 +389,7 @@ export async function runVqCommand(args: RunVqArgs): Promise<RunVqResult> {
 
   const params = coerceParams(vq, args.params ?? {});
   const session = args.session ?? {};
-  const sql = renderVqSql(
-    vq,
-    params,
-    sourceIntegrationsByName(await loadApiResourceEntriesImpl(args.projectRoot))
-  );
+  const sql = renderVqSql(vq, params, await loadApiResourceEntriesImpl(args.projectRoot));
   const filterContext: SourceFilterRuntimeContext = {
     params: sourceFilterParams(params),
     session: sourceFilterParams(session),

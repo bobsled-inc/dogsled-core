@@ -166,7 +166,7 @@ With `0.2.0.dev0`, the export carries the project's verified queries in a `DOGSL
 extension, and import writes them back as `type: vq` files in a `verified_queries/`
 folder. The export includes a query only when it also exports every model and source
 that the query refers to. A query that refers to none of them goes in only with
-`--all`. The export leaves out a query that has parameters. Version `0.1.1` leaves verified queries out and prints a warning. For the full
+`--all`. Version `0.1.1` leaves verified queries out and prints a warning. For the full
 rules, see
 [Verified queries](../../packages/model-spec/docs/ossie-interchange.md#verified-queries)
 in the Ossie interchange reference.
