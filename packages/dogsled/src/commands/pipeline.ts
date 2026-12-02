@@ -738,7 +738,7 @@ async function runMultiDestPipeline(
   const removeExtractSignalHandlers = setupPipelineSignalForwarding(producers, dependencies.signal);
   // A staged run stops with a plain reason when its capture takes the disk that publish needs.
   const stopDiskWatch = options.staged
-    ? watchCaptureDisk(captureDir, summary, producers, dependencies)
+    ? watchCaptureDisk(captureDir, summary, producers, dependencies, options.staged)
     : undefined;
 
   try {

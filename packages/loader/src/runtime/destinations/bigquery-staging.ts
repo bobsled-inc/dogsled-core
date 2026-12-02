@@ -5,13 +5,18 @@
  * Publish runs one multi-statement transaction per table: a full refresh truncates the target,
  * REPLACE slices are deleted, the staged rows are inserted with `_dogsled_loaded_at` set at
  * publish, and the staging table is truncated. Staging only holds rows a run loaded, so an empty
- * staging table means an earlier publish committed. The script acts only while staging holds
- * rows, because the loader's retry sends a job again under a new ID after a lost reply, and the
- * first send may have committed. A failure after the send checks staging again, and the drop after
- * the commit is best effort, so a publish that committed never reports failure.
+ * staging table means an earlier publish committed. A try sends its script under a job ID of its
+ * own, which every resend of that try shares: a resend after a lost reply gets a 409, and the
+ * loader waits on the job that exists, so the script runs once. The script also acts only while
+ * staging holds rows, as a second line. A failure after the send asks BigQuery how the job ended
+ * before it reads staging again, and the drop after the commit is best effort, so a publish that
+ * committed never reports failure.
  */
 
+import { randomUUID } from 'node:crypto';
+
 import {
+  assertStagedRows,
   reverseMapDbType,
   sanitizeSchemaName,
   sanitizeTableName,
@@ -24,6 +29,7 @@ import { mapBigQueryType, normalizeBqType } from './bigquery-type-mapping.js';
 import { withRetry } from '../retry.js';
 
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
+import type { BigQueryClientLike, BigQueryJobLike } from './bigquery-types.js';
 import type {
   LoadResult,
   SchemaComparisonResult,
@@ -37,6 +43,9 @@ export const BIGQUERY_MAX_TABLE_NAME_LENGTH = 1_024;
 
 const STAGING_EXPIRY_DAYS = 3;
 const DAY_MS = 24 * 60 * 60 * 1_000;
+/** How long a failed publish waits for BigQuery to say how its job ended: 120 looks, 5 s apart. */
+export const PUBLISH_SETTLE_INTERVAL_MS = 5_000;
+export const PUBLISH_SETTLE_ATTEMPTS = 120;
 
 /**
  * Days of the partition column one INSERT may cover. One job may change at most 4,000 partitions;
@@ -85,6 +94,25 @@ export function isBigQueryPermissionDenied(error: unknown): boolean {
   if (candidate?.errors?.some((detail) => detail?.reason === 'accessDenied')) return true;
   return typeof candidate?.message === 'string' && /access denied/i.test(candidate.message);
 }
+
+/** BigQuery refuses a job whose ID exists already with a 409: the job is there. */
+export function isBigQueryJobExists(error: unknown): boolean {
+  const candidate = error as {
+    code?: unknown;
+    errors?: Array<{ reason?: unknown }>;
+    message?: unknown;
+  } | null;
+  if (candidate?.code === 409) return true;
+  if (candidate?.errors?.some((detail) => detail?.reason === 'duplicate')) return true;
+  return typeof candidate?.message === 'string' && /already exists: job/i.test(candidate.message);
+}
+
+/** How a publish job ended, as BigQuery says; `unknown` when it could not be told in time. */
+type PublishJobOutcome =
+  | { ended: 'committed' }
+  | { ended: 'failed'; message: string }
+  | { ended: 'never ran' }
+  | { ended: 'unknown' };
 
 /** A transaction BigQuery cancelled because another one changed the same table. */
 export function isConcurrentUpdateAbort(error: unknown): boolean {
@@ -292,8 +320,9 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         const staged = Number(counted?.['staged'] ?? 0);
         if (staged === 0) {
           await this.dropStagingAfterPublish(unit);
-          return { rowsAffected: 0 };
+          return { rowsAffected: unit.rows ?? 0 };
         }
+        assertStagedRows(unit, staged);
         const text = (value: unknown) => (typeof value === 'string' ? value : undefined);
         const replace = unit.replace && unit.replace.values.length > 0 ? unit.replace : undefined;
         const script = buildBigQueryPublishScript({
@@ -311,23 +340,30 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
           ),
         });
         await this.assertOwnedTable(safeSchema, safeTable);
+        // One job ID for this try. Every resend of the script within it, by the loader or by the
+        // client library, carries the same ID, so BigQuery runs the script once. The next try, after
+        // a concurrent-update abort, is a new job and takes a new ID.
+        const jobId = `dogsled-publish-${randomUUID()}`;
         try {
-          const [job] = await this.bqRetry(() =>
-            client.createQueryJob({
-              query: script,
-              location: this.location,
-              labels: {
-                dogsled_stream: bigQueryLabelValue(safeTable),
-                dogsled_strategy: unit.strategy,
-              },
-              ...(replace && unit.strategy !== 'full_refresh'
-                ? { params: { replace_values: replace.values } }
-                : {}),
-            })
-          );
+          const job = await this.sendPublishJob(client, jobId, {
+            query: script,
+            labels: {
+              dogsled_stream: bigQueryLabelValue(safeTable),
+              dogsled_strategy: unit.strategy,
+            },
+            ...(replace && unit.strategy !== 'full_refresh'
+              ? { params: { replace_values: replace.values } }
+              : {}),
+          });
           await this.waitForJob(job);
         } catch (error) {
-          if (!(await this.stagingIsSpent(unit))) throw error;
+          // The job may still run, or have committed, though no reply came. Ask BigQuery how it
+          // ended before anything is read from staging: a script that is still running would show
+          // staging full, and the publish would fail although it commits a moment later.
+          const outcome = await this.settlePublishJob(client, jobId);
+          if (outcome.ended === 'failed') throw new Error(outcome.message, { cause: error });
+          if (outcome.ended === 'never ran') throw error;
+          if (outcome.ended === 'unknown' && !(await this.stagingIsSpent(unit))) throw error;
         }
         await this.dropStagingAfterPublish(unit);
         return { rowsAffected: staged };
@@ -346,6 +382,60 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         },
       }
     );
+  }
+
+  /**
+   * Send the publish script under its job ID. If BigQuery answers that a job of that ID exists,
+   * an earlier send of this try reached it and only its reply was lost, so take that job.
+   */
+  private async sendPublishJob(
+    client: BigQueryClientLike,
+    jobId: string,
+    request: { query: string; labels: Record<string, string>; params?: Record<string, unknown> }
+  ): Promise<BigQueryJobLike> {
+    try {
+      const [job] = await this.bqRetry(() =>
+        client.createQueryJob({ ...request, location: this.location, jobId })
+      );
+      return job;
+    } catch (error) {
+      if (!isBigQueryJobExists(error) || !client.job) throw error;
+      return client.job(jobId, { location: this.location });
+    }
+  }
+
+  /**
+   * Wait, for a bounded time, until BigQuery says how a publish job ended. `committed` and
+   * `failed` settle it. `never ran` means BigQuery has no such job, so the script never started.
+   * `unknown` means it could not be told in time, and the caller reads staging instead.
+   */
+  private async settlePublishJob(
+    client: BigQueryClientLike,
+    jobId: string
+  ): Promise<PublishJobOutcome> {
+    const job = client.job?.(jobId, { location: this.location });
+    if (!job?.getMetadata) return { ended: 'unknown' };
+    for (let look = 0; look < PUBLISH_SETTLE_ATTEMPTS; look += 1) {
+      try {
+        const [metadata] = await this.bqRetry(() => job.getMetadata!());
+        const status = metadata?.status;
+        if (status?.state === 'DONE') {
+          return status.errorResult
+            ? {
+                ended: 'failed',
+                message: status.errorResult.message ?? 'The publish script failed.',
+              }
+            : { ended: 'committed' };
+        }
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code === 404) return { ended: 'never ran' };
+        if (error instanceof Error && /operation cancelled/i.test(error.message)) {
+          return { ended: 'unknown' };
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, PUBLISH_SETTLE_INTERVAL_MS));
+    }
+    return { ended: 'unknown' };
   }
 
   /**

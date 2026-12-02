@@ -390,6 +390,13 @@ export interface RunProjectPipelineStagedOptions {
   attempt?: string;
   /** When the attempt must have published by. Staging stops early once publish could not fit. */
   deadlineAt?: Date | string;
+  /**
+   * Bytes of disk the run leaves free. Its staged files, its buffered warehouse rows and, with
+   * several destinations, the capture of the extracted rows each stop before they would leave
+   * less, and the run fails with `STAGING_DISK_FULL`. Default: 8 GiB. Set it to what fits the
+   * machine's disk.
+   */
+  diskReserveBytes?: number;
 }
 
 export interface StagedRunSetup {
@@ -408,10 +415,19 @@ export interface StagedRunSetup {
   ): Promise<{ run?: StagedPipelineRun; errors: string[] }>;
 }
 
+/** Refuse a staged option that a run could not use, before the run creates anything. */
+export function validateStagedOptions(options: RunProjectPipelineStagedOptions | undefined): void {
+  const reserve = options?.diskReserveBytes;
+  if (reserve !== undefined && !(Number.isSafeInteger(reserve) && reserve >= 0)) {
+    throw new RangeError('staged.diskReserveBytes must be a whole number of bytes, 0 or more.');
+  }
+}
+
 export function prepareStagedRun(
   options: RunProjectPipelineStagedOptions | undefined
 ): StagedRunSetup | undefined {
   if (options === undefined) return undefined;
+  const reserve = options.diskReserveBytes;
   const deadline =
     options.deadlineAt === undefined ? undefined : new Date(options.deadlineAt).toISOString();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dogsled-staged-'));
@@ -420,6 +436,7 @@ export function prepareStagedRun(
     root,
     attempt: options.attempt ?? randomUUID(),
     ...(deadline ? { deadlineAt: deadline } : {}),
+    ...(reserve === undefined ? {} : { diskReserveBytes: reserve }),
   };
   const loads: StagedLoadInvocation[] = [];
   let commit: (() => Promise<number>) | undefined;

@@ -10,7 +10,10 @@ import {
   BigQueryStagingDestination,
   bigQueryPublishSlices,
   buildBigQueryPublishScript,
+  isBigQueryJobExists,
   isBigQueryPermissionDenied,
+  PUBLISH_SETTLE_ATTEMPTS,
+  PUBLISH_SETTLE_INTERVAL_MS,
 } from '../../../src/runtime/destinations/bigquery-staging.js';
 import { StagingNotPermittedError } from '../../../src/runtime/destinations/database.js';
 
@@ -51,11 +54,24 @@ function fakeBigQuery(
     denyCreate?: boolean;
     /** The error the CREATE of the staging table reports. */
     createError?: Error;
+    /** The first scripts end with BigQuery's concurrent-update error and change nothing. */
     abortScripts?: number;
-    /** Scripts BigQuery runs but whose reply the network loses: it resends them. */
+    /** Sends of a script that reach BigQuery, whose reply the network then loses. */
     lostReplies?: number;
-    /** What polling a publish script reports; `applied` says whether the script ran first. */
+    /**
+     * Polling the job that a send returned fails with this error. `applied: false` means the job
+     * never started, so BigQuery has no such job; otherwise the job exists and runs the script.
+     */
     pollError?: { error: Error; applied: boolean };
+    /**
+     * When a script that BigQuery accepted runs: at once (default), when its job is first polled,
+     * or once its metadata has said `RUNNING` this many times.
+     */
+    scriptRuns?: 'at poll' | number;
+    /** Asking BigQuery about a job fails, with an error that is not a network code. */
+    metadataFails?: boolean;
+    /** BigQuery takes no job ID from a send: a resend starts a second job. */
+    ignoreJobIds?: boolean;
     failDrop?: boolean;
     /** The count that looks at staging again after a failed publish cannot be answered. */
     failRecheck?: boolean;
@@ -85,6 +101,20 @@ function fakeBigQuery(
   const job = (rows: Record<string, unknown>[] = [], error?: Error): BigQueryJobLike => ({
     getQueryResults: () => (error ? Promise.reject(error) : Promise.resolve([rows])),
   });
+  /** The job ID of every send of a publish script, in order. */
+  const sends: Array<string | undefined> = [];
+  /** How many times a publish script ran. */
+  const executions = { count: 0 };
+  interface ScriptJob {
+    state: 'RUNNING' | 'DONE';
+    /** Set when the job ended with an error. */
+    error?: string;
+    metadataCalls: number;
+    query: string;
+    params?: Record<string, unknown>;
+  }
+  const scriptJobs = new Map<string, ScriptJob>();
+  const notFound = () => Object.assign(new Error('Not found: Job'), { code: 404 });
   /** The IF block of a publish script acts only while staging holds rows. */
   const runScript = (script: string, params?: Record<string, unknown>) => {
     let skipping = false;
@@ -109,10 +139,45 @@ function fakeBigQuery(
       }
     }
   };
+  /** The job ends: its script runs, unless BigQuery cancelled the transaction. */
+  const finish = (scriptJob: ScriptJob) => {
+    if (scriptJob.state === 'DONE') return;
+    scriptJob.state = 'DONE';
+    if (scriptJob.error !== undefined) return;
+    executions.count += 1;
+    runScript(scriptJob.query, scriptJob.params);
+  };
+  /** What a client holds for a publish job; a job that BigQuery never made answers 404. */
+  const scriptHandle = (scriptJob: ScriptJob | undefined): BigQueryJobLike => ({
+    getQueryResults: async () => {
+      if (options.pollError) throw options.pollError.error;
+      if (scriptJob === undefined) throw notFound();
+      if (options.scriptRuns === 'at poll') finish(scriptJob);
+      if (scriptJob.error !== undefined) throw new Error(scriptJob.error);
+      return [[]];
+    },
+    getMetadata: async () => {
+      if (options.metadataFails) throw new Error('metadata unreachable');
+      if (scriptJob === undefined) throw notFound();
+      scriptJob.metadataCalls += 1;
+      if (typeof options.scriptRuns === 'number' && scriptJob.metadataCalls > options.scriptRuns) {
+        finish(scriptJob);
+      }
+      return [
+        {
+          status: {
+            state: scriptJob.state,
+            ...(scriptJob.error ? { errorResult: { message: scriptJob.error } } : {}),
+          },
+        },
+      ];
+    },
+  });
   const createQueryJob = async (request: {
     query: string;
     params?: Record<string, unknown>;
     labels?: Record<string, string>;
+    jobId?: string;
   }): Promise<[BigQueryJobLike]> => {
     queries.push({
       query: request.query,
@@ -143,25 +208,35 @@ function fakeBigQuery(
         ]),
       ];
     } else if (query.startsWith('BEGIN TRANSACTION')) {
+      sends.push(request.jobId);
+      const id = options.ignoreJobIds ? `anonymous-${scriptJobs.size}` : request.jobId;
+      if (id === undefined) throw new Error('A publish script went out without a job ID.');
+      if (scriptJobs.has(id)) {
+        throw Object.assign(new Error(`Already Exists: Job example:US.${id}`), {
+          code: 409,
+          errors: [{ reason: 'duplicate' }],
+        });
+      }
+      if (options.pollError?.applied === false) return [scriptHandle(undefined)];
+      const scriptJob: ScriptJob = {
+        state: 'RUNNING',
+        metadataCalls: 0,
+        query,
+        ...(request.params ? { params: request.params } : {}),
+      };
+      scriptJobs.set(id, scriptJob);
       if (aborts > 0) {
         aborts -= 1;
-        return [
-          job(
-            [],
-            new Error('Transaction is aborted due to concurrent update against table ds.orders')
-          ),
-        ];
-      }
-      if (options.pollError?.applied !== false) {
-        runScript(query, request.params);
+        scriptJob.error = 'Transaction is aborted due to concurrent update against table ds.orders';
+        scriptJob.state = 'DONE';
+      } else if (options.scriptRuns === undefined) {
+        finish(scriptJob);
       }
       if (lostReplies > 0) {
         lostReplies -= 1;
         throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
       }
-      if (options.pollError) {
-        return [job([], options.pollError.error)];
-      }
+      return [scriptHandle(scriptJob)];
     } else if (query.startsWith('DROP TABLE IF EXISTS')) {
       if (options.failDrop) {
         return [job([], new Error('drop failed'))];
@@ -200,6 +275,7 @@ function fakeBigQuery(
       createQueryJob,
     }),
     createQueryJob,
+    job: (id: string) => scriptHandle(scriptJobs.get(id)),
   };
   const destination = new BigQueryStagingDestination({
     datasetId: 'ds',
@@ -207,7 +283,7 @@ function fakeBigQuery(
     stagingFormat: 'jsonl',
     ...(options.logger ? { logger: options.logger } : {}),
   });
-  return { destination, client, queries, loads, tables, staged, warehouse };
+  return { destination, client, queries, loads, tables, staged, warehouse, sends, executions };
 }
 
 function fakeLogger() {
@@ -391,7 +467,7 @@ describe('BigQuery staged loads', () => {
     ]);
   });
 
-  it('retries a transaction BigQuery cancelled for a concurrent update, after checking again', async () => {
+  it('retries a transaction BigQuery cancelled for a concurrent update, under a new job ID', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const fake = fakeBigQuery({ abortScripts: 1 });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
@@ -399,10 +475,12 @@ describe('BigQuery staged loads', () => {
     await vi.advanceTimersByTimeAsync(200_000);
     expect((await publishing).rowsAffected).toBe(3);
     const counts = fake.queries.filter((entry) => entry.query.startsWith('SELECT COUNT(*)'));
-    const scripts = fake.queries.filter((entry) => entry.query.startsWith('BEGIN TRANSACTION'));
-    // One count before each try, and one after the cancelled script found staging still full.
-    expect(counts).toHaveLength(3);
-    expect(scripts).toHaveLength(2);
+    // One count before each try. BigQuery said how the first job ended, so staging was not read.
+    expect(counts).toHaveLength(2);
+    expect(fake.executions.count).toBe(1);
+    // Each try has a job ID of its own: BigQuery would refuse a second job under the first one's.
+    expect(fake.sends).toHaveLength(2);
+    expect(new Set(fake.sends).size).toBe(2);
   });
 
   it.each([
@@ -414,7 +492,7 @@ describe('BigQuery staged loads', () => {
       target: 6,
     },
   ])(
-    'keeps what $name published when BigQuery ran the script but its reply was lost',
+    'runs the script once when BigQuery ran it but its reply was lost, for $name',
     async ({ strategy, replace, target }) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const fake = fakeBigQuery({ lostReplies: 1, targetRows: 5 });
@@ -424,13 +502,58 @@ describe('BigQuery staged loads', () => {
       );
       await vi.advanceTimersByTimeAsync(200_000);
       expect((await publishing).rowsAffected).toBe(3);
-      const scripts = fake.queries.filter((entry) => entry.query.startsWith('BEGIN TRANSACTION'));
-      // The client sent the script twice, under two job IDs. The second send found staging empty.
-      expect(scripts).toHaveLength(2);
+      // The loader sent the script twice, under one job ID. BigQuery refused the second send as a
+      // duplicate, and the loader took the job that exists.
+      expect(fake.sends).toHaveLength(2);
+      expect(fake.sends[1]).toBe(fake.sends[0]);
+      expect(fake.executions.count).toBe(1);
       expect(fake.warehouse.target).toBe(target);
       expect(fake.staged.rows).toBe(0);
     }
   );
+
+  it('waits on the job that a resend finds still running, so the script runs once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fake = fakeBigQuery({ lostReplies: 1, scriptRuns: 'at poll', targetRows: 5 });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect((await publishing).rowsAffected).toBe(3);
+    // The first job had not run when the resend arrived. A second job would have raced it.
+    expect(fake.sends[1]).toBe(fake.sends[0]);
+    expect(fake.executions.count).toBe(1);
+    expect(fake.warehouse.target).toBe(3);
+  });
+
+  it('still moves the rows once when a resent script runs as a second job', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // A client that took no job ID from the send: the IF in the script is the second line.
+    const fake = fakeBigQuery({ lostReplies: 1, ignoreJobIds: true, targetRows: 5 });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect((await publishing).rowsAffected).toBe(3);
+    expect(fake.executions.count).toBe(2);
+    expect(fake.warehouse.target).toBe(3);
+  });
+
+  it('waits for a script that still runs when polling it fails, and does not fail a publish that then commits', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+      scriptRuns: 2,
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await publishing).rowsAffected).toBe(3);
+    // Staging was full when polling failed. Read then, it would have failed the publish, and the
+    // script would have committed a moment later, so the next run would append the rows again.
+    expect(fake.sends).toHaveLength(1);
+    expect(fake.executions.count).toBe(1);
+    expect(fake.warehouse.target).toBe(8);
+    expect(fake.queries.at(-1)?.query).toBe(`DROP TABLE IF EXISTS \`ds\`.\`${STAGING}\``);
+  });
 
   it('counts a publish as done when the script committed but polling it failed', async () => {
     const fake = fakeBigQuery({
@@ -454,19 +577,63 @@ describe('BigQuery staged loads', () => {
     expect(fake.warehouse.target).toBe(5);
   });
 
-  it('fails with its own error when staging cannot be read again either', async () => {
+  it('reads staging when BigQuery cannot say how the job ended, and counts empty staging as published', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+      metadataFails: true,
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    await vi.advanceTimersByTimeAsync(PUBLISH_SETTLE_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS + 1_000);
+    expect((await publishing).rowsAffected).toBe(3);
+    expect(fake.executions.count).toBe(1);
+  });
+
+  it('fails with its own error when neither the job nor staging can be read again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const { logger, warn } = fakeLogger();
     const fake = fakeBigQuery({
       pollError: { error: new Error('job lookup failed'), applied: true },
+      metadataFails: true,
       failRecheck: true,
       logger,
     });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
-    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('job lookup failed');
+    const publishing = fake.destination.publishStagedTable(unit());
+    const failure = expect(publishing).rejects.toThrow('job lookup failed');
+    await vi.advanceTimersByTimeAsync(PUBLISH_SETTLE_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS + 1_000);
+    await failure;
     expect(warn).toHaveBeenCalledWith(
       'publish_recheck_failed',
       expect.objectContaining({ error: 'unreachable' })
     );
+  });
+
+  it('refuses a staging table that holds more rows than the run staged', async () => {
+    const fake = fakeBigQuery({ staged: { rows: 6 } });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    await expect(fake.destination.publishStagedTable(unit({ rows: 3 }))).rejects.toThrow(
+      /holds 6 rows, but the run staged 3, so nothing was published/
+    );
+    expect(fake.sends).toHaveLength(0);
+    expect(fake.warehouse.target).toBe(5);
+    expect(fake.queries.some((entry) => entry.query.startsWith('DROP TABLE'))).toBe(false);
+  });
+
+  it('publishes a staging table that holds the rows the run staged', async () => {
+    const fake = fakeBigQuery();
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    expect((await fake.destination.publishStagedTable(unit({ rows: 3 }))).rowsAffected).toBe(3);
+    expect(fake.executions.count).toBe(1);
+  });
+
+  it('reports the rows the run staged when staging is already empty', async () => {
+    const fake = fakeBigQuery({ staged: { rows: 0 } });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    expect((await fake.destination.publishStagedTable(unit({ rows: 3 }))).rowsAffected).toBe(3);
+    expect(fake.sends).toHaveLength(0);
+    expect(fake.queries.at(-1)?.query).toBe(`DROP TABLE IF EXISTS \`ds\`.\`${STAGING}\``);
   });
 
   it('does not fail a publish that committed when dropping staging fails', async () => {
@@ -524,6 +691,18 @@ describe('BigQuery staged loads', () => {
     expect(fake.queries[0]?.query).toBe(
       "SELECT table_name FROM `ds`.INFORMATION_SCHEMA.TABLES WHERE STARTS_WITH(table_name, '_dogsled_stg_')"
     );
+  });
+});
+
+describe('BigQuery job IDs', () => {
+  it('knows that a job exists by the 409, the duplicate reason or the message', () => {
+    expect(isBigQueryJobExists({ code: 409 })).toBe(true);
+    expect(isBigQueryJobExists({ errors: [{ reason: 'duplicate' }] })).toBe(true);
+    expect(isBigQueryJobExists(new Error('Already Exists: Job example:US.dogsled-publish-1'))).toBe(
+      true
+    );
+    expect(isBigQueryJobExists({ code: 403 })).toBe(false);
+    expect(isBigQueryJobExists(new Error('socket hang up'))).toBe(false);
   });
 });
 

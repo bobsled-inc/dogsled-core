@@ -29,6 +29,12 @@ export interface PipelineStagedOptions {
   attempt: string;
   /** ISO 8601 time publish must finish by. */
   deadlineAt?: string;
+  /**
+   * Bytes of disk a staged run leaves free: each loader stops before its files or buffered rows
+   * would leave less, and so does the capture of a run with several destinations. Default: the
+   * loader's, 8 GiB.
+   */
+  diskReserveBytes?: number;
 }
 
 /** One loader of a staged run. Publish and discard run it again with their own subcommand. */
@@ -58,6 +64,9 @@ export function stagedLoadArgs(staged: PipelineStagedOptions, key: string): stri
     '--staged-attempt',
     staged.attempt,
     ...(staged.deadlineAt ? ['--staged-deadline', staged.deadlineAt] : []),
+    ...(staged.diskReserveBytes === undefined
+      ? []
+      : ['--staged-disk-reserve', `${staged.diskReserveBytes}B`]),
   ];
 }
 
@@ -138,10 +147,11 @@ export function watchCaptureDisk(
   dependencies: {
     freeDiskBytes?: (folder: string) => Promise<number>;
     diskCheckIntervalMs?: number;
-  } = {}
+  } = {},
+  staged?: Pick<PipelineStagedOptions, 'diskReserveBytes'>
 ): () => void {
   const free = dependencies.freeDiskBytes ?? freeDiskBytes;
-  const reserve = DEFAULT_STAGED_DISK_RESERVE_BYTES;
+  const reserve = staged?.diskReserveBytes ?? DEFAULT_STAGED_DISK_RESERVE_BYTES;
   let ended = false;
   const check = async (): Promise<void> => {
     if (ended || summary.stop) return;

@@ -299,7 +299,8 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
   generation expression loads as it does without staging.
 - `merge` streams and file copies load as they always have.
 - `dogsled load discard` drops the staging instead, and removes the manifest, so a
-  later `publish` finds nothing to publish.
+  later `publish` finds nothing to publish. It marks the manifest incomplete first, so a
+  discard that stops part way blocks a later `publish` too.
 
 `publish` and `discard` take the destination flags of the run. Staged loads support
 `local`, `gcs`, `s3`, `postgres`, `bigquery`, `snowflake`, `databricks` and
@@ -320,15 +321,18 @@ a failed drop is logged, and the empty table expires or falls to a later sweep.
   expires after three days. Publish within that time: a later publish finds no staging
   table, reads it as published, and reports no rows. Publish runs one transaction that
   truncates the target for a full refresh, inserts the staged rows and empties staging.
-  The transaction does nothing when staging is already empty, so a script that BigQuery
-  receives twice moves the rows once. A backfill that spans more than 3,999 days is
+  Each try sends the script under one job ID, so a resend after a lost reply meets the
+  same job, and BigQuery runs it once. The transaction also does nothing when staging is
+  already empty. Publish counts staging first and refuses a count that is not the run's. A backfill that spans more than 3,999 days is
   inserted in date slices inside that transaction. A transaction that a concurrent
   update cancelled is tried again after a minute.
 - **Snowflake.** The staging table is `TRANSIENT`. Each table publishes on a connection
   of its own, in one transaction. A full refresh uses `INSERT OVERWRITE`, which keeps
   the target's grants and table type. When the target's schema changed, a full refresh
   replaces the target at publish with `CREATE OR REPLACE ... COPY GRANTS`, not when the
-  run starts. A staged load refuses `--reconcile-schema`, which changes the target
+  run starts, and a failed drop of staging after that replace fails the publish, because
+  the replace leaves staging full. Publish counts staging first and refuses a count that
+  is not the run's. A staged load refuses `--reconcile-schema`, which changes the target
   before publish.
 - **Databricks.** The staging table is made `LIKE` the target. A full refresh
   publishes with one `INSERT OVERWRITE`. An append stamps its rows with one publish
@@ -365,9 +369,11 @@ state, a PostgreSQL `change_tracking` slot included, then moves only when publis
 saves it, for every kind of source. Short-lived tokens can expire before publish: pass
 `env` to `publish` or `discard` with renewed credentials, and Dogsled plans each loader's
 environment from it as it planned the run's. A staged run that stops for disk or time
-reports it in `result.errors` with the code `staging_disk_full` or `staging_deadline` and
+reports it in `result.errors` with the code `STAGING_DISK_FULL` or `STAGING_DEADLINE` and
 a message that says nothing was published. With several destinations, the run also stops
-when the capture of the extracted rows would leave less than 8 GB free.
+when the capture of the extracted rows would leave less than 8 GB free. `staged` takes
+`diskReserveBytes` to change that reserve for every loader and for the capture, for
+example to fit a machine whose temp folder is small.
 
 ## Check loaded data
 

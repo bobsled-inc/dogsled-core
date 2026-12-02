@@ -6,9 +6,14 @@ import * as path from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 
+import { formatBytes } from '@bobsled-inc/loader';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { runProjectPipeline } from '../../../src/pipeline/index.js';
+import {
+  runProjectPipeline,
+  STAGING_DEADLINE,
+  STAGING_DISK_FULL,
+} from '../../../src/pipeline/index.js';
 
 const tempDirs: string[] = [];
 
@@ -440,7 +445,7 @@ describe('staged runs through runProjectPipeline', () => {
     const result = await run(makeProject(LANDING, ['landing']), spawn);
     expect(result.status).toBe('failure');
     expect(result.staged).toBeUndefined();
-    expect(result.errors).toEqual([{ code: 'staging_disk_full', message, stage: 'load' }]);
+    expect(result.errors).toEqual([{ code: 'STAGING_DISK_FULL', message, stage: 'load' }]);
   });
 
   it('returns a staged load that stopped for time in plain words', async () => {
@@ -460,7 +465,12 @@ describe('staged runs through runProjectPipeline', () => {
     });
     const result = await run(makeProject(LANDING, ['landing']), spawn);
     expect(result.status).toBe('failure');
-    expect(result.errors).toEqual([{ code: 'staging_deadline', message, stage: 'load' }]);
+    expect(result.errors).toEqual([{ code: 'STAGING_DEADLINE', message, stage: 'load' }]);
+  });
+
+  it('names a stop with codes in the style of the other errors, and exports them', () => {
+    expect(STAGING_DISK_FULL).toBe('STAGING_DISK_FULL');
+    expect(STAGING_DEADLINE).toBe('STAGING_DEADLINE');
   });
 
   it('returns the stop of one destination of a fan-out in plain words', async () => {
@@ -474,7 +484,7 @@ describe('staged runs through runProjectPipeline', () => {
     });
     const result = await run(makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']), spawn);
     expect(result.status).toBe('failure');
-    expect(result.errors[0]).toEqual({ code: 'staging_disk_full', message, stage: 'load' });
+    expect(result.errors[0]).toEqual({ code: 'STAGING_DISK_FULL', message, stage: 'load' });
     expect(spawned.some((entry) => entry.kind === 'publish')).toBe(false);
   });
 
@@ -488,7 +498,7 @@ describe('staged runs through runProjectPipeline', () => {
     );
     expect(result.status).toBe('failure');
     expect(result.errors).toHaveLength(1);
-    expect(result.errors[0]).toMatchObject({ code: 'staging_disk_full', stage: 'extract' });
+    expect(result.errors[0]).toMatchObject({ code: 'STAGING_DISK_FULL', stage: 'extract' });
     expect(result.errors[0]!.message).toMatch(
       /rows this run extracted need more disk.*Nothing was published/
     );
@@ -508,7 +518,7 @@ describe('staged runs through runProjectPipeline', () => {
     );
     expect(result.status).toBe('failure');
     expect(killed).toContain('extract');
-    expect(result.errors[0]).toMatchObject({ code: 'staging_disk_full', stage: 'extract' });
+    expect(result.errors[0]).toMatchObject({ code: 'STAGING_DISK_FULL', stage: 'extract' });
     expect(spawned.some((entry) => entry.kind === 'run')).toBe(false);
   });
 
@@ -522,6 +532,80 @@ describe('staged runs through runProjectPipeline', () => {
       { freeDiskBytes: async () => (++reads, 1_000) }
     );
     expect(reads).toBe(0);
+  });
+
+  it('passes a disk reserve to every loader, and publish and discard reuse it', async () => {
+    const without = harness();
+    const plain = await run(makeProject(LANDING, ['landing']), without.spawn);
+    expect(
+      without.spawned.find((entry) => entry.kind === 'run')!.args.includes('--staged-disk-reserve')
+    ).toBe(false);
+    await plain.staged!.discard();
+
+    const given = harness();
+    const result = await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      given.spawn,
+      {
+        staged: { attempt: 'attempt-1', diskReserveBytes: 4_000_000_000 },
+      }
+    );
+    const loads = given.spawned.filter((entry) => entry.kind === 'run');
+    expect(loads).toHaveLength(2);
+    for (const load of loads) expect(flag(load.args, '--staged-disk-reserve')).toBe('4000000000B');
+    await result.staged!.discard();
+    const discards = given.spawned.filter((entry) => entry.kind === 'discard');
+    expect(discards).toHaveLength(2);
+    for (const discard of discards) {
+      expect(flag(discard.args, '--staged-disk-reserve')).toBe('4000000000B');
+    }
+  });
+
+  it('keeps the capture of a fan-out to the disk reserve it was given', async () => {
+    const free = async () => 5_000_000_000;
+    // 5 GB is under the default reserve of 8 GiB and over a reserve of 1 GB.
+    const stopped = await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      harness().spawn,
+      {},
+      { freeDiskBytes: free }
+    );
+    expect(stopped.errors[0]).toMatchObject({ code: 'STAGING_DISK_FULL', stage: 'extract' });
+
+    const allowed = harness();
+    const result = await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      allowed.spawn,
+      { staged: { attempt: 'attempt-1', diskReserveBytes: 1_000_000_000 } },
+      { freeDiskBytes: free }
+    );
+    expect(result.status).toBe('success');
+    expect(allowed.spawned.filter((entry) => entry.kind === 'run')).toHaveLength(2);
+    await result.staged!.discard();
+  });
+
+  it('names the disk reserve it was given when the capture stops', async () => {
+    const result = await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      harness().spawn,
+      { staged: { attempt: 'attempt-1', diskReserveBytes: 20_000_000_000 } },
+      { freeDiskBytes: async () => 5_000_000_000 }
+    );
+    expect(result.errors[0]!.message).toContain(`${formatBytes(20_000_000_000)} must stay free`);
+  });
+
+  it('refuses a disk reserve that is not a whole number of bytes, before it starts anything', async () => {
+    const { spawned, spawn } = harness();
+    const project = makeProject(LANDING, ['landing']);
+    for (const diskReserveBytes of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        run(project, spawn, { staged: { attempt: 'attempt-1', diskReserveBytes } })
+      ).rejects.toThrow(/diskReserveBytes/);
+    }
+    expect(spawned).toHaveLength(0);
+    expect(fs.readdirSync(project).some((name) => name.startsWith('.dogsled-runtime-state-'))).toBe(
+      false
+    );
   });
 
   it('refuses a destination staged mode does not support', async () => {

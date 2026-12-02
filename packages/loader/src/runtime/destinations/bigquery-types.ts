@@ -51,7 +51,12 @@ export interface BigQueryJobLike {
   getMetadata?(): Promise<
     [
       {
-        status?: { errors?: Array<{ message: string }> };
+        status?: {
+          errors?: Array<{ message: string }>;
+          /** `PENDING`, `RUNNING` or `DONE`. A job that is `DONE` with an `errorResult` failed. */
+          state?: string;
+          errorResult?: { message?: string; reason?: string };
+        };
         statistics?: {
           query?: { numDmlAffectedRows?: string };
           load?: { outputRows?: string };
@@ -80,7 +85,11 @@ export interface BigQueryClientLike {
     location?: string;
     labels?: Record<string, string>;
     params?: Record<string, unknown>;
+    /** The job's ID. BigQuery refuses a second job with the same ID, with a 409. */
+    jobId?: string;
   }): Promise<[BigQueryJobLike, ...unknown[]]>;
+  /** A handle to a job that exists already, by its ID. */
+  job?(id: string, options?: { location?: string }): BigQueryJobLike;
 }
 
 export interface BigQueryDestinationOptions {

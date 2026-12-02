@@ -7,12 +7,13 @@ import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { runDatabaseLoader, runFileLoader } from '../../../src/commands/run.js';
+import { resolveStagedRunOptions } from '../../../src/commands/run-options.js';
 import { discardStagedLoad, publishStagedLoad } from '../../../src/commands/staged-commands.js';
 import {
   DEFAULT_STAGED_DISK_RESERVE_BYTES,
   readStagedManifest,
 } from '../../../src/runtime/staged/manifest.js';
-import { STAGING_DISK_FULL } from '../../../src/runtime/staged/limits.js';
+import { formatBytes, STAGING_DISK_FULL } from '../../../src/runtime/staged/limits.js';
 import { StagingWarehouse } from '../../helpers/staging-warehouse.js';
 import { BufferingWritable } from '../../helpers/stream.js';
 
@@ -72,6 +73,18 @@ async function tree(root: string): Promise<Record<string, string>> {
   }
   return out;
 }
+
+describe('the staged disk reserve flag', () => {
+  it('takes the byte count a pipeline sends, and the default without it', () => {
+    expect(
+      resolveStagedRunOptions({ stagedDir: stagedDir, stagedDiskReserve: '4000000000B' })
+        ?.diskReserveBytes
+    ).toBe(4_000_000_000);
+    expect(resolveStagedRunOptions({ stagedDir: stagedDir })?.diskReserveBytes).toBe(
+      DEFAULT_STAGED_DISK_RESERVE_BYTES
+    );
+  });
+});
 
 describe('staged file loads', () => {
   const localConfig = (outputDir: string, format: 'parquet' | 'jsonl' | 'csv') =>
@@ -337,6 +350,36 @@ describe('staged database loads', () => {
     expect(warehouse.staging.size).toBe(0);
   });
 
+  it('stops buffers at the reserve it was given, not at the default', async () => {
+    const warehouse = new StagingWarehouse();
+    const gib = 1024 ** 3;
+    // 10 GiB free is over the default reserve of 8 GiB and under a reserve of 20 GiB.
+    const error = await runDatabaseLoader(config, {
+      createDatabaseDestination: () => warehouse,
+      input: Readable.from([schema('orders'), ...records('orders', 5)]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      staged: staged({ diskReserveBytes: 20 * gib }),
+      freeDiskBytes: async () => 10 * gib,
+    }).catch((caught: unknown) => caught);
+    expect((error as { payload?: unknown }).payload).toEqual({ code: STAGING_DISK_FULL });
+    expect((error as Error).message).toContain(`${formatBytes(20 * gib)} must stay free`);
+    expect(warehouse.staging.size).toBe(0);
+  });
+
+  it('lets buffers grow on a disk under the default reserve when the reserve is lower', async () => {
+    const warehouse = new StagingWarehouse();
+    await runDatabaseLoader(config, {
+      createDatabaseDestination: () => warehouse,
+      input: Readable.from([schema('orders'), ...records('orders', 5)]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      staged: staged({ diskReserveBytes: 500 }),
+      freeDiskBytes: async () => 1_000,
+    });
+    expect(warehouse.staging.size).toBe(1);
+  });
+
   it('lets buffers grow while the disk keeps its reserve', async () => {
     const warehouse = new StagingWarehouse();
     await runDatabaseLoader(config, {
@@ -357,6 +400,63 @@ describe('staged database loads', () => {
     // The tables are gone, so publish used to read each as already published and exit 0.
     await expect(publish(warehouse)).rejects.toThrow(/holds no manifest/);
     expect(warehouse.rows('public', 'orders')).toHaveLength(0);
+  });
+
+  it('marks the manifest incomplete before it drops anything, and a discard that stops part way blocks a publish', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [
+      schema('orders'),
+      ...records('orders', 3),
+      schema('users'),
+      ...records('users', 3),
+    ]);
+    const drop = warehouse.dropStagingTable.bind(warehouse);
+    const seen: boolean[] = [];
+    let drops = 0;
+    warehouse.dropStagingTable = async (ref) => {
+      drops += 1;
+      seen.push((await readStagedManifest(stagedDir))!.complete);
+      if (drops === 2) throw new Error('drop failed');
+      await drop(ref);
+    };
+    await expect(discard(warehouse)).rejects.toThrow('drop failed');
+    // The first table is gone and the second is not. Publish must not read the gone one as
+    // published, publish the other, and report success.
+    expect(seen).toEqual([false, false]);
+    await expect(publish(warehouse)).rejects.toThrow(/did not finish/);
+    expect(warehouse.rows('public', 'orders')).toHaveLength(0);
+    expect(warehouse.rows('public', 'users')).toHaveLength(0);
+
+    // The manifest is still there, so a second discard drops the table that is left.
+    warehouse.dropStagingTable = drop;
+    expect(await discard(warehouse)).toBe(0);
+    await expect(publish(warehouse)).rejects.toThrow(/holds no manifest/);
+  });
+
+  it('reports the rows the run staged for a table that an earlier publish already moved', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders'), ...records('orders', 3)]);
+    const events = async () => {
+      const stdout = new BufferingWritable();
+      await publishStagedLoad(
+        config,
+        { dir: stagedDir },
+        {
+          createDatabaseDestination: () => warehouse,
+          stdout,
+          stderr: new BufferingWritable(),
+        }
+      );
+      return stdout
+        .toString()
+        .split('\n')
+        .filter(Boolean)
+        .map((entry) => JSON.parse(entry) as { type: string; rows?: number });
+    };
+    expect((await events()).find((event) => event.type === 'DONE')?.rows).toBe(3);
+    // The second publish finds the staging table gone and moves nothing, but the table still
+    // holds the rows of the run.
+    expect((await events()).find((event) => event.type === 'DONE')?.rows).toBe(3);
   });
 
   it('never empties a fully refreshed target before publish', async () => {
