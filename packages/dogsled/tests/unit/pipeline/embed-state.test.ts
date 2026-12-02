@@ -528,6 +528,8 @@ describe('the state of documents that a run embeds', () => {
         const { status, state } = await result;
         expect(status).toBe('success');
         expect(stages(children)).toEqual(['extract', 'embed', 'load']);
+        // Only a staged run holds every source's state back; this one holds file sources' only.
+        expect(children[0]!.args).not.toContain('--hold-all-state');
         expect(texts).toEqual(['Rest.']);
         expect(state?.streams['files/docs']).toMatchObject({
           cursor_value: '2026-01-01T00:00:00Z',

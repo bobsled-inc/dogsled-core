@@ -60,8 +60,14 @@ function isInside(folder: string, root: string): boolean {
   return !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
-/** Keeps what a run that loaded `state` from `backend` saves in `file`, for `commitStagedState`. */
+/**
+ * Keeps what a run that loaded `state` from `backend` saves in `file`, for `commitStagedState`.
+ * Nothing outside the file moves before that commit: a Postgres change-tracking resource leaves
+ * its replication slot alone, and the commit moves it.
+ */
 export class StagedStateStore implements StateStore {
+  readonly defersSideEffects = true;
+
   private readonly loaded: ReadonlyMap<string, unknown>;
   private readonly digests: Record<string, string> | undefined;
 
@@ -114,7 +120,10 @@ export function openStagedState(
  * Save staged state through the backend. Streams that another run saved in the meantime stay.
  * A backend with versions refuses when one of this run's own streams changed in the meantime.
  */
-export async function commitStagedState(backend: StateStore, file: string): Promise<void> {
+export async function commitStagedState(
+  backend: StateStore,
+  file: string
+): Promise<Readonly<Record<string, unknown>>> {
   const { streams, loaded } = await readStagedState(file);
   const state = await backend.load();
   const taken =
@@ -130,6 +139,7 @@ export async function commitStagedState(backend: StateStore, file: string): Prom
   }
   // The backend saves over the state it just loaded, or refuses.
   await backend.save({ streams: { ...state.streams, ...streams } });
+  return streams;
 }
 
 /** A backend may write the keys of a bookmark in another order. */

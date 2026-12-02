@@ -2,6 +2,11 @@ import { Command } from 'commander';
 
 const LOAD_COMMANDS = [
   ['run', 'Read protocol messages from stdin and load them into a destination'],
+  [
+    'publish',
+    'Make a staged load visible: upload its files, or move its staged rows one table per transaction',
+  ],
+  ['discard', 'Drop what a staged load left: its staging tables and staged files'],
   ['assert', 'Run SQL assertions against a DuckDB or BigQuery destination'],
   ['check', 'Validate destination connectivity and permissions'],
   ['query', 'Run a SQL query against a DuckDB or BigQuery database and print results'],

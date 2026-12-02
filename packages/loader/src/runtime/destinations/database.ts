@@ -115,6 +115,88 @@ export interface DatabaseDestination {
   setTruncatedTables(tables: Set<string>): void;
 }
 
+/** A target table and the staging table that holds its rows until publish. */
+export interface StagingTableRef {
+  schema: string;
+  table: string;
+  stagingSchema: string;
+  staging: string;
+  /** Ownership marker the target must still carry when rows reach it. */
+  ownershipMarker?: string;
+}
+
+export interface StagedTablePublish extends StagingTableRef {
+  strategy: 'append' | 'full_refresh';
+  /** False when no staging table exists and publish only deletes REPLACE slices. */
+  created: boolean;
+  replace?: { key: string; values: string[] };
+  /**
+   * The rows the run staged, from its manifest. A destination whose staging table can lose rows
+   * (a Postgres UNLOGGED table that a crash emptied) or hold extra ones (an insert sent twice, a
+   * leftover from an earlier try) refuses to publish a table that holds another count.
+   */
+  rows?: number;
+}
+
+/** A role that cannot create the staging table; the loader then loads straight into the target. */
+export class StagingNotPermittedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'StagingNotPermittedError';
+  }
+}
+
+/** What publishing one staged table reports. */
+export interface StagedPublishResult extends LoadResult {
+  /**
+   * The destination found no staging table, so it moved nothing. An earlier publish may have moved
+   * the rows, or something else may have dropped the table, such as the sweep of a later staged
+   * load: the destination cannot tell which.
+   */
+  alreadyPublished?: boolean;
+}
+
+/**
+ * A database destination that can hold appended and fully refreshed rows in a staging table and
+ * publish them later. Publish moves one table in one transaction and drops or empties the staging
+ * table in that same transaction, so running it again after a commit changes nothing.
+ */
+export interface StagingDestination {
+  /** Longest table name the warehouse accepts. */
+  readonly maxTableNameLength: number;
+  /**
+   * Create the staging table of a target that ensureTable prepared, or give an existing one the
+   * target's new columns. Throws StagingNotPermittedError when the role cannot create tables.
+   */
+  prepareStagingTable(ref: StagingTableRef, columns: SchemaColumn[]): Promise<void>;
+  /** Append a flushed file to the staging table. */
+  loadStagingFile(
+    ref: StagingTableRef,
+    filePath: string,
+    columns: SchemaColumn[],
+    sourceEncoding?: BatchEncoding
+  ): Promise<LoadResult>;
+  /** Move the staged rows into the target in one transaction. Safe to run again. */
+  publishStagedTable(unit: StagedTablePublish): Promise<StagedPublishResult>;
+  /** Drop a staging table if it exists. */
+  dropStagingTable(ref: Pick<StagingTableRef, 'stagingSchema' | 'staging'>): Promise<void>;
+  /** Names of the staged-mode staging tables in a schema, from one catalog query. */
+  listStagingTables(schema: string): Promise<string[]>;
+}
+
+export function isStagingDestination(
+  destination: DatabaseDestination
+): destination is DatabaseDestination & StagingDestination {
+  const candidate = destination as Partial<StagingDestination>;
+  return (
+    typeof candidate.prepareStagingTable === 'function' &&
+    typeof candidate.loadStagingFile === 'function' &&
+    typeof candidate.publishStagedTable === 'function' &&
+    typeof candidate.dropStagingTable === 'function' &&
+    typeof candidate.listStagingTables === 'function'
+  );
+}
+
 /** Build up to 4 cluster columns: cursor_field first, then key_properties. */
 export function buildClusterColumns(
   columns: SchemaColumn[],

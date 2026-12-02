@@ -152,6 +152,26 @@ output:
   return root;
 }
 
+/** The same project, but its pipeline writes files to two local destinations, which can stage. */
+function makeStagedProject(): string {
+  const root = makeProject();
+  write(
+    root,
+    'dogsled.yml',
+    `destinations:
+  landing: { type: local, format: jsonl }
+  archive: { type: local, format: csv }
+pipelines:
+  shop:
+    schedule: manual
+    source: files
+    destinations: [landing, archive]
+    resources: [orders]
+`
+  );
+  return root;
+}
+
 function stageOf(args: readonly string[]): Stage {
   if (args.includes('commit-state')) return 'commit-state';
   return args.includes('--integration') ? 'extract' : 'load';
@@ -274,6 +294,29 @@ describe('the state of files that a pipeline with several destinations reads', (
     const next = await start(root, { state: retry.state! }).result;
     expect(next.metrics.totalRecordsExtracted).toBe(0);
     expect(filesOf(root, next.state)).toEqual(['orders.csv']);
+  }, 240_000);
+});
+
+describe('the state of files that a staged pipeline with several destinations reads', () => {
+  // A staged load keeps 8 GB of disk free, so this test needs that much.
+  it('waits for publish, and is saved as version 2 then', async () => {
+    const root = makeStagedProject();
+    const { result, children } = start(root, {
+      state: EMPTY,
+      staged: {},
+      outputDir: path.join(root, 'output'),
+    });
+    const run = await result;
+    expect(run).toMatchObject({ status: 'success', exitCode: 0 });
+    expect(run.state).toBeUndefined();
+    expect(stages(children)).not.toContain('commit-state');
+
+    const published = await run.staged!.publish().done;
+    expect(published).toMatchObject({ status: 'published', errors: [] });
+    const commit = children.at(-1)!;
+    expect(commit.stage).toBe('commit-state');
+    expect(commit.args).toContain('--staged-state');
+    expect(filesOf(root, published.state)).toEqual(['orders.csv']);
   }, 240_000);
 });
 

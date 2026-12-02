@@ -8,6 +8,7 @@ import type { PipelineExecutionStage } from '../commands/pipeline.js';
 import type { ResolvedPipeline } from '../runner/config/loader.js';
 import type { DogsledConfig } from '../runner/config/schema.js';
 import type { SpawnFunction } from '../runtime/process.js';
+import type { RunProjectPipelineStagedOptions, StagedPipelineRun } from './staged-run.js';
 
 export const PipelineExecutionStateSchema = ExtractorStateSchema;
 
@@ -35,7 +36,16 @@ export interface PipelineRunMetrics {
 }
 
 export interface PipelineRunError {
-  code: 'PIPELINE_FAILED' | 'RUNTIME_ERROR' | 'STATE_READ_FAILED';
+  /**
+   * `STAGING_DISK_FULL` and `STAGING_DEADLINE` mean a staged run stopped for disk or time before
+   * it published anything; the message says why.
+   */
+  code:
+    | 'PIPELINE_FAILED'
+    | 'RUNTIME_ERROR'
+    | 'STATE_READ_FAILED'
+    | 'STAGING_DISK_FULL'
+    | 'STAGING_DEADLINE';
   message: string;
   stage?: PipelineExecutionStage;
   resource?: string;
@@ -119,12 +129,23 @@ export interface RunProjectPipelineOptions {
   state?: PipelineExecutionState;
   /** Receives immutable, ordered lifecycle and metric snapshots. */
   onEvent?: (event: PipelineRunEvent) => void;
+  /**
+   * Defer staged file uploads and eligible append or full-refresh writes until publish.
+   * File copies, merges, and destination fallbacks write directly. A successful run returns
+   * `staged` for the host to publish or discard. A failed run attempts to discard staging
+   * before returning. Supported destinations: `STAGED_DESTINATION_TYPES`.
+   */
+  staged?: RunProjectPipelineStagedOptions;
 }
 
 export interface RunProjectPipelineDependencies {
   spawn?: SpawnFunction;
   metaUrl?: string;
   resolvePipeline?: PipelineRunProjectResolver;
+  /** Free disk in a folder; tests replace it. */
+  freeDiskBytes?: (folder: string) => Promise<number>;
+  /** How often a staged run with several destinations reads the free disk; tests shorten it. */
+  diskCheckIntervalMs?: number;
 }
 
 export interface ResolvePipelineRunOptions {
@@ -156,7 +177,10 @@ export interface RunProjectPipelineResult {
   metrics: PipelineRunMetrics;
   errors: PipelineRunError[];
   warnings: string[];
+  /** The resulting state. A staged run returns it from `staged.publish()` instead. */
   state?: PipelineExecutionState;
+  /** What a staged run that succeeded left in staging. Publish or discard it exactly once. */
+  staged?: StagedPipelineRun;
 }
 
 export function emptyPipelineRunMetrics(): PipelineRunMetrics {
