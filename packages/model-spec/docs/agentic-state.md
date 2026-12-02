@@ -854,6 +854,27 @@ in flight, including calls that returned before their finishes were saved. With
 eight slots, that means at most eight repeated calls. A batch can hold 10,000
 rows and 16 MiB. A complete checkpoint can hold 128 MiB.
 
+A live benchmark used 100 synthetic assignments per run, group commit, instant model calls,
+and eight calls in flight per run. It completed every run in both samples:
+
+| Concurrent runs | Calls per minute, total | Calls per minute, per run | Statement errors and retries |
+| --------------: | ----------------------: | ------------------------: | ---------------------------: |
+|              16 |                   2,272 |                       142 |                        2 / 2 |
+|              32 |                   3,075 |                        96 |                      28 / 28 |
+
+Use 16 concurrent runs per dataset as a conservative starting limit. The 32-run sample
+completed, but its higher retry count shows more BigQuery contention. Benchmark your
+project before raising the limit; quotas and query load vary by project and location.
+
+The store uses SQL to check lease expiry against BigQuery's clock. A live probe read the
+header immediately after 12 DML updates with `tabledata.list` in all 12 trials (420 ms
+median, compared with 1,070 ms for a query). The store keeps the SQL read because the
+table-data API can't evaluate lease expiry on BigQuery's clock in that same read.
+
+BigQuery bills query jobs by bytes processed, with a 10 MB minimum per query and per
+referenced table. Streaming inserts are billed by inserted rows, with a 1 KB minimum per
+row. For more information, see [BigQuery pricing](https://cloud.google.com/bigquery/pricing).
+
 For an existing dataset, grant `bigquery.tables.create`, `bigquery.tables.updateData`,
 `bigquery.tables.getData`, `bigquery.tables.get`, and `bigquery.tables.list`.
 Also grant `bigquery.jobs.create` in the project that runs the SQL jobs.

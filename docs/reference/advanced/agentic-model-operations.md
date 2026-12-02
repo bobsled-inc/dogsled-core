@@ -226,7 +226,10 @@ connection permission to read table metadata and write tables in the datasets it
 and to run jobs in the billing project. BigQuery checkpoints use a streaming log with
 group commit and hold up to 10,000 rows and 16 MiB per batch. After a stop, up to the
 number of calls in flight can repeat. Finish unfinished legacy checkpoint runs before
-upgrading. See [BigQuery append log](../../../packages/model-spec/docs/agentic-state.md#bigquery-append-log).
+upgrading. Use 16 concurrent runs per dataset as a conservative starting limit; a 32-run
+benchmark completed with more statement retries. For measured throughput, required
+permissions, and BigQuery cost details, see
+[BigQuery append log](../../../packages/model-spec/docs/agentic-state.md#bigquery-append-log).
 
 After a lease loss, Dogsled cancels active work and can try to recover twice, by
 acquiring ownership and reloading the saved state. It doesn't take a live lease from
