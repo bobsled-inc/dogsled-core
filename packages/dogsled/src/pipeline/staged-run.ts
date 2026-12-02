@@ -187,11 +187,13 @@ export function createStagedPipelineRun(
   const discardAll = async (): Promise<string[]> => {
     const errors: string[] = [];
     for (const load of parts.loads) {
+      const directory = parts.redact(stagedLoadDir(parts.staged, load.key));
+      const failed = `Discarding staging for ${parts.redact(load.key)} failed. Use ${directory} as --staged-dir to retry.`;
       try {
         const { exitCode } = await start(load, 'discard', false).done;
-        if (exitCode !== 0) errors.push(`Discarding the staging of ${load.key} failed.`);
+        if (exitCode !== 0) errors.push(failed);
       } catch (error) {
-        errors.push(parts.redact(message(error)));
+        errors.push(failed, parts.redact(message(error)));
       }
     }
     if (errors.length > 0) errors.push(recoveryLocation());

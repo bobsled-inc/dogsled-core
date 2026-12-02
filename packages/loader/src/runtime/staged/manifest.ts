@@ -42,9 +42,9 @@ export const DEFAULT_STAGED_DISK_RESERVE_BYTES = 8 * 1024 ** 3;
 export interface StagedRunOptions {
   /** Private folder for this destination's manifest and staged files. */
   dir: string;
-  /** The attempt this run belongs to. Staging table names carry a hash of it. */
+  /** The attempt label, combined with a unique run value when naming staging tables. */
   attempt: string;
-  /** When the attempt must have published by. Staging stops early when publish could not fit. */
+  /** Deadline used to estimate whether publish fits. */
   deadlineAt?: Date;
   /** Free disk that staged files must leave. */
   diskReserveBytes: number;

@@ -427,6 +427,9 @@ describe('staged runs through runProjectPipeline', () => {
           ? (await result.staged.discard()).errors
           : result.warnings;
         expect(diagnostics).toContain(`Staging retained in ${root} for recovery.`);
+        expect(diagnostics).toContain(
+          `Discarding staging for default failed. Use ${flag(load.args, '--staged-dir')} as --staged-dir to retry.`
+        );
         expect(fs.existsSync(root)).toBe(true);
       } finally {
         fs.rmSync(root, { force: true, recursive: true });
@@ -451,7 +454,7 @@ describe('staged runs through runProjectPipeline', () => {
   it('returns a staged load that stopped for disk in plain words, not an exit code', async () => {
     const message =
       "Stopped before publishing: this run's files need more disk than this machine has free. " +
-      'Nothing was published, so the next run starts from the same place.';
+      'Staged data remains unpublished. Direct writes may remain.';
     const { spawn } = harness({
       failLoadFor: 'example-bucket',
       failLoadLines: [
@@ -472,7 +475,7 @@ describe('staged runs through runProjectPipeline', () => {
   it('returns a staged load that stopped for time in plain words', async () => {
     const message =
       'Stopped before publishing: this run staged 3 rows in 1 tables, which needs about 11 min to ' +
-      'publish, and the run must end by 2026-12-01T22:00:00.000Z. Nothing was published.';
+      'publish, and the run must end by 2026-12-01T22:00:00.000Z. Staged data remains unpublished.';
     const { spawn } = harness({
       failLoadFor: 'example-bucket',
       failLoadLines: [
@@ -521,7 +524,7 @@ describe('staged runs through runProjectPipeline', () => {
     expect(result.errors).toHaveLength(1);
     expect(result.errors[0]).toMatchObject({ code: 'STAGING_DISK_FULL', stage: 'extract' });
     expect(result.errors[0]!.message).toMatch(
-      /rows this run extracted need more disk.*Nothing was published/
+      /rows this run extracted need more disk.*Staged data remains unpublished/
     );
     expect(spawned.some((entry) => entry.kind === 'run')).toBe(false);
     expect(result.staged).toBeUndefined();

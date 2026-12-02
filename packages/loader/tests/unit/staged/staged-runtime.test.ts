@@ -126,7 +126,9 @@ describe('disk guard', () => {
     expect(error).toBeInstanceOf(CommandError);
     expect(isStagingLimitError(error)).toBe(true);
     expect((error as CommandError).payload).toEqual({ code: STAGING_DISK_FULL });
-    expect((error as Error).message).toMatch(/^Stopped before publishing: .*Nothing was published/);
+    expect((error as Error).message).toMatch(
+      /^Stopped before publishing: .*Staged data remains unpublished/
+    );
   });
 });
 
@@ -156,7 +158,9 @@ describe('publish reserve', () => {
       }
     })();
     expect((error as CommandError).payload).toEqual({ code: STAGING_DEADLINE });
-    expect((error as Error).message).toMatch(/staged 48\.0 GB in 1 files.*Nothing was published/);
+    expect((error as Error).message).toMatch(
+      /staged 48\.0 GB in 1 files.*Staged data remains unpublished/
+    );
   });
 });
 

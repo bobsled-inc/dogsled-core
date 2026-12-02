@@ -130,10 +130,10 @@ export interface RunProjectPipelineOptions {
   /** Receives immutable, ordered lifecycle and metric snapshots. */
   onEvent?: (event: PipelineRunEvent) => void;
   /**
-   * Write only to staging. Files wait on local disk and appended or fully refreshed rows wait in
-   * staging tables, so nothing reaches a reader during the run. A run that succeeds returns
-   * `staged`, which the host publishes once its own checks pass, or discards; a run that fails
-   * discards its staging before it returns. Supported destinations: `STAGED_DESTINATION_TYPES`.
+   * Defer staged file uploads and eligible append or full-refresh writes until publish.
+   * File copies, merges, and destination fallbacks write directly. A successful run returns
+   * `staged` for the host to publish or discard. A failed run attempts to discard staging
+   * before returning. Supported destinations: `STAGED_DESTINATION_TYPES`.
    */
   staged?: RunProjectPipelineStagedOptions;
 }
