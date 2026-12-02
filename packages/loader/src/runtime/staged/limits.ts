@@ -168,6 +168,22 @@ export function publishReserveMs(totals: StagedTotals, rates: PublishRates): num
 /** Margin kept before the deadline itself, so completion still fits after publish. */
 const DEADLINE_MARGIN_MS = 10 * 60_000;
 
+/** What a failed publish waits for its warehouse job when no deadline bounds the wait. */
+export const PUBLISH_WAIT_NO_DEADLINE_MS = 30 * 60_000;
+/** The least a failed publish waits for its warehouse job. */
+export const PUBLISH_WAIT_MIN_MS = 10 * 60_000;
+
+/**
+ * How long a failed publish waits for its warehouse job to end before it cancels the job: the
+ * time left before the attempt's deadline, less the margin kept for completion, and never under
+ * ten minutes. Without a deadline, thirty minutes. A script that outruns the wait is cancelled, so
+ * the wait must not cut short a publish that the attempt still has time for.
+ */
+export function publishJobWaitMs(deadlineAt: Date | undefined, now: Date = new Date()): number {
+  if (deadlineAt === undefined) return PUBLISH_WAIT_NO_DEADLINE_MS;
+  return Math.max(PUBLISH_WAIT_MIN_MS, deadlineAt.getTime() - DEADLINE_MARGIN_MS - now.getTime());
+}
+
 /**
  * Stops a staged load once publishing what it staged could no longer finish before the attempt's
  * deadline. Checked after every flush, it saves the hours a run would spend on rows it could

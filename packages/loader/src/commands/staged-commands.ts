@@ -10,7 +10,11 @@ import { CommandError } from '@bobsled-inc/protocol';
 import { createDestination } from '../runtime/destinations/index.js';
 import { isStagingDestination } from '../runtime/destinations/database.js';
 import { createLogger, type LoaderLogger } from '../runtime/logger.js';
-import { formatBytes, publishRequestTimeoutMs } from '../runtime/staged/limits.js';
+import {
+  formatBytes,
+  publishJobWaitMs,
+  publishRequestTimeoutMs,
+} from '../runtime/staged/limits.js';
 import { readStagedManifest, type StagedManifest } from '../runtime/staged/manifest.js';
 import {
   discardStaged,
@@ -40,7 +44,7 @@ export interface StagedCommandDependencies {
   createDestination?: (config: FileDestConfig) => FileDestination;
   createDatabaseDestination?: (
     config: DatabaseDestConfig,
-    options?: { requestTimeoutMs?: number }
+    options?: { requestTimeoutMs?: number; publishWaitMs?: number }
   ) => DatabaseDestination;
   stdin?: Readable;
   stdout?: Writable;
@@ -54,7 +58,7 @@ export interface PublishStagedLoadOptions {
   gate?: PublishGate;
   /** Why the gate closed, for the END line. */
   stopReason?: () => string | undefined;
-  /** When the attempt must have published by. It bounds how long a publish statement may wait. */
+  /** When the attempt must have published by. It bounds how long a publish waits for a reply or a job. */
   deadlineAt?: Date;
 }
 
@@ -133,14 +137,18 @@ export async function publishStagedLoad(
   };
   let outcome: PublishOutcome;
   if (isDatabaseDestConfig(config)) {
-    // The client takes its request timeout when it is created, so the wait is set once, from the
+    // The ClickHouse client takes its request timeout when it is created, and the BigQuery
+    // destination counts its looks from the wait it is given, so both are set once, from the
     // time left when publish starts.
     outcome = await withDatabaseDestination(
       config,
       dependencies,
       logger,
       async (destination) => publishStagedTables(manifest, destination, hooks),
-      { requestTimeoutMs: publishRequestTimeoutMs(options.deadlineAt) }
+      {
+        requestTimeoutMs: publishRequestTimeoutMs(options.deadlineAt),
+        publishWaitMs: publishJobWaitMs(options.deadlineAt),
+      }
     );
   } else {
     const destination = dependencies.createDestination?.(config) ?? createDestination(config);
@@ -204,7 +212,7 @@ async function withDatabaseDestination<T>(
   dependencies: StagedCommandDependencies,
   logger: LoaderLogger,
   run: (destination: DatabaseDestination & StagingDestination) => Promise<T>,
-  destinationOptions: { requestTimeoutMs?: number } = {}
+  destinationOptions: { requestTimeoutMs?: number; publishWaitMs?: number } = {}
 ): Promise<T> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dogsled-publish-'));
   try {

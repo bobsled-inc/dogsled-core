@@ -322,7 +322,9 @@ three days old, and the next run of the same attempt would drop it and make it a
 drifted Snowflake target is the exception (below). If the warehouse cannot say whether a
 publish committed, and staging still holds rows or cannot be read, the publish fails, and
 the next run may load the same rows again. BigQuery cancels a publish script that still
-runs after ten minutes, so a script cannot commit after its publish has failed.
+runs when the publish has waited for it as long as the attempt allows, so a script cannot
+commit after its publish has failed. That wait is the time left before `--staged-deadline`,
+less ten minutes, and never under ten minutes; with no deadline it is thirty minutes.
 
 - **BigQuery.** The staging table takes the stream's columns but no partitions, so a
   staging load never meets the limit of 4,000 changed partitions per job, and it
@@ -331,7 +333,7 @@ runs after ten minutes, so a script cannot commit after its publish has failed.
   truncates the target for a full refresh, inserts the staged rows and empties staging.
   Each try sends the script under one job ID, so a resend after a lost reply meets the
   same job, and BigQuery runs it once. The loader looks the job up in the location of the
-  staging table, and cancels a script that still runs after ten minutes. The transaction
+  staging table, and cancels a script that still runs after that wait. The transaction
   also does nothing when staging is
   already empty. Publish counts staging first and refuses a count that is not the run's. A backfill that spans more than 3,999 days is
   inserted in date slices inside that transaction. A transaction that a concurrent

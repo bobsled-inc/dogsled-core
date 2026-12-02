@@ -13,10 +13,10 @@ import {
   isBigQueryJobExists,
   isBigQueryPermissionDenied,
   PUBLISH_CANCEL_ATTEMPTS,
-  PUBLISH_SETTLE_ATTEMPTS,
   PUBLISH_SETTLE_INTERVAL_MS,
 } from '../../../src/runtime/destinations/bigquery-staging.js';
 import { StagingNotPermittedError } from '../../../src/runtime/destinations/database.js';
+import { PUBLISH_WAIT_NO_DEADLINE_MS } from '../../../src/runtime/staged/limits.js';
 
 import type {
   BigQueryClientLike,
@@ -80,6 +80,8 @@ function fakeBigQuery(
     location?: string;
     /** Looking a job up answers 404, though the job exists, as it does in the wrong location. */
     lookupsNotFound?: boolean;
+    /** How long the destination waits for a publish job before it cancels it, in ms. */
+    publishWaitMs?: number;
     /** Asking BigQuery to cancel a job fails. */
     cancelFails?: boolean;
     /** The script commits as the cancel arrives, so the job ends without an error. */
@@ -337,6 +339,7 @@ function fakeBigQuery(
     datasetId: 'ds',
     client,
     stagingFormat: 'jsonl',
+    ...(options.publishWaitMs !== undefined ? { publishWaitMs: options.publishWaitMs } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   return {
@@ -656,7 +659,7 @@ describe('BigQuery staged loads', () => {
     });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
-    await vi.advanceTimersByTimeAsync(PUBLISH_SETTLE_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS + 1_000);
+    await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 1_000);
     expect((await publishing).rowsAffected).toBe(3);
     expect(fake.executions.count).toBe(1);
   });
@@ -673,7 +676,7 @@ describe('BigQuery staged loads', () => {
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
     const failure = expect(publishing).rejects.toThrow('job lookup failed');
-    await vi.advanceTimersByTimeAsync(PUBLISH_SETTLE_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS + 1_000);
+    await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 1_000);
     await failure;
     expect(warn).toHaveBeenCalledWith(
       'publish_recheck_failed',
@@ -721,17 +724,51 @@ describe('BigQuery staged loads', () => {
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
     const failure = expect(publishing).rejects.toThrow(
-      /still ran after 10 minutes, so it was cancelled and nothing was published/
+      /still ran after 30 minutes, so it was cancelled and nothing was published/
     );
-    await vi.advanceTimersByTimeAsync(
-      PUBLISH_SETTLE_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS + 10_000
-    );
+    await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 10_000);
     await failure;
     expect(fake.cancels.count).toBe(1);
     expect(fake.executions.count).toBe(0);
     expect(fake.warehouse.target).toBe(5);
     expect(fake.staged.rows).toBe(3);
     expect(fake.queries.some((entry) => entry.query.startsWith('DROP TABLE'))).toBe(false);
+  });
+
+  it('waits as long as it is told before it cancels a job that still runs', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+      scriptRuns: 1_000_000,
+      publishWaitMs: 15 * 60_000,
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    const failure = expect(publishing).rejects.toThrow(
+      /still ran after 15 minutes, so it was cancelled and nothing was published/
+    );
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    expect(fake.cancels.count).toBe(0);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await failure;
+    expect(fake.cancels.count).toBe(1);
+    expect(fake.executions.count).toBe(0);
+  });
+
+  it('waits thirty minutes before it cancels a job, when it is told nothing', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fake = fakeBigQuery({
+      pollError: { error: new Error('job lookup failed'), applied: true },
+      scriptRuns: 1_000_000,
+    });
+    fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
+    const publishing = fake.destination.publishStagedTable(unit());
+    const failure = expect(publishing).rejects.toThrow(/was cancelled and nothing was published/);
+    await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS - 60_000);
+    expect(fake.cancels.count).toBe(0);
+    await vi.advanceTimersByTimeAsync(70_000);
+    await failure;
+    expect(fake.cancels.count).toBe(1);
   });
 
   it('counts a script as committed when the cancel arrives after it committed', async () => {
@@ -743,9 +780,7 @@ describe('BigQuery staged loads', () => {
     });
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
-    await vi.advanceTimersByTimeAsync(
-      PUBLISH_SETTLE_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS + 10_000
-    );
+    await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 10_000);
     expect((await publishing).rowsAffected).toBe(3);
     expect(fake.cancels.count).toBe(1);
     expect(fake.executions.count).toBe(1);
@@ -764,7 +799,7 @@ describe('BigQuery staged loads', () => {
     const publishing = fake.destination.publishStagedTable(unit());
     const failure = expect(publishing).rejects.toThrow(/was cancelled and nothing was published/);
     await vi.advanceTimersByTimeAsync(
-      (PUBLISH_SETTLE_ATTEMPTS + PUBLISH_CANCEL_ATTEMPTS) * PUBLISH_SETTLE_INTERVAL_MS
+      PUBLISH_WAIT_NO_DEADLINE_MS + PUBLISH_CANCEL_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS
     );
     await failure;
     expect(fake.cancels.count).toBe(1);
@@ -784,9 +819,7 @@ describe('BigQuery staged loads', () => {
     fake.tables.set(`ds.${STAGING}`, { exists: true, fields: ['id', 'title', ...SYSTEM] });
     const publishing = fake.destination.publishStagedTable(unit());
     const failure = expect(publishing).rejects.toThrow('job lookup failed');
-    await vi.advanceTimersByTimeAsync(
-      PUBLISH_SETTLE_ATTEMPTS * PUBLISH_SETTLE_INTERVAL_MS + 10_000
-    );
+    await vi.advanceTimersByTimeAsync(PUBLISH_WAIT_NO_DEADLINE_MS + 10_000);
     await failure;
     expect(warn).toHaveBeenCalledWith(
       'publish_cancel_failed',

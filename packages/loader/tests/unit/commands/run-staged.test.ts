@@ -16,6 +16,9 @@ import {
 import {
   formatBytes,
   PUBLISH_REQUEST_TIMEOUT_MS,
+  PUBLISH_WAIT_MIN_MS,
+  PUBLISH_WAIT_NO_DEADLINE_MS,
+  publishJobWaitMs,
   publishRequestTimeoutMs,
   STAGING_DISK_FULL,
 } from '../../../src/runtime/staged/limits.js';
@@ -639,5 +642,53 @@ describe('staged database loads', () => {
     // The second publish finds no staging table: an earlier publish moved it, as far as it can tell.
     const [again] = await doneLines();
     expect(again).toMatchObject({ unit: 'table:public.orders', rows: 3, alreadyPublished: true });
+  });
+
+  it('asks its destination for the wait that the deadline gives', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders'), ...records('orders', 3), state('orders')]);
+    const asked: Array<{ publishWaitMs?: number } | undefined> = [];
+    const publishWith = (deadlineAt?: Date) =>
+      publishStagedLoad(
+        config,
+        { dir: stagedDir, ...(deadlineAt ? { deadlineAt } : {}) },
+        {
+          createDatabaseDestination: (_config, options) => {
+            asked.push(options);
+            return warehouse;
+          },
+          stdout: new BufferingWritable(),
+          stderr: new BufferingWritable(),
+        }
+      );
+    expect(await publishWith(new Date(Date.now() + 3 * 60 * 60_000))).toBe(0);
+    expect(await publishWith()).toBe(0);
+    // Three hours to the deadline, ten minutes of them kept for completion: two hours fifty.
+    expect(asked[0]?.publishWaitMs).toBeGreaterThan(169 * 60_000);
+    expect(asked[0]?.publishWaitMs).toBeLessThanOrEqual(170 * 60_000);
+    expect(asked[1]?.publishWaitMs).toBe(PUBLISH_WAIT_NO_DEADLINE_MS);
+  });
+});
+
+describe('the wait of a publish for its warehouse job', () => {
+  const now = new Date('2026-12-01T12:00:00.000Z');
+  const inMinutes = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+
+  it('waits thirty minutes when no deadline bounds it', () => {
+    expect(PUBLISH_WAIT_NO_DEADLINE_MS).toBe(30 * 60_000);
+    expect(publishJobWaitMs(undefined, now)).toBe(30 * 60_000);
+  });
+
+  it('waits for the time left before a far deadline, less ten minutes', () => {
+    expect(publishJobWaitMs(inMinutes(180), now)).toBe(170 * 60_000);
+    expect(publishJobWaitMs(inMinutes(40), now)).toBe(30 * 60_000);
+    expect(publishJobWaitMs(inMinutes(25), now)).toBe(15 * 60_000);
+  });
+
+  it('never waits under ten minutes, however near or past the deadline is', () => {
+    expect(PUBLISH_WAIT_MIN_MS).toBe(10 * 60_000);
+    expect(publishJobWaitMs(inMinutes(20), now)).toBe(10 * 60_000);
+    expect(publishJobWaitMs(inMinutes(5), now)).toBe(10 * 60_000);
+    expect(publishJobWaitMs(inMinutes(-5), now)).toBe(10 * 60_000);
   });
 });
