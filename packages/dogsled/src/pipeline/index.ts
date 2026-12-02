@@ -18,6 +18,7 @@ import {
 import { stagedLoadEnvs } from '../commands/pipeline-staged-env.js';
 import { type ResolvedPipeline, type ResolvedResource } from '../runner/config/loader.js';
 import { getWorkloadIdentitySourceEnvNames } from '../commands/pipeline-load-args.js';
+import type { PipelineStop } from '../commands/pipeline-summary.js';
 import { resolveEnvPlaceholder } from '../runner/commands/env-placeholders.js';
 import {
   MANAGED_DESTINATION_CORE_ERROR,
@@ -261,11 +262,17 @@ export async function runProjectPipeline(
     emit({ type: 'run_started', resources: [...resourceNames] });
     let exitCode = 1;
     let activeStage: PipelineExecutionStage | undefined;
+    // A staged load that stopped for disk or time says so in plain words, and the host gets them.
+    let stagedStop: (PipelineStop & { stage: PipelineExecutionStage }) | undefined;
     try {
       exitCode = await runPipeline(resourceNames, pipelineOptions, {
         ...stagedSetup?.hooks,
         ...(dependencies.spawn ? { spawn: dependencies.spawn } : {}),
         ...(dependencies.metaUrl ? { metaUrl: dependencies.metaUrl } : {}),
+        ...(dependencies.freeDiskBytes ? { freeDiskBytes: dependencies.freeDiskBytes } : {}),
+        ...(dependencies.diskCheckIntervalMs
+          ? { diskCheckIntervalMs: dependencies.diskCheckIntervalMs }
+          : {}),
         cwd: project.projectRoot,
         env: runtimeEnv,
         ...(options.signal ? { signal: options.signal } : {}),
@@ -274,6 +281,7 @@ export async function runProjectPipeline(
           emit({ type: status === 'started' ? 'stage_started' : 'stage_completed', stage });
         },
         onSummary(stage, summary) {
+          if (summary.stop && !stagedStop) stagedStop = { ...summary.stop, stage };
           metrics = pipelineRunMetricsFromSummary(summary, pipeline.source, redact);
           emit({ type: 'progress', stage, metrics: structuredClone(metrics) });
         },
@@ -283,6 +291,14 @@ export async function runProjectPipeline(
         code: 'RUNTIME_ERROR',
         message: redact(error instanceof Error ? error.message : String(error)),
         ...(activeStage ? { stage: activeStage } : {}),
+      });
+    }
+
+    if (stagedStop) {
+      errors.push({
+        code: stagedStop.code,
+        message: redact(stagedStop.message),
+        stage: stagedStop.stage,
       });
     }
 

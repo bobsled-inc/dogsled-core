@@ -7,7 +7,8 @@
  * target's grants and table type), and staging is emptied. A full refresh whose target schema
  * drifted replaces the target instead, with one CREATE OR REPLACE ... COPY GRANTS AS SELECT; a
  * retry repeats it with the same result. DDL commits on its own in Snowflake, so staging is
- * dropped after the commit.
+ * dropped after the commit, and a drop that fails is logged and ignored. A publish that fails
+ * after it sent COMMIT reads staging again: empty staging means the commit applied.
  */
 
 import {
@@ -124,6 +125,14 @@ export function buildSnowflakeReplaceTargetSql(input: {
     `CREATE OR REPLACE TABLE ${input.target} COPY GRANTS${comment} ` +
     `AS SELECT ${select.join(', ')} FROM ${input.staging}`
   );
+}
+
+/** What a publish learned, kept across its tries for the check after a failed COMMIT. */
+interface PublishProgress {
+  /** Rows the staging table held when a try counted them. */
+  staged: number;
+  /** A try sent COMMIT, which may have applied although no reply came. */
+  commitSent: boolean;
 }
 
 /** A drift replace a staged full refresh left for publish, with what a direct load would need. */
@@ -266,7 +275,9 @@ export class SnowflakeStagingDestination
   /**
    * Publish one staging table on a connection of its own. A missing or empty staging table means
    * an earlier publish committed, so a retry changes nothing. A transaction that fails rolls back
-   * and leaves staging as it was.
+   * and leaves staging as it was. A COMMIT whose reply never came may still have applied, and a
+   * workload identity loader does not retry, so after such a failure staging is read again on a
+   * new connection: empty staging counts as published.
    */
   async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
     const safeSchema = sanitizeSchemaName(unit.schema);
@@ -280,21 +291,61 @@ export class SnowflakeStagingDestination
       }
       return { rowsAffected: 0 };
     }
-    return withRetry(async () => {
-      const conn = await this.openConnection();
-      try {
-        return await this.publishOn(conn, unit, safeSchema, safeTable);
-      } finally {
-        await conn.destroy().catch(() => undefined);
+    const progress: PublishProgress = { staged: 0, commitSent: false };
+    try {
+      return await withRetry(async () => {
+        const conn = await this.openConnection();
+        try {
+          return await this.publishOn(conn, unit, safeSchema, safeTable, progress);
+        } finally {
+          await conn.destroy().catch(() => undefined);
+        }
+      }, this.retryOpts('publish_table'));
+    } catch (error) {
+      if (progress.commitSent && (await this.stagingIsSpent(unit))) {
+        return { rowsAffected: progress.staged };
       }
-    }, this.retryOpts('publish_table'));
+      throw error;
+    }
+  }
+
+  /**
+   * Whether staging holds no rows any more: the table is gone or empty. After a failure past the
+   * COMMIT this says it applied, because the transaction empties staging with the target's change.
+   * False when staging still holds rows or this cannot be read, and then the publish fails with its
+   * own error.
+   */
+  private async stagingIsSpent(unit: StagedTablePublish): Promise<boolean> {
+    let conn: SnowflakeConnectionLike | undefined;
+    try {
+      conn = await this.openConnection();
+      const stored = await this.storedColumns(
+        conn,
+        unit.stagingSchema.toUpperCase(),
+        unit.staging.toUpperCase()
+      );
+      if (stored.length === 0) return true;
+      const counted = await conn.execute({
+        sqlText: `SELECT COUNT(*) AS STAGED FROM ${this.qualifiedStaging(unit)}`,
+      });
+      return Number(counted.getRows()[0]?.['STAGED'] ?? 0) === 0;
+    } catch (error) {
+      this.logger?.warn('publish_recheck_failed', {
+        table: unit.staging,
+        error: this.sanitizeError(error).message,
+      });
+      return false;
+    } finally {
+      await conn?.destroy().catch(() => undefined);
+    }
   }
 
   private async publishOn(
     conn: SnowflakeConnectionLike,
     unit: StagedTablePublish,
     safeSchema: string,
-    safeTable: string
+    safeTable: string,
+    progress: PublishProgress
   ): Promise<LoadResult> {
     const marker = this.tableOwnershipMarkers.get(`${safeSchema}.${safeTable}`);
     const quoteTarget =
@@ -319,11 +370,23 @@ export class SnowflakeStagingDestination
       const counted = await run(`SELECT COUNT(*) AS STAGED FROM ${staging}`);
       return Number(counted.getRows()[0]?.['STAGED'] ?? 0);
     };
+    // A drop that fails after the work must not fail the publish: a unit that reports failure
+    // makes the host discard the run and keep its cursor, and the next run loads the rows again.
+    const dropStaging = async (): Promise<void> => {
+      try {
+        await run(`DROP TABLE IF EXISTS ${staging}`);
+      } catch (error) {
+        this.logger?.warn('staging_table_drop_failed', {
+          table: unit.staging,
+          error: this.sanitizeError(error).message,
+        });
+      }
+    };
 
     if (unit.replaceTarget) {
       const staged = await countStaged();
       if (staged === 0) {
-        await run(`DROP TABLE IF EXISTS ${staging}`);
+        await dropStaging();
         return { rowsAffected: 0 };
       }
       await assertOwned();
@@ -340,7 +403,7 @@ export class SnowflakeStagingDestination
           `ALTER TABLE ${target} CLUSTER BY (${unit.replaceTarget.clusterBy.map(quoteSnowflakeIdentifier).join(', ')})`
         );
       }
-      await run(`DROP TABLE IF EXISTS ${staging}`);
+      await dropStaging();
       return { rowsAffected: staged };
     }
 
@@ -349,6 +412,7 @@ export class SnowflakeStagingDestination
     try {
       staged = await countStaged();
       if (staged > 0) {
+        progress.staged = staged;
         await assertOwned();
         const fullRefresh = unit.strategy === 'full_refresh';
         const values = unit.replace?.values ?? [];
@@ -374,12 +438,13 @@ export class SnowflakeStagingDestination
         );
         await run(`DELETE FROM ${staging}`);
       }
+      progress.commitSent = true;
       await run('COMMIT');
     } catch (error) {
       await run('ROLLBACK').catch(() => undefined);
       throw this.sanitizeError(error);
     }
-    await run(`DROP TABLE IF EXISTS ${staging}`);
+    await dropStaging();
     return { rowsAffected: staged };
   }
 

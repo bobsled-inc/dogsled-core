@@ -291,27 +291,39 @@ dogsled load publish --staged-dir /tmp/orders-staged --dest postgres ...
 - Appended and fully refreshed rows wait in a staging table per stream and run, named
   `_dogsled_stg_<date>_<hash>_<table>`, beside the target. Publish moves each table's
   rows into the target in one transaction, so a full refresh switches at once and its
-  readers see the old rows until then. Running publish again changes nothing.
+  readers see the old rows until then. Running publish again changes nothing. A
+  Postgres staging table is `UNLOGGED`, which a crash empties without dropping it, so
+  publish refuses a staging table that holds another number of rows than the run
+  staged, and a table that holds extra rows from a rerun of one attempt. It holds only
+  the columns the loader writes, so a target column with a default, an identity or a
+  generation expression loads as it does without staging.
 - `merge` streams and file copies load as they always have.
-- `dogsled load discard` drops the staging instead.
+- `dogsled load discard` drops the staging instead, and removes the manifest, so a
+  later `publish` finds nothing to publish.
 
 `publish` and `discard` take the destination flags of the run. Staged loads support
 `local`, `gcs`, `s3`, `postgres`, `bigquery`, `snowflake`, `databricks` and
 `clickhouse`, and refuse other destinations. A staged load
-stops, with nothing published, before its files would leave less than 8 GB of free
-disk (`--staged-disk-reserve`), or once publishing could not finish before
+stops, with nothing published, before its files or buffered rows would leave less than
+8 GB of free disk (`--staged-disk-reserve`), or once publishing could not finish before
 `--staged-deadline`. A role that may not create tables loads straight into the target,
 with a warning. A later staged load into the same schema drops staging tables more
 than three days old.
 
-Each warehouse publishes its own way:
+Each warehouse publishes its own way. A publish that fails after it sent its commit
+reads the staging table again, and an empty one counts as published, so the run is not
+loaded twice. Dropping the staging table after the commit never fails a publish:
+a failed drop is logged, and the empty table expires or falls to a later sweep.
 
 - **BigQuery.** The staging table takes the stream's columns but no partitions, so a
   staging load never meets the limit of 4,000 changed partitions per job, and it
-  expires after three days. Publish runs one transaction that truncates the target for
-  a full refresh, inserts the staged rows and empties staging. A backfill that spans
-  more than 3,999 days is inserted in date slices inside that transaction. A
-  transaction that a concurrent update cancelled is tried again after a minute.
+  expires after three days. Publish within that time: a later publish finds no staging
+  table, reads it as published, and reports no rows. Publish runs one transaction that
+  truncates the target for a full refresh, inserts the staged rows and empties staging.
+  The transaction does nothing when staging is already empty, so a script that BigQuery
+  receives twice moves the rows once. A backfill that spans more than 3,999 days is
+  inserted in date slices inside that transaction. A transaction that a concurrent
+  update cancelled is tried again after a minute.
 - **Snowflake.** The staging table is `TRANSIENT`. Each table publishes on a connection
   of its own, in one transaction. A full refresh uses `INSERT OVERWRITE`, which keeps
   the target's grants and table type. When the target's schema changed, a full refresh
@@ -345,9 +357,12 @@ Each warehouse publishes its own way:
 Applications that run whole pipelines can stage them with the `staged` option of
 `runProjectPipeline`, which returns a handle to publish or discard. The extractor's
 state, a PostgreSQL `change_tracking` slot included, then moves only when publish
-saves it. Short-lived tokens can expire before publish: pass `env` to `publish` or
-`discard` with renewed credentials, and Dogsled plans each loader's environment from
-it as it planned the run's.
+saves it, for every kind of source. Short-lived tokens can expire before publish: pass
+`env` to `publish` or `discard` with renewed credentials, and Dogsled plans each loader's
+environment from it as it planned the run's. A staged run that stops for disk or time
+reports it in `result.errors` with the code `staging_disk_full` or `staging_deadline` and
+a message that says nothing was published. With several destinations, the run also stops
+when the capture of the extracted rows would leave less than 8 GB free.
 
 ## Check loaded data
 

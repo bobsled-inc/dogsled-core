@@ -59,14 +59,16 @@ export function buildPipelineExtractArgs(
     if (embed) args.push('--embed-config-file', embed.configPath);
   }
   args.push(deferStateWrite ? '--no-state-write' : '--advance-state');
-  // A staged run holds the state of every source until publish; an embed stage holds it
-  // until the load has ended well.
+  // A staged run holds the state of every source until publish, because it discards its staging
+  // when it fails. An embed stage holds a file source's state until the load has ended well; other
+  // sources save as they always did, so a failed run does not read their records a second time.
   const heldState = deferStateWrite
     ? undefined
     : options.staged
       ? stagedExtractorStatePath(options.staged)
       : embed && stagedStatePath(embed.tmpDir);
   if (heldState) args.push('--staged-state', heldState);
+  if (heldState && options.staged) args.push('--hold-all-state');
   if (options.batchSize) args.push('--batch-size', String(options.batchSize));
   if (options.limit) args.push('--limit', String(options.limit));
   if (options.stateBackend) args.push('--state-backend', options.stateBackend);

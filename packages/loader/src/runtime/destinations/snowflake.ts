@@ -247,7 +247,7 @@ export class SnowflakeDestination implements DatabaseDestination {
   private readonly schema: string;
   private readonly role?: string;
   private readonly queryTag?: string;
-  private readonly logger?: LoaderLogger;
+  protected readonly logger?: LoaderLogger;
   private readonly connectionFactory: (
     config: SnowflakeConnectionConfig
   ) => SnowflakeConnectionLike;

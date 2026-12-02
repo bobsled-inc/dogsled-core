@@ -1,10 +1,14 @@
 /**
  * Staged mode for BigQuery. Rows wait in a staging table built from the stream's columns, without
  * partitions, so a staging load never meets the 4,000-partition limit of one job. It expires after
- * three days if nothing drops it. Publish runs one multi-statement transaction per table: a full
- * refresh truncates the target, REPLACE slices are deleted, the staged rows are inserted with
- * `_dogsled_loaded_at` set at publish, and the staging table is truncated. Staging only holds rows
- * a run loaded, so an empty staging table means an earlier publish committed.
+ * three days if nothing drops it, and a publish after that finds no table and reports no rows.
+ * Publish runs one multi-statement transaction per table: a full refresh truncates the target,
+ * REPLACE slices are deleted, the staged rows are inserted with `_dogsled_loaded_at` set at
+ * publish, and the staging table is truncated. Staging only holds rows a run loaded, so an empty
+ * staging table means an earlier publish committed. The script acts only while staging holds
+ * rows, because the loader's retry sends a job again under a new ID after a lost reply, and the
+ * first send may have committed. A failure after the send checks staging again, and the drop after
+ * the commit is best effort, so a publish that committed never reports failure.
  */
 
 import {
@@ -15,7 +19,7 @@ import {
   SYSTEM_COLUMNS,
 } from './database.js';
 import { BigQueryDestination } from './bigquery.js';
-import { quoteBqIdentifier } from './bigquery-identifiers.js';
+import { bigQueryLabelValue, quoteBqIdentifier } from './bigquery-identifiers.js';
 import { mapBigQueryType, normalizeBqType } from './bigquery-type-mapping.js';
 import { withRetry } from '../retry.js';
 
@@ -69,14 +73,15 @@ export function createBigQueryStagingTableSql(
   );
 }
 
-/** Whether BigQuery refused an operation for lack of permission. */
+/**
+ * Whether BigQuery refused an operation for lack of permission. A 403 alone is not enough: quota
+ * and rate limit errors also come as 403, and those must fail the load, not move it to a direct one.
+ */
 export function isBigQueryPermissionDenied(error: unknown): boolean {
   const candidate = error as {
-    code?: unknown;
     errors?: Array<{ reason?: unknown }>;
     message?: unknown;
   } | null;
-  if (candidate?.code === 403) return true;
   if (candidate?.errors?.some((detail) => detail?.reason === 'accessDenied')) return true;
   return typeof candidate?.message === 'string' && /access denied/i.test(candidate.message);
 }
@@ -118,7 +123,14 @@ export function bigQueryPublishSlices(
   return slices;
 }
 
-/** One transaction that moves a staging table's rows into its target and empties staging. */
+/**
+ * One transaction that moves a staging table's rows into its target and empties staging. It acts
+ * only while staging holds rows, so a second run of the same script, which a resend after a lost
+ * reply causes, changes nothing: it would otherwise truncate the target and insert nothing.
+ * BigQuery's transactions page does not list control flow among the statements a transaction
+ * supports, and does not bar it. The IF block has not run against BigQuery yet; if BigQuery
+ * rejects it, every publish fails with a script error and changes nothing.
+ */
 export function buildBigQueryPublishScript(input: {
   target: string;
   staging: string;
@@ -134,6 +146,7 @@ export function buildBigQueryPublishScript(input: {
     `FROM ${input.staging}${where === undefined ? '' : ` WHERE ${where}`};`;
   return [
     'BEGIN TRANSACTION;',
+    `IF (SELECT COUNT(*) FROM ${input.staging}) > 0 THEN`,
     ...(input.fullRefresh ? [`TRUNCATE TABLE ${input.target};`] : []),
     ...(!input.fullRefresh && input.replaceKey !== undefined
       ? [
@@ -142,6 +155,7 @@ export function buildBigQueryPublishScript(input: {
       : []),
     ...(input.slices.length > 0 ? input.slices.map((slice) => insert(slice)) : [insert()]),
     `TRUNCATE TABLE ${input.staging};`,
+    'END IF;',
     'COMMIT TRANSACTION;',
   ].join('\n');
 }
@@ -221,8 +235,10 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
   /**
    * Move one staging table into its target in one transaction. Staging holds only rows a run
    * loaded, so a missing or empty staging table means an earlier publish committed. The check runs
-   * again before each try: a transaction BigQuery cancelled for a concurrent update rolled back
-   * and is retried, but one that committed without word must not run twice.
+   * again before each try, and inside the script: a transaction BigQuery cancelled for a
+   * concurrent update rolled back and is retried, but one that committed without word must not
+   * run twice. After an error that follows the send, staging is read again, because the script may
+   * have committed although no reply came; empty staging counts as published.
    */
   async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
     const safeSchema = sanitizeSchemaName(unit.schema);
@@ -275,7 +291,7 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         const [counted] = await this.waitForJob(countJob);
         const staged = Number(counted?.['staged'] ?? 0);
         if (staged === 0) {
-          await this.dropStagingTable(unit);
+          await this.dropStagingAfterPublish(unit);
           return { rowsAffected: 0 };
         }
         const text = (value: unknown) => (typeof value === 'string' ? value : undefined);
@@ -295,18 +311,25 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
           ),
         });
         await this.assertOwnedTable(safeSchema, safeTable);
-        const [job] = await this.bqRetry(() =>
-          client.createQueryJob({
-            query: script,
-            location: this.location,
-            labels: { dogsled_stream: safeTable, dogsled_strategy: unit.strategy },
-            ...(replace && unit.strategy !== 'full_refresh'
-              ? { params: { replace_values: replace.values } }
-              : {}),
-          })
-        );
-        await this.waitForJob(job);
-        await this.dropStagingTable(unit);
+        try {
+          const [job] = await this.bqRetry(() =>
+            client.createQueryJob({
+              query: script,
+              location: this.location,
+              labels: {
+                dogsled_stream: bigQueryLabelValue(safeTable),
+                dogsled_strategy: unit.strategy,
+              },
+              ...(replace && unit.strategy !== 'full_refresh'
+                ? { params: { replace_values: replace.values } }
+                : {}),
+            })
+          );
+          await this.waitForJob(job);
+        } catch (error) {
+          if (!(await this.stagingIsSpent(unit))) throw error;
+        }
+        await this.dropStagingAfterPublish(unit);
         return { rowsAffected: staged };
       },
       {
@@ -323,6 +346,52 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         },
       }
     );
+  }
+
+  /**
+   * Whether staging holds no rows any more: the table is gone or empty. After a publish that
+   * failed past the send, this says the script committed, because it empties staging in the
+   * transaction that changes the target. False when staging still holds rows or this cannot be
+   * read, and then the publish fails with its own error.
+   */
+  private async stagingIsSpent(unit: StagedTablePublish): Promise<boolean> {
+    try {
+      const client = await this.getClient();
+      const staging = client.dataset(unit.stagingSchema).table(unit.staging);
+      const [exists] = await this.bqRetry(() => staging.exists());
+      if (!exists) return true;
+      const [job] = await this.bqRetry(() =>
+        client.createQueryJob({
+          query: `SELECT COUNT(*) AS staged FROM ${qualifiedBigQueryTable(unit.stagingSchema, unit.staging)}`,
+          location: this.location,
+        })
+      );
+      const [counted] = await this.waitForJob(job);
+      return Number(counted?.['staged'] ?? 0) === 0;
+    } catch (error) {
+      this.logger?.warn('publish_recheck_failed', {
+        table: unit.staging,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Drop staging once its rows are published. A failure costs nothing, since staging is empty,
+   * expires and falls to the sweep of a later staged load, and it must not fail a publish that
+   * committed: the host would discard the run and keep its cursor, and the next run would load
+   * the same rows again.
+   */
+  private async dropStagingAfterPublish(unit: StagedTablePublish): Promise<void> {
+    try {
+      await this.dropStagingTable(unit);
+    } catch (error) {
+      this.logger?.warn('staging_table_drop_failed', {
+        table: unit.staging,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   async dropStagingTable(ref: Pick<StagingTableRef, 'stagingSchema' | 'staging'>): Promise<void> {

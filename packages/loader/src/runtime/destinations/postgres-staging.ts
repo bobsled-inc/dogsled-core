@@ -1,10 +1,15 @@
 /**
  * Staged mode for Postgres. Rows wait in an UNLOGGED table beside the target: the pool lends a new
- * client for each call, so a TEMP table would vanish between flushes. Publish runs on one client in
- * one transaction: it deletes what a full refresh or REPLACE replaces, inserts the staged rows and
- * drops the staging table. DDL is transactional in Postgres, so a publish run again after a commit
- * finds no staging table and changes nothing. A full refresh deletes rather than truncates:
- * TRUNCATE would block every reader of the target until the insert commits.
+ * client for each call, so a TEMP table would vanish between flushes. The table has only the
+ * columns the loader writes, with their types and nothing else. LIKE would copy every NOT NULL
+ * without its default, so a target column with a default or an identity, which a direct load
+ * leaves to the target, would fail the staging insert; and publish would then try to insert into
+ * a generated column. Publish runs on one client in one transaction: it checks that the table
+ * holds the rows the run staged, since a crash empties an UNLOGGED table but leaves it, deletes
+ * what a full refresh or REPLACE replaces, inserts the staged rows and drops the staging table.
+ * DDL is transactional in Postgres, so a publish run again after a commit finds no staging table
+ * and changes nothing. A full refresh deletes rather than truncates: TRUNCATE would block every
+ * reader of the target until the insert commits.
  */
 
 import { createReadStream } from 'node:fs';
@@ -37,10 +42,12 @@ export function isInsufficientPrivilege(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === INSUFFICIENT_PRIVILEGE;
 }
 
-export function createStagingTableSql(ref: StagingTableRef): string {
+/** The staging table, with the named columns of the target and no rows. */
+export function createStagingTableSql(ref: StagingTableRef, columns: readonly string[]): string {
   return (
-    `CREATE UNLOGGED TABLE IF NOT EXISTS ${qualified(ref.stagingSchema, ref.staging)} ` +
-    `(LIKE ${qualified(ref.schema, ref.table)})`
+    `CREATE UNLOGGED TABLE IF NOT EXISTS ${qualified(ref.stagingSchema, ref.staging)} AS ` +
+    `SELECT ${columns.map(quotePostgresIdentifier).join(', ')} ` +
+    `FROM ${qualified(ref.schema, ref.table)} WITH NO DATA`
   );
 }
 
@@ -169,6 +176,19 @@ export async function publishStagingTable(
       }
       // Two publishes of one attempt never overlap, but a lock makes that a rule.
       await client.query(`LOCK TABLE ${staging} IN ACCESS EXCLUSIVE MODE`);
+      if (unit.rows !== undefined) {
+        // An UNLOGGED table that a crash or failover emptied still exists, and a rerun of one
+        // attempt or an insert sent twice leaves extra rows: either way, publishing it would
+        // delete the target's rows (full refresh) or load the wrong ones.
+        const counted = await client.query(`SELECT count(*) AS staged FROM ${staging}`);
+        const held = Number(counted.rows[0]?.['staged'] ?? 0);
+        if (held !== unit.rows) {
+          throw new Error(
+            `The staging table ${unit.staging} holds ${held} rows, but the run staged ` +
+              `${unit.rows}, so nothing was published. Discard this load and run it again.`
+          );
+        }
+      }
     }
     await assertOwnedTarget(client);
     if (unit.created && unit.strategy === 'full_refresh') {

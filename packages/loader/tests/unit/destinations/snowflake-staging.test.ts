@@ -2,9 +2,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { StagingNotPermittedError } from '../../../src/runtime/destinations/database.js';
+import { SnowflakeDestination } from '../../../src/runtime/destinations/snowflake.js';
 import { SnowflakeStagingDestination } from '../../../src/runtime/destinations/snowflake-staging.js';
 
 import type { StagedTablePublish } from '../../../src/runtime/destinations/database.js';
@@ -12,6 +13,7 @@ import type {
   SnowflakeConnectionLike,
   SnowflakeStatementResult,
 } from '../../../src/runtime/destinations/snowflake.js';
+import type { LoaderLogger } from '../../../src/runtime/logger.js';
 import type { SchemaColumn } from '@bobsled-inc/protocol';
 
 const columns: SchemaColumn[] = [
@@ -23,16 +25,32 @@ const STAGING_UPPER = STAGING.toUpperCase();
 const QUALIFIED_STAGING = `"PUBLIC"."${STAGING_UPPER}"`;
 const STAGED_COLUMNS = ['ID', 'TITLE', '_TIME_EXTRACTED', '_DOGSLED_LOADED_AT'];
 
-/** Snowflake connections that record their statements and share one warehouse's state. */
+/**
+ * Snowflake connections that record their statements and share one warehouse's state. A
+ * transaction that rolls back, or a COMMIT that is lost, puts staging back as BEGIN found it.
+ */
 function fakeSnowflake(
-  options: { denyCreate?: boolean; failInsert?: boolean; targetColumns?: string[] } = {}
+  options: {
+    denyCreate?: boolean;
+    failInsert?: boolean;
+    targetColumns?: string[];
+    /** The COMMIT's reply is lost and the connection dies: `applied` says the server ran it. */
+    loseCommit?: 'applied' | 'rolled-back';
+    failDrop?: boolean;
+    /** Connections from this index on answer every statement with an error. */
+    unreachableFrom?: number;
+    /** Build the base class, to compare what the staging class asks for. */
+    plain?: boolean;
+    logger?: LoaderLogger;
+  } = {}
 ) {
-  const connections: Array<{ sql: string[]; destroyed: boolean }> = [];
+  const connections: Array<{ sql: string[]; destroyed: boolean; dead: boolean }> = [];
   const state = {
     staging: undefined as string[] | undefined,
     staged: 3,
     target: options.targetColumns ?? STAGED_COLUMNS,
   };
+  let atBegin = state.staged;
   const result = (
     rows: Record<string, unknown>[] = [],
     affected = 0
@@ -63,17 +81,31 @@ function fakeSnowflake(
     }
     if (sql.startsWith('COPY INTO')) return result([], 3);
     if (sql.startsWith('INSERT') && options.failInsert) throw new Error('insert failed');
+    if (sql === 'BEGIN') atBegin = state.staged;
+    if (sql === 'ROLLBACK') state.staged = atBegin;
     if (sql === `DELETE FROM ${QUALIFIED_STAGING}`) state.staged = 0;
-    if (sql === `DROP TABLE IF EXISTS ${QUALIFIED_STAGING}`) state.staging = undefined;
+    if (sql === `DROP TABLE IF EXISTS ${QUALIFIED_STAGING}`) {
+      if (options.failDrop) throw new Error('drop failed');
+      state.staging = undefined;
+    }
     return result();
   };
   const connectionFactory = (): SnowflakeConnectionLike => {
-    const record = { sql: [] as string[], destroyed: false };
-    connections.push(record);
+    const record = { sql: [] as string[], destroyed: false, dead: false };
+    const index = connections.push(record) - 1;
     return {
       connect: async () => undefined,
       execute: async ({ sqlText }) => {
         record.sql.push(sqlText);
+        if (options.unreachableFrom !== undefined && index >= options.unreachableFrom) {
+          throw new Error('unreachable');
+        }
+        if (record.dead) throw new Error('network failure');
+        if (sqlText === 'COMMIT' && options.loseCommit) {
+          record.dead = true;
+          if (options.loseCommit === 'rolled-back') state.staged = atBegin;
+          throw new Error('network failure');
+        }
         return respond(sqlText);
       },
       uploadFile: async ({ destLoc }) => {
@@ -86,7 +118,8 @@ function fakeSnowflake(
       },
     };
   };
-  const destination = new SnowflakeStagingDestination({
+  const Destination = options.plain ? SnowflakeDestination : SnowflakeStagingDestination;
+  const destination = new Destination({
     account: 'example',
     username: 'loader',
     password: 'synthetic-password',
@@ -94,9 +127,16 @@ function fakeSnowflake(
     database: 'DB',
     schema: 'PUBLIC',
     connectionFactory,
-  });
+    ...(options.logger ? { logger: options.logger } : {}),
+  }) as SnowflakeStagingDestination;
   const allSql = () => connections.flatMap((connection) => connection.sql);
   return { destination, connections, state, allSql };
+}
+
+function fakeLogger() {
+  const warn = vi.fn();
+  const logger: LoaderLogger = { info: vi.fn(), warn, error: vi.fn(), metric: vi.fn() };
+  return { logger, warn };
 }
 
 const ref = { schema: 'PUBLIC', table: 'orders', stagingSchema: 'PUBLIC', staging: STAGING };
@@ -255,5 +295,102 @@ describe('Snowflake staged loads', () => {
     expect(fake.allSql().at(-1)).toBe(
       `SELECT TABLE_NAME FROM "DB".INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'PUBLIC' AND STARTSWITH(TABLE_NAME, '_DOGSLED_STG_')`
     );
+  });
+
+  it('overwrites nothing when a full refresh is published again after its commit', async () => {
+    const fake = fakeSnowflake();
+    await fake.destination.initialize();
+    fake.state.staging = [...STAGED_COLUMNS];
+    const first = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(first.rowsAffected).toBe(3);
+
+    // The staging table is there again, and empty, as when the drop after the commit failed.
+    fake.state.staging = [...STAGED_COLUMNS];
+    const again = await fake.destination.publishStagedTable(unit({ strategy: 'full_refresh' }));
+    expect(again.rowsAffected).toBe(0);
+    expect(fake.connections[2]!.sql.some((sql) => sql.startsWith('INSERT'))).toBe(false);
+    expect(fake.connections[2]!.sql).toContain('COMMIT');
+    expect(fake.allSql().filter((sql) => sql.startsWith('INSERT OVERWRITE'))).toHaveLength(1);
+  });
+
+  const dropCases: Array<{ name: string; overrides: Partial<StagedTablePublish> }> = [
+    { name: 'a transaction', overrides: {} },
+    {
+      name: 'a replaced target',
+      overrides: { strategy: 'full_refresh', replaceTarget: { clusterBy: [] } },
+    },
+  ];
+  it.each(dropCases)(
+    'does not fail a publish of $name when dropping staging fails',
+    async ({ overrides }) => {
+      const { logger, warn } = fakeLogger();
+      const fake = fakeSnowflake({ failDrop: true, logger });
+      await fake.destination.initialize();
+      fake.state.staging = [...STAGED_COLUMNS];
+      expect((await fake.destination.publishStagedTable(unit(overrides))).rowsAffected).toBe(3);
+      expect(warn).toHaveBeenCalledWith(
+        'staging_table_drop_failed',
+        expect.objectContaining({ table: STAGING })
+      );
+    }
+  );
+
+  it('counts a COMMIT whose reply was lost as published when staging is empty', async () => {
+    const fake = fakeSnowflake({ loseCommit: 'applied' });
+    await fake.destination.initialize();
+    fake.state.staging = [...STAGED_COLUMNS];
+    const published = await fake.destination.publishStagedTable(unit());
+    expect(published.rowsAffected).toBe(3);
+    // The failed publish, then the check on a connection of its own. Neither tries again.
+    expect(fake.connections).toHaveLength(3);
+    expect(fake.connections[2]!.destroyed).toBe(true);
+    expect(fake.connections[2]!.sql).toEqual([
+      expect.stringContaining('INFORMATION_SCHEMA.COLUMNS'),
+      `SELECT COUNT(*) AS STAGED FROM ${QUALIFIED_STAGING}`,
+    ]);
+    expect(fake.allSql().filter((sql) => sql.startsWith('INSERT'))).toHaveLength(1);
+  });
+
+  it('fails with its own error when the COMMIT did not apply', async () => {
+    const fake = fakeSnowflake({ loseCommit: 'rolled-back' });
+    await fake.destination.initialize();
+    fake.state.staging = [...STAGED_COLUMNS];
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('network failure');
+    expect(fake.state.staged).toBe(3);
+    expect(fake.state.staging).toEqual(STAGED_COLUMNS);
+  });
+
+  it('fails with its own error when staging cannot be read again after a lost COMMIT', async () => {
+    const { logger, warn } = fakeLogger();
+    const fake = fakeSnowflake({ loseCommit: 'applied', unreachableFrom: 2, logger });
+    await fake.destination.initialize();
+    fake.state.staging = [...STAGED_COLUMNS];
+    await expect(fake.destination.publishStagedTable(unit())).rejects.toThrow('network failure');
+    expect(warn).toHaveBeenCalledWith(
+      'publish_recheck_failed',
+      expect.objectContaining({ error: 'unreachable' })
+    );
+  });
+});
+
+describe('Snowflake loads that are not staged, through the staging class', () => {
+  it('replaces a drifted target at once, as the base class does, and stages nothing', async () => {
+    const targetColumns = ['ID', 'OLD', '_TIME_EXTRACTED', '_DOGSLED_LOADED_AT'];
+    const run = async (plain: boolean) => {
+      const fake = fakeSnowflake({ plain, targetColumns });
+      await fake.destination.initialize();
+      await fake.destination.ensureTable('PUBLIC', 'orders', columns, {
+        loadStrategy: 'full_refresh',
+        keyProperties: ['id'],
+      });
+      return fake.allSql();
+    };
+    const plain = await run(true);
+    const staging = await run(false);
+    expect(staging).toEqual(plain);
+    expect(plain.some((sql) => sql.startsWith('CREATE OR REPLACE TABLE "PUBLIC"."ORDERS" ('))).toBe(
+      true
+    );
+    expect(plain.some((sql) => sql.toUpperCase().includes('_DOGSLED_STG_'))).toBe(false);
   });
 });

@@ -97,7 +97,9 @@ Always use `process.exitCode = N; return;` — never `process.exit()`.
   place that turns a document Resource into its chunk stream, for validation and for every run
 - With an embed stage and one destination, the extractor keeps a file source's state in the run's
   private embed folder, and `commitStagedState()` saves it after every stage exited 0. Do not return
-  success from `runSingleDestPipeline()` around it
+  success from `runSingleDestPipeline()` around it. Other sources save as they extract: only a
+  staged run passes `--hold-all-state`, because it discards its staging when it fails, and an embed
+  run that held an API cursor would load its rows again after a late failure
 - With several destinations, the extractor keeps a file source's state in the capture folder, and
   `capturedStateSource()` has the state commit read it from there instead of the capture. Keep
   `--no-state-write` beside `--staged-state`: it holds API and warehouse cursors back until every

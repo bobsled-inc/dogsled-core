@@ -72,6 +72,7 @@ import {
   keepCapturedState,
   SINGLE_DESTINATION_KEY,
   stagedExtractorStatePath,
+  watchCaptureDisk,
   type PipelineStagedOptions,
   type StagedLoadInvocation,
 } from './pipeline-staged.js';
@@ -234,6 +235,10 @@ export interface PipelineDependencies extends RunCommandDependencies, PipelineEx
   onStagedLoad?: (load: StagedLoadInvocation) => void;
   /** A staged run that succeeded hands over the state commit that must follow publish. */
   onStagedCommit?: (commit: () => Promise<number>) => void;
+  /** Free disk in a folder; tests replace it. */
+  freeDiskBytes?: (folder: string) => Promise<number>;
+  /** How often a staged run with several destinations reads the free disk; tests shorten it. */
+  diskCheckIntervalMs?: number;
 }
 
 export type { PipelineExecutionStage } from './pipeline-control.js';
@@ -729,10 +734,12 @@ async function runMultiDestPipeline(
     throw error;
   }
 
-  const removeExtractSignalHandlers = setupPipelineSignalForwarding(
-    embedChild ? [extractChild, embedChild] : [extractChild],
-    dependencies.signal
-  );
+  const producers = embedChild ? [extractChild, embedChild] : [extractChild];
+  const removeExtractSignalHandlers = setupPipelineSignalForwarding(producers, dependencies.signal);
+  // A staged run stops with a plain reason when its capture takes the disk that publish needs.
+  const stopDiskWatch = options.staged
+    ? watchCaptureDisk(captureDir, summary, producers, dependencies)
+    : undefined;
 
   try {
     dependencies.onStage?.('extract', 'started');
@@ -803,6 +810,7 @@ async function runMultiDestPipeline(
       extractDone,
       embedDone ?? Promise.resolve(undefined),
     ]);
+    stopDiskWatch?.();
     dependencies.onStage?.('extract', 'completed');
     if (embedChild) dependencies.onStage?.('embed', 'completed');
     dependencies.onSummary?.(embedChild ? 'embed' : 'extract', summary);
@@ -814,10 +822,10 @@ async function runMultiDestPipeline(
     manifest.extractor_exit_code = producerExitCode;
     writeManifestCheckpoint(manifestPath, manifest, logStream);
 
-    if (extractExitCode !== 0) {
+    if (extractExitCode !== 0 || summary.stop) {
       manifest.commit_state = { status: 'skipped' };
       emitPipelineSummary(summary, options.integration, logStream);
-      return extractExitCode;
+      return extractExitCode || 1;
     }
     if (embedResult && embedResult.exitCode !== 0) {
       manifest.commit_state = { status: 'skipped' };
@@ -1059,6 +1067,7 @@ async function runMultiDestPipeline(
     maybeRemoveDir(embedTmpDir);
     return 0;
   } finally {
+    stopDiskWatch?.();
     removeExtractSignalHandlers();
 
     // Finalize manifest
