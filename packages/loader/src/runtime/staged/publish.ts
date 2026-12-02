@@ -13,6 +13,7 @@ import type { FileDestination } from '../destinations/types.js';
 import { FILE_PUBLISH_LANES, TABLE_PUBLISH_LANES } from './limits.js';
 import {
   STAGED_FILES_FOLDER,
+  STAGED_MANIFEST_FILE,
   stagedFilePath,
   type StagedFile,
   type StagedManifest,
@@ -222,8 +223,10 @@ export async function publishStagedTables(
 }
 
 /**
- * Drop what a staged load left: its staging tables and its staged files. Every table is tried even
- * when one fails; the first failure is thrown at the end.
+ * Drop what a staged load left: its staging tables and its staged files, and then its manifest,
+ * so a later publish finds nothing to publish instead of reporting success for files and tables
+ * that are gone. Every table is tried even when one fails; the first failure is thrown at the end,
+ * with the manifest kept, so a second discard still knows what to drop.
  */
 export async function discardStaged(
   dir: string,
@@ -244,5 +247,6 @@ export async function discardStaged(
   }
   await fs.rm(path.join(dir, STAGED_FILES_FOLDER), { recursive: true, force: true });
   if (firstFailure !== undefined) throw firstFailure;
+  await fs.rm(path.join(dir, STAGED_MANIFEST_FILE), { force: true });
   return { droppedTables };
 }

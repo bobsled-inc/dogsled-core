@@ -130,6 +130,12 @@ export interface StagedTablePublish extends StagingTableRef {
   /** False when no staging table exists and publish only deletes REPLACE slices. */
   created: boolean;
   replace?: { key: string; values: string[] };
+  /**
+   * The rows the run staged, from its manifest. A destination whose staging table can lose rows
+   * (a Postgres UNLOGGED table that a crash emptied) or hold extra ones (an insert sent twice, a
+   * leftover from an earlier try) refuses to publish a table that holds another count.
+   */
+  rows?: number;
 }
 
 /** A role that cannot create the staging table; the loader then loads straight into the target. */

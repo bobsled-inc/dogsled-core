@@ -159,7 +159,11 @@ function publishChild(spawned: Spawned, units: string[]): ChildProcess {
   return child;
 }
 
-function simpleChild(exitCode: number, consumesInput: boolean): ChildProcess {
+function simpleChild(
+  exitCode: number,
+  consumesInput: boolean,
+  stderrLines: readonly string[] = []
+): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
   const stdin = new PassThrough();
   child.stdin = stdin;
@@ -168,6 +172,7 @@ function simpleChild(exitCode: number, consumesInput: boolean): ChildProcess {
   child.kill = () => true;
   stdin.resume();
   const finish = () => {
+    for (const line of stderrLines) (child.stderr as PassThrough).write(`${line}\n`);
     (child.stdout as PassThrough).end();
     (child.stderr as PassThrough).end();
     setImmediate(() => child.emit('close', exitCode, null));
@@ -177,10 +182,44 @@ function simpleChild(exitCode: number, consumesInput: boolean): ChildProcess {
   return child;
 }
 
+/** A child that runs until it is killed, as a long extraction does. */
+function hangingChild(onKill: () => void): ChildProcess {
+  const child = new EventEmitter() as ChildProcess;
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  let closed = false;
+  child.kill = () => {
+    onKill();
+    if (!closed) {
+      closed = true;
+      (child.stdout as PassThrough).end();
+      (child.stderr as PassThrough).end();
+      setImmediate(() => child.emit('close', 143, 'SIGTERM'));
+    }
+    return true;
+  };
+  return child;
+}
+
+const argValue = (args: readonly string[], name: string): string | undefined =>
+  args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+
 function harness(
-  options: { extractExitCode?: number; units?: string[]; failLoadFor?: string } = {}
+  options: {
+    extractExitCode?: number;
+    units?: string[];
+    failLoadFor?: string;
+    /** What a failed load prints on stderr before it exits. */
+    failLoadLines?: string[];
+    /** The state the extractor holds back, by stream, at the path `--staged-state` names. */
+    heldState?: Record<string, unknown>;
+    /** The extractor runs until it is killed. */
+    hangingExtract?: boolean;
+  } = {}
 ) {
   const spawned: Spawned[] = [];
+  const killed: string[] = [];
   const spawn = (_command: string, args: readonly string[]) => {
     const kind: Spawned['kind'] = args.includes('commit-state')
       ? 'commit'
@@ -194,18 +233,42 @@ function harness(
     const entry: Spawned = { kind, args: [...args], stdinLines: [] };
     spawned.push(entry);
     if (kind === 'publish') return publishChild(entry, options.units ?? ['file:a', 'file:b']);
-    if (kind === 'extract') return simpleChild(options.extractExitCode ?? 0, false);
+    if (kind === 'extract') {
+      const held = argValue(args, '--staged-state');
+      if (held && options.heldState) {
+        fs.writeFileSync(held, JSON.stringify({ streams: options.heldState }), { mode: 0o600 });
+      }
+      return options.hangingExtract
+        ? hangingChild(() => killed.push('extract'))
+        : simpleChild(options.extractExitCode ?? 0, false);
+    }
+    if (kind === 'commit') {
+      // The commit saves what the extractor held into the run's state folder, as the real one does.
+      const held = argValue(args, '--staged-state');
+      const backend = argValue(args, '--state-backend');
+      if (held && backend && fs.existsSync(held)) {
+        const file = path.join(backend, 'state.json');
+        const saved = JSON.parse(fs.readFileSync(held, 'utf8')) as { streams: object };
+        const current = JSON.parse(fs.readFileSync(file, 'utf8')) as { streams: object };
+        fs.writeFileSync(
+          file,
+          JSON.stringify({ streams: { ...current.streams, ...saved.streams } })
+        );
+      }
+      return simpleChild(0, false);
+    }
     const failed =
       kind === 'run' && options.failLoadFor !== undefined && args.includes(options.failLoadFor);
-    return simpleChild(failed ? 1 : 0, kind === 'run');
+    return simpleChild(failed ? 1 : 0, kind === 'run', failed ? options.failLoadLines : undefined);
   };
-  return { spawned, spawn };
+  return { spawned, spawn, killed };
 }
 
 const run = (
   projectRoot: string,
   spawn: ReturnType<typeof harness>['spawn'],
-  extra: Record<string, unknown> = {}
+  extra: Record<string, unknown> = {},
+  seams: { freeDiskBytes?: (folder: string) => Promise<number>; diskCheckIntervalMs?: number } = {}
 ) =>
   runProjectPipeline(
     {
@@ -217,7 +280,7 @@ const run = (
       staged: { attempt: 'attempt-1', deadlineAt: '2026-12-01T22:00:00.000Z' },
       ...extra,
     },
-    { spawn }
+    { spawn, ...seams }
   );
 
 const flag = (args: readonly string[], name: string) => args[args.indexOf(name) + 1];
@@ -232,6 +295,8 @@ describe('staged runs through runProjectPipeline', () => {
     const root = path.dirname(flag(load.args, '--staged-dir')!);
     expect(flag(extract.args, '--staged-state')).toBe(path.join(root, 'extractor-state.json'));
     expect(extract.args).toContain('--advance-state');
+    // A staged run discards what it staged when it fails, so every source's state waits for publish.
+    expect(extract.args).toContain('--hold-all-state');
     expect(flag(load.args, '--staged-attempt')).toBe('attempt-1');
     expect(flag(load.args, '--staged-deadline')).toBe('2026-12-01T22:00:00.000Z');
     expect((fs.statSync(root).mode & 0o777).toString(8)).toBe('700');
@@ -249,6 +314,9 @@ describe('staged runs through runProjectPipeline', () => {
     expect(fanOut.spawned.find((entry) => entry.kind === 'extract')!.args).toContain(
       '--no-state-write'
     );
+    expect(fanOut.spawned.find((entry) => entry.kind === 'extract')!.args).not.toContain(
+      '--hold-all-state'
+    );
     expect(fanned.staged?.destinations.map((destination) => destination.name).sort()).toEqual([
       'archive',
       'landing',
@@ -256,15 +324,25 @@ describe('staged runs through runProjectPipeline', () => {
     await fanned.staged!.discard();
   });
 
-  it('publishes only under a lease, then saves the state and returns it', async () => {
-    const { spawned, spawn } = harness();
+  it('publishes only under a lease, then saves the state the extractor held and returns it', async () => {
+    const held = { 'custom/items': { last_run_at: '2026-12-01T00:00:00.000Z', record_count: 7 } };
+    const { spawned, spawn } = harness({ heldState: held });
     const state = {
       streams: { 'custom/items': { last_run_at: '2026-11-30T00:00:00.000Z', record_count: 1 } },
     };
-    const result = await run(makeProject(LANDING, ['landing']), spawn, { state });
+    const project = makeProject(LANDING, ['landing']);
+    const result = await run(project, spawn, { state });
     expect(result.status).toBe('success');
     expect(result.state).toBeUndefined();
     expect(spawned.some((entry) => entry.kind === 'commit')).toBe(false);
+    // Until publish, the run's own state is what it was given.
+    const stateFolder = fs
+      .readdirSync(project)
+      .find((name) => name.startsWith('.dogsled-runtime-state-'))!;
+    const stateFile = path.join(project, stateFolder, 'state.json');
+    expect(JSON.parse(fs.readFileSync(stateFile, 'utf8')).streams['custom/items']).toMatchObject({
+      record_count: 1,
+    });
 
     const events: string[] = [];
     const control = result.staged!.publish({
@@ -274,15 +352,18 @@ describe('staged runs through runProjectPipeline', () => {
     const root = path.dirname(
       flag(spawned.find((entry) => entry.kind === 'run')!.args, '--staged-dir')!
     );
-    // What the extractor held back for the commit after publish.
-    fs.writeFileSync(path.join(root, 'extractor-state.json'), '{"streams":{}}', { mode: 0o600 });
+    expect(JSON.parse(fs.readFileSync(path.join(root, 'extractor-state.json'), 'utf8'))).toEqual({
+      streams: held,
+    });
     control.grant(30_000);
     control.grant(30_000);
     const published = await control.done;
     expect(published.status).toBe('published');
     expect(published.published.map((unit) => unit.unit)).toEqual(['file:a', 'file:b']);
     expect(events).toEqual(['START file:a', 'DONE file:a', 'START file:b', 'DONE file:b']);
-    expect(published.state).toEqual(state);
+    // The commit saved what the extractor held. A run that held nothing back would return the state
+    // it was given, with record_count 1.
+    expect(published.state?.streams['custom/items']).toMatchObject({ record_count: 7 });
     const publish = spawned.find((entry) => entry.kind === 'publish')!;
     expect(publish.args).toEqual(expect.arrayContaining(['--fence', 'stdin']));
     expect(JSON.parse(publish.stdinLines[0]!)).toMatchObject({ type: 'LEASE' });
@@ -334,6 +415,108 @@ describe('staged runs through runProjectPipeline', () => {
       loads.map((entry) => flag(entry.args, '--staged-dir')).sort()
     );
     expect(fs.existsSync(path.dirname(flag(loads[0]!.args, '--staged-dir')!))).toBe(false);
+  });
+
+  it('returns a staged load that stopped for disk in plain words, not an exit code', async () => {
+    const message =
+      "Stopped before publishing: this run's files need more disk than this machine has free. " +
+      'Nothing was published, so the next run starts from the same place.';
+    const { spawn } = harness({
+      failLoadFor: 'example-bucket',
+      failLoadLines: [
+        JSON.stringify({
+          level: 'error',
+          event: message,
+          error_code: 'staging_disk_full',
+          ts: '2026-12-01T00:00:00.000Z',
+        }),
+      ],
+    });
+    const result = await run(makeProject(LANDING, ['landing']), spawn);
+    expect(result.status).toBe('failure');
+    expect(result.staged).toBeUndefined();
+    expect(result.errors).toEqual([{ code: 'staging_disk_full', message, stage: 'load' }]);
+  });
+
+  it('returns a staged load that stopped for time in plain words', async () => {
+    const message =
+      'Stopped before publishing: this run staged 3 rows in 1 tables, which needs about 11 min to ' +
+      'publish, and the run must end by 2026-12-01T22:00:00.000Z. Nothing was published.';
+    const { spawn } = harness({
+      failLoadFor: 'example-bucket',
+      failLoadLines: [
+        JSON.stringify({
+          level: 'error',
+          event: message,
+          error_code: 'staging_deadline',
+          ts: '2026-12-01T00:00:00.000Z',
+        }),
+      ],
+    });
+    const result = await run(makeProject(LANDING, ['landing']), spawn);
+    expect(result.status).toBe('failure');
+    expect(result.errors).toEqual([{ code: 'staging_deadline', message, stage: 'load' }]);
+  });
+
+  it('returns the stop of one destination of a fan-out in plain words', async () => {
+    const message =
+      "Stopped before publishing: this run's rows need more disk than this machine has free.";
+    const { spawned, spawn } = harness({
+      failLoadFor: 'example-archive',
+      failLoadLines: [
+        JSON.stringify({ level: 'error', event: message, error_code: 'staging_disk_full' }),
+      ],
+    });
+    const result = await run(makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']), spawn);
+    expect(result.status).toBe('failure');
+    expect(result.errors[0]).toEqual({ code: 'staging_disk_full', message, stage: 'load' });
+    expect(spawned.some((entry) => entry.kind === 'publish')).toBe(false);
+  });
+
+  it('stops a fan-out whose capture would leave too little disk, before it loads anything', async () => {
+    const { spawned, spawn } = harness();
+    const result = await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      spawn,
+      {},
+      { freeDiskBytes: async () => 1_000 }
+    );
+    expect(result.status).toBe('failure');
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toMatchObject({ code: 'staging_disk_full', stage: 'extract' });
+    expect(result.errors[0]!.message).toMatch(
+      /rows this run extracted need more disk.*Nothing was published/
+    );
+    expect(spawned.some((entry) => entry.kind === 'run')).toBe(false);
+    expect(result.staged).toBeUndefined();
+  });
+
+  it('stops a long extraction when its capture takes the disk that publish needs', async () => {
+    let reads = 0;
+    const { killed, spawned, spawn } = harness({ hangingExtract: true });
+    const result = await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      spawn,
+      {},
+      // Room at the start, then none.
+      { freeDiskBytes: async () => (++reads === 1 ? 100e9 : 1_000), diskCheckIntervalMs: 5 }
+    );
+    expect(result.status).toBe('failure');
+    expect(killed).toContain('extract');
+    expect(result.errors[0]).toMatchObject({ code: 'staging_disk_full', stage: 'extract' });
+    expect(spawned.some((entry) => entry.kind === 'run')).toBe(false);
+  });
+
+  it('does not watch the capture of a run that is not staged', async () => {
+    let reads = 0;
+    const { spawn } = harness();
+    await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      spawn,
+      { staged: undefined },
+      { freeDiskBytes: async () => (++reads, 1_000) }
+    );
+    expect(reads).toBe(0);
   });
 
   it('refuses a destination staged mode does not support', async () => {

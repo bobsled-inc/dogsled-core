@@ -49,7 +49,11 @@ import {
 } from '../runtime/destinations/database.js';
 import type { DatabaseDestination, LoadResult } from '../runtime/destinations/database.js';
 import { DiskBufferPool } from '../runtime/staged/disk-buffer.js';
-import { isStagingLimitError, type FreeDiskBytes } from '../runtime/staged/limits.js';
+import {
+  createBufferDiskGuard,
+  isStagingLimitError,
+  type FreeDiskBytes,
+} from '../runtime/staged/limits.js';
 import {
   assertStagedDestination,
   openStagedFolder,
@@ -186,7 +190,14 @@ export async function runDatabaseLoader(
     stagedTables = new StagedTables({ ...staged, dir }, destination, rawConfig.dest, logger);
   }
   // Staged streams buffer on disk and load in large flushes: nothing reads staging before publish.
-  const stagedBuffers = new DiskBufferPool(path.join(ownedTempDir, 'staged-buffer'));
+  const stagedBuffers = new DiskBufferPool(
+    path.join(ownedTempDir, 'staged-buffer'),
+    undefined,
+    undefined,
+    staged
+      ? createBufferDiskGuard(ownedTempDir, staged.diskReserveBytes, dependencies.freeDiskBytes)
+      : undefined
+  );
 
   const schemas = new Map<string, SchemaMessage['schema']>();
   const keyProperties = new Map<string, string[]>();

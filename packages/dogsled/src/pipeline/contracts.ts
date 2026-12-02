@@ -36,7 +36,16 @@ export interface PipelineRunMetrics {
 }
 
 export interface PipelineRunError {
-  code: 'PIPELINE_FAILED' | 'RUNTIME_ERROR' | 'STATE_READ_FAILED';
+  /**
+   * `staging_disk_full` and `staging_deadline` (`STAGING_DISK_FULL` and `STAGING_DEADLINE`) mean
+   * a staged run stopped for disk or time before it published anything; the message says why.
+   */
+  code:
+    | 'PIPELINE_FAILED'
+    | 'RUNTIME_ERROR'
+    | 'STATE_READ_FAILED'
+    | 'staging_disk_full'
+    | 'staging_deadline';
   message: string;
   stage?: PipelineExecutionStage;
   resource?: string;
@@ -133,6 +142,10 @@ export interface RunProjectPipelineDependencies {
   spawn?: SpawnFunction;
   metaUrl?: string;
   resolvePipeline?: PipelineRunProjectResolver;
+  /** Free disk in a folder; tests replace it. */
+  freeDiskBytes?: (folder: string) => Promise<number>;
+  /** How often a staged run with several destinations reads the free disk; tests shorten it. */
+  diskCheckIntervalMs?: number;
 }
 
 export interface ResolvePipelineRunOptions {

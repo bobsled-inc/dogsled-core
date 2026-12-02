@@ -811,20 +811,26 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
 
   readonly maxTableNameLength = POSTGRES_MAX_IDENTIFIER_LENGTH;
 
-  async prepareStagingTable(ref: StagingTableRef, _columns: SchemaColumn[]): Promise<void> {
+  async prepareStagingTable(ref: StagingTableRef, columns: SchemaColumn[]): Promise<void> {
     const key = `${sanitizeSchemaName(ref.stagingSchema)}.${ref.staging}`;
-    const target = this.columnCache.get(
+    const columnsOfTarget = this.columnCache.get(
       `${sanitizeSchemaName(ref.schema)}.${sanitizeTableName(ref.table)}`
     );
-    if (!target) {
+    if (!columnsOfTarget) {
       throw new Error(`ensureTable must prepare ${ref.schema}.${ref.table} before its staging`);
     }
+    // Staging holds what the loader writes: the stream's columns and the time it extracted them.
+    const written = new Set([
+      ...columns.map((column) => column.name),
+      SYSTEM_COLUMNS.TIME_EXTRACTED,
+    ]);
+    const target = new Map([...columnsOfTarget].filter(([name]) => written.has(name)));
     const known = this.stagingColumns.get(key);
     const client = await this.connectClient();
     try {
       if (known === undefined) {
         try {
-          await withRetry(() => client.query(createStagingTableSql(ref)));
+          await withRetry(() => client.query(createStagingTableSql(ref, [...target.keys()])));
         } catch (error) {
           if (!isInsufficientPrivilege(error)) throw error;
           throw new StagingNotPermittedError(
@@ -837,7 +843,7 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
           await withRetry(() => client.query(change));
         }
       }
-      this.stagingColumns.set(key, new Map(target));
+      this.stagingColumns.set(key, new Map([...(known ?? []), ...target]));
     } finally {
       this.releaseClient(client);
     }
