@@ -289,7 +289,11 @@ Standard output gets one JSON line per event:
 - `{"type":"START","unit":"table:public.orders","stream":"orders"}` before a file or
   table starts. File units are named `file:<key>`.
 - `{"type":"DONE","unit":"...","target":"...","bytes":0,"rows":0,"ms":0}` once it is
-  visible; files have no `rows`.
+  visible; files have no `rows`. A table's `rows` is what the run staged. If the
+  destination found no staging table and moved nothing, the line adds
+  `"alreadyPublished":true`: an earlier try may have published the table, or something
+  else, such as the sweep of a later staged load, may have dropped it, and the
+  destination cannot tell which.
 - `{"type":"FAIL","unit":"...","error":"..."}` when it failed. Nothing starts after a
   failure.
 - `{"type":"END","status":"complete","done":0,"failed":0,"left":0}` last. `status` is

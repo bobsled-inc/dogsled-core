@@ -108,8 +108,9 @@ Always use `process.exitCode = N; return;` — never `process.exit()`.
 - A staged run's `diskReserveBytes` reaches every loader as `--staged-disk-reserve <n>B`
   (`stagedLoadArgs()`, which publish and discard reuse) and the capture's disk watch
   (`watchCaptureDisk()`). Without it both use the loader's 8 GiB. The loader's staged files and
-  warehouse buffers read it there. `validateStagedOptions()` refuses a bad value before the run
-  creates anything
+  warehouse buffers read it there. `validateStagedOptions()` refuses a bad `diskReserveBytes` or `deadlineAt` before the
+  run creates anything (`prepareInvocationState()` makes a state folder when the caller passes
+  `state`). A reserve of 0 turns off the buffer and capture checks
 - Of a pipeline's children, only the embed child of a `provider: host` run gets
   `DOGSLED_HOST_EMBEDDING_URL` and `DOGSLED_HOST_EMBEDDING_TOKEN`. `getRuntimeEnv()` drops them for
   every other child and for placeholder resolution; keep new pipeline spawns on it. Code that

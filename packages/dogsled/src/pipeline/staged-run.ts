@@ -40,6 +40,11 @@ export interface StagedPublishedUnit extends StagedUnitRef {
   target: string;
   bytes: number;
   rows?: number;
+  /**
+   * The destination found no staging table and moved nothing. An earlier try may have published
+   * the table, or something else may have dropped it, such as the sweep of a later staged load.
+   */
+  alreadyPublished?: boolean;
   ms: number;
 }
 
@@ -294,6 +299,7 @@ export function createStagedPipelineRun(
                   target: String(event['target'] ?? ''),
                   bytes: Number(event['bytes'] ?? 0),
                   ...(typeof event['rows'] === 'number' ? { rows: event['rows'] } : {}),
+                  ...(event['alreadyPublished'] === true ? { alreadyPublished: true } : {}),
                   ms: Number(event['ms'] ?? 0),
                 };
                 published.push(done);
@@ -394,7 +400,8 @@ export interface RunProjectPipelineStagedOptions {
    * Bytes of disk the run leaves free. Its staged files, its buffered warehouse rows and, with
    * several destinations, the capture of the extracted rows each stop before they would leave
    * less, and the run fails with `STAGING_DISK_FULL`. Default: 8 GiB. Set it to what fits the
-   * machine's disk.
+   * machine's disk. 0 turns the buffer and capture checks off; staged files still stop when the
+   * next file would not fit at all.
    */
   diskReserveBytes?: number;
 }
@@ -415,11 +422,17 @@ export interface StagedRunSetup {
   ): Promise<{ run?: StagedPipelineRun; errors: string[] }>;
 }
 
-/** Refuse a staged option that a run could not use, before the run creates anything. */
+/**
+ * Refuse a staged option that a run could not use, before the run creates anything: a state
+ * folder, which `prepareInvocationState` makes when the caller passes `state`, or a staging folder.
+ */
 export function validateStagedOptions(options: RunProjectPipelineStagedOptions | undefined): void {
   const reserve = options?.diskReserveBytes;
   if (reserve !== undefined && !(Number.isSafeInteger(reserve) && reserve >= 0)) {
     throw new RangeError('staged.diskReserveBytes must be a whole number of bytes, 0 or more.');
+  }
+  if (options?.deadlineAt !== undefined && Number.isNaN(new Date(options.deadlineAt).getTime())) {
+    throw new RangeError('staged.deadlineAt must be a date or an ISO 8601 time.');
   }
 }
 

@@ -100,7 +100,7 @@ interface Spawned {
 }
 
 /** A publish child: waits for its first lease, publishes one unit per lease line until STOP. */
-function publishChild(spawned: Spawned, units: string[]): ChildProcess {
+function publishChild(spawned: Spawned, units: string[], gone: string[] = []): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -128,6 +128,7 @@ function publishChild(spawned: Spawned, units: string[]): ChildProcess {
       stream: 'items',
       target: `s3://example-bucket/${unit}`,
       bytes: 3,
+      ...(gone.includes(unit) ? { alreadyPublished: true } : {}),
       ms: 1,
     });
     done += 1;
@@ -222,6 +223,8 @@ function harness(
     heldState?: Record<string, unknown>;
     /** The extractor runs until it is killed. */
     hangingExtract?: boolean;
+    /** Units whose DONE line says the destination found no staging table. */
+    gone?: string[];
   } = {}
 ) {
   const spawned: Spawned[] = [];
@@ -242,7 +245,9 @@ function harness(
         : 'extract';
     const entry: Spawned = { kind, args: [...args], stdinLines: [], env: spawnOptions?.env };
     spawned.push(entry);
-    if (kind === 'publish') return publishChild(entry, options.units ?? ['file:a', 'file:b']);
+    if (kind === 'publish') {
+      return publishChild(entry, options.units ?? ['file:a', 'file:b'], options.gone ?? []);
+    }
     if (kind === 'extract') {
       const held = argValue(args, '--staged-state');
       if (held && options.heldState) {
@@ -594,18 +599,59 @@ describe('staged runs through runProjectPipeline', () => {
     expect(result.errors[0]!.message).toContain(`${formatBytes(20_000_000_000)} must stay free`);
   });
 
-  it('refuses a disk reserve that is not a whole number of bytes, before it starts anything', async () => {
+  it('refuses a disk reserve that is not a whole number of bytes, before it creates anything', async () => {
     const { spawned, spawn } = harness();
     const project = makeProject(LANDING, ['landing']);
     for (const diskReserveBytes of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       await expect(
-        run(project, spawn, { staged: { attempt: 'attempt-1', diskReserveBytes } })
+        run(project, spawn, {
+          // With `state`, a run makes a state folder before it makes anything staged.
+          state: { streams: {} },
+          staged: { attempt: 'attempt-1', diskReserveBytes },
+        })
       ).rejects.toThrow(/diskReserveBytes/);
     }
     expect(spawned).toHaveLength(0);
     expect(fs.readdirSync(project).some((name) => name.startsWith('.dogsled-runtime-state-'))).toBe(
       false
     );
+  });
+
+  it('refuses a deadline that is not a time, before it creates anything', async () => {
+    const { spawned, spawn } = harness();
+    const project = makeProject(LANDING, ['landing']);
+    for (const deadlineAt of ['soon', new Date(Number.NaN)]) {
+      await expect(
+        run(project, spawn, {
+          state: { streams: {} },
+          staged: { attempt: 'attempt-1', deadlineAt },
+        })
+      ).rejects.toThrow(/deadlineAt/);
+    }
+    expect(spawned).toHaveLength(0);
+    expect(fs.readdirSync(project).some((name) => name.startsWith('.dogsled-runtime-state-'))).toBe(
+      false
+    );
+  });
+
+  it('passes on that a table was already gone when publish found it', async () => {
+    const { spawn } = harness({
+      units: ['table:public.orders', 'table:public.items'],
+      gone: ['table:public.orders'],
+    });
+    const result = await run(makeProject(LANDING, ['landing']), spawn);
+    const events: Array<{ unit: string; alreadyPublished?: boolean }> = [];
+    const control = result.staged!.publish({
+      onEvent: (event) => {
+        if (event.type === 'DONE') events.push(event);
+      },
+    });
+    const published = await control.done;
+    expect(published.published.map((unit) => [unit.unit, unit.alreadyPublished])).toEqual([
+      ['table:public.orders', true],
+      ['table:public.items', undefined],
+    ]);
+    expect(events.map((event) => event.alreadyPublished)).toEqual([true, undefined]);
   });
 
   it('refuses a destination staged mode does not support', async () => {

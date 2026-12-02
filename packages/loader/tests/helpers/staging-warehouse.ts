@@ -4,6 +4,7 @@ import {
   StagingNotPermittedError,
   type DatabaseDestination,
   type LoadResult,
+  type StagedPublishResult,
   type StagedTablePublish,
   type StagingDestination,
   type StagingTableRef,
@@ -96,12 +97,12 @@ export class StagingWarehouse implements DatabaseDestination, StagingDestination
     return { rowsAffected: rows.length };
   }
 
-  async publishStagedTable(unit: StagedTablePublish): Promise<LoadResult> {
+  async publishStagedTable(unit: StagedTablePublish): Promise<StagedPublishResult> {
     const target = StagingWarehouse.key(unit.schema, unit.table);
     const key = StagingWarehouse.key(unit.stagingSchema, unit.staging);
     if (this.failPublishFor === target) throw new Error(`publish of ${target} failed`);
     const staged = this.staging.get(key);
-    if (unit.created && !staged) return { rowsAffected: 0 };
+    if (unit.created && !staged) return { rowsAffected: 0, alreadyPublished: true };
     this.calls.push(`publish ${target}`);
     let rows =
       unit.created && unit.strategy === 'full_refresh' ? [] : this.rows(unit.schema, unit.table);

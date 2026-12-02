@@ -610,4 +610,34 @@ describe('staged database loads', () => {
     await load(warehouse, [schema('orders'), ...records('orders', 1)]);
     expect(warehouse.listed.get('public')).toEqual([merge, today]);
   });
+
+  it('says on its DONE line that a table was already gone, and still reports the rows the run staged', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders'), ...records('orders', 3), state('orders')]);
+    const doneLines = async (): Promise<Array<Record<string, unknown>>> => {
+      const stdout = new BufferingWritable();
+      const exitCode = await publishStagedLoad(
+        config,
+        { dir: stagedDir },
+        {
+          createDatabaseDestination: () => warehouse,
+          stdout,
+          stderr: new BufferingWritable(),
+        }
+      );
+      expect(exitCode).toBe(0);
+      return stdout
+        .toString()
+        .split('\n')
+        .filter((line) => line.trim() !== '')
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((event) => event['type'] === 'DONE');
+    };
+    const [first] = await doneLines();
+    expect(first).toMatchObject({ unit: 'table:public.orders', rows: 3 });
+    expect(first).not.toHaveProperty('alreadyPublished');
+    // The second publish finds no staging table: an earlier publish moved it, as far as it can tell.
+    const [again] = await doneLines();
+    expect(again).toMatchObject({ unit: 'table:public.orders', rows: 3, alreadyPublished: true });
+  });
 });
