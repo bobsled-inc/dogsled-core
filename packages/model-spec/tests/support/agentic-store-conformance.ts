@@ -44,6 +44,8 @@ export interface StoreHandle {
   cleanup(): Promise<void>;
 }
 
+type ContentionCase = 'lease_takeover' | 'cursor_begin' | 'independent_cursors';
+
 /** How to reach one store. Everything else in the suite uses only the public interfaces. */
 export interface StoreAdapter {
   name: string;
@@ -77,7 +79,12 @@ export interface StoreAdapter {
   openLarge?(): Promise<StoreHandle>;
   /** The store's sessions offer `checkpointMany`. */
   groupCommit?: boolean;
+  /** Reason for a known, intermittent provider failure in one of the contention cases. */
+  expectedContention?(operation: ContentionCase, errors: readonly unknown[]): string | undefined;
 }
+
+const rejections = (results: readonly PromiseSettledResult<unknown>[]): unknown[] =>
+  results.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []));
 
 const stateError = (code: string) => expect.objectContaining({ code });
 const cursorKey = { scope: 'lake', model: 'pair_assessments', target: 'main.pair_assessments' };
@@ -474,7 +481,7 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         await expect(stale.checkpoint(plan.commands[2]!)).rejects.toEqual(stateError('lease_lost'));
       });
 
-      it('gives concurrent takeovers of an expired lease exactly one owner', async () => {
+      it('gives concurrent takeovers of an expired lease exactly one owner', async ({ skip }) => {
         const handle = await open();
         const stale = await acquire(handle.store, plan.key);
         const before = await replay(stale, plan, 3);
@@ -486,6 +493,10 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
           result.status === 'fulfilled' ? [result.value] : []
         );
         sessions.push(...owners);
+        if (owners.length === 0) {
+          const reason = adapter.expectedContention?.('lease_takeover', rejections(results));
+          if (reason) skip(reason);
+        }
         expect(owners).toHaveLength(1);
         expect(await owners[0]!.read()).toEqual(before);
         await expect(stale.read()).rejects.toEqual(stateError('lease_lost'));
@@ -748,13 +759,20 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         );
       });
 
-      it('gives concurrent begins on a new key exactly one owner', async () => {
+      it('gives concurrent begins on a new key exactly one owner', async ({ skip }) => {
         const handle = await open();
         const runs = Array.from({ length: 6 }, (_, index) => `run-${index}`);
         const results = await Promise.allSettled(
           runs.map((run) => cursors(handle.reopen()).begin(cursorKey, signature, run))
         );
         const winners = runs.filter((_, index) => results[index]!.status === 'fulfilled');
+        if (winners.length <= 1) {
+          const errors = rejections(results).filter(
+            (error) => !(error instanceof AgenticCursorConflict)
+          );
+          const reason = adapter.expectedContention?.('cursor_begin', errors);
+          if (reason) skip(reason);
+        }
         expect(winners).toHaveLength(1);
         for (const result of results) {
           if (result.status === 'rejected') {
@@ -764,19 +782,25 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         }
       });
 
-      it('lets different keys advance at the same time', async () => {
+      it('lets different keys advance at the same time', async ({ skip }) => {
         const handle = await open();
         const keys = Array.from({ length: 6 }, (_, index) => ({
           ...cursorKey,
           target: `main.target_${index}`,
         }));
-        await Promise.all(
+        const results = await Promise.allSettled(
           keys.map(async (key, index) => {
             const store = cursors(handle.reopen());
             await store.begin(key, signature, `run-${index}`);
             await store.commit(key, signature, `run-${index}`, { pairs: index + 1 });
           })
         );
+        const errors = rejections(results);
+        if (errors.length) {
+          const reason = adapter.expectedContention?.('independent_cursors', errors);
+          if (reason) skip(reason);
+          throw new AggregateError(errors, 'Concurrent cursor updates failed');
+        }
         for (const [index, key] of keys.entries()) {
           expect(await cursors(handle.reopen()).begin(key, signature, 'next')).toEqual({
             pairs: index + 1,

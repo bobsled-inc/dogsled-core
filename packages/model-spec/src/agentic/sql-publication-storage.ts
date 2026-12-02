@@ -45,6 +45,24 @@ export function sqlPublicationDb(
 }
 export type PublicationDb = ReturnType<typeof sqlPublicationDb>;
 export type PublicationNames = ReturnType<typeof publicationNames>;
+
+/** BigQuery checks dataset creation permission even when CREATE SCHEMA would be a no-op. */
+export async function ensureWarehouseSchema(
+  db: PublicationDb,
+  namespace: string,
+  dialect: PublicationDialect
+): Promise<void> {
+  if (dialect === 'bigquery') {
+    try {
+      await db.query(`SELECT column_name FROM ${namespace}.INFORMATION_SCHEMA.COLUMNS LIMIT 1`);
+      return;
+    } catch (error) {
+      if (!(error instanceof Error) || !/^Not found: Dataset /i.test(error.message)) throw error;
+    }
+  }
+  await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+}
+
 export async function initPublication(
   db: PublicationDb,
   names: PublicationNames,
@@ -54,9 +72,9 @@ export async function initPublication(
   const integer = publicationType('integer', dialect);
   const q = (name: string) => quoteIdentifier(name, dialect);
   const suffix = publicationTableSuffix(dialect);
-  await db.run(`CREATE SCHEMA IF NOT EXISTS ${names.storageNamespace}`);
+  await ensureWarehouseSchema(db, names.storageNamespace, dialect);
   if (names.storageNamespace !== names.namespace) {
-    await db.run(`CREATE SCHEMA IF NOT EXISTS ${names.namespace}`);
+    await ensureWarehouseSchema(db, names.namespace, dialect);
   }
   // Atomic CTAS creates exactly one control row; warehouse PKs are not always enforced.
   await db.run(

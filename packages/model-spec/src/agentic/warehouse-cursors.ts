@@ -3,7 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { throwIfCancelled, type IntegrationFile } from '@bobsled-inc/connections';
 import { caseName, quoteIdentifier } from '../compiler/dialect.js';
-import { atomicPublication, sqlPublicationDb } from './sql-publication-storage.js';
+import {
+  atomicPublication,
+  ensureWarehouseSchema,
+  sqlPublicationDb,
+} from './sql-publication-storage.js';
 import { openLimitedRunner } from './warehouse-statement-limit.js';
 import {
   publicationLiteral,
@@ -83,7 +87,7 @@ export function createWarehouseAgenticCursorStore(
     try {
       const db = sqlPublicationDb(runner, dialect, options.signal);
       const text = publicationType('string', dialect);
-      await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+      await ensureWarehouseSchema(db, namespace, dialect);
       await db.run(
         `CREATE TABLE IF NOT EXISTS ${table}${publicationTableSuffix(dialect)} AS SELECT CAST('' AS ${text}) AS ${q('key')}, CAST('' AS ${text}) AS ${q('record')}, CAST('' AS ${text}) AS ${q('token')}`
       );

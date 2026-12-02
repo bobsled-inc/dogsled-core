@@ -214,12 +214,18 @@ then stops the run with `lease_lost (statement_timeout)`, which you can resume. 
 lease doesn't extend the model timeout. If the configured store is invalid, the run
 fails; Dogsled doesn't fall back to local files.
 
-The checkpoint schema needs permissions to create schemas and tables, and to select,
-insert, update, and delete rows. It holds frozen inputs, intermediate findings,
+The checkpoint schema needs permissions to create tables and to select, insert,
+update, and delete rows. It holds frozen inputs, intermediate findings,
 accepted results, and usage. The encoding of checkpoint payloads isn't encryption, so
 apply your normal data access, encryption, and retention policies. A configured
 checkpoint schema also names the publication storage in the output database or
 catalog. The final model output still goes to its configured destination.
+
+For BigQuery, use pre-created datasets to run with dataset-scoped access. Grant the
+connection permission to read table metadata and write tables in the datasets it uses,
+and to run jobs in the billing project. On BigQuery, concurrent lease takeover and
+concurrent incremental cursor starts can fail with table update rate limits or
+transaction aborts.
 
 After a lease loss, Dogsled cancels active work and can try to recover twice, by
 acquiring ownership and reloading the saved state. It doesn't take a live lease from

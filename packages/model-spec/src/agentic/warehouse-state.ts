@@ -7,7 +7,11 @@ import {
   type ResolveRunnerOptions,
 } from '@bobsled-inc/connections';
 import { caseName, quoteIdentifier } from '../compiler/dialect.js';
-import { atomicPublication, sqlPublicationDb } from './sql-publication-storage.js';
+import {
+  atomicPublication,
+  ensureWarehouseSchema,
+  sqlPublicationDb,
+} from './sql-publication-storage.js';
 import { openLimitedRunner } from './warehouse-statement-limit.js';
 import {
   publicationLiteral,
@@ -152,7 +156,7 @@ export function createWarehouseCheckpointStore(
       };
       let timer: ReturnType<typeof setInterval> | undefined;
       try {
-        await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+        await ensureWarehouseSchema(db, namespace, sqlDialect);
         await db.run(
           `CREATE TABLE IF NOT EXISTS ${control}${suffix} AS SELECT CAST('' AS ${textType}) AS ${q('owner')}, CAST(0 AS ${intType}) AS ${q('expires')}, CAST('' AS ${textType}) AS ${q('token')}, CAST('' AS ${textType}) AS ${q('snapshot')}`
         );
