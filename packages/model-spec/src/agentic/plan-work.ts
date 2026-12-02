@@ -1,36 +1,30 @@
 import { assignmentLimits } from './limits.js';
 /** Pure construction of durable plan assignments from saved inputs and accepted work. */
-import type { JsonValue } from '@bobsled-inc/protocol';
 import { AgentAssignmentSchema } from './assignment.js';
 import type { AgentAssignment } from './assignment.js';
 import { AGENTIC_MAX_ROWS, createAgenticRowSchema, boundedAgenticRows } from './rows.js';
 import { AgenticStateError } from './state-errors.js';
 import type { AgenticStoreLimits } from './store-limits.js';
-import type { AgenticColumn, AgenticStep } from './model.js';
+import type { AgenticColumn } from './model.js';
 import type { ResolvedAgenticModel } from './resolve.js';
 import type { AgenticRunSnapshot } from './state.js';
 import { digestAgenticState } from './state.js';
+import {
+  agenticStepRefs,
+  fields,
+  stepGroups,
+  upstreamLoss,
+  type PlanDefinition,
+  type Row,
+} from './plan-groups.js';
+export {
+  agenticDroppedKeys,
+  agenticStepRefs,
+  type PlanDefinition,
+  type PreparedPlanInput,
+} from './plan-groups.js';
+import type { PreparedPlanInput } from './plan-groups.js';
 
-type Row = Record<string, JsonValue>;
-export interface PreparedPlanInput {
-  ref: string;
-  retrieved_at: string;
-  columns: AgenticColumn[];
-  rows: JsonValue[];
-  /** The source had rows past this batch. */
-  more?: true;
-}
-export interface PlanDefinition {
-  resolved: ResolvedAgenticModel;
-  tokensPerAssignment?: number;
-}
-export function agenticStepRefs(step: AgenticStep): string[] {
-  return 'map' in step
-    ? [step.source.ref]
-    : Array.isArray(step.reduce.over)
-      ? step.reduce.over
-      : [step.reduce.over];
-}
 export function agenticPlanSourceAliases(resolved: ResolvedAgenticModel): string[] {
   return [
     ...new Set(
@@ -96,68 +90,6 @@ export function validateAgenticPlanInputs(
     }
   }
 }
-function fields(row: Row, names: string[]): Row {
-  const result: Row = {};
-  for (const name of names) {
-    const value = row[name];
-    if (value === undefined || value === null || typeof value === 'object') {
-      throw new Error(`Missing scalar grouping key ${name}`);
-    }
-    result[name] = value;
-  }
-  return result;
-}
-const unique = (rows: Row[]): Row[] => [
-  ...new Map(rows.map((row) => [digestAgenticState(row), row])).values(),
-];
-interface InputData extends PreparedPlanInput {
-  markers: Row[];
-}
-function stepInput(run: AgenticRunSnapshot, ref: string): InputData {
-  const { resolved } = run.definition as unknown as PlanDefinition;
-  const keys = resolved.model.materialization.keys;
-  if (Object.hasOwn(resolved.model.sources, ref)) {
-    const saved = run.plan_inputs?.[ref];
-    if (!saved) throw new Error('Prepared input is missing');
-    return { ...saved, markers: saved.rows.map((row) => row as Row) };
-  }
-  const resolvedStep = resolved.steps.find((item) => item.step.id === ref);
-  if (!resolvedStep || !run.sealed_steps?.some((step) => step.id === ref)) {
-    throw new Error('Required upstream step is missing');
-  }
-  const work = run.work.filter((item) => item.assignment.step_id === ref);
-  if (work.some((item) => !item.accepted || item.accepted.status === 'failed')) {
-    throw new Error('Required upstream step is incomplete');
-  }
-  const rows: Row[] = [];
-  const markers: Row[] = [];
-  let retrieved_at = run.started_at;
-  for (const item of work) {
-    const accepted = item.accepted!;
-    if (accepted.status === 'failed') throw new Error('Required upstream step failed');
-    for (const key of item.assignment.processed_keys) {
-      markers.push({ ...item.assignment.group_key, ...(key as Row) });
-    }
-    for (const row of accepted.rows) rows.push({ ...(row as Row), _dogsled_run_id: run.key.id });
-    const finished = item.attempts.find(
-      (attempt) => attempt.id === accepted.attempt_id
-    )?.finished_at;
-    if (finished && Date.parse(finished) > Date.parse(retrieved_at)) retrieved_at = finished;
-  }
-  // Output rows carry all keys. Empty successful work keeps its keys through markers.
-  for (const row of rows) fields(row, keys);
-  return {
-    ref,
-    columns: [
-      ...resolvedStep.step.columns,
-      ...resolved.output_columns.filter((column) => column.name.startsWith('_dogsled_')),
-    ],
-    rows,
-    markers,
-    retrieved_at,
-  };
-}
-
 export function buildAgenticStepAssignments(
   run: AgenticRunSnapshot,
   stepIndex: number
@@ -168,53 +100,12 @@ export function buildAgenticStepAssignments(
   if (!current) throw new Error('Plan step is missing');
   const step = current.step;
   const grouping = 'map' in step ? step.map : step.reduce;
-  const refs = agenticStepRefs(step);
   const keys = resolved.model.materialization.keys;
-  const byInput = refs.map((ref) => {
-    const data = stepInput(run, ref);
-    const groups = new Map<string, { key: Row; rows: JsonValue[]; keys: Row[] }>();
-    const add = (row: Row, output: boolean) => {
-      const key = fields(row, grouping.group_by);
-      const identity = digestAgenticState(key);
-      let group = groups.get(identity);
-      if (!group) {
-        group = { key, rows: [], keys: [] };
-        groups.set(identity, group);
-      }
-      group.keys.push(fields(row, keys));
-      if (output) group.rows.push(row);
-    };
-    for (const row of data.rows) add(row as Row, true);
-    // Markers cannot invent grouping fields introduced only by an output row.
-    let outputKeys: Set<string> | undefined;
-    for (const marker of data.markers) {
-      if (grouping.group_by.every((name) => marker[name] !== undefined)) add(marker, false);
-      else if (!data.rows.length) {
-        throw new Error('Empty work cannot supply the requested grouping keys');
-      } else {
-        // add() already extracted every row's keys; hash them once, not once per marker.
-        outputKeys ??= new Set(
-          data.rows.map((row) => digestAgenticState(fields(row as Row, keys)))
-        );
-        if (!outputKeys.has(digestAgenticState(fields(marker, keys)))) {
-          throw new Error('Empty work cannot supply the requested grouping keys');
-        }
-      }
-    }
-    const seenKeys = new Map<string, string>();
-    for (const [id, group] of groups) {
-      group.keys = unique(group.keys);
-      for (const key of group.keys) {
-        const identity = digestAgenticState(key);
-        if (seenKeys.has(identity) && seenKeys.get(identity) !== id) {
-          throw new Error('A replacement key belongs to more than one group');
-        }
-        seenKeys.set(identity, id);
-      }
-    }
-    return { ref, data, groups };
-  });
-  const allGroups = [...new Set(byInput.flatMap((input) => [...input.groups.keys()]))].sort();
+  const { byInput, allGroups } = stepGroups(
+    run,
+    stepIndex,
+    upstreamLoss(run, stepIndex, new Map())
+  );
   return allGroups.map((id, index) => {
     const primary = byInput[0]!;
     const group = primary.groups.get(id);

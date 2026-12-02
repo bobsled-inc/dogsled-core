@@ -182,6 +182,7 @@ describe('concurrent agentic assignments', { timeout: 60_000 }, () => {
     'stops active assignments after terminal failure or exhausted retries (retryable=%s)',
     async (retryable) => {
       const f = setup(5, 2);
+      f.model.limits.on_row_failure = 'stop';
       if (retryable) Object.assign(f.options, { maxAttempts: 1 });
       const gate = deferred();
       const entered = Array.from({ length: 2 }, deferred);

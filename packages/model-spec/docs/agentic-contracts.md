@@ -222,7 +222,8 @@ rejects late or duplicate commits even if a result passes this parser.
 
 A successful empty result completes the explicit processed keys. Publication removes
 the old findings for those keys. Missing work and failed work never count as empty
-success. Empty selected model input produces no assignments and is a successful no-op
+success. Processed keys exclude work that failed for good, so publication keeps the
+target's earlier findings for those keys. Empty selected model input produces no assignments and is a successful no-op
 in the runner. That differs from one completed assignment with zero rows.
 
 ## Usage and cancellation rules

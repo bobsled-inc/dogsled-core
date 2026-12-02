@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RunProjectResult } from '@bobsled-inc/model-spec/project';
+import YAML from 'yaml';
 import type { ApiResourceEntry } from '../../../src/runtime/source-materializer/load-specs.js';
 
 // Mock the model-build entrypoints + the source-registry loader so the wiring
@@ -414,5 +415,59 @@ describe('agentic progress lines', () => {
     expect(lines[0]).toContain('about 1,407 input tokens to process');
     expect(lines.at(-1)).toContain('900 of 900 assignments done');
     expect(lines.some((line) => line.includes('0 of at least 0'))).toBe(false);
+  });
+});
+
+describe('agentic rows that failed for good', () => {
+  const failures = {
+    rows: 1,
+    reasons: [{ step_id: 'assess', kind: 'provider', code: 'bad_request', count: 1 }],
+    keys: [{ pair_id: 'p2' }],
+    retry_next_run: 1,
+    given_up: 0,
+  };
+  const warning =
+    'Agentic model "pair_assessments": 1 of 2 rows failed and was not published (1 provider "bad_request" in step "assess"). Its earlier output is kept. It will be tried again on the next run.';
+  beforeEach(() => {
+    vi.mocked(runProject).mockResolvedValue({
+      ...okResult,
+      warnings: [warning],
+      byIntegration: [
+        {
+          handle: 'local',
+          dialect: 'duckdb',
+          statements: [],
+          models: [],
+          executionResults: [
+            { modelName: 'pair_assessments', status: 'success', agenticFailures: failures },
+          ],
+        },
+      ],
+    } as unknown as RunProjectResult);
+  });
+
+  it.each(['--json', '--yaml'])('report counts, reasons and keys in %s output', async (flag) => {
+    const writes: string[] = [];
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    try {
+      expect(await runDogsledModelRunCommand(['--agent-executor', './executor.mjs', flag])).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    const payload = (
+      flag === '--json' ? JSON.parse(writes.join('')) : YAML.parse(writes.join(''))
+    ) as {
+      warnings: string[];
+      integrations: { execution_results: Record<string, unknown>[] }[];
+    };
+    expect(payload.warnings).toEqual([warning]);
+    expect(payload.integrations[0]!.execution_results[0]).toMatchObject({
+      model_name: 'pair_assessments',
+      status: 'succeeded',
+      failed_rows: failures,
+    });
   });
 });

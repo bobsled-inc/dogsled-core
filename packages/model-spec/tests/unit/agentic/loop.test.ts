@@ -10,6 +10,8 @@ import { MemoryStateStore, runFixture } from './state-fixture.js';
 function setup(field: 'context_sources' | 'sources' = 'context_sources') {
   const f = runFixture(1);
   f.model.plan.steps[0]!.execution.mode = 'agent_loop';
+  // These tests read the stop that a denied source request causes, so a failed row stops.
+  f.model.limits.on_row_failure = 'stop';
   f.model.sources.web = { ref: 'research.web' };
   f.model.sources.private = { ref: 'warehouse.hierarchy' };
   f.model.plan.steps[0]![field] = ['web'];

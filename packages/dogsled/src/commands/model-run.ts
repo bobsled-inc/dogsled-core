@@ -96,6 +96,8 @@ function buildJsonPayload(result: RunProjectResult) {
         status: entry.status === 'success' ? 'succeeded' : entry.status,
         error: entry.error,
         rows_affected: entry.rowsAffected,
+        // Agentic rows that failed for good: counts, reasons and the first keys, never row data.
+        ...(entry.agenticFailures ? { failed_rows: entry.agenticFailures } : {}),
       })),
       error: group.error,
       deferred_models: group.deferredModels,

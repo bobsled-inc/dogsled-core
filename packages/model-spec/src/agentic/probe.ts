@@ -9,7 +9,7 @@ import type { AgenticColumn } from './model.js';
 import type { ResolvedAgenticModel } from './resolve.js';
 import type { SupportedDialect } from '../compiler/dialect.js';
 import { executeAgenticRun } from './run.js';
-import type { AgenticRunOptions } from './run.js';
+import type { AgenticExecutionResult, AgenticRunOptions } from './run.js';
 
 export interface AgenticProbeContext {
   resolved: ResolvedAgenticModel;
@@ -61,6 +61,12 @@ export interface ExperimentalAgenticProbe {
    * fit. Dogsled then processes a large backlog in batches instead of failing.
    */
   incrementalBatches?: boolean;
+  /**
+   * Whether an assignment failure means the whole run is broken, such as a configuration error,
+   * so the run stops instead of skipping the row. Called with the saved kind and code only; never
+   * saved. Omitted: `auth` and `cancellation` failures and `rate_limited` codes stop the run.
+   */
+  isRunFailure?: (error: { kind: string; code: string }) => boolean;
   /** Approved tools this executor provides by default. Omitted means no extra tools. */
   supportedTools?: readonly string[];
   executeAgent: ExecuteAgent;
@@ -82,7 +88,7 @@ export async function executeAgenticProbe(
   context: Omit<AgenticProbeContext, 'signal' | 'maxRows' | 'maxBytes'>,
   signal: AbortSignal | undefined,
   persistence: AgenticRunOptions & { projectDirectory: string }
-): Promise<void> {
+): Promise<AgenticExecutionResult> {
   const result = await executeAgenticRun(host, context, {
     ...persistence,
     ...(signal ? { signal } : {}),
@@ -114,4 +120,5 @@ export async function executeAgenticProbe(
     }
   }
   throwIfCancelled(runSignal);
+  return result;
 }

@@ -122,6 +122,15 @@ All fields are optional. `null` or omission means no limit.
 | `tokens`          | The spend cap for the run in tokens, across all steps and attempts.        |
 | `timeout_seconds` | The execution window, including preparation, dispatch waits, and retries.  |
 
+Three more fields say what happens to a row that fails for good. Omission means the
+default. For more information, see [Rows that fail](#rows-that-fail).
+
+| Field             | Meaning                                                                                                   |
+| ----------------- | --------------------------------------------------------------------------------------------------------- |
+| `on_row_failure`  | `skip` (default) leaves a failed row out and publishes the rest. `stop` stops the run, as before.         |
+| `max_failed_rows` | The most rows that may fail in one step: a count such as `20`, or a percentage such as `"10%"` (default). |
+| `row_retry_runs`  | Reserved for incremental models, from 1 to 10. Default: 3.                                                |
+
 ### How the caps work
 
 A cap stops new work; it doesn't cut off work that's already running. Dogsled applies
@@ -166,6 +175,70 @@ Dogsled charged when it started.
 uses. The CLI uses Dogsled's built-in price table. If a model has no price, the run
 stops before any model call with `pricing_unknown`; use `tokens` as the cap for that
 model instead. Library hosts supply prices through `AgenticHost.priceUsage`.
+
+### Rows that fail
+
+Each assignment, usually one input row, gets up to three attempts. Dogsled tries a
+failed attempt again only when the executor marks the failure as retryable. A row fails
+for good when its last attempt failed and either the failure isn't retryable or every
+attempt is used. An attempt cut off by a crash counts as failed too, with the code
+`interrupted`, when it was the row's last attempt.
+
+With the default `on_row_failure: skip`, Dogsled leaves such a row out:
+
+- The other rows carry on. Calls that are already running finish and are saved.
+- The run completes and publishes the rows that succeeded. The failed row isn't
+  published, and the target keeps the row's earlier output, if it has any. Dogsled
+  doesn't delete it or replace it with nulls.
+- The next run reads its input again, so it tries the row again.
+- The run succeeds and prints a warning, for example:
+
+  ```text
+  Agentic model "pair_assessments": 3 of 412 rows failed and were not published
+  (2 provider "bad_request" in step "assess", 1 timeout "deadline" in step "assess").
+  Their earlier output is kept. They will be tried again on the next run.
+  ```
+
+  `dogsled model run --json` adds `failed_rows` to the model's execution result, with
+  the count, the reasons, and the first 1,000 keys. Library hosts read the same summary
+  from `failures` in the execution result. It holds keys, kinds, and codes, never
+  provider text.
+
+In a plan with several steps, a later step never reads part of a group. When a row
+fails in one step, Dogsled drops each group of a later step that the row belongs to
+and reports the group's other keys with the code `upstream_failed`. Dogsled finds the
+group from the failed row's input columns. When the grouping column comes only from the
+earlier step's answer, the failed row has no value for it, so it belongs to no group.
+
+Some failures still stop the whole run, because they mean that the run, not one row,
+is broken:
+
+- The executor reports an `auth` or `cancellation` failure, or a `rate_limited`
+  failure that outlasts the attempts. A library host can name its own codes with
+  `AgenticHost.isRunFailure`.
+- The executor throws, the checkpoint store fails, the run loses ownership, or the run
+  reaches its deadline or spend cap.
+- Too many rows of one step fail. The run stops with `too_many_failed_rows` when the
+  first five rows of a step to finish all failed, which points at a broken prompt or
+  configuration, or when at least five rows failed and more than `max_failed_rows`
+  allows. The rows that finished are saved, and nothing is published. Fix the cause,
+  and then resume with `--agent-resume --agent-retry-failed`, or raise
+  `limits.max_failed_rows` and resume.
+
+Models with an incremental source still stop on a failed row, because the next run
+reads only rows past the cursor and wouldn't try the row again. When such a model sets
+`on_row_failure: skip`, the run prints a warning that says so.
+
+To keep the earlier behavior, where one failed row stops the run, set the following:
+
+```yaml
+limits:
+  on_row_failure: stop
+```
+
+Library hosts can also pass `onRowFailure: 'stop'` to `executeAgenticRun`, which
+overrides the model's setting. These settings can change between invocations of one
+run, like the spend caps.
 
 ### Deprecated per-assignment limits
 

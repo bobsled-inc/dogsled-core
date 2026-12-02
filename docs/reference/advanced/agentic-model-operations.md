@@ -77,6 +77,14 @@ executor marks it as retryable. Automatic retries and lease recovery don't exten
 current time window. To retry an assignment that the executor marked as not
 retryable, fix the cause and add `--agent-retry-failed` to the resume.
 
+By default, a row that fails for good doesn't stop the run: Dogsled leaves it out,
+publishes the rest, keeps the row's earlier output and prints a warning. The next run
+tries the row again. A resume doesn't call a row again once it has failed for good,
+unless you add `--agent-retry-failed`. In a plan with several steps, that retry
+reaches only rows of the step that's running: a row of an earlier step stays failed
+once a later step has read that step's results. For more information, see
+[Rows that fail](agentic-model-reference.md#rows-that-fail).
+
 Spend caps can change between invocations: raise `limits.max_cost_usd` or
 `limits.tokens`, or pass `--agent-max-cost`, and resume. A changed model definition,
 model profile, timeout, target, input schema, tool selection, or attempt setting
@@ -264,6 +272,7 @@ The following table lists common problems and what to do about them:
 | `estimate_exceeds_cap`                                  | The first step's input alone is over the cap. Raise the cap or select fewer rows.                        |
 | `pricing_unknown`                                       | Dogsled has no built-in price for the model. Use `limits.tokens` as the cap instead.                     |
 | Assignment failed after N attempts                      | Read the error kind and code in the message, fix the cause, and then follow the printed hint.            |
+| `too_many_failed_rows`                                  | Fix the cause, then resume with `--agent-retry-failed`, or raise `limits.max_failed_rows` and resume.    |
 | `auth` error `auth_failed` from the reference executors | Fix the profile's API key, and then resume with `--agent-resume --agent-retry-failed`.                   |
 | `run_in_progress`                                       | Another process is running this ID. Wait for it or stop it, and then resume.                             |
 | `run_not_found`                                         | No run with this ID is saved. Check the ID, or run without `--agent-resume`.                             |

@@ -17,6 +17,7 @@ import { MemoryStateStore, runFixture } from './state-fixture.js';
 describe('explicit failed assignment restart', () => {
   it('keeps accepted work and charges while retrying a saved terminal failure only on request', async () => {
     const f = runFixture(2);
+    f.model.limits.on_row_failure = 'stop';
     const store = new MemoryStateStore();
     const succeed = f.host.executeAgent;
     let repaired = false;
@@ -200,6 +201,8 @@ describe('progress reports', () => {
     'match a recount of the saved run at every checkpoint: %s',
     async (shape) => {
       const w = benchmarkWorkload(10, shape, 1000);
+      // A stop, then a resume that stops again, then a retry: the old behaviour gives all three.
+      w.model.limits.on_row_failure = 'stop';
       w.host.concurrency = 2;
       const succeed = w.host.executeAgent;
       // A stopped run, a saved terminal failure, then retryable failures on the way to the end.

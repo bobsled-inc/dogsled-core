@@ -289,6 +289,8 @@ describe('group commit', { timeout: 60_000 }, () => {
 
   it('makes no call once a terminal failure has returned', async () => {
     const f = setup(9, 3);
+    // Pinned to the old behaviour: with on_row_failure skip, the run carries on.
+    f.model.limits.on_row_failure = 'stop';
     const calls: { shard: string; at: number }[] = [];
     let failedAt = Infinity;
     f.host.executeAgent = async (request) => {

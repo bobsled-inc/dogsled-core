@@ -185,6 +185,77 @@ export async function planScenario(): Promise<AgenticStoreScenario> {
   });
 }
 
+/**
+ * Two steps over a plain source, published, where one row of the first step fails for good. The
+ * run skips it, drops the second step's group that held it and completes with failed work.
+ */
+export async function failedRowScenario(): Promise<AgenticStoreScenario> {
+  const fixture = runFixture(4);
+  fixture.model.limits = {};
+  const first = fixture.model.plan.steps[0]!;
+  fixture.host.inputs.undecided_pairs = [
+    { name: 'pair_id', type: 'string', nullable: false },
+    { name: 'cluster_id', type: 'string', nullable: false },
+  ];
+  first.columns = [
+    { name: 'pair_id', type: 'string', nullable: false },
+    { name: 'cluster_id', type: 'string', nullable: false },
+    { name: 'assessment', type: 'string', nullable: false },
+  ];
+  fixture.model.plan.steps.push({
+    id: 'review',
+    source: { ref: first.id },
+    reduce: { over: first.id, group_by: ['cluster_id'] },
+    execution: { mode: 'llm_call' },
+    instructions: 'Review each cluster.',
+    columns: first.columns,
+  });
+  fixture.model.output.from = 'review';
+  fixture.host.prepare = async () =>
+    Array.from({ length: 4 }, (_, index) => ({
+      pair_id: `p${index}`,
+      cluster_id: `c${Math.floor(index / 2)}`,
+    }));
+  fixture.host.executeAgent = async ({ assignment, budget }) => {
+    const usage = {
+      status: 'measured' as const,
+      input_tokens: 1,
+      output_tokens: 1,
+      total_tokens: 2,
+    };
+    await budget.settle(await budget.reserve(100), usage);
+    if (assignment.step_id === first.id && assignment.group_key.pair_id === 'p3') {
+      return {
+        contract_version: 2 as const,
+        attempt_id: assignment.attempt_id,
+        status: 'failed' as const,
+        usage,
+        error: { kind: 'provider' as const, code: 'bad_request', retryable: false },
+      };
+    }
+    const cluster = (assignment.input.rows[0] as { cluster_id: string }).cluster_id;
+    return {
+      contract_version: 2 as const,
+      attempt_id: assignment.attempt_id,
+      status: 'succeeded' as const,
+      usage,
+      rows: assignment.processed_keys.map(({ pair_id }) => ({
+        pair_id: String(pair_id),
+        cluster_id: cluster,
+        assessment: `Reviewed ${String(pair_id)}`,
+        _dogsled_evidence: null,
+        _dogsled_confidence: null,
+        _dogsled_reason: null,
+      })),
+    };
+  };
+  const context = {
+    ...fixture.context(),
+    resolved: resolveAgenticModel(fixture.model, fixture.host),
+  };
+  return recorded('conformance-failed-row', fixture.host, context, { publisher });
+}
+
 /** The run `sealedScenario` records. */
 export const sealedScenarioKey: AgenticRunKey = {
   scope: 'lake',

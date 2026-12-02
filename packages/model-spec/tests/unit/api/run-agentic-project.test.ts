@@ -682,6 +682,9 @@ describe('mixed agentic dispatch probe', () => {
     'blocks publication and downstream on %s results',
     async (kind) => {
       const f = fixture();
+      // Pinned to the old behaviour; a skipped row is covered in run-agentic-row-failures.test.ts.
+      f.model.limits.on_row_failure = 'stop';
+      writeFileSync(join(f.root, 'models/agentic.yml'), stringify(f.model));
       f.host.executeAgent = vi.fn(async ({ assignment }) => {
         const usage = { status: 'unknown' as const, reason: 'unavailable' as const };
         if (kind === 'failed') {
@@ -715,6 +718,48 @@ describe('mixed agentic dispatch probe', () => {
       expect(f.events).not.toContain('downstream');
     }
   );
+  it('publishes the other rows, runs downstream and warns when a row fails for good', async () => {
+    const f = fixture();
+    f.host.prepare = vi.fn(async () => [{ pair_id: 'p1' }, { pair_id: 'p2' }]);
+    f.host.executeAgent = vi.fn(async ({ assignment }) => {
+      const id = String(assignment.group_key.pair_id);
+      if (id === 'p2') {
+        return {
+          contract_version: 2,
+          attempt_id: assignment.attempt_id,
+          status: 'failed',
+          usage: { status: 'unknown', reason: 'unavailable' },
+          error: { kind: 'provider', code: 'bad_request', retryable: false },
+        };
+      }
+      return {
+        contract_version: 2,
+        attempt_id: assignment.attempt_id,
+        status: 'succeeded',
+        usage: { status: 'measured', input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        rows: [
+          {
+            pair_id: id,
+            assessment: 'review',
+            _dogsled_evidence: null,
+            _dogsled_confidence: null,
+            _dogsled_reason: null,
+          },
+        ],
+      };
+    });
+    const result = await runProject(f.root, f.options);
+    expect(result.ok).toBe(true);
+    expect(f.host.publish).toHaveBeenCalledWith(
+      expect.anything(),
+      [expect.objectContaining({ pair_id: 'p1' })],
+      [{ pair_id: 'p1' }]
+    );
+    expect(f.events).toContain('downstream');
+    expect(result.warnings).toContain(
+      'Agentic model "pair_assessments": 1 of 2 rows failed and was not published (1 provider "bad_request" in step "assess"). Its earlier output is kept. It will be tried again on the next run.'
+    );
+  });
   it.each(['tests', 'expect', 'timeout'])(
     'rejects unsupported %s before execution',
     async (kind) => {

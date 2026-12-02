@@ -17,6 +17,7 @@ import {
   isAgenticFailureBlocked,
 } from './execution-window.js';
 import { applyPublicationCheckpoint } from './publication-checkpoint.js';
+import { isAgenticWorkFrozen, isAgenticRunSettled, mayCompleteWith } from './failure-policy.js';
 /** Versioned execution checkpoints. Stores apply commands atomically under exclusive ownership. */
 import { createHash } from 'node:crypto';
 import { canonicalize } from 'json-canonicalize';
@@ -201,7 +202,7 @@ const SnapshotObjectSchema = z
       ids.add(work.assignment.shard_id);
       if (!workMatchesRun(run, work)) invalid();
     }
-    if (run.status === 'execution_complete' && run.work.some((work) => !work.accepted)) invalid();
+    if (run.status === 'execution_complete' && !mayCompleteWith(run)) invalid();
   });
 export const AgenticRunSnapshotSchema = z
   .custom<unknown>(
@@ -536,6 +537,7 @@ export function applyParsedCommand(
       return false;
     }
     if (state.status !== 'running' || command.expected_revision !== state.revision) conflict();
+    if (!isAgenticRunSettled(state)) conflict();
     if (now >= deadlineTime(agenticDeadlineAt(state))) {
       throw agenticDeadlinePassed('before the next plan step');
     }
@@ -590,13 +592,13 @@ export function applyParsedCommand(
   }
   if (command.expected_revision !== state.revision || state.status !== 'running') conflict();
   if (command.type === 'complete') {
-    if (state.work.some((item) => !item.accepted)) conflict();
+    if (!isAgenticRunSettled(state)) conflict();
     if (now >= deadlineTime(agenticDeadlineAt(state))) {
       throw agenticDeadlinePassed('before the run completed');
     }
     state.status = 'execution_complete';
   } else if (command.type === 'start_attempt') {
-    if (work!.accepted) conflict();
+    if (work!.accepted || isAgenticWorkFrozen(state, work!)) conflict();
     const previous = work!.attempts.at(-1);
     if (isAgenticFailureBlocked(state, previous)) conflict();
     const spendCap = state.accounting === 'spend_cap';

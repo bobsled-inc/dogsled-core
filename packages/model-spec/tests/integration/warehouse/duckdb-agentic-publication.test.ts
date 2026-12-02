@@ -139,6 +139,57 @@ describe.skipIf(!warehouseEnabled('duckdb'))('file-backed agentic publication', 
     ).toEqual([{ pair_id: 'p1', assessment: "first ' finding", _dogsled_run_id: 'first' }]);
     await f.publisher.close();
   });
+  it('keeps the earlier row of a key whose new attempt fails for good and replaces the others', async () => {
+    const f = await setup();
+    const answer = (assessment: string) =>
+      (async ({ assignment }) => ({
+        contract_version: 2,
+        attempt_id: assignment.attempt_id,
+        status: 'succeeded',
+        usage: { status: 'unknown', reason: 'unavailable' },
+        rows: [
+          {
+            pair_id: assignment.input.rows[0]!.pair_id,
+            assessment,
+            _dogsled_evidence: null,
+            _dogsled_confidence: null,
+            _dogsled_reason: null,
+          },
+        ],
+      })) as typeof f.host.executeAgent;
+    const run = (id: string) =>
+      executeAgenticRun(f.host, f.context(), {
+        run: { id, mode: 'start' },
+        projectDirectory: f.directory,
+        publisher: f.publisher,
+      });
+    f.host.executeAgent = answer('first');
+    expect((await run('first')).publication).toBe('confirmed');
+    const second = answer('second');
+    f.host.executeAgent = async (request) =>
+      request.assignment.group_key.pair_id === 'p1'
+        ? {
+            contract_version: 2,
+            attempt_id: request.assignment.attempt_id,
+            status: 'failed',
+            usage: { status: 'unknown', reason: 'unavailable' },
+            error: { kind: 'provider', code: 'bad_request', retryable: false },
+          }
+        : second(request);
+    const result = await run('second');
+    expect(result.publication).toBe('confirmed');
+    expect(result.failures.keys).toEqual([{ pair_id: 'p1' }]);
+    expect(
+      await f.inspect(
+        'SELECT pair_id, assessment, _dogsled_run_id FROM main.pair_assessments ORDER BY pair_id'
+      )
+    ).toEqual([
+      { pair_id: 'p0', assessment: 'second', _dogsled_run_id: 'second' },
+      { pair_id: 'p1', assessment: 'first', _dogsled_run_id: 'first' },
+    ]);
+    await f.publisher.close();
+  });
+
   it('leaves an absent target absent on empty input and creates an empty table for processed zero findings', async () => {
     const f = await setup();
     f.host.prepare = async () => [];

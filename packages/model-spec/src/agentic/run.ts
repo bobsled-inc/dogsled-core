@@ -31,6 +31,9 @@ import type { AgenticStateStore, AgenticRunSnapshot, AgenticCheckpointCommand } 
 import { createDefaultAgenticStateStore } from './default-state.js';
 import type { ExperimentalAgenticProbe, AgenticProbeContext } from './probe.js';
 import { createAgenticProgressReporter, type AgenticRunProgress } from './progress.js';
+import { agenticRunRowFailurePolicy, isAgenticWorkTerminal } from './failure-policy.js';
+import type { AgenticRowFailureMode } from './failure-policy.js';
+import { summarizeAgenticFailures, type AgenticRowFailures } from './failure-summary.js';
 
 export interface AgenticRunOptions {
   /** Explicit resume only: retry saved terminal failures, retaining answers, charges and attempt counts. */
@@ -46,6 +49,8 @@ export interface AgenticRunOptions {
   publisher?: AgenticPublisher;
   /** Whole-assignment attempts, including interrupted attempts. Default: 3; maximum: 10. */
   maxAttempts?: number;
+  /** Overrides `limits.on_row_failure`: `skip` (default) leaves out a failed row, `stop` stops. */
+  onRowFailure?: AgenticRowFailureMode;
   /** Overrides `limits.max_cost_usd` for this invocation; `null` removes the cost cap. */
   maxCostUsd?: number | null;
   /**
@@ -68,6 +73,9 @@ export interface AgenticExecutionResult {
   chargedUsd: number | null;
   /** True when execution was already complete when this coordinator opened the run. */
   reusedCompletion: boolean;
+  /** Rows that failed for good and were left out. Their earlier output is kept. */
+  failures: AgenticRowFailures;
+  warnings: string[]; // Notices for the person running the model, safe to print.
 }
 async function boundary<T>(
   signal: AbortSignal,
@@ -218,6 +226,7 @@ async function executeOwnedAgenticRun(
     );
   const storeLimits = resolveAgenticStoreLimits(store);
   const incremental = Object.values(model.sources).some((source) => source.incremental);
+  const rowPolicy = agenticRunRowFailurePolicy(model, options.onRowFailure, host.isRunFailure);
   const cursorStore =
     options.cursorStore ??
     (options.stateStore ? store.cursors : (options.publisher?.cursors ?? store.cursors));
@@ -467,6 +476,7 @@ async function executeOwnedAgenticRun(
         concurrency,
         minDispatchIntervalMs,
         limits,
+        rowFailure: rowPolicy.policy,
       });
     } else if (snapshot.status === 'preparing') {
       const started = new Date(snapshot.started_at);
@@ -568,6 +578,7 @@ async function executeOwnedAgenticRun(
       abort: () => coordinator.abort(),
       concurrency,
       minDispatchIntervalMs,
+      rowFailure: rowPolicy.policy,
     });
     if (!reusedCompletion) throwIfCancelled(runSignal);
     const findings: JsonValue[] = [];
@@ -577,6 +588,8 @@ async function executeOwnedAgenticRun(
       (work) => !planExecution || work.assignment.step_id === model.output.from
     )) {
       const accepted = work.accepted;
+      // Failed work is left out with its keys, so their earlier output stays.
+      if (!accepted && (reusedCompletion || isAgenticWorkTerminal(snapshot, work))) continue;
       if (!accepted || accepted.status === 'failed') throw new AgenticStateError('corrupt');
       // Saved state is frozen. Hosts and publishers receive data of their own.
       processedKeys.push(...structuredClone(work.assignment.processed_keys));
@@ -644,6 +657,8 @@ async function executeOwnedAgenticRun(
       chargedUsd:
         snapshot.accounting === 'spend_cap' ? (snapshot.charged_microusd ?? 0) / 1_000_000 : null,
       reusedCompletion,
+      failures: summarizeAgenticFailures(snapshot),
+      warnings: rowPolicy.warnings,
     };
   } catch (error) {
     if (session.ownershipLost?.aborted && !options.signal?.aborted) {

@@ -52,6 +52,8 @@ export type { AgenticStoreLimits } from './store-limits.js';
 export { agenticCheckpointLimitError } from './checkpoint-verified.js';
 export * from './run.js';
 export type { AgenticAssignmentCounts, AgenticRunProgress } from './progress.js';
+export type { AgenticRowFailureMode } from './failure-policy.js';
+export { describeAgenticFailures, type AgenticRowFailures } from './failure-summary.js';
 
 export * from './publication.js';
 

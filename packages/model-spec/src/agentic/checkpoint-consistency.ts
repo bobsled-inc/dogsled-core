@@ -5,6 +5,7 @@ import {
   type AttemptChecks,
 } from './checkpoint-work.js';
 import { buildAgenticStepAssignments } from './plan-work.js';
+import { isAgenticWorkSettled } from './failure-policy.js';
 import { createAgenticRowSchema } from './rows.js';
 import { z } from 'zod';
 import {
@@ -169,14 +170,18 @@ export function checkpointIsConsistent(run: AgenticRunSnapshot): boolean {
         return false;
       }
       const earlierIds = new Set(model.plan.steps.slice(0, index).map((step) => step.id));
+      // Earlier work was accepted, or had failed for good, before this step read it.
       if (
         run.work
           .filter((work) => earlierIds.has(work.assignment.step_id))
-          .some(
-            (work) =>
-              !work.accepted ||
-              (work.attempts.at(-1)?.finish_revision ?? Infinity) >= sealed.revision
-          )
+          .some((work) => {
+            const last = work.attempts.at(-1);
+            const settledAt =
+              last?.finish_revision ?? (last && !last.outcome ? last.start_revision : Infinity);
+            return (
+              settledAt >= sealed.revision || !isAgenticWorkSettled(run, work, sealed.revision)
+            );
+          })
       ) {
         return false;
       }
