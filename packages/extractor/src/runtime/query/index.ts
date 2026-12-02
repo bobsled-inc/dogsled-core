@@ -38,6 +38,7 @@ import type {
 
 const INTERNAL_PAGE_LIMIT = 50;
 const MAX_QUERY_LIMIT = 10_000;
+const DEFAULT_QUERY_TIMEOUT_MS = 30 * 60_000;
 
 // RFC 7232 permits ETag values to be any quoted-string (weakly or strongly
 // validated). Keep the accepted character set tight (printable ASCII minus
@@ -198,8 +199,11 @@ export function queryRateLimiterKey(
  * inside this function.
  */
 export async function queryResource<TRecord = Record<string, unknown>>(
-  options: QueryResourceOptions
+  request: QueryResourceOptions
 ): Promise<QueryResourceResult<TRecord>> {
+  const options = request.signal
+    ? request
+    : { ...request, signal: AbortSignal.timeout(DEFAULT_QUERY_TIMEOUT_MS) };
   options.signal?.throwIfAborted();
   const { input, search } = options;
   const resource = asQueryResourceTarget(options.resource);

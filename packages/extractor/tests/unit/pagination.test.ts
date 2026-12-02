@@ -104,17 +104,15 @@ describe('paginate', () => {
     expect(pages).toEqual([[{ id: 1 }], [{ id: 2 }]]);
   });
 
-  it('rejects link_header URLs with different origin (SSRF)', async () => {
+  it('fails a listing whose next link is outside the configured origin', async () => {
     const fetcher = vi.fn().mockResolvedValueOnce({
       data: [{ id: 1 }],
       headers: new Headers({
-        link: '<https://evil.com/steal>; rel="next"',
+        link: '<https://other.example.com/next>; rel="next"',
       }),
       status: 200,
     });
-
-    const pages = [];
-    for await (const page of paginate(
+    const pages = paginate(
       makeProvider(),
       makeResource({
         extract: {
@@ -124,12 +122,11 @@ describe('paginate', () => {
       }),
       fetcher,
       warn
-    )) {
-      pages.push(page.data);
-    }
+    );
 
-    // Should only yield the first page, rejecting the cross-origin next link
-    expect(pages).toHaveLength(1);
+    await expect(collectRecords(pages)).rejects.toThrow(
+      'The pagination URL has a different origin.'
+    );
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
@@ -496,31 +493,31 @@ describe('paginate reads every page', () => {
     expect(pageWarn).not.toHaveBeenCalled();
   });
 
-  it('still stops a cursor that comes back unchanged three times in a row', async () => {
-    const pageWarn = vi.fn(async () => undefined);
+  it.each([
+    ['once', ['repeat']],
+    ['in a cycle', ['first', 'second']],
+  ])('fails when an HTTP cursor repeats %s', async (_kind, continuations) => {
+    const warn = vi.fn(async () => undefined);
     let calls = 0;
     const fetcher = async () => {
-      calls = countCall(calls);
-      return page({ items: [{ id: calls }], next_cursor: 'stuck' });
+      if (calls >= 10) throw new Error('Expected pagination to end.');
+      const next_cursor = continuations[calls % continuations.length];
+      calls += 1;
+      return page({ items: [{ id: calls }], next_cursor });
     };
 
-    const records = await collectRecords(
-      paginate(makeProvider(), cursorResource(), fetcher, pageWarn)
-    );
-
-    expect(records).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
-    expect(calls).toBe(3);
-    expect(pageWarn).toHaveBeenCalledTimes(1);
-    expect(pageWarn).toHaveBeenCalledWith(
-      'Pagination cycle detected — cursor value unchanged for 3 consecutive pages: stuck'
-    );
+    await expect(
+      collectRecords(paginate(makeProvider(), cursorResource(), fetcher, warn))
+    ).rejects.toThrow('Pagination repeated an HTTP cursor.');
+    expect(warn).toHaveBeenCalledWith('Pagination repeated an HTTP cursor.');
   });
 
-  it('still stops a next URL that comes back unchanged three times in a row', async () => {
-    const pageWarn = vi.fn(async () => undefined);
+  it('fails when an HTTP next URL repeats', async () => {
+    const warn = vi.fn(async () => undefined);
     let calls = 0;
     const fetcher = async () => {
-      calls = countCall(calls);
+      if (calls >= 10) throw new Error('Expected pagination to end.');
+      calls += 1;
       return page({ items: [{ id: calls }], next: '/issues?page=2' });
     };
     const resource = makeResource({
@@ -530,266 +527,58 @@ describe('paginate reads every page', () => {
       },
     });
 
-    const records = await collectRecords(paginate(makeProvider(), resource, fetcher, pageWarn));
-
-    expect(records).toHaveLength(3);
-    expect(calls).toBe(3);
-    expect(pageWarn).toHaveBeenCalledWith(
-      'Pagination cycle detected — next URL unchanged for 3 consecutive pages: https://api.example.com/issues?page=2'
+    await expect(collectRecords(paginate(makeProvider(), resource, fetcher, warn))).rejects.toThrow(
+      'Pagination repeated an HTTP next URL.'
     );
+    expect(warn).toHaveBeenCalledWith('Pagination repeated an HTTP next URL.');
   });
 
-  it('drops one repeated page and keeps reading', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    // The provider sends page 1 twice, then the rest of the listing.
+  it('preserves identical pages with advancing cursors', async () => {
+    const warn = vi.fn(async () => undefined);
     const responses = [
       { items: [{ id: 1 }], next_cursor: 'b' },
       { items: [{ id: 1 }], next_cursor: 'c' },
-      { items: [{ id: 2 }], next_cursor: 'd' },
-      { items: [{ id: 3 }], next_cursor: null },
-    ];
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return page(responses[calls - 1]);
-    };
-
-    const records = await collectRecords(
-      paginate(makeProvider(), cursorResource(), fetcher, pageWarn)
-    );
-
-    expect(records).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
-    expect(calls).toBe(4);
-    expect(pageWarn).toHaveBeenCalledTimes(1);
-    expect(pageWarn).toHaveBeenCalledWith(
-      'Pagination skipped a page at cursor=b that returned the same records as the page before it'
-    );
-  });
-
-  it('reads every record when page 0 and page 1 are the same page', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    // A one-based API that serves page 0 as page 1, read from start_page 0.
-    const fetcher = async (params: Params) => {
-      calls = countCall(calls);
-      const pageNumber = Math.max(1, Number(params?.['page']));
-      return page(pageNumber <= 3 ? [{ id: pageNumber * 2 - 1 }, { id: pageNumber * 2 }] : []);
-    };
-
-    const records = await collectRecords(
-      paginate(makeProvider(), pageNumberResource('2', 0), fetcher, pageWarn)
-    );
-
-    expect(records).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }, { id: 6 }]);
-    expect(calls).toBe(5);
-    expect(pageWarn).toHaveBeenCalledTimes(1);
-    expect(pageWarn).toHaveBeenCalledWith(
-      'Pagination skipped a page at page=1 that returned the same records as the page before it'
-    );
-  });
-
-  it('stops offset paging without repeating a page when the API ignores the offset', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return page([{ id: 1 }, { id: 2 }]);
-    };
-
-    const records = await collectRecords(
-      paginate(makeProvider(), offsetResource('2'), fetcher, pageWarn)
-    );
-
-    expect(records).toEqual([{ id: 1 }, { id: 2 }]);
-    expect(calls).toBe(3);
-    expect(pageWarn).toHaveBeenNthCalledWith(
-      1,
-      'Pagination skipped a page at offset=2 that returned the same records as the page before it'
-    );
-    expect(pageWarn).toHaveBeenNthCalledWith(
-      2,
-      'Pagination stopped at offset=4 after the same records came back 3 times in a row, so the API may be ignoring "offset"'
-    );
-  });
-
-  it('stops page-number paging without repeating a page when the API ignores the page', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return page([{ id: 1 }]);
-    };
-    const resource = makeResource({
-      extract: { record_path: '$', pagination: { type: 'page_number', page_param: 'page' } },
-    });
-
-    const records = await collectRecords(paginate(makeProvider(), resource, fetcher, pageWarn));
-
-    expect(records).toEqual([{ id: 1 }]);
-    expect(calls).toBe(3);
-    expect(pageWarn).toHaveBeenLastCalledWith(
-      'Pagination stopped at page=3 after the same records came back 3 times in a row, so the API may be ignoring "page"'
-    );
-  });
-
-  it('stops a cursor whose pages repeat the same records under new cursors', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return page({ items: [{ id: 1 }], next_cursor: `c${calls}` });
-    };
-
-    const records = await collectRecords(
-      paginate(makeProvider(), cursorResource(), fetcher, pageWarn)
-    );
-
-    expect(records).toEqual([{ id: 1 }]);
-    expect(calls).toBe(3);
-    expect(pageWarn).toHaveBeenLastCalledWith(
-      'Pagination stopped at cursor=c2 after the same records came back 3 times in a row'
-    );
-  });
-
-  it('stops a next URL listing whose pages repeat the same records', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return page({ items: [{ id: 1 }], next: `/issues?page=${calls + 1}` });
-    };
-    const resource = makeResource({
-      extract: {
-        record_path: '$.items',
-        pagination: { type: 'next_url', next_url_path: '$.next' },
-      },
-    });
-
-    const records = await collectRecords(paginate(makeProvider(), resource, fetcher, pageWarn));
-
-    expect(records).toEqual([{ id: 1 }]);
-    expect(calls).toBe(3);
-    expect(pageWarn).toHaveBeenNthCalledWith(
-      1,
-      'Pagination skipped a page at https://api.example.com/issues?page=2 that returned the same records as the page before it'
-    );
-    expect(pageWarn).toHaveBeenNthCalledWith(
-      2,
-      'Pagination stopped at https://api.example.com/issues?page=3 after the same records came back 3 times in a row'
-    );
-  });
-
-  it('stops when the API keeps returning its last page past the end', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async (params: Params) => {
-      calls = countCall(calls);
-      // Offsets past the end are clamped to the last page, so it repeats forever.
-      const offset = Math.min(Number(params?.['offset']), 4);
-      return page([{ id: offset + 1 }, { id: offset + 2 }]);
-    };
-
-    const records = await collectRecords(
-      paginate(makeProvider(), offsetResource('2'), fetcher, pageWarn)
-    );
-
-    expect(records).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }, { id: 6 }]);
-    expect(calls).toBe(5);
-    expect(pageWarn).toHaveBeenLastCalledWith(
-      'Pagination stopped at offset=8 after the same records came back 3 times in a row, so the API may be ignoring "offset"'
-    );
-  });
-
-  it('stops when the API keeps returning its last numbered page past the end', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async (params: Params) => {
-      calls = countCall(calls);
-      // Page numbers past the end are clamped to the last page, so it repeats forever.
-      const pageNumber = Math.min(Number(params?.['page']), 3);
-      return page([{ id: pageNumber }]);
-    };
-
-    const records = await collectRecords(
-      paginate(makeProvider(), pageNumberResource('1'), fetcher, pageWarn)
-    );
-
-    expect(records).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
-    expect(calls).toBe(5);
-    expect(pageWarn).toHaveBeenLastCalledWith(
-      'Pagination stopped at page=5 after the same records came back 3 times in a row, so the API may be ignoring "page"'
-    );
-  });
-
-  it('reads past empty pages and stops after 10,000 of them in a row', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    // Page 0 has a record, pages 1-5 are empty, page 6 has a record, and from
-    // page 7 on the provider returns empty pages with a next cursor forever.
-    const fetcher = async (params: Params) => {
-      calls = countCall(calls);
-      const index = params?.['cursor'] === undefined ? 0 : Number(params['cursor']);
-      const items = index === 0 || index === 6 ? [{ id: index }] : [];
-      return page({ items, next_cursor: String(index + 1) });
-    };
-
-    const records = await collectRecords(
-      paginate(makeProvider(), cursorResource(), fetcher, pageWarn)
-    );
-
-    expect(records).toEqual([{ id: 0 }, { id: 6 }]);
-    expect(calls).toBe(7 + 10_000);
-    expect(pageWarn).toHaveBeenCalledTimes(1);
-    expect(pageWarn).toHaveBeenCalledWith(
-      'Pagination stopped at cursor=10006 after 10000 empty pages in a row, although the API kept returning a next page'
-    );
-  });
-
-  it('drops a repeat even when an empty page comes between the two copies', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    let calls = 0;
-    const responses = [
-      { items: [{ id: 1 }], next_cursor: 'b' },
-      { items: [], next_cursor: 'c' },
       { items: [{ id: 1 }], next_cursor: 'd' },
       { items: [{ id: 2 }], next_cursor: null },
     ];
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return page(responses[calls - 1]);
-    };
+    let calls = 0;
+    const fetcher = async () => page(responses[calls++]);
 
-    const records = await collectRecords(
-      paginate(makeProvider(), cursorResource(), fetcher, pageWarn)
-    );
+    const records = await collectRecords(paginate(makeProvider(), cursorResource(), fetcher, warn));
 
-    expect(records).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(records).toEqual([{ id: 1 }, { id: 1 }, { id: 1 }, { id: 2 }]);
     expect(calls).toBe(4);
-    expect(pageWarn).toHaveBeenCalledWith(
-      'Pagination skipped a page at cursor=c that returned the same records as the page before it'
-    );
+    expect(warn).not.toHaveBeenCalled();
   });
 
-  it('keeps reading when a page has the same size but different records', async () => {
-    const pageWarn = vi.fn(async () => undefined);
-    const fetcher = async (params: Params) => {
-      const offset = Number(params?.['offset']);
-      return page(
-        offset < 4
-          ? [
-              { id: 1, offset },
-              { id: 2, offset },
-            ]
-          : []
-      );
+  it.each([offsetResource('1'), pageNumberResource('1')])(
+    'preserves records when two numbered pages have the same content',
+    async (resource) => {
+      const warn = vi.fn(async () => undefined);
+      const responses = [[{ id: 1 }], [{ id: 1 }], [{ id: 2 }], []];
+      let calls = 0;
+      const fetcher = async () => page(responses[calls++]);
+
+      const records = await collectRecords(paginate(makeProvider(), resource, fetcher, warn));
+
+      expect(records).toEqual([{ id: 1 }, { id: 1 }, { id: 2 }]);
+      expect(calls).toBe(4);
+      expect(warn).not.toHaveBeenCalled();
+    }
+  );
+
+  it('fails when a cursor continues after 10,000 consecutive empty pages', async () => {
+    const warn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async () => {
+      calls = countCall(calls);
+      return page({ items: calls === 1 ? [{ id: 1 }] : [], next_cursor: String(calls) });
     };
 
-    const records = await collectRecords(
-      paginate(makeProvider(), offsetResource('2'), fetcher, pageWarn)
-    );
-
-    expect(records).toHaveLength(4);
-    expect(pageWarn).not.toHaveBeenCalled();
+    await expect(
+      collectRecords(paginate(makeProvider(), cursorResource(), fetcher, warn))
+    ).rejects.toThrow('Pagination continued after 10,000 consecutive empty pages.');
+    expect(calls).toBe(10_001);
   });
 });
 

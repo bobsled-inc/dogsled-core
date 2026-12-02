@@ -102,32 +102,28 @@ describe('paginateMcpTool reads every page', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it('stops a stuck MCP cursor after three identical pages, without an extra call', async () => {
+  it('preserves identical pages even when a tool reuses a session cursor', async () => {
     const warn = vi.fn(async () => undefined);
+    const responses = [
+      { items: [{ id: 1 }], next: 'session' },
+      { items: [{ id: 1 }], next: 'session' },
+      { items: [{ id: 1 }], next: 'session' },
+      { items: [{ id: 2 }], next: null },
+    ];
     let calls = 0;
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return { items: [{ id: 1 }], next: 'stuck' };
-    };
+    const fetcher = async () => responses[calls++];
 
     const records = await collectRecords(
       paginateMcpTool(toolResource(cursorPagination), fetcher, warn)
     );
     await settle();
 
-    expect(records).toEqual([{ id: 1 }]);
-    expect(calls).toBe(3);
-    expect(warn).toHaveBeenNthCalledWith(
-      1,
-      'Pagination skipped a page at cursor=stuck that returned the same records as the page before it'
-    );
-    expect(warn).toHaveBeenNthCalledWith(
-      2,
-      'Pagination stopped at cursor=stuck after the same records came back 3 times in a row'
-    );
+    expect(records).toEqual([{ id: 1 }, { id: 1 }, { id: 1 }, { id: 2 }]);
+    expect(calls).toBe(4);
+    expect(warn).not.toHaveBeenCalled();
   });
 
-  it('stops an MCP cursor after 10,000 empty pages in a row, without an extra call', async () => {
+  it('fails a continuing MCP cursor after 10,000 empty pages without a further prefetch', async () => {
     const warn = vi.fn(async () => undefined);
     let calls = 0;
     const fetcher = async (args: Arguments) => {
@@ -136,17 +132,11 @@ describe('paginateMcpTool reads every page', () => {
       return { items: index === 0 ? [{ id: 0 }] : [], next: String(index + 1) };
     };
 
-    const records = await collectRecords(
-      paginateMcpTool(toolResource(cursorPagination), fetcher, warn)
-    );
+    await expect(
+      collectRecords(paginateMcpTool(toolResource(cursorPagination), fetcher, warn))
+    ).rejects.toThrow('Pagination continued after 10,000 consecutive empty pages.');
     await settle();
-
-    expect(records).toEqual([{ id: 0 }]);
-    expect(calls).toBe(1 + 10_000);
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledWith(
-      'Pagination stopped at cursor=10000 after 10000 empty pages in a row, although the tool kept returning a next page'
-    );
+    expect(calls).toBe(10_001);
   });
 
   it('follows MCP offsets past 10,000 pages', async () => {
@@ -168,51 +158,6 @@ describe('paginateMcpTool reads every page', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it('stops MCP offset paging without repeating a page when the tool ignores the offset', async () => {
-    const warn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return { items: [{ id: 1 }, { id: 2 }] };
-    };
-
-    const records = await collectRecords(
-      paginateMcpTool(toolResource(offsetPagination(2)), fetcher, warn)
-    );
-
-    expect(records).toEqual([{ id: 1 }, { id: 2 }]);
-    expect(calls).toBe(3);
-    expect(warn).toHaveBeenNthCalledWith(
-      1,
-      'Pagination skipped a page at offset=2 that returned the same records as the page before it'
-    );
-    expect(warn).toHaveBeenNthCalledWith(
-      2,
-      'Pagination stopped at offset=4 after the same records came back 3 times in a row, so the tool may be ignoring "offset"'
-    );
-  });
-
-  it('stops when the tool keeps returning its last offset page past the end', async () => {
-    const warn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async (args: Arguments) => {
-      calls = countCall(calls);
-      // Offsets past the end are clamped to the last page, so it repeats forever.
-      const offset = Math.min(Number(args?.['offset']), 2);
-      return { items: [{ id: offset }] };
-    };
-
-    const records = await collectRecords(
-      paginateMcpTool(toolResource(offsetPagination(1)), fetcher, warn)
-    );
-
-    expect(records).toEqual([{ id: 0 }, { id: 1 }, { id: 2 }]);
-    expect(calls).toBe(5);
-    expect(warn).toHaveBeenLastCalledWith(
-      'Pagination stopped at offset=4 after the same records came back 3 times in a row, so the tool may be ignoring "offset"'
-    );
-  });
-
   it('follows MCP page numbers past 10,000 pages', async () => {
     const warn = vi.fn(async () => undefined);
     let calls = 0;
@@ -232,43 +177,20 @@ describe('paginateMcpTool reads every page', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it('stops MCP page-number paging without repeating a page when the tool ignores the page', async () => {
-    const warn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async () => {
-      calls = countCall(calls);
-      return { items: [{ id: 1 }] };
-    };
+  it.each([offsetPagination(1), pageNumberPagination(1)])(
+    'preserves identical records from distinct numbered MCP pages',
+    async (pagination) => {
+      const warn = vi.fn(async () => undefined);
+      const responses = [[{ id: 1 }], [{ id: 1 }], [{ id: 2 }], []];
+      let calls = 0;
+      const fetcher = async () => ({ items: responses[calls++] });
+      const records = await collectRecords(
+        paginateMcpTool(toolResource(pagination), fetcher, warn)
+      );
 
-    const records = await collectRecords(
-      paginateMcpTool(toolResource(pageNumberPagination(1)), fetcher, warn)
-    );
-
-    expect(records).toEqual([{ id: 1 }]);
-    expect(calls).toBe(3);
-    expect(warn).toHaveBeenLastCalledWith(
-      'Pagination stopped at page=3 after the same records came back 3 times in a row, so the tool may be ignoring "page"'
-    );
-  });
-
-  it('stops when the tool keeps returning its last numbered page past the end', async () => {
-    const warn = vi.fn(async () => undefined);
-    let calls = 0;
-    const fetcher = async (args: Arguments) => {
-      calls = countCall(calls);
-      // Page numbers past the end are clamped to the last page, so it repeats forever.
-      const pageNumber = Math.min(Number(args?.['page']), 3);
-      return { items: [{ id: pageNumber }] };
-    };
-
-    const records = await collectRecords(
-      paginateMcpTool(toolResource(pageNumberPagination(1)), fetcher, warn)
-    );
-
-    expect(records).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
-    expect(calls).toBe(5);
-    expect(warn).toHaveBeenLastCalledWith(
-      'Pagination stopped at page=5 after the same records came back 3 times in a row, so the tool may be ignoring "page"'
-    );
-  });
+      expect(records).toEqual([{ id: 1 }, { id: 1 }, { id: 2 }]);
+      expect(calls).toBe(4);
+      expect(warn).not.toHaveBeenCalled();
+    }
+  );
 });

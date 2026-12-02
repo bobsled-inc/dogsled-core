@@ -1,5 +1,5 @@
 import { extractCursorValue, extractNumberValue, extractRecords } from './response-mapper.js';
-import { createPageReporter, createProgressGuard, type WarnFn } from './page-progress.js';
+import { createEmptyPageCounter, failPagination, type WarnFn } from './page-progress.js';
 import type { PageResult } from './pagination.js';
 
 import type { ApiResourceSpec as ResourceSpec } from '../types/index.js';
@@ -30,10 +30,10 @@ export async function* paginateMcpTool(
       );
       return;
     case 'mcp_offset':
-      yield* paginateMcpOffset(pagination, resource, fetcher, warn);
+      yield* paginateMcpOffset(pagination, resource, fetcher);
       return;
     case 'mcp_page_number':
-      yield* paginateMcpPageNumber(pagination, resource, fetcher, warn);
+      yield* paginateMcpPageNumber(pagination, resource, fetcher);
       return;
     case 'link_header':
     case 'cursor':
@@ -58,15 +58,12 @@ async function* paginateMcpCursor(
   prefetch: boolean
 ): AsyncGenerator<PageResult> {
   let prefetchPromise: Promise<unknown | null> | null = null;
-  // Records, not the cursor, decide progress: some tools keep one cursor (a
-  // session handle) for every page.
-  const checkProgress = createProgressGuard();
-  const report = createPageReporter(warn, 'tool');
-
+  // Some tools use one cursor as a session handle for all pages.
+  const tooManyEmptyPages = createEmptyPageCounter();
   let data = await fetcher();
   let records = extractRecords(data, resource);
-  checkProgress(records);
   let cursor = extractCursorValue(data, pagination.cursor_path);
+  tooManyEmptyPages(records.length);
 
   if (cursor && prefetch) {
     // Prefetch is single-attempt: catch errors and return null so the main
@@ -83,39 +80,30 @@ async function* paginateMcpCursor(
     prefetchPromise = null;
 
     records = extractRecords(data, resource);
-    // Decided before the next prefetch starts, so stopping costs no extra call.
-    const verdict = checkProgress(records);
-    if (await report(verdict, `${pagination.cursor_argument}=${cursor}`)) {
-      break;
-    }
-
     cursor = extractCursorValue(data, pagination.cursor_path);
+    if (tooManyEmptyPages(records.length) && cursor) {
+      await failPagination(warn, 'Pagination continued after 10,000 consecutive empty pages.');
+    }
     if (cursor && prefetch) {
       prefetchPromise = fetcher({ [pagination.cursor_argument]: cursor }).catch(() => null);
     }
 
-    if (verdict === 'yield') {
-      yield { data, headers: new Headers(), status: 200, records };
-    }
+    yield { data, headers: new Headers(), status: 200, records };
   }
 }
 
 async function* paginateMcpOffset(
   pagination: Extract<ResourceSpec['extract']['pagination'], { type: 'mcp_offset' }>,
   resource: ResourceSpec,
-  fetcher: McpPageFetcher,
-  warn: WarnFn
+  fetcher: McpPageFetcher
 ): AsyncGenerator<PageResult> {
   const offsetArg = pagination.offset_argument;
   const limitArg = pagination.limit_argument;
   const limit = pagination.limit_value;
   let offset = 0;
 
-  const checkProgress = createProgressGuard();
-  const report = createPageReporter(warn, 'tool', offsetArg);
   const data = await fetcher({ [offsetArg]: offset, [limitArg]: limit });
   const firstRecords = extractRecords(data, resource);
-  checkProgress(firstRecords);
   yield { data, headers: new Headers(), status: 200, records: firstRecords };
 
   const total = pagination.total_path ? extractNumberValue(data, pagination.total_path) : undefined;
@@ -131,14 +119,7 @@ async function* paginateMcpOffset(
     if (records.length === 0) {
       break;
     }
-    const verdict = checkProgress(records);
-    if (await report(verdict, `${offsetArg}=${offset}`)) {
-      break;
-    }
-
-    if (verdict === 'yield') {
-      yield { data: nextData, headers: new Headers(), status: 200, records };
-    }
+    yield { data: nextData, headers: new Headers(), status: 200, records };
     offset += limit;
 
     if (records.length < limit) {
@@ -150,19 +131,15 @@ async function* paginateMcpOffset(
 async function* paginateMcpPageNumber(
   pagination: Extract<ResourceSpec['extract']['pagination'], { type: 'mcp_page_number' }>,
   resource: ResourceSpec,
-  fetcher: McpPageFetcher,
-  warn: WarnFn
+  fetcher: McpPageFetcher
 ): AsyncGenerator<PageResult> {
   const pageArg = pagination.page_argument;
   const perPageArg = pagination.per_page_argument;
   const perPage = pagination.per_page_value;
   let currentPage = pagination.start_page;
 
-  const checkProgress = createProgressGuard();
-  const report = createPageReporter(warn, 'tool', pageArg);
   const data = await fetcher({ [pageArg]: currentPage, [perPageArg]: perPage });
   const firstRecords = extractRecords(data, resource);
-  checkProgress(firstRecords);
   yield { data, headers: new Headers(), status: 200, records: firstRecords };
 
   const totalPages = pagination.total_pages_path
@@ -180,14 +157,7 @@ async function* paginateMcpPageNumber(
     if (records.length === 0) {
       break;
     }
-    const verdict = checkProgress(records);
-    if (await report(verdict, `${pageArg}=${currentPage}`)) {
-      break;
-    }
-
-    if (verdict === 'yield') {
-      yield { data: nextData, headers: new Headers(), status: 200, records };
-    }
+    yield { data: nextData, headers: new Headers(), status: 200, records };
     currentPage += 1;
 
     if (records.length < perPage) {

@@ -79,4 +79,46 @@ describe('extractResource with many pages', () => {
     expect(records.at(-1)?.record).toEqual({ id: PAGES_PAST_OLD_CAP - 1 });
     expect(messages.filter((message) => message.level === 'warn')).toEqual([]);
   });
+  it('forwards cancellation to an active page and leaves the listing position uncommitted', async () => {
+    const integration = makeProvider('https://api.example.com/');
+    const client = new ExtractorClient({ integration });
+    const abort = new AbortController();
+    const reason = new DOMException('Extraction timed out.', 'TimeoutError');
+    const request = vi.spyOn(client, 'request').mockImplementation(async (options) => {
+      expect(options.signal).toBe(abort.signal);
+      if (options.queryParams?.['cursor']) {
+        abort.abort(reason);
+        options.signal?.throwIfAborted();
+      }
+      return {
+        data: { items: [{ id: 1 }], next: 'next-page' },
+        headers: new Headers(),
+        status: 200,
+      };
+    });
+    const resource = makeResource({
+      name: 'items',
+      extract: {
+        record_path: '$.items',
+        pagination: { type: 'cursor', cursor_path: '$.next', cursor_param: 'cursor' },
+      },
+    });
+    const harness = makeHarness();
+    const save = vi.spyOn(harness.stateStore, 'save');
+
+    await expect(
+      extractResource({
+        ...harness,
+        integration,
+        resource,
+        client,
+        signal: abort.signal,
+        opts: { advanceState: true },
+      })
+    ).rejects.toBe(reason);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(save).not.toHaveBeenCalled();
+    expect(harness.messages().find((message) => message.type === 'STATE')).toBeUndefined();
+  });
 });
