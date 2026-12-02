@@ -4,16 +4,24 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Readable } from 'node:stream';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { runDatabaseLoader, runFileLoader } from '../../../src/commands/run.js';
-import { resolveStagedRunOptions } from '../../../src/commands/run-options.js';
+import { parseStagedDeadline, resolveStagedRunOptions } from '../../../src/commands/run-options.js';
 import { discardStagedLoad, publishStagedLoad } from '../../../src/commands/staged-commands.js';
 import {
   DEFAULT_STAGED_DISK_RESERVE_BYTES,
   readStagedManifest,
 } from '../../../src/runtime/staged/manifest.js';
-import { formatBytes, STAGING_DISK_FULL } from '../../../src/runtime/staged/limits.js';
+import {
+  formatBytes,
+  PUBLISH_REQUEST_TIMEOUT_MS,
+  PUBLISH_WAIT_MIN_MS,
+  PUBLISH_WAIT_NO_DEADLINE_MS,
+  publishJobWaitMs,
+  publishRequestTimeoutMs,
+  STAGING_DISK_FULL,
+} from '../../../src/runtime/staged/limits.js';
 import { StagingWarehouse } from '../../helpers/staging-warehouse.js';
 import { BufferingWritable } from '../../helpers/stream.js';
 
@@ -82,6 +90,31 @@ describe('the staged disk reserve flag', () => {
     ).toBe(4_000_000_000);
     expect(resolveStagedRunOptions({ stagedDir: stagedDir })?.diskReserveBytes).toBe(
       DEFAULT_STAGED_DISK_RESERVE_BYTES
+    );
+  });
+});
+
+describe('the request timeout of a publish', () => {
+  const now = new Date('2026-12-01T12:00:00.000Z');
+  const inMinutes = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+
+  it('waits ten minutes for a reply when no deadline bounds it', () => {
+    expect(PUBLISH_REQUEST_TIMEOUT_MS).toBe(600_000);
+    expect(publishRequestTimeoutMs(undefined, now)).toBe(600_000);
+  });
+
+  it('keeps ten minutes of the time to the deadline for completion, and waits at least a minute', () => {
+    expect(publishRequestTimeoutMs(inMinutes(120), now)).toBe(600_000);
+    expect(publishRequestTimeoutMs(inMinutes(15), now)).toBe(300_000);
+    expect(publishRequestTimeoutMs(inMinutes(5), now)).toBe(60_000);
+    expect(publishRequestTimeoutMs(inMinutes(-5), now)).toBe(60_000);
+  });
+
+  it('reads --staged-deadline as an ISO time, or refuses it', () => {
+    expect(parseStagedDeadline(undefined)).toBeUndefined();
+    expect(parseStagedDeadline('2026-12-01T12:00:00.000Z')).toEqual(now);
+    expect(() => parseStagedDeadline('soon')).toThrow(
+      '--staged-deadline must be an ISO 8601 time.'
     );
   });
 });
@@ -327,6 +360,15 @@ describe('staged database loads', () => {
       stderr: new BufferingWritable(),
     });
 
+  it('prepares a staging table once for each SCHEMA message', async () => {
+    const warehouse = new StagingWarehouse();
+    const prepareStagingTable = vi.spyOn(warehouse, 'prepareStagingTable');
+
+    await load(warehouse, [schema('orders'), record('orders', 1)]);
+
+    expect(prepareStagingTable).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps a failed attempt out of the target, and a rerun publishes each row once', async () => {
     const warehouse = new StagingWarehouse();
     warehouse.targets.set('public.orders', [{ id: -1 }, { id: -2 }]);
@@ -352,6 +394,31 @@ describe('staged database loads', () => {
       expect.stringMatching(/ 25000$/),
     ]);
     expect(warehouse.calls.some((call) => call.startsWith('load '))).toBe(false);
+  });
+
+  it('asks its destination for a request timeout that the deadline bounds', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders'), ...records('orders', 3), state('orders')]);
+    const asked: Array<{ requestTimeoutMs?: number } | undefined> = [];
+    const publishWith = (deadlineAt?: Date) =>
+      publishStagedLoad(
+        config,
+        { dir: stagedDir, ...(deadlineAt ? { deadlineAt } : {}) },
+        {
+          createDatabaseDestination: (_config, options) => {
+            asked.push(options);
+            return warehouse;
+          },
+          stdout: new BufferingWritable(),
+          stderr: new BufferingWritable(),
+        }
+      );
+    expect(await publishWith(new Date(Date.now() + 15 * 60_000))).toBe(0);
+    expect(await publishWith()).toBe(0);
+    // Fifteen minutes to the deadline, ten of them kept for completion: about five to wait.
+    expect(asked[0]?.requestTimeoutMs).toBeGreaterThan(290_000);
+    expect(asked[0]?.requestTimeoutMs).toBeLessThanOrEqual(300_000);
+    expect(asked[1]?.requestTimeoutMs).toBe(PUBLISH_REQUEST_TIMEOUT_MS);
   });
 
   it('stops with staging_disk_full when its buffers would leave too little disk', async () => {
@@ -509,6 +576,41 @@ describe('staged database loads', () => {
     expect(warehouse.rows('public', 'orders').map((row) => row['id'])).toEqual([2, 10, 11]);
   });
 
+  it('drops a staging table that loaded nothing, and keeps its REPLACE deletes for publish', async () => {
+    const warehouse = new StagingWarehouse();
+    warehouse.targets.set('public.orders', [
+      { id: 1, doc: 'a' },
+      { id: 2, doc: 'b' },
+    ]);
+    const replace = line({ type: 'REPLACE', stream: 'orders', key: 'doc', values: ['a'] });
+    await load(warehouse, [schema('orders'), replace]);
+    expect(warehouse.staging.size).toBe(0);
+    expect((await readStagedManifest(stagedDir))?.tables).toEqual([
+      expect.objectContaining({ created: false, replace: { key: 'doc', values: ['a'] } }),
+    ]);
+    await publish(warehouse);
+    expect(warehouse.rows('public', 'orders').map((row) => row['id'])).toEqual([2]);
+  });
+
+  it('refuses --reconcile-schema, which changes the target before publish', async () => {
+    await expect(
+      runDatabaseLoader(
+        {
+          ...config,
+          dest: 'snowflake',
+          reconcileSchema: ['orders'],
+        } as unknown as DatabaseDestConfig,
+        {
+          createDatabaseDestination: () => new StagingWarehouse(),
+          input: Readable.from([]),
+          stdout: new BufferingWritable(),
+          stderr: new BufferingWritable(),
+          staged: staged(),
+        }
+      )
+    ).rejects.toThrow(/--reconcile-schema changes the target before publish/);
+  });
+
   it.each([
     ['full_refresh', 'merge'],
     ['merge', 'append'],
@@ -605,5 +707,54 @@ describe('staged database loads', () => {
     // The second publish finds no staging table: an earlier publish moved it, as far as it can tell.
     const [again] = await doneLines();
     expect(again).toMatchObject({ unit: 'table:public.orders', rows: 3, alreadyPublished: true });
+  });
+
+  it('hands its destination the deadline, which works out its wait when it starts to wait', async () => {
+    const warehouse = new StagingWarehouse();
+    await load(warehouse, [schema('orders'), ...records('orders', 3), state('orders')]);
+    const asked: Array<{ publishDeadlineAt?: Date } | undefined> = [];
+    const publishWith = (deadlineAt?: Date) =>
+      publishStagedLoad(
+        config,
+        { dir: stagedDir, ...(deadlineAt ? { deadlineAt } : {}) },
+        {
+          createDatabaseDestination: (_config, options) => {
+            asked.push(options);
+            return warehouse;
+          },
+          stdout: new BufferingWritable(),
+          stderr: new BufferingWritable(),
+        }
+      );
+    const deadline = new Date(Date.now() + 3 * 60 * 60_000);
+    expect(await publishWith(deadline)).toBe(0);
+    expect(await publishWith()).toBe(0);
+    // The command hands over the deadline itself. A wait worked out here would be the time left
+    // when publish starts, and a table whose job fails later would get all of it again.
+    expect(asked[0]?.publishDeadlineAt).toEqual(deadline);
+    expect(asked[1]?.publishDeadlineAt).toBeUndefined();
+  });
+});
+
+describe('the wait of a publish for its warehouse job', () => {
+  const now = new Date('2026-12-01T12:00:00.000Z');
+  const inMinutes = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+
+  it('waits thirty minutes when no deadline bounds it', () => {
+    expect(PUBLISH_WAIT_NO_DEADLINE_MS).toBe(30 * 60_000);
+    expect(publishJobWaitMs(undefined, now)).toBe(30 * 60_000);
+  });
+
+  it('waits for the time left before a far deadline, less ten minutes', () => {
+    expect(publishJobWaitMs(inMinutes(180), now)).toBe(170 * 60_000);
+    expect(publishJobWaitMs(inMinutes(40), now)).toBe(30 * 60_000);
+    expect(publishJobWaitMs(inMinutes(25), now)).toBe(15 * 60_000);
+  });
+
+  it('never waits under ten minutes, however near or past the deadline is', () => {
+    expect(PUBLISH_WAIT_MIN_MS).toBe(10 * 60_000);
+    expect(publishJobWaitMs(inMinutes(20), now)).toBe(10 * 60_000);
+    expect(publishJobWaitMs(inMinutes(5), now)).toBe(10 * 60_000);
+    expect(publishJobWaitMs(inMinutes(-5), now)).toBe(10 * 60_000);
   });
 });

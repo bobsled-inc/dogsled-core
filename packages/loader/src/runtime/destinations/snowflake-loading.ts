@@ -45,6 +45,34 @@ export interface SnowflakeLoadContext {
   extractMergeAffectedRows(rows: Record<string, unknown>[]): number | undefined;
 }
 
+/**
+ * A Snowflake MERGE returns a one-row result set summarizing the operation,
+ * e.g. `{ "number of rows inserted": 97, "number of rows updated": 0 }`. The
+ * generic `getAffectedRows()` relies on the driver's `getNumUpdatedRows()`,
+ * which reports UPDATED rows only — so an insert-only merge into a fresh/empty
+ * table reports `rowsAffected: 0` even though every staged row was inserted.
+ * That silent zero is indistinguishable from "nothing to merge", which is
+ * exactly how a working first run can look like dropped data. Sum the insert +
+ * update counts from the summary so the reported count reflects what landed.
+ */
+export function extractMergeAffectedRows(rows: Record<string, unknown>[]): number | undefined {
+  const summary = rows[0];
+  if (!summary) return undefined;
+  let total = 0;
+  let matched = false;
+  for (const [key, value] of Object.entries(summary)) {
+    const normalized = key.toLowerCase();
+    if (normalized.includes('rows inserted') || normalized.includes('rows updated')) {
+      const count = typeof value === 'number' ? value : Number(value);
+      if (Number.isFinite(count)) {
+        total += count;
+        matched = true;
+      }
+    }
+  }
+  return matched ? total : undefined;
+}
+
 /** Reject columns that Snowflake resolves to the same upper-case identifier. */
 export function assertUniqueSnowflakeColumnNames(tableName: string, columns: SchemaColumn[]): void {
   const seen = new Map<string, string>([
@@ -62,6 +90,42 @@ export function assertUniqueSnowflakeColumnNames(tableName: string, columns: Sch
     }
     seen.set(normalized, column.name);
   }
+}
+
+/**
+ * COPY INTO for one staged file. JSON goes through a column transform that reads each field as
+ * $1:"name"::TYPE, takes _time_extracted from the data and stamps _dogsled_loaded_at; Parquet
+ * loads by column name.
+ */
+export function buildSnowflakeCopyIntoSql(
+  context: Pick<SnowflakeLoadContext, 'escapeJsonFieldName' | 'mapColumnType' | 'quoteIdentifier'>,
+  qualifiedName: string,
+  stagedFile: string,
+  columns: SchemaColumn[],
+  format: BatchEncoding['format'],
+  purge: boolean
+): string {
+  const purgeClause = purge ? ' PURGE = TRUE' : '';
+  if (format === 'parquet') {
+    return `COPY INTO ${qualifiedName} FROM ${stagedFile} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE ON_ERROR = 'ABORT_STATEMENT'${purgeClause}`;
+  }
+  const selectExprs = [
+    ...columns.map((column) => {
+      const fieldRef = `$1:"${context.escapeJsonFieldName(column.name)}"`;
+      if (column.type === 'vector') {
+        return `${fieldRef}::ARRAY::VECTOR(FLOAT, ${column.dimension})`;
+      }
+      return `${fieldRef}::${context.mapColumnType(column)}`;
+    }),
+    `$1:"${context.escapeJsonFieldName(SYSTEM_COLUMNS.TIME_EXTRACTED)}"::TIMESTAMP_TZ`,
+    `CURRENT_TIMESTAMP()`,
+  ].join(', ');
+  const columnList = [
+    ...columns.map((column) => context.quoteIdentifier(column.name)),
+    context.quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED),
+    context.quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT),
+  ].join(', ');
+  return `COPY INTO ${qualifiedName} (${columnList}) FROM (SELECT ${selectExprs} FROM ${stagedFile}) FILE_FORMAT = (TYPE = JSON) ON_ERROR = 'ABORT_STATEMENT'${purgeClause}`;
 }
 
 export async function loadSnowflakeAndFinalize(
@@ -168,22 +232,6 @@ export async function loadSnowflakeAndFinalize(
     stream: safeTable,
   });
 
-  // Build column expressions for COPY INTO transform.
-  // JSON data is accessed via $1:"field_name"::TYPE in Snowflake staged file queries.
-  const userSelectExprs = columns.map((column) => {
-    const fieldRef = `$1:"${context.escapeJsonFieldName(column.name)}"`;
-    if (column.type === 'vector') {
-      return `${fieldRef}::ARRAY::VECTOR(FLOAT, ${column.dimension})`;
-    }
-    return `${fieldRef}::${context.mapColumnType(column)}`;
-  });
-  // _time_extracted comes from the extractor data (enriched by run.ts before buffering)
-  const selectExprs = [
-    ...userSelectExprs,
-    `$1:"${context.escapeJsonFieldName(SYSTEM_COLUMNS.TIME_EXTRACTED)}"::TIMESTAMP_TZ`,
-    `CURRENT_TIMESTAMP()`,
-  ].join(', ');
-
   const userColList = columns.map((c) => context.quoteIdentifier(c.name)).join(', ');
   const allColList = `${userColList}, ${context.quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}, ${context.quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT)}`;
   // Parquet COPY INTO relies on MATCH_BY_COLUMN_NAME and cannot inject CURRENT_TIMESTAMP()
@@ -193,23 +241,20 @@ export async function loadSnowflakeAndFinalize(
   // them. The WHERE clause is idempotent (only touches NULL rows) so retries converge.
   const setLoadedAtSql = (qualifiedName: string) =>
     `UPDATE ${qualifiedName} SET ${context.quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT)} = CURRENT_TIMESTAMP() WHERE ${context.quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT)} IS NULL`;
-  const buildJsonCopyIntoSql = (qualifiedName: string, purge: boolean) => {
-    const sourceExpr = `FROM (SELECT ${selectExprs} FROM ${stageName}/${fileName})`;
-    return `COPY INTO ${qualifiedName} (${allColList}) ${sourceExpr} FILE_FORMAT = (TYPE = JSON) ON_ERROR = 'ABORT_STATEMENT'${purge ? ' PURGE = TRUE' : ''}`;
-  };
-  const buildParquetCopyIntoSql = (qualifiedName: string, purge: boolean) =>
-    `COPY INTO ${qualifiedName} FROM ${stageName}/${fileName} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE ON_ERROR = 'ABORT_STATEMENT'${purge ? ' PURGE = TRUE' : ''}`;
+  const copyInto = (qualifiedName: string, purge: boolean) =>
+    buildSnowflakeCopyIntoSql(
+      context,
+      qualifiedName,
+      `${stageName}/${fileName}`,
+      columns,
+      sourceEncoding.format,
+      purge
+    );
 
   if (strategy === 'append') {
     await assertLoadOwnership(conn);
     const loadStart = performance.now();
-    const result = await executeOwned(
-      conn,
-      sourceEncoding.format === 'parquet'
-        ? buildParquetCopyIntoSql(qualifiedTable, true)
-        : buildJsonCopyIntoSql(qualifiedTable, true),
-      'copy_into_append'
-    );
+    const result = await executeOwned(conn, copyInto(qualifiedTable, true), 'copy_into_append');
     context.throwIfCancelled();
     if (sourceEncoding.format === 'parquet') {
       await assertLoadOwnership(conn);
@@ -233,9 +278,7 @@ export async function loadSnowflakeAndFinalize(
     const loadStart = performance.now();
     const result = await executeOwned(
       conn,
-      sourceEncoding.format === 'parquet'
-        ? buildParquetCopyIntoSql(qualifiedTable, true)
-        : buildJsonCopyIntoSql(qualifiedTable, true),
+      copyInto(qualifiedTable, true),
       'copy_into_full_refresh'
     );
     context.throwIfCancelled();
@@ -258,13 +301,7 @@ export async function loadSnowflakeAndFinalize(
   try {
     // Load data into staging table
     const loadStart = performance.now();
-    await executeOwned(
-      conn,
-      sourceEncoding.format === 'parquet'
-        ? buildParquetCopyIntoSql(qualifiedStaging, false)
-        : buildJsonCopyIntoSql(qualifiedStaging, false),
-      'copy_into_staging'
-    );
+    await executeOwned(conn, copyInto(qualifiedStaging, false), 'copy_into_staging');
     context.throwIfCancelled();
     if (sourceEncoding.format === 'parquet') {
       await executeOwned(conn, setLoadedAtSql(qualifiedStaging), 'backfill_loaded_at');
