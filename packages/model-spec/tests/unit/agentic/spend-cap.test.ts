@@ -183,6 +183,7 @@ describe('spend-cap accounting', { timeout: 60_000 }, () => {
 
   it('saves answers that finish while failure cleanup writes a checkpoint', async () => {
     const f = setup(3);
+    f.model.limits.on_row_failure = 'stop';
     f.host.concurrency = 3;
     const entered = Array.from({ length: 3 }, deferred);
     const gates = Array.from({ length: 3 }, deferred);
@@ -263,6 +264,7 @@ describe('spend-cap accounting', { timeout: 60_000 }, () => {
 
   it('retries invalid executor output and then names the assignment and the invalid field', async () => {
     const f = setup(1);
+    f.model.limits.on_row_failure = 'stop';
     f.host.executeAgent = vi.fn(async (request: AgentExecutorRequest) => ({
       ...answer(request),
       rows: [{ pair_id: request.assignment.group_key.pair_id, assessment: 5 }],
@@ -470,6 +472,7 @@ describe('formatAgenticError', () => {
 describe('invalid executor output detail', () => {
   it('does not echo executor-chosen keys or values', async () => {
     const f = setup(1);
+    f.model.limits.on_row_failure = 'stop';
     f.host.executeAgent = vi.fn(async (request: AgentExecutorRequest) => ({
       ...answer(request),
       'sk-live-secret': 'x',

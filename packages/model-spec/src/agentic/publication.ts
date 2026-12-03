@@ -132,7 +132,8 @@ export function agenticPublicationData(run: AgenticRunSnapshot): {
           }))
         : []
     ),
-    processedKeys: work.flatMap((work) => work.assignment.processed_keys),
+    // Keys of work that failed for good are left out, so the target keeps their earlier rows.
+    processedKeys: work.flatMap((work) => (work.accepted ? work.assignment.processed_keys : [])),
   };
 }
 export function createAgenticPublicationIdentity(

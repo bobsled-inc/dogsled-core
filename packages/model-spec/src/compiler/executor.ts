@@ -4,6 +4,7 @@
  * Independent of the host application's API — accepts any function that can
  * execute SQL and optionally return a row count.
  */
+import type { AgenticRowFailures } from '../agentic/failure-summary.js';
 
 import { isCancellationError, type SqlExecOptions } from '@bobsled-inc/connections';
 
@@ -40,6 +41,8 @@ export interface ModelExecutionResult {
   readonly cause?: unknown;
   rowsAffected?: number;
   exitCode?: number;
+  /** Agentic models: rows that failed for good and were left out of a successful run. */
+  agenticFailures?: AgenticRowFailures;
 }
 
 /**

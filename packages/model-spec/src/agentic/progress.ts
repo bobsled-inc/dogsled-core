@@ -1,5 +1,6 @@
 import type { AgenticCheckpointCommand, AgenticRunSnapshot } from './state.js';
-import { agenticSpendCaps, isAgenticFailureBlocked } from './execution-window.js';
+import { agenticSpendCaps } from './execution-window.js';
+import { isAgenticWorkTerminal } from './failure-policy.js';
 import { estimateAssignmentTokens } from './spend.js';
 
 export interface AgenticAssignmentCounts {
@@ -36,8 +37,7 @@ function workState(snapshot: AgenticRunSnapshot, work: Work): WorkState {
     ? 'accepted'
     : last && !last.outcome && last.start_revision > windowRevision
       ? 'running'
-      : last?.outcome?.status === 'failed' &&
-          (isAgenticFailureBlocked(snapshot, last) || work.attempts.length >= snapshot.max_attempts)
+      : isAgenticWorkTerminal(snapshot, work)
         ? 'failed'
         : 'pending';
 }

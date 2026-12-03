@@ -63,6 +63,41 @@ remote session. Accepted assignments never run again. Failed outcomes retry auto
 only when `error.retryable` is true. A thrown executor error stops the current invocation;
 a later resume can retry it.
 
+An assignment is terminal when it isn't accepted and its last attempt failed and is
+blocked (not retryable, with no later retry window) or used the last attempt, or its last
+attempt was interrupted in an earlier invocation and used the last attempt. Work of a step
+is also terminal once a later step is sealed, because that step read it. The policy
+`limits.on_row_failure` (or `AgenticRunOptions.onRowFailure`) decides what a terminal
+assignment does. With `skip`, the default, the coordinator leaves it out and keeps going,
+unless its failure is run-level (`auth`, `cancellation`, `rate_limited`, or what
+`AgenticHost.isRunFailure` names) or its step reaches `too_many_failed_rows`. These rules
+read only saved state, so group commit and a resumed run decide as one command at a time
+does. Models with an incremental source use `stop` for now. With `stop`, the first terminal
+assignment stops the run, as before.
+
+The shared transition lets `complete` save a run whose unaccepted work is all terminal at
+that revision, and `append_step` seal a step after earlier work that is accepted or
+terminal. A saved `execution_complete` snapshot may hold unaccepted work only when its last
+attempt failed, or had no outcome and used the last attempt. `start_attempt` refuses work
+of a step that a later sealed step has read. The consistency check requires earlier work at
+each seal to be accepted or terminal at that seal's revision, with its last attempt before
+it. A later step drops every group that holds a key an earlier step lost and reports those
+keys as `upstream_failed`. Publication and the run result list processed keys of accepted
+output work only. Runs whose work is all accepted keep the same publication identity.
+
+An older release reads a run that skipped work as `corrupt`: a completed run, and also a plan
+still running once a later step was sealed after a skipped row. Finish and publish every run
+that skipped rows before you downgrade, and don't reuse their run IDs afterwards.
+
+The failure limits count terminal failures saved since the latest execution window with
+`retry_failed`, leave out interrupted attempts, and are off when `max_failed_rows` allows
+every assignment of the step. Each lost key carries the best-known row for it: its fields as earlier steps' inputs and
+dropped groups saw them, nearer steps first. A later step finds the lost key's group from that
+row; a lost key whose grouping values no step knows, because the grouping column comes only
+from the failed step's answer, drops every group of that step.
+Work that a later sealed step read is always left out under `skip`, whatever the host's
+`isRunFailure` says in a later invocation.
+
 An empty result is still accepted work. `processedKeys` records its keys even when
 `rows` is empty. An empty prepared input seals an empty work set and completes.
 
@@ -102,7 +137,9 @@ Set this option only for an explicit retry request. Ordinary resume and repeated
 start don't retry terminal failures. The option requires `mode: 'resume'`.
 Dogsled saves the request in the execution window before it calls the executor.
 It permits a new attempt after an earlier terminal failure. If that attempt also
-returns a terminal failure, the invocation stops again. It doesn't loop.
+returns a terminal failure, the invocation stops again with `on_row_failure: stop`, or
+leaves the row out with `skip`. It doesn't loop. Work of a step that a later sealed step
+has read stays terminal, and a completed run starts no attempt.
 
 This keeps accepted answers, frozen inputs, usage charges, and attempt history.
 It doesn't reset token or attempt limits, override excess usage, or change
@@ -130,7 +167,7 @@ output rows or pipeline tasks. Each assignment belongs to one count. Accepted
 includes valid empty answers. A retryable failed attempt remains pending while
 attempts remain. A terminal failure counts as failed until an explicit restart
 allows another attempt. An interrupted attempt from an older execution window
-counts as pending when resumed.
+counts as pending when resumed, or as failed when it used the last attempt.
 
 `steps` gives the same counts for each authored step. `totalIsFinal` is false
 until all steps have fixed their work. A later reduce step can add assignments,

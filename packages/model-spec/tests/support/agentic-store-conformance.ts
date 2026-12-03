@@ -30,6 +30,7 @@ import {
 import { runFixture } from '../unit/agentic/state-fixture.js';
 import {
   currentCommand,
+  failedRowScenario,
   mapScenario,
   planScenario,
   sealedScenario,
@@ -312,6 +313,18 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         );
       });
 
+      it('applies a run that completes with failed work exactly as the transition does', async () => {
+        const scenario = await failedRowScenario();
+        const session = await acquire((await open()).store, scenario.key);
+        const final = await replay(session, scenario);
+        expect(await session.read()).toEqual(final);
+        expect(final.status).toBe('execution_complete');
+        expect(final.publication).toBe('confirmed');
+        expect(final.work.filter((work) => !work.accepted)).toHaveLength(1);
+        // The failed row's group was dropped, so the second step has only the other one.
+        expect(final.work.filter((work) => work.assignment.step_id === 'review')).toHaveLength(1);
+      });
+
       it('saves an execution window', async () => {
         const session = await acquire((await open()).store, plan.key);
         const before = await session.create(plan.initial);
@@ -506,6 +519,18 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
     });
 
     describe.skipIf(!adapter.groupCommit)('group commit', () => {
+      it('saves a run with failed work in groups that a reopened store reads back exactly', async () => {
+        const scenario = await failedRowScenario();
+        const handle = await open();
+        const session = await acquire(handle.store, scenario.key);
+        const grouped = await replayInGroups(session, scenario);
+        expect(grouped.status).toBe('execution_complete');
+        expect(grouped.work.filter((work) => !work.accepted)).toHaveLength(1);
+        await session.release();
+        const reopened = await acquire(handle.reopen(), scenario.key);
+        expect(await reopened.read()).toEqual(grouped);
+      });
+
       it('saves groups that a reopened store reads back exactly', async () => {
         const handle = await open();
         const session = await acquire(handle.store, plan.key);

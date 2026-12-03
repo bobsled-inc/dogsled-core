@@ -6,6 +6,13 @@
 import { randomUUID } from 'node:crypto';
 import { agenticSpendCapReached, isAgenticFailureBlocked } from './execution-window.js';
 import { AgenticAssignmentError } from './errors.js';
+import {
+  agenticFailureThresholdStop,
+  agenticTerminalFailure,
+  isAgenticRunFailure,
+  isAgenticWorkFrozen,
+  type AgenticRowFailurePolicy,
+} from './failure-policy.js';
 import type { invokeAgenticAssignment } from './invoke.js';
 import type { ExperimentalAgenticProbe } from './probe.js';
 import { chargedUsage, estimateAssignmentTokens, priceMicrousd } from './spend.js';
@@ -44,9 +51,17 @@ export function legacyBudgetExhausted(snapshot: AgenticRunSnapshot): AgenticStat
   });
 }
 
+/** Today's rule, for callers that do not pass a policy: any row that fails for good stops the run. */
+const STOP: AgenticRowFailurePolicy = {
+  mode: 'stop',
+  maxFailedRows: { percent: 100 },
+  retryRuns: 1,
+};
+
 export function createScheduleRules(
   host: Pick<ExperimentalAgenticProbe, 'priceUsage'>,
-  spendCap: boolean
+  spendCap: boolean,
+  policy: AgenticRowFailurePolicy = STOP
 ) {
   const estimates = new Map<string, { tokens: number; microusd: number }>();
   /** The input estimate a start charges, computed once per assignment. */
@@ -121,13 +136,34 @@ export function createScheduleRules(
     }
     const { outcome } = returned.result;
     const detail = returned.result.invalidOutput;
-    if (outcome.status === 'failed' && !outcome.error.retryable) {
-      return assignmentFailed(state, saved, detail);
-    }
-    if (outcome.status === 'failed' && saved.attempts.length >= state.max_attempts) {
+    if (
+      outcome.status === 'failed' &&
+      (!outcome.error.retryable || saved.attempts.length >= state.max_attempts)
+    ) {
+      // A row that fails for good is left out, unless it points at a problem with the whole run
+      // or its step has failed too often.
+      if (policy.mode === 'skip' && !isAgenticRunFailure(outcome.error, policy)) {
+        return agenticFailureThresholdStop(state, saved.assignment.step_id, policy);
+      }
       return assignmentFailed(state, saved, detail);
     }
     return undefined;
+  }
+
+  /** Whether the policy leaves this work out: it failed for good, and not for the whole run. */
+  function isSkipped(state: AgenticRunSnapshot, work: Work): boolean {
+    if (policy.mode !== 'skip') return false;
+    // A later step already read this work. It can never run again, so it stays left out even if
+    // this invocation's host would call its failure run-level.
+    if (!work.accepted && isAgenticWorkFrozen(state, work)) return true;
+    const failure = agenticTerminalFailure(state, work);
+    return failure !== undefined && !isAgenticRunFailure(failure, policy);
+  }
+
+  /** Accepted or left out: the scheduler starts nothing more for it. */
+  function isSettled(state: AgenticRunSnapshot, index: number): boolean {
+    const work = state.work[index];
+    return !!work && (!!work.accepted || isSkipped(state, work));
   }
 
   /** Why this work cannot start another attempt, if it cannot. */
@@ -135,6 +171,8 @@ export function createScheduleRules(
     const last = work.attempts.at(-1);
     if (isAgenticFailureBlocked(state, last)) return assignmentFailed(state, work);
     if (work.attempts.length >= state.max_attempts) return assignmentFailed(state, work);
+    // A later step already read this step's results, so its work cannot change any more.
+    if (isAgenticWorkFrozen(state, work)) return assignmentFailed(state, work);
     if (!spendCap && last && last.reservation !== null && last.charge > last.reservation) {
       return new AgenticStateError('limit', {
         reason: 'assignment_overcharged',
@@ -170,6 +208,8 @@ export function createScheduleRules(
     estimate,
     finishCommand,
     stopAfterFinish,
+    isSkipped,
+    isSettled,
     blockedBeforeStart,
     hasCapacity,
     startCommand,

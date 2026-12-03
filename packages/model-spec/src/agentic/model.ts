@@ -85,11 +85,28 @@ export const AgenticAssignmentLimitsSchema = z
     model_calls_per_assignment: OptionalLimit,
   })
   .strict();
-/** Run spend caps stop new dispatch once reached; in-flight work still finishes. */
+/**
+ * Run spend caps stop new dispatch once reached; in-flight work still finishes. The row failure
+ * settings have no schema defaults: a default would change every saved definition's digest.
+ */
 export const AgenticRunLimitsSchema = AgenticAssignmentLimitsSchema.extend({
   tokens: OptionalLimit,
   max_cost_usd: z.number().positive().max(1_000_000_000).nullable().optional(),
   timeout_seconds: z.number().int().positive().max(2_147_483).nullable().optional(),
+  on_row_failure: z.enum(['skip', 'stop']).optional(),
+  max_failed_rows: z
+    .union([
+      z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+      z
+        .string()
+        .regex(/^\d{1,3}%$/, 'Use a whole percentage such as "10%"')
+        .refine((value) => {
+          const percent = Number.parseInt(value, 10);
+          return percent >= 1 && percent <= 100;
+        }, 'The percentage must be from 1% to 100%'),
+    ])
+    .optional(),
+  row_retry_runs: z.number().int().min(1).max(10).optional(),
 }).strict();
 
 export const AgenticToolNamesSchema = z

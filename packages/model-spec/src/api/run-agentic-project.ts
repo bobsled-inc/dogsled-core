@@ -15,7 +15,8 @@ import { createWarehouseCheckpointStore } from '../agentic/warehouse-state.js';
 import { createSqlAgenticPublisher } from '../agentic/sql-publisher.js';
 import { executeAgenticRun, formatAgenticError, resolveAgenticModel } from '../agentic/index.js';
 import { executeAgenticProbe } from '../agentic/probe.js';
-import type { ResolvedAgenticModel } from '../agentic/index.js';
+import type { AgenticExecutionResult, ResolvedAgenticModel } from '../agentic/index.js';
+import { describeAgenticFailures } from '../agentic/failure-summary.js';
 import {
   computeChecksum,
   stateKey,
@@ -346,6 +347,7 @@ export async function runAgenticProject(
                     : undefined),
               });
       }
+      let execution: AgenticExecutionResult;
       const persistence = {
         ...options.agentic,
         ...(stateStore ? { stateStore } : {}),
@@ -375,7 +377,7 @@ export async function runAgenticProject(
                 : undefined),
           });
         }
-        const execution = await executeAgenticRun(host, executionContext, {
+        execution = await executeAgenticRun(host, executionContext, {
           ...persistence,
           publisher: publisher ?? ownedPublisher!,
           ...(options.signal ? { signal: options.signal } : {}),
@@ -402,14 +404,19 @@ export async function runAgenticProject(
             : {}),
         };
       } else {
-        await executeAgenticProbe(
+        execution = await executeAgenticProbe(
           options.experimentalAgenticProbe!,
           executionContext,
           options.signal,
           persistence
         );
       }
-      group.executionResults!.push({ modelName: node.name, status: 'success' });
+      reportAgenticExecution(result.warnings, node.name, execution);
+      group.executionResults!.push({
+        modelName: node.name,
+        status: 'success',
+        ...(execution.failures.rows ? { agenticFailures: execution.failures } : {}),
+      });
     } catch (error) {
       result.ok = false;
       failed.add(node.name);
@@ -435,4 +442,18 @@ export async function runAgenticProject(
   }
   if (!options.dryRun && options.state === undefined) saveState(project.cwd, result.state);
   return result;
+}
+
+/** The run's own notices, then one line for the rows it left out. */
+function reportAgenticExecution(
+  warnings: string[],
+  modelName: string,
+  execution: AgenticExecutionResult
+): void {
+  warnings.push(...execution.warnings);
+  if (execution.failures.rows > 0) {
+    warnings.push(
+      describeAgenticFailures(modelName, execution.failures, execution.processedKeys.length)
+    );
+  }
 }

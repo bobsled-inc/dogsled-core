@@ -182,7 +182,9 @@ unchanged and retain the stage.
 `AgenticPublicationReceiptSchema` define the saved contracts. They bind the run, frozen
 definition, target, output schema, accepted results, explicit processed keys, operation
 ID, stage, and expected target version. The confirmed version advances exactly once.
-Matching only an operation ID never proves success.
+Matching only an operation ID never proves success. Processed keys come only from
+accepted output work: a key whose work failed for good isn't processed, so its earlier
+target row stays.
 
 Dogsled can read version 1 snapshots that have `publication: 'pending'`. Two atomic
 checkpoint commands add the `prepared` and `confirmed` publication states. Supplied

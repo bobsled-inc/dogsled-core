@@ -513,6 +513,7 @@ it('preserves unrelated entries from concurrent regular writers in new processes
 it('does not reset exhausted retry counts when the host resumes', async () => {
   const dir = root();
   const f = runFixture(1);
+  f.model.limits.on_row_failure = 'stop';
   f.host.executeAgent = vi.fn(async ({ assignment }) => ({
     contract_version: 2,
     attempt_id: assignment.attempt_id,

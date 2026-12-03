@@ -15,6 +15,7 @@ import type { PreparedPlanInput } from './plan-work.js';
 import { AgenticHostError } from './errors.js';
 import { takeIncrementalBatch } from './incremental-batch.js';
 import type { JsonValue } from '@bobsled-inc/protocol';
+import type { AgenticRowFailurePolicy } from './failure-policy.js';
 
 export async function executeAgenticPlan(
   host: Omit<ExperimentalAgenticProbe, 'publish'>,
@@ -30,6 +31,7 @@ export async function executeAgenticPlan(
     concurrency: number;
     minDispatchIntervalMs: number;
     limits: AgenticStoreLimits;
+    rowFailure?: AgenticRowFailurePolicy;
   }
 ): Promise<void> {
   const { limits, ...scheduling } = options;

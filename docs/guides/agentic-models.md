@@ -77,6 +77,12 @@ The model's fields work as follows:
 - `limits` caps what a run can spend (`max_cost_usd` or `tokens`) and how long it can
   take (`timeout_seconds`). At a cap, Dogsled stops starting new work, keeps every
   answer that it already paid for, and tells you how to continue.
+- A row that fails for good, after its attempts, is left out, and the rest of the run
+  completes and publishes. The row keeps its earlier output, and the next run tries it
+  again. The run prints a warning such as `1 of 20 rows failed and was not published`.
+  To stop the whole run on a failed row instead, set `limits.on_row_failure: stop`. For
+  details, see
+  [Rows that fail](../reference/advanced/agentic-model-reference.md#rows-that-fail).
 
 For every field, see the
 [agentic model YAML reference](../reference/advanced/agentic-model-reference.md).

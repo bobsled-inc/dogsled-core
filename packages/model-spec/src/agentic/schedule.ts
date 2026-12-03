@@ -19,6 +19,7 @@ import {
 } from './schedule-rules.js';
 import type { AgenticRunSnapshot, AgenticCheckpointCommand } from './state.js';
 import type { ExperimentalAgenticProbe } from './probe.js';
+import { agenticFailureThresholdStop, type AgenticRowFailurePolicy } from './failure-policy.js';
 
 /** Execute bounded work while keeping all checkpoint changes in one coordinator. */
 export async function scheduleAgenticAssignments(
@@ -37,9 +38,13 @@ export async function scheduleAgenticAssignments(
     concurrency: number;
     minDispatchIntervalMs: number;
     dispatchClock?: { nextAt: number };
+    /** What a row that fails for good does. Omitted: it stops the run. */
+    rowFailure?: AgenticRowFailurePolicy;
   }
 ): Promise<void> {
   let snapshot = options.snapshot;
+  // A completed run starts nothing, even when a later retry window would unblock a failure.
+  if (snapshot.status === 'execution_complete') return;
   const runSignal = options.signal;
   const { concurrency, minDispatchIntervalMs } = options;
   const spendCap = snapshot.accounting === 'spend_cap';
@@ -54,10 +59,13 @@ export async function scheduleAgenticAssignments(
     estimate,
     finishCommand,
     stopAfterFinish,
+    isSkipped,
+    isSettled,
     blockedBeforeStart,
     hasCapacity,
     startCommand,
-  } = createScheduleRules(host, spendCap);
+  } = createScheduleRules(host, spendCap, options.rowFailure);
+  const skippedSteps = new Set<string>();
   // Out-of-order failure can leave earlier shards unfinished. Inspect every saved
   // shard before resume can spend tokens on any of them.
   for (const work of snapshot.work) {
@@ -74,9 +82,18 @@ export async function scheduleAgenticAssignments(
       });
     }
     if (work.accepted) continue;
+    if (isSkipped(snapshot, work)) {
+      skippedSteps.add(work.assignment.step_id);
+      continue;
+    }
     const last = work.attempts.at(-1);
     if (isAgenticFailureBlocked(snapshot, last)) throw assignmentFailed(snapshot, work);
     if (work.attempts.length >= snapshot.max_attempts) throw assignmentFailed(snapshot, work);
+  }
+  // Rows left out before a restart still count toward their step's failure limits.
+  for (const stepId of skippedSteps) {
+    const stop = agenticFailureThresholdStop(snapshot, stepId, options.rowFailure!);
+    if (stop) throw stop;
   }
   // Before the first call of a fresh run, refuse a batch whose input alone exceeds the cap.
   if (spendCap && snapshot.work.every((work) => work.attempts.length === 0)) {
@@ -108,10 +125,10 @@ export async function scheduleAgenticAssignments(
   const active = new Map<number, Promise<void>>();
   const ready: Completion[] = [];
   const dispatchClock = options.dispatchClock ?? { nextAt: 0 };
-  // Accepted work stays accepted, so this search resumes where it stopped.
+  // Settled work stays settled, so this search resumes where it stopped.
   let unfinished = 0;
   const firstUnfinished = () => {
-    while (snapshot.work[unfinished]?.accepted) unfinished++;
+    while (isSettled(snapshot, unfinished)) unfinished++;
     return unfinished;
   };
   async function invoke(index: number, attemptId: string) {
@@ -188,7 +205,7 @@ export async function scheduleAgenticAssignments(
         continue;
       }
       let index = firstUnfinished();
-      while (snapshot.work[index]?.accepted || active.has(index)) index++;
+      while (isSettled(snapshot, index) || active.has(index)) index++;
       if (index < snapshot.work.length && active.size < concurrency) {
         const work = snapshot.work[index]!;
         const blocked = blockedBeforeStart(snapshot, work);
@@ -300,7 +317,7 @@ export async function scheduleAgenticAssignments(
       let throttled = false;
       if (!stop && !alone) {
         for (let index = firstUnfinished(); active.size + starts.length < concurrency; index++) {
-          while (state.work[index]?.accepted || active.has(index)) index++;
+          while (isSettled(state, index) || active.has(index)) index++;
           if (index >= state.work.length) break;
           const work = state.work[index]!;
           const blocked = blockedBeforeStart(state, work);
