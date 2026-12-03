@@ -1,5 +1,15 @@
-import { extractCursorValue, extractNumberValue, extractRecords } from './response-mapper.js';
-import { createEmptyPageCounter, failPagination, type WarnFn } from './page-progress.js';
+import {
+  countPageItems,
+  extractCursorValue,
+  extractNumberValue,
+  extractRecords,
+} from './response-mapper.js';
+import {
+  createEmptyPageCounter,
+  createOffsetProgress,
+  failPagination,
+  type WarnFn,
+} from './page-progress.js';
 import type { PageResult } from './pagination.js';
 
 import type { ApiResourceSpec as ResourceSpec } from '../types/index.js';
@@ -30,7 +40,7 @@ export async function* paginateMcpTool(
       );
       return;
     case 'mcp_offset':
-      yield* paginateMcpOffset(pagination, resource, fetcher);
+      yield* paginateMcpOffset(pagination, resource, fetcher, warn);
       return;
     case 'mcp_page_number':
       yield* paginateMcpPageNumber(pagination, resource, fetcher);
@@ -95,36 +105,34 @@ async function* paginateMcpCursor(
 async function* paginateMcpOffset(
   pagination: Extract<ResourceSpec['extract']['pagination'], { type: 'mcp_offset' }>,
   resource: ResourceSpec,
-  fetcher: McpPageFetcher
+  fetcher: McpPageFetcher,
+  warn: WarnFn
 ): AsyncGenerator<PageResult> {
   const offsetArg = pagination.offset_argument;
   const limitArg = pagination.limit_argument;
   const limit = pagination.limit_value;
-  let offset = 0;
+  const progress = createOffsetProgress(true);
+  const tooManyEmptyPages = createEmptyPageCounter();
+  let total: number | undefined;
 
-  const data = await fetcher({ [offsetArg]: offset, [limitArg]: limit });
-  const firstRecords = extractRecords(data, resource);
-  yield { data, headers: new Headers(), status: 200, records: firstRecords };
+  for (let first = true; ; first = false) {
+    if (total !== undefined && progress.offset >= total) return;
 
-  const total = pagination.total_path ? extractNumberValue(data, pagination.total_path) : undefined;
+    const data = await fetcher({ [offsetArg]: progress.offset, [limitArg]: limit });
+    const served = countPageItems(data, resource);
+    const records = extractRecords(data, resource);
+    if (!first && (served ?? records.length) === 0) return;
 
-  offset += limit;
-  while (true) {
-    if (total !== undefined && offset >= total) {
-      break;
+    const more = progress.next({ served, records: records.length, requested: limit });
+    if (tooManyEmptyPages(records.length) && more) {
+      await failPagination(warn, 'Pagination continued after 10,000 consecutive empty pages.');
     }
+    yield { data, headers: new Headers(), status: 200, records };
 
-    const nextData = await fetcher({ [offsetArg]: offset, [limitArg]: limit });
-    const records = extractRecords(nextData, resource);
-    if (records.length === 0) {
-      break;
+    if (first && pagination.total_path) {
+      total = extractNumberValue(data, pagination.total_path);
     }
-    yield { data: nextData, headers: new Headers(), status: 200, records };
-    offset += limit;
-
-    if (records.length < limit) {
-      break;
-    }
+    if (!more) return;
   }
 }
 

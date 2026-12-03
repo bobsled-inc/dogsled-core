@@ -158,6 +158,63 @@ describe('paginateMcpTool reads every page', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it('reads every MCP row when the tool serves fewer rows than limit_value', async () => {
+    const warn = vi.fn(async () => undefined);
+    const offsets: number[] = [];
+    const fetcher = async (args: Arguments) => {
+      const offset = Number(args?.['offset']);
+      offsets.push(offset);
+      if (offsets.length > 20) throw new Error('pagination did not stop');
+      const end = Math.min(5, offset + 2);
+      return {
+        items: Array.from({ length: Math.max(0, end - offset) }, (_, i) => ({ id: offset + i })),
+      };
+    };
+
+    const records = await collectRecords(
+      paginateMcpTool(toolResource(offsetPagination(4)), fetcher, warn)
+    );
+
+    expect(records).toEqual([0, 1, 2, 3, 4].map((id) => ({ id })));
+    expect(offsets).toEqual([0, 2, 4]);
+  });
+
+  it('advances MCP offsets by limit_value when the record path selects part of a page', async () => {
+    const warn = vi.fn(async () => undefined);
+    const items = Array.from({ length: 12 }, (_, id) => ({ id, kind: id % 2 === 0 ? 'a' : 'b' }));
+    const offsets: number[] = [];
+    const fetcher = async (args: Arguments) => {
+      const offset = Number(args?.['offset']);
+      offsets.push(offset);
+      if (offsets.length > 20) throw new Error('pagination did not stop');
+      return { items: items.slice(offset, offset + 4) };
+    };
+    const resource = makeResource({
+      name: 'items',
+      extract: { record_path: "$.items[?(@.kind=='a')]", pagination: offsetPagination(4) },
+    }) as ApiResourceSpec;
+
+    const records = await collectRecords(paginateMcpTool(resource, fetcher, warn));
+    const recordIds = records.map((record) => (record as { id: number }).id);
+
+    expect(offsets.slice(0, 2)).toEqual([0, 4]);
+    expect(new Set(recordIds).size).toBe(recordIds.length);
+  });
+
+  it('fails when MCP offsets continue after 10,000 consecutive empty pages', async () => {
+    const warn = vi.fn(async () => undefined);
+    let calls = 0;
+    const fetcher = async () => {
+      calls = countCall(calls);
+      return { items: [null] };
+    };
+
+    await expect(
+      collectRecords(paginateMcpTool(toolResource(offsetPagination(1)), fetcher, warn))
+    ).rejects.toThrow('Pagination continued after 10,000 consecutive empty pages.');
+    expect(calls).toBe(10_000);
+  });
+
   it('follows MCP page numbers past 10,000 pages', async () => {
     const warn = vi.fn(async () => undefined);
     let calls = 0;

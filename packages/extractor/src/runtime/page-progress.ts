@@ -32,6 +32,58 @@ export function createEmptyPageCounter(): (recordCount: number) => boolean {
   };
 }
 
+export interface OffsetPage {
+  /** Items in the page array, or `undefined` when the record path selects part of it. */
+  readonly served: number | undefined;
+  /** Records the page produced. */
+  readonly records: number;
+  /** The limit the request asked for. */
+  readonly requested: number;
+}
+
+export interface OffsetProgress {
+  /** The offset of the next page. */
+  readonly offset: number;
+  /** Record a page and return whether the listing may have another page. */
+  next(page: OffsetPage): boolean;
+}
+
+/**
+ * Advance an offset listing by the items each page held, not by the limit it
+ * asked for. A server that serves fewer items than the limit, such as one that
+ * caps its page size, is then read in full instead of skipping the positions
+ * between its page and the limit. A short page ends the listing only when an
+ * earlier page was longer, because the first short page may be the server's cap;
+ * otherwise the next request decides, and an empty page ends the listing.
+ *
+ * When the record path selects only part of a page, such as a filter, the page's
+ * length is unknown. The listing then advances by the requested limit and ends at
+ * a page with fewer records than that limit, as it did before. The first page
+ * continues regardless when `probeAfterFirstPage` is set.
+ */
+export function createOffsetProgress(probeAfterFirstPage: boolean): OffsetProgress {
+  let offset = 0;
+  let longestPage = 0;
+  let first = true;
+  return {
+    get offset() {
+      return offset;
+    },
+    next({ served, records, requested }) {
+      const wasFirst = first;
+      first = false;
+      if (served === undefined) {
+        offset += requested;
+        return records >= requested || (wasFirst && probeAfterFirstPage);
+      }
+      offset += served;
+      const shorterThanEarlier = served < Math.min(requested, longestPage);
+      longestPage = Math.max(longestPage, served);
+      return served > 0 && !shorterThanEarlier;
+    },
+  };
+}
+
 export async function failPagination(warn: WarnFn, message: string): Promise<never> {
   await warn(message);
   throw new ExtractorPaginationError(message);

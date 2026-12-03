@@ -9,10 +9,16 @@ import type { ClientResponse } from './client.js';
 import {
   createCycleDetector,
   createEmptyPageCounter,
+  createOffsetProgress,
   failPagination,
   type WarnFn,
 } from './page-progress.js';
-import { extractCursorValue, extractNumberValue, extractRecords } from './response-mapper.js';
+import {
+  countPageItems,
+  extractCursorValue,
+  extractNumberValue,
+  extractRecords,
+} from './response-mapper.js';
 
 export type { WarnFn } from './page-progress.js';
 
@@ -108,7 +114,7 @@ export async function* paginate(
       yield* paginateCursor(pagination, resource, fetcher, warn);
       break;
     case 'offset':
-      yield* paginateOffset(pagination, resource, fetcher, options?.recordLimit);
+      yield* paginateOffset(pagination, resource, fetcher, warn, options?.recordLimit);
       break;
     case 'page_number':
       yield* paginatePageNumber(pagination, resource, fetcher, options?.recordLimit);
@@ -221,50 +227,38 @@ async function* paginateOffset(
   pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'offset' }>,
   resource: HttpApiResourceSpec,
   fetcher: PageFetcher,
+  warn: WarnFn,
   recordLimit?: number
 ): AsyncGenerator<PageResult> {
   const offsetParam = pagination.offset_param ?? 'offset';
   const limitParam = pagination.limit_param ?? 'limit';
   const defaultLimit = getDefaultPageSize(resource, limitParam);
+  const progress = createOffsetProgress(recordLimit === undefined);
+  const tooManyEmptyPages = createEmptyPageCounter();
   let remainingRecords = recordLimit;
-  let limit = boundedPageSize(defaultLimit, remainingRecords);
-  let offset = 0;
+  let total: number | undefined;
 
-  const response = await fetcher({ [offsetParam]: offset, [limitParam]: limit });
-  const firstRecords = extractRecords(response.data, resource);
-  yield pageOf(response, firstRecords);
+  for (let first = true; ; first = false) {
+    if (total !== undefined && progress.offset >= total) return;
 
-  const total = pagination.total_path
-    ? extractNumberValue(response.data, pagination.total_path)
-    : undefined;
+    const limit = boundedPageSize(defaultLimit, remainingRecords);
+    const response = await fetcher({ [offsetParam]: progress.offset, [limitParam]: limit });
+    const served = countPageItems(response.data, resource);
+    const records = extractRecords(response.data, resource);
+    if (!first && (served ?? records.length) === 0) return;
 
-  if (recordLimit !== undefined) {
-    remainingRecords = Math.max(0, recordLimit - firstRecords.length);
-    if (firstRecords.length === 0 || firstRecords.length < limit || remainingRecords === 0) {
-      return;
+    const more = progress.next({ served, records: records.length, requested: limit });
+    if (tooManyEmptyPages(records.length) && more) {
+      await failPagination(warn, 'Pagination continued after 10,000 consecutive empty pages.');
     }
-  }
+    yield pageOf(response, records);
 
-  offset += limit;
-  while (true) {
-    if (total !== undefined && offset >= total) {
-      break;
+    if (first && pagination.total_path) {
+      total = extractNumberValue(response.data, pagination.total_path);
     }
-
-    limit = boundedPageSize(defaultLimit, remainingRecords);
-    const nextResponse = await fetcher({ [offsetParam]: offset, [limitParam]: limit });
-    const records = extractRecords(nextResponse.data, resource);
-    if (records.length === 0) {
-      break;
-    }
-    yield pageOf(nextResponse, records);
     remainingRecords =
       remainingRecords === undefined ? undefined : Math.max(0, remainingRecords - records.length);
-    offset += limit;
-
-    if (records.length < limit || remainingRecords === 0) {
-      break;
-    }
+    if (!more || remainingRecords === 0) return;
   }
 }
 
