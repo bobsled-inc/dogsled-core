@@ -318,10 +318,11 @@ interface PageNumberListing {
  * Keep up to `maxInFlight` page requests running, one page number apart, and
  * emit the pages in order. The listing ends after `total_pages_path`, at a
  * page without records, at the record limit, or at a page shorter than the
- * page size it asked for or than the longest page before it, counted in the
- * page array that `record_path` names. The last rule also ends a listing on a
- * server that answers every page number past the end with its last page, as
- * long as that page is short.
+ * page size it asked for. Without `total_pages_path`, it also ends at a page
+ * shorter than the longest page before it, counted in the page array that
+ * `record_path` names. That rule also ends a listing on a server that answers
+ * every page number past the end with its last page, as long as that page is
+ * short.
  */
 async function* readPageNumbersAhead(
   listing: PageNumberListing,
@@ -376,12 +377,14 @@ async function* readPageNumbersAhead(
         listing.remainingRecords === undefined
           ? undefined
           : Math.max(0, listing.remainingRecords - records.length);
-      // A page whose array can't be counted skips the longest-page rule; its
-      // page number, and those already requested, stay valid.
+      // The longest-page rule only stands in for a missing total: with
+      // `total_pages_path`, a short page in the middle doesn't end the listing.
+      // A page whose array can't be counted skips the rule; its page number,
+      // and those already requested, stay valid.
       const served = countPageItems(response.data, resource);
       if (
         (request.perPage !== undefined && records.length < request.perPage) ||
-        (served !== undefined && served < listing.longestPage) ||
+        (totalPages === undefined && served !== undefined && served < listing.longestPage) ||
         listing.remainingRecords === 0
       ) {
         return;

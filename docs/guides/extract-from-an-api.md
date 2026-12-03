@@ -394,10 +394,12 @@ same as when Dogsled reads one page at a time:
   time.
 - A `page_number` listing never requests a page after `total_pages_path`.
 
-A `page_number` listing with more than one request in flight also ends at a page that
-is shorter than the longest page before it, even without `per_page_param`. This rule
-stops a listing on an API that answers every page number past the end with its last
-page. On an API that can return a short page before the end, keep `max_in_flight` at 1.
+Without `total_pages_path`, a `page_number` listing with more than one request in flight
+also ends at a page that is shorter than the longest page before it, even without
+`per_page_param`. This rule stops a listing on an API that answers every page number
+past the end with its last page. With `total_pages_path`, the listing reads every page up
+to that total instead. On an API that can return a short page before the end and has no
+page total, keep `max_in_flight` at 1.
 
 When a listing ends, or when `--limit` stops a run, up to `max_in_flight` minus 1 of
 the requests that the listing sent ahead go unused. `cursor`, `link_header`, and

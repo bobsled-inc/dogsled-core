@@ -803,6 +803,37 @@ describe('paginate with max_in_flight', () => {
     expect(api.requests.length).toBeLessThanOrEqual(4 + 4);
   });
 
+  it.each([1, 4])(
+    'reads a short middle page_number page through to total_pages_path at max_in_flight %i',
+    async (maxInFlight) => {
+      const pages: Record<number, Array<{ id: number }>> = {
+        1: ids(0, 10),
+        2: ids(10, 15),
+        3: ids(15, 25),
+      };
+      const api = overlappingApi((params) => ({
+        items: pages[Number(params['page'])] ?? [],
+        total_pages: 3,
+      }));
+      const resource = makeResource({
+        extract: {
+          record_path: '$.items',
+          pagination: {
+            type: 'page_number',
+            page_param: 'page',
+            total_pages_path: '$.total_pages',
+          },
+        },
+      });
+
+      const records = await collectRecords(
+        paginate(parallelProvider(maxInFlight), resource, api.fetcher, warn)
+      );
+
+      expect(records).toEqual(ids(0, 25));
+    }
+  );
+
   it('cancels the requests in flight when the caller aborts', async () => {
     const api = overlappingApi(listingBody('offset', 1_000));
     const caller = new AbortController();
