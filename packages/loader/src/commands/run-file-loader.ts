@@ -365,9 +365,13 @@ export async function runFileLoader(
       );
     }
     const publishStart = performance.now();
+    let storedChecksum: string | undefined;
     const uri = await destination.publish(sourcePath, destinationPath, {
       copy: true,
       metadata: copyMetadata(message, stream),
+      onStoredChecksum: (checksum) => {
+        storedChecksum = checksum;
+      },
     });
     const publishMs = performance.now() - publishStart;
     // The sender counts a deleted temp file as written, so delete it only after the write.
@@ -378,7 +382,18 @@ export async function runFileLoader(
     totalFlushBytes += info.size;
     logger.metric('flush_bytes', info.size, { stream });
     logger.metric('publish_ms', Math.round(publishMs), { stream });
-    logger.info(`${stream}: wrote ${escapeUnprintable(uri)}`);
+    // `dogsled pipeline` reads `destination_checksum` into the extractor's copy report. Text
+    // logs leave the fields out: they would print the source's key unescaped.
+    logger.info(
+      `${stream}: wrote ${escapeUnprintable(uri)}`,
+      rawConfig.logFormat === 'json'
+        ? {
+            stream: message.stream,
+            relative_key: message.relative_key,
+            destination_checksum: storedChecksum ?? null,
+          }
+        : undefined
+    );
   };
 
   const startCopy = async (message: FileMessage): Promise<void> => {

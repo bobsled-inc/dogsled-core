@@ -7,10 +7,16 @@ import { CommandError } from '@bobsled-inc/protocol';
 
 import type {
   DownloadedFile,
+  DownloadFileOptions,
   FileStorageClient,
   ListedFile,
   ListFilesOptions,
 } from '../../framework/core/index.js';
+import { SourceChangedError } from '../errors.js';
+
+/** A local file's version, as its listing gives it in `etag`: its size and modified time. */
+const localVersion = (info: { mtime: Date; mtimeMs?: number; size: number }): string =>
+  `${info.size}-${Math.trunc(info.mtimeMs ?? info.mtime.getTime())}`;
 
 function hasGlob(value: string): boolean {
   return /[*?[\]{}]/.test(value);
@@ -119,12 +125,34 @@ export class LocalFileStorageClient implements FileStorageClient {
     }
   }
 
-  async download(file: ListedFile, targetPath: string): Promise<DownloadedFile> {
+  async download(
+    file: ListedFile,
+    targetPath: string,
+    options?: DownloadFileOptions
+  ): Promise<DownloadedFile> {
     const sourcePath = path.resolve(this.baseDirectory, file.path);
     assertInsideBase(this.baseDirectory, sourcePath);
     await mkdir(path.dirname(targetPath), { recursive: true });
+    // A pinned copy checks the file's size and time before and after it reads it, so a file
+    // that is still being written is reported as changed instead of copied part way.
+    const pinned = options?.pinVersion === true && file.etag !== undefined;
+    if (pinned) await this.assertVersion(sourcePath, file.etag!);
     await copyFile(sourcePath, targetPath);
+    if (pinned) await this.assertVersion(sourcePath, file.etag!);
     return { file, path: targetPath, bytes_downloaded: file.size ?? (await stat(targetPath)).size };
+  }
+
+  private async assertVersion(sourcePath: string, listed: string): Promise<void> {
+    let current: string;
+    try {
+      current = localVersion(await stat(sourcePath));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      throw new SourceChangedError('the folder no longer has the file', error as Error);
+    }
+    if (current !== listed) {
+      throw new SourceChangedError('its size or modified time is not what the listing gave');
+    }
   }
 
   async close(): Promise<void> {
@@ -140,7 +168,7 @@ export class LocalFileStorageClient implements FileStorageClient {
       path: relativePath,
       uri: pathToFileURL(fullPath).href,
       last_modified: info.mtime.toISOString(),
-      etag: `${info.size}-${Math.trunc(info.mtimeMs ?? info.mtime.getTime())}`,
+      etag: localVersion(info),
       size: info.size,
     };
   }

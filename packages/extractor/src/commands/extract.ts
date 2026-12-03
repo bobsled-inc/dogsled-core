@@ -505,6 +505,10 @@ export function registerExtractCommand(program: Command): void {
                 state,
                 stateStore: runStateStore,
                 batchDir: path.join(ctx.cwd, ctx.config.batch_dir),
+                copyReport: {
+                  runDir: ctx.cwd,
+                  stateDir: path.join(ctx.cwd, ctx.config.state_dir),
+                },
                 cliInputs,
                 resourceInputsMap,
                 forEachCache,

@@ -28,7 +28,11 @@ import type {
   SftpHostKeyPin,
 } from '../../src/framework/core/index.js';
 import { SftpFileStorageClient } from '../../src/runtime/clients/sftp-file-client.js';
-import { ExtractorConfigError, ExtractorDataError } from '../../src/runtime/errors.js';
+import {
+  ExtractorConfigError,
+  ExtractorDataError,
+  SourceChangedError,
+} from '../../src/runtime/errors.js';
 import { SFTP_ERROR_CODES } from '../../src/runtime/index.js';
 import {
   generateTestKey,
@@ -617,6 +621,18 @@ describe('SFTP pinned downloads', () => {
       client.download(file(name, content.length), target, { expected: pinned }),
       'SFTP_FILE_CHANGED'
     );
+  });
+
+  it('reports a file deleted after the listing as a change at the source', async () => {
+    const { name, remote, target } = await pinnedFile();
+    await rm(remote);
+    const server = await serve();
+    const client = await pinnedConnect(server.port);
+    const download = client.download(file(name, content.length), target, { expected: pinned });
+    await expect(download).rejects.toThrow(SourceChangedError);
+    await expect(download).rejects.toMatchObject({
+      reason: 'the SFTP server no longer has the file',
+    });
   });
 
   it('fails on a short read instead of returning a partial file', async () => {

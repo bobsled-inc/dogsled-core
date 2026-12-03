@@ -584,6 +584,11 @@ function parseMetricMessage(value: RawEnvelope): MetricMessage {
     'files_skipped',
     'files_processed',
     'bytes_downloaded',
+    'files_selected',
+    'files_deferred',
+    'files_already_copied',
+    'files_changed_at_source',
+    'copy_report_omitted',
     'estimated_requests',
     'estimated_credits',
     'seed_rows_total',
@@ -621,6 +626,14 @@ function parseMetricMessage(value: RawEnvelope): MetricMessage {
     );
   }
 
+  const copyReport = metrics['copy_report'];
+  if (
+    copyReport !== undefined &&
+    (typeof copyReport !== 'string' || copyReport.length === 0 || copyReport.includes('\0'))
+  ) {
+    failValidation('METRIC message metrics.copy_report must be a non-empty string when provided');
+  }
+
   const normalizedMetrics: MetricMessage['metrics'] = {};
   for (const field of numericFields) {
     const v = metrics[field];
@@ -633,6 +646,7 @@ function parseMetricMessage(value: RawEnvelope): MetricMessage {
       MetricMessage['metrics']['estimate_confidence']
     >;
   }
+  if (copyReport !== undefined) normalizedMetrics.copy_report = copyReport as string;
 
   return {
     _v: PROTOCOL_VERSION,

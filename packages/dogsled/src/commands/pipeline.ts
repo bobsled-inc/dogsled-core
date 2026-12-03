@@ -59,6 +59,7 @@ import {
   type PipelineExecutionStage,
   type StartedPipelineChild,
 } from './pipeline-control.js';
+import { fillCopyReportChecksums } from './pipeline-copy-report.js';
 import { buildPipelineExtractArgs, stagedStatePath } from './pipeline-extract-args.js';
 import {
   buildExtractEnv,
@@ -575,6 +576,7 @@ async function runSingleDestPipeline(
     dependencies.onStage?.('extract', 'completed');
     if (embedChild) dependencies.onStage?.('embed', 'completed');
     dependencies.onStage?.('load', 'completed');
+    await fillCopyReportChecksums(summary, runtimeCwd);
     dependencies.onSummary?.('load', summary);
 
     emitPipelineSummary(summary, options.integration, logStream);

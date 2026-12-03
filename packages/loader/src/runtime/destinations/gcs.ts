@@ -56,6 +56,19 @@ const GCS_RETRY_OPTIONS = {
   },
 } as const;
 
+/**
+ * The CRC32C GCS stored for an upload, which it checked against the client's (`validation`).
+ * `upload()` resolves to the file and the object resource GCS returned.
+ */
+function storedCrc32c(response: unknown): string | undefined {
+  if (!Array.isArray(response)) return undefined;
+  const [file, resource] = response as [unknown, unknown];
+  const value =
+    (resource as { crc32c?: unknown } | undefined)?.crc32c ??
+    (file as { metadata?: { crc32c?: unknown } } | undefined)?.metadata?.crc32c;
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
 export class GcsDestination implements FileDestination {
   private readonly bucketName: string;
   private readonly prefix: string;
@@ -98,10 +111,12 @@ export class GcsDestination implements FileDestination {
       uploadOptions.metadata = { metadata };
     }
 
-    await withRetry(
+    const response = await withRetry(
       () => storage.bucket(this.bucketName).upload(localPath, uploadOptions),
       GCS_RETRY_OPTIONS
     );
+    const crc32c = storedCrc32c(response);
+    if (crc32c !== undefined) options?.onStoredChecksum?.(`crc32c:${crc32c}`);
 
     return `gs://${this.bucketName}/${objectPath}`;
   }

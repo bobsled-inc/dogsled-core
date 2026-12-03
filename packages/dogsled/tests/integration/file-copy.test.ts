@@ -165,8 +165,28 @@ describe('copy Resource through dogsled pipeline', () => {
     expect(drops(first, 'METRIC')[0]?.['metrics']).toMatchObject({
       files_processed: 7,
       bytes_downloaded: totalBytes,
+      files_selected: 7,
+      files_deferred: 0,
+      files_already_copied: 0,
+      files_changed_at_source: 0,
+      copy_report: '.extractor/copy-reports/files/drops.ndjson',
     });
     expect(first.stderr).toMatch(/Completed: files\/drops \(7 file\(s\), \d+ bytes copied\)/);
+    // One line per copied file, sorted by source key. A local folder gives no checksum.
+    const report = fs
+      .readFileSync(path.join(project, '.extractor/copy-reports/files/drops.ndjson'), 'utf8')
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(report.map((line) => line['source_key'])).toEqual(Object.keys(FIXTURES).sort());
+    for (const line of report) {
+      expect(line).toMatchObject({
+        size: FIXTURES[line['source_key'] as string]!.length,
+        check: 'size',
+        status: 'copied',
+        destination_checksum: null,
+      });
+    }
 
     const second = await copyPipeline(project, output);
     expect(second.exitCode, second.stderr).toBe(0);
@@ -174,6 +194,7 @@ describe('copy Resource through dogsled pipeline', () => {
     expect(drops(second, 'METRIC')[0]?.['metrics']).toMatchObject({
       files_processed: 0,
       bytes_downloaded: 0,
+      files_already_copied: 7,
     });
 
     writeFixtures(source, {

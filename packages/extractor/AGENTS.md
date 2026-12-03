@@ -1,6 +1,6 @@
 # @bobsled-inc/extractor — Agent Guide
 
-<!-- last-reviewed: 2026-11-25 -->
+<!-- last-reviewed: 2026-12-03 -->
 
 YAML-driven data extraction CLI supporting API, warehouse/database, and MCP sources with Dogsled protocol JSONL messages.
 
@@ -66,6 +66,7 @@ Condensed steps:
 - **Message protocol**: stdout = data (such as SCHEMA/RECORD/STATE), stderr = control (such as LOG/METRIC). Version field `_v: 1` on every message
 - **Load strategy resolution**: `emitSchema()` derives `load_strategy` via cascade: YAML override > fullRefresh flag > file `incremental_append` (append) > incremental+PKs inference > full_refresh. `resolveLoadStrategy()` helper in `schema-message.ts`
 - **Copy Resources**: `source.kind: copy` runs `runtime/file-copy-extractor.ts`, which sends one FILE message per file and saves state only after the loader has deleted every temp file. It needs a loader on a pipe, so it refuses `--no-state-write` and output to a file or terminal. Behaviour and limits are in `docs/guides/extract-from-files.md`
+- **Copy checks**: every copy download is pinned to the listed version (`pinVersion`: S3 `If-Match` on the listed ETag, never `VersionId`; the GCS generation; local size and mtime; SFTP passes `expected`). A pin that fails is a `SourceChangedError` or `SFTP_FILE_CHANGED`: skip the file with a warning and `tracker.failed`, never `tracker.read`, so it keeps a retry token or holds the cutoff. A size or checksum mismatch, including the S3 SDK's own `Checksum mismatch` (`ContentMismatchError`), downloads again, three downloads in all, then fails before FILE. Only `etagMd5` in `s3-file-client.ts` may read an ETag as MD5; a composite checksum checks size only. The report (`runtime/copy-report.ts`) is removed when a run starts and written before state: sorted by source key, at most 10,000 lines, no bucket, host, URI or time of the run. `dogsled pipeline` fills its `destination_checksum` from the loader's log
 - **File state**: `runtime/file-state.ts` shares `file_state: 2` across file Resources. S3 and GCS copies can compact state. Row and document Resources opt in with `replication.cursor.compact_state`. The cutoff never moves back or passes a known unread file without a retry token. Save retry tokens only before the cutoff and check them first. Rebuild tokens from each listing so deleted files drop out. Read earlier state once with its original semantics
 - **Warehouse client factory**: Dynamic `import()` in `warehouse-client.ts` lazy-loads dialect clients to avoid unnecessary dependency loading
 - **CDC metadata normalization**: `warehouse-extractor.ts` normalizes Snowflake METADATA$, BigQuery \_CHANGE_TYPE, and Delta CDF columns to standard `_change_type` / `_is_update`

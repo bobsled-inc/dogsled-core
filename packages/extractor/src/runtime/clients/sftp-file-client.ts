@@ -28,7 +28,7 @@ import {
   sshKeyBlobType,
   sshKeyFingerprint,
 } from '../../framework/core/index.js';
-import { ExtractorConfigError, ExtractorDataError } from '../errors.js';
+import { ExtractorConfigError, ExtractorDataError, SourceChangedError } from '../errors.js';
 import { fixedFolder, globToRegExp } from './path-glob.js';
 import { sftpError, type SftpErrorCode } from './sftp-errors.js';
 
@@ -363,7 +363,7 @@ export class SftpFileStorageClient implements FileStorageClient {
         signal
       );
     } catch (error) {
-      throw this.fileError(error, file.path);
+      throw this.downloadError(error, file.path, expected);
     }
     if (!isInside(realBase, realPath)) {
       throw new ExtractorDataError(`SFTP file ${file.path} resolves outside base_directory`);
@@ -386,7 +386,7 @@ export class SftpFileStorageClient implements FileStorageClient {
       // Download the resolved path so a later symlink swap cannot redirect the read.
       await this.readRanges(realPath, targetPath, file.size, options);
     } catch (error) {
-      throw this.fileError(error, file.path);
+      throw this.downloadError(error, file.path, expected);
     }
     return { file, path: targetPath, bytes_downloaded: (await stat(targetPath)).size };
   }
@@ -564,6 +564,26 @@ export class SftpFileStorageClient implements FileStorageClient {
       return sftpError('SFTP_PERMISSION_DENIED', 'list', error);
     }
     return this.fileError(error, this.connection.base_directory);
+  }
+
+  /** A pinned download that finds the file gone reports a change at the source. */
+  private downloadError(
+    error: unknown,
+    filePath: string,
+    expected: ExpectedRemoteFile | undefined
+  ): unknown {
+    if (
+      expected &&
+      !(error instanceof DogsledRuntimeError) &&
+      localErrorCode(error) === undefined &&
+      sftpStatus(error) === SFTP_STATUS_NO_SUCH_FILE
+    ) {
+      return new SourceChangedError(
+        'the SFTP server no longer has the file',
+        error instanceof Error ? error : undefined
+      );
+    }
+    return this.fileError(error, filePath);
   }
 
   private fileError(error: unknown, filePath: string): unknown {

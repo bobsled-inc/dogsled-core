@@ -17,6 +17,12 @@ export interface PublishOptions {
    * percent-encoded; other destinations ignore it.
    */
   metadata?: Readonly<Record<string, string>>;
+  /**
+   * Called with the checksum the destination computed for the object it stored, as
+   * `<algorithm>:<base64>`: S3 gives `sha256`, GCS gives `crc32c`. Not called when the
+   * destination reports none, as a local folder does.
+   */
+  onStoredChecksum?: (checksum: string) => void;
 }
 
 export interface FileDestination {

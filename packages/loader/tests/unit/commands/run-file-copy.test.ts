@@ -151,6 +151,43 @@ describe('runFileLoader: FILE messages', () => {
     expect(await exists(file.file)).toBe(false);
   });
 
+  it('logs the checksum S3 stored for each copied file, with its key, in JSON logs only', async () => {
+    const client = {
+      async send(command: { input: Record<string, unknown> }) {
+        for await (const _chunk of command.input['Body'] as AsyncIterable<Buffer>) {
+          // Read the body, as S3 would.
+        }
+        return { ChecksumSHA256: 'n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=' };
+      },
+    };
+    const destination = () =>
+      new S3Destination({ bucket: 'landing-bucket', format: 'parquet', client });
+    const json = new BufferingWritable();
+    const file = await staged('a.pdf', Buffer.from('%PDF-1.7'), '2026/a.pdf');
+
+    await load([file.line], destination(), { ...baseConfig, logFormat: 'json' }, undefined, json);
+
+    const wrote = json
+      .toString()
+      .split('\n')
+      .filter((line) => line.includes('wrote'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(wrote).toEqual([
+      expect.objectContaining({
+        level: 'info',
+        stream: 'drops',
+        relative_key: '2026/a.pdf',
+        destination_checksum: 'sha256:n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=',
+      }),
+    ]);
+
+    const text = new BufferingWritable();
+    const again = await staged('b.pdf', Buffer.from('%PDF-1.7'), '2026/b.pdf');
+    await load([again.line], destination(), baseConfig, undefined, text);
+    expect(text.toString()).toContain('drops: wrote s3://landing-bucket/drops/2026/b.pdf\n');
+    expect(text.toString()).not.toContain('destination_checksum');
+  });
+
   const s3Config = (objectMetadata?: Record<string, string>): FileDestConfig => ({
     dest: 's3',
     format: 'parquet',

@@ -95,7 +95,7 @@ ${pipelineExtras}`
   return root;
 }
 
-function fakeChild(consumesInput: boolean): ChildProcess {
+function fakeChild(consumesInput: boolean, stderrLines: string[] = []): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
   const stdin = new PassThrough();
   child.stdin = stdin;
@@ -104,6 +104,7 @@ function fakeChild(consumesInput: boolean): ChildProcess {
   child.kill = () => true;
   stdin.resume();
   const finish = () => {
+    for (const line of stderrLines) (child.stderr as PassThrough).write(`${line}\n`);
     (child.stdout as PassThrough).end();
     (child.stderr as PassThrough).end();
     setImmediate(() => child.emit('close', 0, null));
@@ -206,6 +207,76 @@ describe('a copy Resource in a pipeline', () => {
       'Resource "drops" copies files, so its destination must be local, s3, gcs or dogsled_managed, but "warehouse" is duckdb.'
     );
     expect(spawned).toEqual([]);
+  });
+});
+
+describe('the copy report of a pipeline run', () => {
+  const REPORT = '.extractor/copy-reports/files/drops.ndjson';
+  const entry = (key: string, status: string, reason: string | null = null) => ({
+    source_key: `incoming/${key}`,
+    relative_key: key,
+    size: 5,
+    source_version: `etag:${key}`,
+    check: status === 'copied' ? 'size' : null,
+    source_checksum: null,
+    destination_checksum: null,
+    status,
+    reason,
+  });
+  const entries = [
+    entry('2026/a.pdf', 'copied'),
+    entry('b.pdf', 'skipped_changed_at_source', 'S3 has another version of the object (HTTP 412)'),
+    entry('c.pdf', 'copied'),
+  ];
+  const metric = JSON.stringify({
+    _v: 1,
+    type: 'METRIC',
+    stream: 'drops',
+    metrics: { files_processed: 2, copy_report: REPORT, records_emitted: 0 },
+    time: '2026-12-01T16:00:00.000Z',
+  });
+  const wrote = (key: string, checksum: string | null) =>
+    JSON.stringify({
+      stream: 'drops',
+      relative_key: key,
+      destination_checksum: checksum,
+      level: 'info',
+      event: `drops: wrote s3://example-bucket/landing/drops/${key}`,
+      ts: '2026-12-01T16:00:00.000Z',
+    });
+
+  it('fills in what the destination stored for each copied file and returns the report path', async () => {
+    const projectRoot = makeProject(S3_LANDING, ['landing']);
+
+    const result = await runProjectPipeline(
+      { projectRoot, pipelineName: 'drops', quiet: true },
+      {
+        spawn: (_command, args) => {
+          if (!args.includes('--integration')) {
+            return fakeChild(true, [wrote('2026/a.pdf', 'sha256:AAAA'), wrote('c.pdf', null)]);
+          }
+          // The extractor writes its report, then names it in METRIC.
+          fs.mkdirSync(path.dirname(path.join(projectRoot, REPORT)), { recursive: true });
+          fs.writeFileSync(
+            path.join(projectRoot, REPORT),
+            entries.map((line) => `${JSON.stringify(line)}\n`).join('')
+          );
+          return fakeChild(false, [metric]);
+        },
+      }
+    );
+
+    expect(result).toMatchObject({ exitCode: 0, status: 'success' });
+    expect(result.metrics.resources['drops']?.copyReport).toBe(REPORT);
+    const lines = fs
+      .readFileSync(path.join(projectRoot, REPORT), 'utf8')
+      .split('\n')
+      .filter((line) => line !== '');
+    expect(lines).toEqual([
+      JSON.stringify({ ...entries[0], destination_checksum: 'sha256:AAAA' }),
+      JSON.stringify(entries[1]),
+      JSON.stringify(entries[2]),
+    ]);
   });
 });
 

@@ -76,6 +76,8 @@ export interface DispatchContext {
   queryTag?: string;
   startedAt: number;
   circuitBreaker: ResourceCircuitBreaker;
+  /** Where a copy Resource writes its per-file report, and the folder its path is relative to. */
+  copyReport?: { runDir: string; stateDir: string };
 }
 
 export interface DispatchResult {
@@ -121,6 +123,7 @@ export async function dispatchSourceKind(ctx: DispatchContext): Promise<Dispatch
         limit: ctx.limit,
         startedAt: ctx.startedAt,
         circuitBreaker: ctx.circuitBreaker,
+        ...(ctx.copyReport ? { copyReport: ctx.copyReport } : {}),
       });
       return {
         handled: true,

@@ -5,17 +5,86 @@ import * as path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 import type {
+  ChecksumAlgorithm,
   DownloadedFile,
+  DownloadFileOptions,
   FileStorageClient,
   ListedFile,
   ListFilesOptions,
+  SourceChecksum,
 } from '../../framework/core/index.js';
 import {
   isNonPublicHost,
   resolveAndValidateHost as validateRemoteHost,
 } from '../../framework/core/index.js';
-import { ExtractorConfigError, ExtractorDataError } from '../errors.js';
+import {
+  ContentMismatchError,
+  ExtractorConfigError,
+  ExtractorDataError,
+  SourceChangedError,
+} from '../errors.js';
 import { globToRegExp } from './path-glob.js';
+
+/** An ETag as S3 lists it, without quotes: hex, and `-<parts>` for a multipart upload. */
+const PINNABLE_ETAG = /^[0-9a-f]+(?:-\d+)?$/;
+
+interface S3GetObjectResponse {
+  Body?: NodeJS.ReadableStream;
+  ContentLength?: number;
+  ETag?: string;
+  ChecksumCRC32?: string;
+  ChecksumCRC32C?: string;
+  ChecksumCRC64NVME?: string;
+  ChecksumSHA1?: string;
+  ChecksumSHA256?: string;
+  ChecksumType?: string;
+  ServerSideEncryption?: string;
+  SSECustomerAlgorithm?: string;
+}
+
+const STORED_CHECKSUMS: ReadonlyArray<[ChecksumAlgorithm, keyof S3GetObjectResponse]> = [
+  ['sha256', 'ChecksumSHA256'],
+  ['sha1', 'ChecksumSHA1'],
+  ['crc64nvme', 'ChecksumCRC64NVME'],
+  ['crc32c', 'ChecksumCRC32C'],
+  ['crc32', 'ChecksumCRC32'],
+];
+
+/**
+ * The checksum S3 stores for the whole object, if any. A multipart upload can store a
+ * `COMPOSITE` checksum instead: a checksum of the parts' checksums, with `-<parts>` after the
+ * base64. No digest of the downloaded bytes can match it, so it counts as none.
+ */
+function storedChecksum(response: S3GetObjectResponse): SourceChecksum | undefined {
+  if (response.ChecksumType === 'COMPOSITE') return undefined;
+  for (const [algorithm, field] of STORED_CHECKSUMS) {
+    const value = response[field];
+    if (typeof value !== 'string' || value === '') continue;
+    if (value.includes('-')) return undefined;
+    return { algorithm, value, check: 'checksum' };
+  }
+  return undefined;
+}
+
+/**
+ * The object's MD5, read from its ETag, where S3 says the ETag is one: 32 hex digits with no
+ * `-<parts>` (a single PUT, POST or copy, not a multipart upload), on AWS rather than a custom
+ * endpoint, in a general purpose bucket (a directory bucket ends in `--x-s3` or `--xa-s3`), and
+ * stored without SSE-KMS, DSSE-KMS or SSE-C. Those encryptions give an ETag that is not the MD5.
+ */
+function etagMd5(
+  response: S3GetObjectResponse,
+  listedEtag: string | undefined,
+  bucket: string,
+  customEndpoint: boolean
+): SourceChecksum | undefined {
+  if (customEndpoint || /--xa?-s3$/.test(bucket)) return undefined;
+  const etag = (response.ETag?.replace(/^"|"$/g, '') ?? listedEtag)?.toLowerCase();
+  if (etag === undefined || !/^[0-9a-f]{32}$/.test(etag)) return undefined;
+  if (response.SSECustomerAlgorithm) return undefined;
+  if (response.ServerSideEncryption?.startsWith('aws:kms')) return undefined;
+  return { algorithm: 'md5', value: Buffer.from(etag, 'hex').toString('base64'), check: 'md5' };
+}
 
 async function importModule(specifier: string): Promise<Record<string, unknown>> {
   // The caller supplies only the literal optional dependency name below.
@@ -64,6 +133,8 @@ async function validateS3Endpoint(endpoint: string | undefined): Promise<void> {
 
 export class S3FileStorageClient implements FileStorageClient {
   private readonly bucket: string;
+  /** A store behind a custom endpoint sets its own ETags, so none is read as an MD5. */
+  private readonly customEndpoint: boolean;
   private readonly client: { send(command: unknown): Promise<unknown>; destroy?: () => void };
   private readonly constructors: {
     ListObjectsV2Command: new (input: unknown) => unknown;
@@ -85,6 +156,7 @@ export class S3FileStorageClient implements FileStorageClient {
     }
   ) {
     this.bucket = connection.bucket;
+    this.customEndpoint = Boolean(connection.endpoint);
     if (injected?.client && injected.ListObjectsV2Command && injected.GetObjectCommand) {
       this.client = injected.client;
       this.constructors = {
@@ -188,16 +260,61 @@ export class S3FileStorageClient implements FileStorageClient {
     } while (continuationToken);
   }
 
-  async download(file: ListedFile, targetPath: string): Promise<DownloadedFile> {
+  async download(
+    file: ListedFile,
+    targetPath: string,
+    options?: DownloadFileOptions
+  ): Promise<DownloadedFile> {
     await mkdir(path.dirname(targetPath), { recursive: true });
-    const response = (await this.client.send(
-      new this.constructors.GetObjectCommand({ Bucket: this.bucket, Key: file.path })
-    )) as { Body?: NodeJS.ReadableStream; ContentLength?: number };
+    const pin = options?.pinVersion === true;
+    // The listing keeps the ETag without its quotes. Only an ETag of that plain form can be sent
+    // back: anything else would never match, and the file would be skipped on every run.
+    const ifMatch =
+      pin && file.etag && PINNABLE_ETAG.test(file.etag) ? `"${file.etag}"` : undefined;
+    let response: S3GetObjectResponse;
+    try {
+      response = (await this.client.send(
+        new this.constructors.GetObjectCommand({
+          Bucket: this.bucket,
+          Key: file.path,
+          ...(ifMatch ? { IfMatch: ifMatch } : {}),
+          ...(pin ? { ChecksumMode: 'ENABLED' } : {}),
+        })
+      )) as S3GetObjectResponse;
+    } catch (error) {
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
+        ?.httpStatusCode;
+      const cause = error instanceof Error ? error : undefined;
+      if (ifMatch && status === 412) {
+        throw new SourceChangedError('S3 has another version of the object (HTTP 412)', cause);
+      }
+      if (pin && status === 404) {
+        throw new SourceChangedError('S3 no longer has the object (HTTP 404)', cause);
+      }
+      throw error;
+    }
     if (!response.Body) {
       throw new ExtractorDataError(`S3 object ${file.uri} returned no body`);
     }
-    await pipeline(response.Body, createWriteStream(targetPath));
-    return { file, path: targetPath, bytes_downloaded: response.ContentLength ?? file.size ?? 0 };
+    try {
+      await pipeline(response.Body, createWriteStream(targetPath));
+    } catch (error) {
+      // The SDK checks a stored full-object checksum as the body streams, and fails the read when
+      // it does not match. That is a mismatch to download again, as one the extractor finds.
+      if (pin && error instanceof Error && error.message.startsWith('Checksum mismatch')) {
+        throw new ContentMismatchError('the S3 SDK found that its checksum does not match', error);
+      }
+      throw error;
+    }
+    const checksum = pin
+      ? (storedChecksum(response) ?? etagMd5(response, file.etag, this.bucket, this.customEndpoint))
+      : undefined;
+    return {
+      file,
+      path: targetPath,
+      bytes_downloaded: response.ContentLength ?? file.size ?? 0,
+      ...(checksum ? { checksum } : {}),
+    };
   }
 
   async close(): Promise<void> {
