@@ -77,6 +77,11 @@ export interface ExperimentalAgenticProbe {
    */
   incrementalRetryKeys?: true;
   /**
+   * The key column types this host matches exactly in an integration's source, when it is fewer
+   * than string, integer, boolean and date. A model with another key type stops on a failed row.
+   */
+  incrementalRetryKeyTypes?: (integration: string) => readonly string[];
+  /**
    * Whether an assignment failure means the whole run is broken, such as a configuration error,
    * so the run stops instead of skipping the row. Called with the saved kind and code only; never
    * saved. Omitted: `auth` and `cancellation` failures and `rate_limited` codes stop the run.

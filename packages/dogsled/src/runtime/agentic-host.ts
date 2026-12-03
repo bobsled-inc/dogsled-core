@@ -121,6 +121,12 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
     supportedDialects: ['duckdb', 'postgres', 'snowflake', 'bigquery', 'databricks'],
     incrementalBatches: true,
     incrementalRetryKeys: true,
+    // The Postgres driver returns a DATE as a JS Date at local midnight, which turns into the day
+    // before east of UTC, so a carried date key would never match its row there.
+    incrementalRetryKeyTypes: (handle) =>
+      contexts.find((candidate) => candidate.integration.handle === handle)?.dialect === 'postgres'
+        ? ['string', 'integer', 'boolean']
+        : ['string', 'integer', 'boolean', 'date'],
     async prepare(context) {
       throwIfCancelled(context.signal);
       const integration = contexts.find(

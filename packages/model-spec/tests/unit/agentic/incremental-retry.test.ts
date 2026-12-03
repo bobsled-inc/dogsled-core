@@ -21,6 +21,7 @@ import {
 import { readLocalAgenticCursor } from '../../../src/agentic/local-cursors.js';
 import { AGENTIC_ROW_STORE_LIMITS } from '../../../src/agentic/store-limits.js';
 import { applyAgenticCheckpointWithin } from '../../../src/agentic/checkpoint-verified.js';
+import { assertAgenticRetryCapacity } from '../../../src/agentic/retry-carry.js';
 import { MemoryStateStore, runFixture } from './state-fixture.js';
 
 const dirs: string[] = [];
@@ -409,8 +410,12 @@ describe.each([
     const f = await carriedP3();
     f.fail(['p3']);
     f.setTable(rows(1, 6));
-    await expect(f.run('run-2', { onRowFailure: 'stop' })).rejects.toBeInstanceOf(
-      AgenticAssignmentError
+    const error = await f
+      .run('run-2', { onRowFailure: 'stop' })
+      .catch((caught: unknown) => caught as Error);
+    expect(error).toBeInstanceOf(AgenticAssignmentError);
+    expect(error.message).toContain(
+      'With limits.on_row_failure: skip it is left out instead, and given up after limits.row_retry_runs runs in a row.'
     );
     expect(f.record()!.retry).toEqual([expect.objectContaining({ key: { pair_id: 'p3' } })]);
   });
@@ -533,6 +538,7 @@ describe.each([
     f.fail([long]);
     const error = await f.run('run-1').catch((caught: unknown) => caught as Error);
     expect(error).toMatchObject({ reason: 'too_many_failed_rows', detail: 'key_not_carried' });
+    expect(error.message).toContain('one of its values is longer than 96 KiB');
     expect(f.published).toEqual([]);
     expect(f.record()!.values).toEqual({});
   });
@@ -603,5 +609,36 @@ describe('carried keys in a plan', { timeout: 60_000 }, () => {
         code: 'upstream_failed',
       }),
     ]);
+  });
+});
+
+describe('key types a host matches exactly', { timeout: 60_000 }, () => {
+  it('stop a model whose key type the host leaves out, and say so when skip was asked for', async () => {
+    const f = fixture(false);
+    // A host whose driver cannot match string keys exactly in this integration.
+    f.host.incrementalRetryKeyTypes = () => ['integer', 'boolean'];
+    f.model.limits.on_row_failure = 'skip';
+    f.setTable(rows(1, 3));
+    const clean = await f.run('types-1');
+    expect(clean.warnings).toEqual([
+      expect.stringContaining('its key columns "pair_id" cannot be matched exactly'),
+    ]);
+    f.setTable(rows(1, 6));
+    f.fail(['p5']);
+    await expect(f.run('types-2')).rejects.toBeInstanceOf(AgenticAssignmentError);
+  });
+});
+
+describe('the check that failed keys fit the cursor', () => {
+  it('names a key column name that is too long', () => {
+    const name = 'k'.repeat(300);
+    expect(() =>
+      assertAgenticRetryCapacity({
+        retry: [{ key: { [name]: 'v' }, runs: 1, step_id: 's', kind: 'provider', code: 'c' }],
+        retryNextRun: 1,
+        givenUp: 0,
+        notFound: 0,
+      })
+    ).toThrow('one of its key column names is longer than 256 characters');
   });
 });

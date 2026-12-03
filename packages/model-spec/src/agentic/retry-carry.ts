@@ -102,11 +102,18 @@ export function assertAgenticRetryCapacity(outcome: AgenticRetryOutcome): void {
   const bytes = Buffer.byteLength(JSON.stringify(outcome.retry));
   const hint =
     'Fix the cause, then resume with --agent-resume --agent-retry-failed, or lower limits.max_failed_rows so that the run stops sooner.';
-  if (outcome.retry.some((entry) => !AgenticRetryEntrySchema.safeParse(entry).success)) {
+  const invalid = outcome.retry.find((entry) => !AgenticRetryEntrySchema.safeParse(entry).success);
+  if (invalid) {
+    const names = Object.keys(invalid.key);
+    const cause = names.some((name) => name.length > 256)
+      ? 'one of its key column names is longer than 256 characters'
+      : names.length > 256
+        ? 'it has more than 256 key columns'
+        : `one of its values is longer than ${AGENTIC_MAX_RETRY_BYTES / 1024} KiB`;
     throw new AgenticStateError('limit', {
       reason: 'too_many_failed_rows',
       detail: 'key_not_carried',
-      message: `A failed key cannot be carried to the next run: one of its values is longer than ${AGENTIC_MAX_RETRY_BYTES / 1024} KiB. Nothing was published and the cursor did not move.`,
+      message: `A failed key cannot be carried to the next run: ${cause}. Nothing was published and the cursor did not move.`,
       hint,
     });
   }

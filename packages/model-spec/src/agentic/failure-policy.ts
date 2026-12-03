@@ -84,6 +84,8 @@ export function agenticRunRowFailurePolicy(
     cursors: boolean;
     /** The input columns, which say whether each key can be matched exactly in the source. */
     columns?: readonly { name: string; type: string }[];
+    /** The key column types the host matches exactly. Omitted: every type that can be. */
+    keyTypes?: readonly string[] | undefined;
   } = { host: false, cursors: false }
 ): { policy: AgenticRowFailurePolicy; warnings: string[] } {
   if (override !== undefined && override !== 'skip' && override !== 'stop') {
@@ -95,7 +97,7 @@ export function agenticRunRowFailurePolicy(
   const policy = resolveAgenticRowFailurePolicy(model.limits, { override, isRunFailure });
   const incremental = Object.values(model.sources).some((source) => source.incremental);
   const uncarried = retry.columns
-    ? agenticUncarriedKeyColumns(model.materialization?.keys ?? [], retry.columns)
+    ? agenticUncarriedKeyColumns(model.materialization?.keys ?? [], retry.columns, retry.keyTypes)
     : [];
   if (
     !incremental ||

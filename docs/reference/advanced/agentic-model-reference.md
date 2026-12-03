@@ -251,13 +251,17 @@ it. A run stops with `too_many_failed_rows` before it publishes when the keys to
 would be more than 1,000 or 96 KiB, or a key is too long to carry. Rows that failed
 before don't count toward the failure limits when they fail again.
 
-Carried keys are read on every run while the cursor store holds some, also with
+While keys are carried, the input query reads them in a second branch that looks at the
+source rows at or before the cursor, so on BigQuery that branch is billed for those
+partitions. Carried keys are read on every run while the cursor store holds some, also with
 `on_row_failure: stop`; then a carried row that fails again stops the run, and the keys
 stay saved. A host that can't read keys to retry while some are saved stops the run
 before any model call, so the rows aren't lost.
 
 Dogsled carries keys only when every materialization key is a string, integer, boolean
-or date column, because those match the source exactly. Timestamp keys can lose
+or date column, because those match the source exactly. On PostgreSQL, date keys aren't
+carried either: the driver reads a date at local midnight, which is the day before in UTC
+when the process runs east of UTC. Timestamp keys can lose
 sub-millisecond precision or shift time zones on the way through a driver, and decimal
 keys can lose digits. A model with such a key, a host that can't read keys to retry, or
 a cursor store that can't save them, makes an incremental model stop on a failed row as

@@ -216,6 +216,7 @@ async function executeOwnedAgenticRun(
     host: host.incrementalRetryKeys === true,
     cursors: typeof cursorStore?.retries === 'function',
     columns: context.resolved.steps[0]!.input_columns,
+    keyTypes: host.incrementalRetryKeyTypes?.(context.integration),
   });
   if (incremental && (!options.publisher || !cursorStore)) {
     throw new Error('Incremental agentic models require a durable publisher and cursor store');

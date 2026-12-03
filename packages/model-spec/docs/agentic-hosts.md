@@ -120,7 +120,11 @@ For custom input preparation, follow these rules:
   `cursor <= after AND (keys)`, so that the cursor still prunes partitions and uses indexes.
   Quote the key columns and escape the values for the dialect without relying on session
   settings. Without this flag, an incremental model stops on a row that fails for good, and
-  a run whose cursor store holds carried keys stops before any call.
+  a run whose cursor store holds carried keys stops before any call. The carried branch
+  still reads every partition at or before the cursor while the list is non-empty. A host
+  whose driver can't match some key types exactly, such as dates that a driver shifts by the
+  local time zone, lists the types it can in `incrementalRetryKeyTypes(integration)`; a model
+  with another key type then stops on a failed row.
 
 Source adapters show the executor the message of a `CommandError`, so keep those
 messages free of credentials and row data.

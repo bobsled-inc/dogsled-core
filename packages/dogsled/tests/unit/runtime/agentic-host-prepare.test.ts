@@ -33,6 +33,7 @@ vi.mock('../../../src/runner/config/loader.js', () => ({
 }));
 import { createCliAgenticHost } from '../../../src/runtime/cli-agentic-host.js';
 import { incrementalSelect, retryKeyPredicate } from '../../../src/runtime/agentic-host.js';
+import { normalizeAgenticInputValue } from '../../../src/runtime/agentic-input.js';
 import type { AgenticProbeContext } from '@bobsled-inc/model-spec/agentic';
 
 let directory: string;
@@ -172,6 +173,28 @@ describe('bounded agent input preparation', () => {
       { pair_id: 'p\\2', region: 1.5, active: false },
     ];
     expect(retryKeyPredicate(keys, dialect)).toBe(expected);
+  });
+  it('does not carry date keys from Postgres, whose driver shifts them east of UTC', async () => {
+    const { selectIntegrationContexts } = await import('@bobsled-inc/model-spec/project');
+    const contexts = vi.mocked(selectIntegrationContexts);
+    const original = contexts.getMockImplementation();
+    contexts.mockReturnValue([
+      { integration: { handle: 'pg', integration: {} }, dialect: 'postgres' },
+      { integration: { handle: 'local', integration: {} }, dialect: 'duckdb' },
+    ] as never);
+    const previous = process.env['TZ'];
+    process.env['TZ'] = 'Europe/Athens';
+    try {
+      const created = await host();
+      expect(created.incrementalRetryKeyTypes!('pg')).not.toContain('date');
+      expect(created.incrementalRetryKeyTypes!('local')).toContain('date');
+      // Why: the driver's local-midnight Date for 2026-01-02 reads as the day before in UTC.
+      expect(normalizeAgenticInputValue(new Date(2026, 0, 2), 'date')).toBe('2026-01-01');
+    } finally {
+      if (previous === undefined) delete process.env['TZ'];
+      else process.env['TZ'] = previous;
+      if (original) contexts.mockImplementation(original);
+    }
   });
   it('keeps the statement for 1,000 keys of three columns well under 1 MB', () => {
     const keys = Array.from({ length: 1000 }, (_, index) => ({

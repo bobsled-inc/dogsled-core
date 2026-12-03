@@ -6,6 +6,8 @@
 import { randomUUID } from 'node:crypto';
 import { agenticSpendCapReached, isAgenticFailureBlocked } from './execution-window.js';
 import { AgenticAssignmentError } from './errors.js';
+import { agenticRetryKeyId } from './retry-keys.js';
+import type { JsonValue } from '@bobsled-inc/protocol';
 import {
   agenticFailureThresholdStop,
   agenticTerminalFailure,
@@ -34,6 +36,17 @@ export function assignmentFailed(
 ): AgenticAssignmentError {
   const outcome = work.attempts.at(-1)?.outcome;
   const error = outcome?.status === 'failed' ? outcome.error : undefined;
+  const keys = (
+    snapshot.definition as { resolved: { model: { materialization: { keys: string[] } } } }
+  ).resolved.model.materialization.keys;
+  const carriedIds = new Set(
+    snapshot.retry_carried?.map((entry) => agenticRetryKeyId(entry.key, keys))
+  );
+  const carried =
+    carriedIds.size > 0 &&
+    work.assignment.processed_keys.every((key) =>
+      carriedIds.has(agenticRetryKeyId(key as Record<string, JsonValue>, keys))
+    );
   return new AgenticAssignmentError({
     step_id: work.assignment.step_id,
     shard_id: work.assignment.shard_id,
@@ -41,6 +54,7 @@ export function assignmentFailed(
     max_attempts: snapshot.max_attempts,
     ...(error ? { kind: error.kind, code: error.code, retryable: error.retryable } : {}),
     ...(detail ? { detail } : {}),
+    ...(carried ? { carried: true } : {}),
   });
 }
 
