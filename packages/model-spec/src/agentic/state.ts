@@ -2,7 +2,7 @@ import { attemptReservation, deadlineTime } from './limits.js';
 import { AgenticStateError, agenticDeadlinePassed } from './state-errors.js';
 export { AgenticStateError, type AgenticStateErrorCode } from './state-errors.js';
 import type { AgenticCursorStore } from './cursor.js';
-import { CursorValuesSchema } from './cursor.js';
+import { AgenticRetryListSchema, CursorValuesSchema } from './cursor.js';
 import {
   AGENTIC_DEFAULT_STORE_LIMITS,
   AGENTIC_MAX_STORE_LIMITS,
@@ -30,7 +30,7 @@ import {
 import { buildAgenticStepAssignments } from './plan-work.js';
 import { AgenticColumnsSchema } from './model.js';
 import { checkpointIsConsistent } from './checkpoint-consistency.js';
-import { workMatchesRun } from './checkpoint-work.js';
+import { isOverchargedAttempt, workMatchesRun, type AgenticRunLookups } from './checkpoint-work.js';
 import { isBoundedCheckpoint } from './checkpoint-json.js';
 import { applyAgenticCheckpointWithin } from './checkpoint-verified.js';
 import {
@@ -84,6 +84,8 @@ const PlanInputsSchema = z
         rows: z.array(AgenticJsonSchema).max(MAX_RUN_ROWS),
         // Set when the source had rows past this batch; a later run processes them.
         more: z.literal(true).optional(),
+        // Keys carried from the last run whose rows the source no longer returned.
+        retry_missing: z.number().int().positive().max(1000).optional(),
       })
       .strict()
   )
@@ -128,6 +130,8 @@ const SnapshotObjectSchema = z
     publication_receipt: z.lazy(() => AgenticPublicationReceiptSchema).optional(),
     plan_inputs: PlanInputsSchema.optional(),
     cursor_values: z.lazy(() => CursorValuesSchema).optional(),
+    /** Incremental runs: the keys the last committed run left to retry, read at the seal. */
+    retry_carried: z.lazy(() => AgenticRetryListSchema).optional(),
     cursors_committed: z.literal(true).optional(),
     superseded: z.literal(true).optional(),
     sealed_steps: z
@@ -261,6 +265,7 @@ const CommandObjectSchema = z.discriminatedUnion('type', [
       assignments: z.array(AgentAssignmentSchema).max(MAX_RUN_ROWS),
       plan_inputs: PlanInputsSchema.optional(),
       cursor_values: z.lazy(() => CursorValuesSchema).optional(),
+      retry_carried: z.lazy(() => AgenticRetryListSchema).optional(),
     })
     .strict(),
   z
@@ -372,17 +377,7 @@ export function applyAgenticCheckpoint(
   return applyAgenticCheckpointWithin(value, input, now, AGENTIC_DEFAULT_STORE_LIMITS);
 }
 
-/** The two questions a transition asks about the whole run. */
-export interface AgenticRunLookups {
-  hasOvercharge(): boolean;
-  hasAttempt(attemptId: string): boolean;
-}
-
-export function isOverchargedAttempt(
-  attempt: AgenticRunSnapshot['work'][number]['attempts'][number]
-) {
-  return attempt.reservation !== null && attempt.charge > attempt.reservation;
-}
+export { isOverchargedAttempt, type AgenticRunLookups } from './checkpoint-work.js';
 
 /** Applies a command to `state` in place and reports whether it changed. `state` must be an
  * unshared copy of AgenticRunSnapshotSchema output. A changed state is not yet validated. */
@@ -492,6 +487,7 @@ export function applyParsedCommand(
       if (
         digestAgenticState(state.plan_inputs) !== digestAgenticState(command.plan_inputs) ||
         digestAgenticState(state.cursor_values) !== digestAgenticState(command.cursor_values) ||
+        digestAgenticState(state.retry_carried) !== digestAgenticState(command.retry_carried) ||
         (!command.plan_inputs &&
           digestAgenticState(state.work.map((item) => item.assignment)) !==
             digestAgenticState(command.assignments))
@@ -509,6 +505,7 @@ export function applyParsedCommand(
       state.sealed_steps = [];
     }
     if (command.cursor_values) state.cursor_values = command.cursor_values;
+    if (command.retry_carried) state.retry_carried = command.retry_carried;
     state.work = command.assignments.map((assignment) => ({ assignment, attempts: [] }));
     state.status = 'running';
     state.revision++;

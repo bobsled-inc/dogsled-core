@@ -58,13 +58,15 @@ function follow(scenario: AgenticStoreScenario) {
 describe('agentic row layout', () => {
   let map: AgenticStoreScenario;
   let plan: AgenticStoreScenario;
+  let retry: AgenticStoreScenario;
   beforeAll(async () => {
     map = await mapScenario();
     plan = await planScenario();
+    retry = await planScenario(true);
   });
 
-  it.each(['map', 'plan'] as const)('rebuilds every state of a %s run exactly', (name) => {
-    const scenario = name === 'map' ? map : plan;
+  it.each(['map', 'plan', 'retry'] as const)('rebuilds every state of a %s run exactly', (name) => {
+    const scenario = name === 'map' ? map : name === 'plan' ? plan : retry;
     for (const { snapshot, writes } of follow(scenario)) {
       const rebuilt = rebuildAgenticSnapshot(
         { key: snapshot.key, revision: snapshot.revision, summary: agenticRunSummary(snapshot) },
@@ -76,9 +78,17 @@ describe('agentic row layout', () => {
   });
 
   it('keeps large content out of the header summary', () => {
-    const { snapshot } = follow(plan).at(-1)!;
+    const { snapshot } = follow(retry).at(-1)!;
+    expect(snapshot.retry_carried).toHaveLength(1);
     const summary = JSON.parse(agenticRunSummary(snapshot));
-    for (const field of ['definition', 'plan_inputs', 'cursor_values', 'work', 'key']) {
+    for (const field of [
+      'definition',
+      'plan_inputs',
+      'cursor_values',
+      'retry_carried',
+      'work',
+      'key',
+    ]) {
       expect(summary).not.toHaveProperty(field);
     }
     expect(Buffer.byteLength(agenticRunSummary(snapshot))).toBeLessThan(4096);

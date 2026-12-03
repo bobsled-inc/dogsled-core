@@ -8,10 +8,12 @@ import { throwIfCancelled } from '@bobsled-inc/connections';
 import {
   AgenticCursorKeySchema,
   CursorRecordSchema,
+  agenticRetriesFor,
   updateCursorRecord,
   type AgenticCursorKey,
   type AgenticCursorStore,
   type AgenticCursorValues,
+  type AgenticRetryEntry,
   type CursorRecord,
 } from './cursor.js';
 import type { AgenticRowDb } from './row-state-dialect.js';
@@ -100,7 +102,7 @@ export function createAgenticRowCursorStore(options: {
   const swap = (
     hash: string,
     change: (previous: CursorRecord | null) => CursorRecord
-  ): Promise<AgenticCursorValues | false | undefined | typeof awaitingRecord> =>
+  ): Promise<CursorRecord | false | undefined | typeof awaitingRecord> =>
     withDb(async (db, table) => {
       const rows = await db.query(
         `SELECT ${q('version')}, ${q('record')} FROM ${table} WHERE ${q('key_hash')} = ${dialect.bind(1)} LIMIT 2`,
@@ -112,7 +114,7 @@ export function createAgenticRowCursorStore(options: {
       const raw = rows[0]!.record;
       const next = change(parseAgenticCursorRecord(raw));
       const json = JSON.stringify(next);
-      if (json === raw) return next.values;
+      if (json === raw) return next;
       const statement = agenticStatement(dialect);
       const set = `${q('record')} = ${statement.bind(json)}, ${q('version')} = ${q('version')} + 1`;
       const where = `${q('key_hash')} = ${statement.bind(hash)} AND ${q('version')} = ${statement.bind(Number(rows[0]!.version))}`;
@@ -121,7 +123,7 @@ export function createAgenticRowCursorStore(options: {
         `UPDATE ${table} SET ${set} WHERE ${where}`,
         statement.params
       );
-      return changed === 1 ? next.values : false;
+      return changed === 1 ? next : false;
     });
   /** Ends the wait for a carried record. Writers can race here, and only one changes the row. */
   const landRecord = async (
@@ -140,14 +142,15 @@ export function createAgenticRowCursorStore(options: {
     signature: string,
     runId: string,
     values?: AgenticCursorValues,
-    previousRunId?: string
-  ): Promise<AgenticCursorValues> => {
+    previousRunId?: string,
+    retry?: AgenticRetryEntry[]
+  ): Promise<CursorRecord> => {
     const key = AgenticCursorKeySchema.parse(rawKey);
     const hash = digestAgenticState(key);
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       throwIfCancelled(signal);
       const result = await swap(hash, (previous) =>
-        updateCursorRecord(previous, signature, runId, values, previousRunId)
+        updateCursorRecord(previous, signature, runId, values, previousRunId, retry)
       );
       if (result === undefined || result === awaitingRecord) {
         // Outside any database operation: the legacy store can be this same file.
@@ -193,11 +196,13 @@ export function createAgenticRowCursorStore(options: {
     });
   };
   return {
-    supersede: (key, signature, previousRunId, runId) =>
-      mutate(key, signature, runId, undefined, previousRunId),
-    begin: (key, signature, runId) => mutate(key, signature, runId),
-    async commit(key, signature, runId, values) {
-      await mutate(key, signature, runId, values);
+    supersede: async (key, signature, previousRunId, runId) =>
+      (await mutate(key, signature, runId, undefined, previousRunId)).values,
+    begin: async (key, signature, runId) => (await mutate(key, signature, runId)).values,
+    retries: async (key, signature, runId) =>
+      agenticRetriesFor(await readAgenticRowCursor(backend, key), signature, runId),
+    async commit(key, signature, runId, values, retry) {
+      await mutate(key, signature, runId, values, undefined, retry);
     },
   };
 }

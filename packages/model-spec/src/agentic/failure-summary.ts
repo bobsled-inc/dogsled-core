@@ -20,6 +20,8 @@ export interface AgenticRowFailures {
   retry_next_run: number;
   /** Failed keys that later runs no longer try. */
   given_up: number;
+  /** Incremental models: carried keys whose rows the source no longer returned. Set when any. */
+  retry_not_found?: number;
 }
 
 export const AGENTIC_NO_ROW_FAILURES: Readonly<AgenticRowFailures> = Object.freeze({
@@ -72,19 +74,27 @@ export function agenticFailedKeys(
   return failed;
 }
 
-/** The failures of a completed run. Without a retry list, every failed key is read again next run. */
-export function summarizeAgenticFailures(run: AgenticRunSnapshot): AgenticRowFailures {
+/**
+ * The failures of a completed run. Without a retry list, every failed key is read again next run;
+ * with one, the list says which keys the next run tries and how many were given up.
+ */
+export function summarizeAgenticFailures(
+  run: AgenticRunSnapshot,
+  retry?: { retryNextRun: number; givenUp: number; notFound?: number }
+): AgenticRowFailures {
   const failed = agenticFailedKeys(run);
-  if (!failed.length) return { ...AGENTIC_NO_ROW_FAILURES, reasons: [], keys: [] };
+  const notFound = retry?.notFound ? { retry_not_found: retry.notFound } : {};
+  if (!failed.length) return { ...AGENTIC_NO_ROW_FAILURES, reasons: [], keys: [], ...notFound };
   return {
+    ...notFound,
     rows: failed.length,
     reasons: countAgenticFailureReasons(
       failed.map(({ step_id, kind, code }) => ({ step_id, kind, code })),
       (reason) => `${reason.step_id}\0${reason.kind}\0${reason.code}`
     ),
     keys: failed.slice(0, AGENTIC_MAX_REPORTED_FAILED_KEYS).map((item) => item.key),
-    retry_next_run: failed.length,
-    given_up: 0,
+    retry_next_run: retry ? retry.retryNextRun : failed.length,
+    given_up: retry ? retry.givenUp : 0,
   };
 }
 
@@ -113,5 +123,9 @@ export function describeAgenticFailures(
         ]
           .filter(Boolean)
           .join(' ');
-  return `Agentic model "${modelName}": ${failures.rows} of ${total} rows failed and ${failures.rows === 1 ? 'was' : 'were'} not published (${reasons}${more}). ${failures.rows === 1 ? 'Its' : 'Their'} earlier output is kept. ${next}`.trimEnd();
+  const missing = failures.retry_not_found
+    ? `${failures.retry_not_found} ${failures.retry_not_found === 1 ? 'key' : 'keys'} to retry from an earlier run ${failures.retry_not_found === 1 ? 'was' : 'were'} not found in the source and will not be tried again.`
+    : '';
+  if (!failures.rows) return `Agentic model "${modelName}": ${missing}`;
+  return `Agentic model "${modelName}": ${failures.rows} of ${total} rows failed and ${failures.rows === 1 ? 'was' : 'were'} not published (${reasons}${more}). ${failures.rows === 1 ? 'Its' : 'Their'} earlier output is kept. ${next} ${missing}`.trimEnd();
 }

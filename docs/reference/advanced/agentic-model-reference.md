@@ -129,7 +129,7 @@ default. For more information, see [Rows that fail](#rows-that-fail).
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
 | `on_row_failure`  | `skip` (default) leaves a failed row out and publishes the rest. `stop` stops the run, as before.         |
 | `max_failed_rows` | The most rows that may fail in one step: a count such as `20`, or a percentage such as `"10%"` (default). |
-| `row_retry_runs`  | Reserved for incremental models, from 1 to 10. Default: 3.                                                |
+| `row_retry_runs`  | Incremental models: how many runs in a row a key may fail before it's given up, from 1 to 10. Default: 3. |
 
 ### How the caps work
 
@@ -240,9 +240,33 @@ is broken:
   - Set `limits.max_failed_rows` high enough, or to `"100%"`, and resume with
     `--agent-resume` to accept the failed rows.
 
-Models with an incremental source still stop on a failed row, because the next run
-reads only rows past the cursor and wouldn't try the row again. When such a model sets
-`on_row_failure: skip`, the run prints a warning that says so.
+**Incremental models.** The next run of a model with an incremental source reads only rows
+past the cursor, so Dogsled saves the failed keys with the cursor, in the same write. The
+next run reads the new rows and the rows of those keys, and calls the executor only for
+them. A key that fails `row_retry_runs` runs in a row, 3 by default, is given up: later
+runs don't ask for it, and the warning says how many keys were given up. A given-up key
+comes back when its source row changes and its cursor moves past the last batch. A
+carried key whose row is no longer in the source leaves the list, and the warning counts
+it. A run stops with `too_many_failed_rows` before it publishes when the keys to carry
+would be more than 1,000 or 96 KiB, or a key is too long to carry. Rows that failed
+before don't count toward the failure limits when they fail again.
+
+While keys are carried, the input query reads them in a second branch that looks at the
+source rows at or before the cursor, so on BigQuery that branch is billed for those
+partitions. Carried keys are read on every run while the cursor store holds some, also with
+`on_row_failure: stop`; then a carried row that fails again stops the run, and the keys
+stay saved. A host that can't read keys to retry while some are saved stops the run
+before any model call, so the rows aren't lost.
+
+Dogsled carries keys only when every materialization key is a string, integer, boolean
+or date column, because those match the source exactly. On PostgreSQL, date keys aren't
+carried either: the driver reads a date at local midnight, which is the day before in UTC
+when the process runs east of UTC. Timestamp keys can lose
+sub-millisecond precision or shift time zones on the way through a driver, and decimal
+keys can lose digits. A model with such a key, a host that can't read keys to retry, or
+a cursor store that can't save them, makes an incremental model stop on a failed row as
+before. With `on_row_failure: skip` set explicitly, the run prints a warning that says
+why. The built-in host and cursor stores support retry keys.
 
 To keep the earlier behavior, where one failed row stops the run, set the following:
 

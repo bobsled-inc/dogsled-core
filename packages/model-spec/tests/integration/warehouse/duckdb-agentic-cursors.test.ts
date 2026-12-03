@@ -102,3 +102,54 @@ it.skipIf(!warehouseEnabled('duckdb'))(
     }
   }
 );
+
+it.skipIf(!warehouseEnabled('duckdb'))(
+  'keeps a retry list in the DuckDB publication cursor table',
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dogsled-duckdb-retry-'));
+    const integration: DuckDbIntegration = {
+      spec_version: '1',
+      type: 'integration',
+      name: 'lake',
+      source_type: 'duckdb',
+      auth: { type: 'file', path: join(directory, 'data.duckdb') },
+    };
+    const key = { scope: 'project', model: 'pairs', target: 'main.pairs' };
+    const signature = 'a'.repeat(64);
+    const entry = (id: string, runs = 1) => ({
+      key: { pair_id: id },
+      runs,
+      step_id: 'assess',
+      kind: 'provider',
+      code: 'bad_request',
+    });
+    let publisher = await createDuckDbAgenticPublisher(integration);
+    try {
+      const cursors = () => publisher.cursors!;
+      await cursors().begin(key, signature, 'one');
+      expect(await cursors().retries!(key, signature, 'one')).toEqual([]);
+      await cursors().commit(key, signature, 'one', { pairs: 10 }, [entry('p3')]);
+      // A read with no owner refuses and reserves nothing.
+      await expect(cursors().retries!(key, signature, 'two')).rejects.toMatchObject({
+        code: 'conflict',
+      });
+      await publisher.close();
+      publisher = await createDuckDbAgenticPublisher(integration);
+      await cursors().begin(key, signature, 'two');
+      expect(await cursors().retries!(key, signature, 'two')).toEqual([entry('p3')]);
+      // A commit without a list keeps it; a repeated commit changes nothing.
+      await cursors().commit(key, signature, 'two', { pairs: 20 });
+      await cursors().commit(key, signature, 'two', { pairs: 20 });
+      await cursors().begin(key, signature, 'three');
+      expect(await cursors().retries!(key, signature, 'three')).toEqual([entry('p3')]);
+      // A stale run's commit is ignored, and an empty list clears.
+      await cursors().commit(key, signature, 'one', { pairs: 10 }, [entry('p9')]);
+      await cursors().commit(key, signature, 'three', { pairs: 30 }, []);
+      await cursors().begin(key, signature, 'four');
+      expect(await cursors().retries!(key, signature, 'four')).toEqual([]);
+    } finally {
+      await publisher.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);

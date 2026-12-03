@@ -12,10 +12,9 @@ import type { AgenticPublisher, AgenticHost } from './publication.js';
 import { validateAgenticReceipt, validateAgenticReceipts } from './checkpoint-receipt.js';
 import { parseVerifiedCheckpointWithin } from './checkpoint-verified.js';
 import { jsonEqual } from './json-equal.js';
-import { isCancellationError, runCancellable, throwIfCancelled } from '@bobsled-inc/connections';
+import { throwIfCancelled } from '@bobsled-inc/connections';
 import type { JsonValue } from '@bobsled-inc/protocol';
 import { AgentAssignmentSchema } from './assignment.js';
-import { AgenticHostError } from './errors.js';
 import { assertAgenticPricing } from './spend.js';
 import { agenticDeadlinePassed, statementTimeoutReason } from './state-errors.js';
 import { scheduleAgenticAssignments } from './schedule.js';
@@ -34,6 +33,13 @@ import { createAgenticProgressReporter, type AgenticRunProgress } from './progre
 import { agenticRunRowFailurePolicy, isAgenticWorkTerminal } from './failure-policy.js';
 import type { AgenticRowFailureMode } from './failure-policy.js';
 import { summarizeAgenticFailures, type AgenticRowFailures } from './failure-summary.js';
+import { comparableDefinition } from './run-definition.js';
+import { boundary, storage } from './run-boundaries.js';
+import {
+  agenticRetriesToCarry,
+  assertAgenticRetryCapacity,
+  nextAgenticRetryList,
+} from './retry-carry.js';
 
 export interface AgenticRunOptions {
   /** Explicit resume only: retry saved terminal failures, retaining answers, charges and attempt counts. */
@@ -77,29 +83,6 @@ export interface AgenticExecutionResult {
   failures: AgenticRowFailures;
   warnings: string[]; // Notices for the person running the model, safe to print.
 }
-async function boundary<T>(
-  signal: AbortSignal,
-  description: string,
-  operation: () => Promise<T>
-): Promise<T> {
-  try {
-    return await runCancellable(signal, operation);
-  } catch (error) {
-    if (isCancellationError(error, signal)) throw error;
-    throw new AgenticHostError(description, { cause: error });
-  }
-}
-async function storage<T>(operation: () => Promise<T>): Promise<T> {
-  try {
-    return await operation();
-  } catch (error) {
-    if (isCancellationError(error)) throw error;
-    // State errors carry only safe text; other store errors are attached, never printed.
-    if (error instanceof AgenticStateError) throw error;
-    throw new AgenticStateError('unavailable', {}, { cause: error });
-  }
-}
-
 export async function executeAgenticRun(
   host: Omit<ExperimentalAgenticProbe, 'publish'>,
   context: Omit<AgenticProbeContext, 'signal' | 'maxRows' | 'maxBytes'>,
@@ -226,10 +209,15 @@ async function executeOwnedAgenticRun(
     );
   const storeLimits = resolveAgenticStoreLimits(store);
   const incremental = Object.values(model.sources).some((source) => source.incremental);
-  const rowPolicy = agenticRunRowFailurePolicy(model, options.onRowFailure, host.isRunFailure);
   const cursorStore =
     options.cursorStore ??
     (options.stateStore ? store.cursors : (options.publisher?.cursors ?? store.cursors));
+  const rowPolicy = agenticRunRowFailurePolicy(model, options.onRowFailure, host.isRunFailure, {
+    host: host.incrementalRetryKeys === true,
+    cursors: typeof cursorStore?.retries === 'function',
+    columns: context.resolved.steps[0]!.input_columns,
+    keyTypes: host.incrementalRetryKeyTypes?.(context.integration),
+  });
   if (incremental && (!options.publisher || !cursorStore)) {
     throw new Error('Incremental agentic models require a durable publisher and cursor store');
   }
@@ -387,6 +375,16 @@ async function executeOwnedAgenticRun(
             )
           )
         : undefined;
+    const retryCarried =
+      incremental && snapshot.status === 'preparing'
+        ? await storage(() =>
+            agenticRetriesToCarry(cursorStore!, cursorKey, cursorSignature, key.id, {
+              mode: rowPolicy.policy.mode,
+              host,
+              model: model.name,
+            })
+          )
+        : undefined;
     const reusedCompletion = snapshot.status === 'execution_complete';
     const remaining = deadlineTime(agenticDeadlineAt(snapshot)) - Date.now();
     if (remaining <= 0 && !reusedCompletion) {
@@ -468,6 +466,7 @@ async function executeOwnedAgenticRun(
       await executeAgenticPlan(host, context, {
         snapshot,
         ...(cursorValues ? { cursorValues } : {}),
+        ...(retryCarried ? { retryCarried } : {}),
         checkpoint,
         ...(checkpointGroup ? { checkpointGroup } : {}),
         checkpointLimits,
@@ -604,6 +603,11 @@ async function executeOwnedAgenticRun(
       }
     }
     boundedAgenticRows(findings, `The output of agentic model "${model.name}"`, limits);
+    // As the batch decided at its seal. Checked at its longest (any row_retry_runs) before publishing.
+    const retry = snapshot.retry_carried
+      ? nextAgenticRetryList(snapshot, rowPolicy.policy.retryRuns)
+      : undefined;
+    if (retry) assertAgenticRetryCapacity(nextAgenticRetryList(snapshot, 10));
     if (snapshot.status !== 'execution_complete') {
       await checkpoint({
         type: 'complete',
@@ -632,7 +636,8 @@ async function executeOwnedAgenticRun(
           cursorKey,
           cursorSignature,
           key.id,
-          structuredClone(snapshot.cursor_values ?? {})
+          structuredClone(snapshot.cursor_values ?? {}),
+          ...(retry ? [structuredClone(retry.retry)] : [])
         )
       );
       await checkpoint({
@@ -657,7 +662,7 @@ async function executeOwnedAgenticRun(
       chargedUsd:
         snapshot.accounting === 'spend_cap' ? (snapshot.charged_microusd ?? 0) / 1_000_000 : null,
       reusedCompletion,
-      failures: summarizeAgenticFailures(snapshot),
+      failures: summarizeAgenticFailures(snapshot, retry),
       warnings: rowPolicy.warnings,
     };
   } catch (error) {
@@ -671,29 +676,4 @@ async function executeOwnedAgenticRun(
   } finally {
     await storage(async () => session.release());
   }
-}
-
-/**
- * Spend caps and the deprecated per-assignment limits may change between invocations of
- * one run. Everything else, including the timeout, must match the saved definition.
- */
-function comparableDefinition(definition: unknown): unknown {
-  const copy = structuredClone(definition) as {
-    tokensPerAssignment?: unknown;
-    resolved?: {
-      model?: { limits?: Record<string, unknown>; plan?: { steps?: { limits?: unknown }[] } };
-      steps?: { step?: { limits?: unknown } }[];
-    };
-  };
-  delete copy.tokensPerAssignment;
-  const model = copy.resolved?.model;
-  if (model?.limits) {
-    model.limits =
-      model.limits['timeout_seconds'] == null
-        ? {}
-        : { timeout_seconds: model.limits['timeout_seconds'] };
-  }
-  for (const step of model?.plan?.steps ?? []) delete step.limits;
-  for (const resolved of copy.resolved?.steps ?? []) delete resolved.step?.limits;
-  return copy;
 }

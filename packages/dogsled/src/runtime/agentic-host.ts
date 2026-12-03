@@ -10,6 +10,7 @@ import {
   quoteIdentifier,
   quoteLiteral,
   resolveRef,
+  type SupportedDialect,
 } from '@bobsled-inc/model-spec';
 import {
   AgenticColumnsSchema,
@@ -119,6 +120,13 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
     minDispatchIntervalMs: options.minDispatchIntervalMs ?? 0,
     supportedDialects: ['duckdb', 'postgres', 'snowflake', 'bigquery', 'databricks'],
     incrementalBatches: true,
+    incrementalRetryKeys: true,
+    // The Postgres driver returns a DATE as a JS Date at local midnight, which turns into the day
+    // before east of UTC, so a carried date key would never match its row there.
+    incrementalRetryKeyTypes: (handle) =>
+      contexts.find((candidate) => candidate.integration.handle === handle)?.dialect === 'postgres'
+        ? ['string', 'integer', 'boolean']
+        : ['string', 'integer', 'boolean', 'date'],
     async prepare(context) {
       throwIfCancelled(context.signal);
       const integration = contexts.find(
@@ -136,15 +144,18 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
       const cursor = context.incremental
         ? quoteIdentifier(context.incremental.cursor_field, integration.dialect)
         : undefined;
-      const filter =
-        context.incremental?.after === undefined
-          ? ''
-          : ` WHERE ${cursor} > ${quoteLiteral(context.incremental.after, integration.dialect)}`;
       // In batch mode Dogsled keeps the longest ordered prefix that fits and leaves the
       // rest for the next run, so read in cursor order and one row past the limit.
       const batch = context.incremental?.batch === true;
-      const order = batch ? ` ORDER BY ${cursor}` : '';
-      const sql = `SELECT ${columns.map((column) => quoteIdentifier(column.name, integration.dialect)).join(', ')} FROM ${from}${filter}${order} LIMIT ${context.maxRows + 1}`;
+      const sql = incrementalSelect({
+        columns: columns.map((column) => quoteIdentifier(column.name, integration.dialect)),
+        from,
+        ...(context.incremental ? { cursor: cursor!, after: context.incremental.after } : {}),
+        retryKeys: context.incremental?.retry_keys ?? [],
+        ordered: batch,
+        limit: context.maxRows + 1,
+        dialect: integration.dialect,
+      });
       const connection = await interpolateSecrets(
         integration.integration.integration,
         secretResolver
@@ -201,4 +212,66 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
       }
     },
   };
+}
+
+/** A key value as a literal that compares exactly with the stored value. */
+export function retryKeyLiteral(
+  value: string | number | boolean,
+  dialect: SupportedDialect
+): string {
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  if (typeof value === 'number') return quoteLiteral(value, dialect);
+  // Customer key values reach this path, so backslashes are escaped explicitly rather than
+  // relying on a session setting. Databricks escapes a quote with a backslash.
+  if (dialect === 'postgres') return `E'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+  if (dialect === 'databricks') {
+    return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+  }
+  return quoteLiteral(value, dialect);
+}
+
+/** `(k1 = v1 AND k2 = v2) OR ...` for the keys an earlier run left to retry. */
+export function retryKeyPredicate(
+  retryKeys: readonly Record<string, string | number | boolean>[],
+  dialect: SupportedDialect
+): string {
+  return retryKeys
+    .map(
+      (key) =>
+        `(${Object.entries(key)
+          .map(
+            ([name, value]) =>
+              `${quoteIdentifier(name, dialect)} = ${retryKeyLiteral(value, dialect)}`
+          )
+          .join(' AND ')})`
+    )
+    .join(' OR ');
+}
+
+/**
+ * The input query. Past a cursor it reads `cursor > after`; with keys to retry it adds, as a
+ * separate branch of a UNION ALL, the rows of those keys at or before the cursor. Each branch
+ * keeps its own filter, so the cursor still prunes partitions and uses indexes, and each row
+ * comes back once.
+ */
+export function incrementalSelect(options: {
+  columns: string[];
+  from: string;
+  cursor?: string;
+  after?: string | number | undefined;
+  retryKeys: readonly Record<string, string | number | boolean>[];
+  ordered: boolean;
+  limit: number;
+  dialect: SupportedDialect;
+}): string {
+  const { columns, from, cursor, after, retryKeys, ordered, limit, dialect } = options;
+  const list = columns.join(', ');
+  const order = ordered && cursor ? ` ORDER BY ${cursor}` : '';
+  if (cursor === undefined || after === undefined) {
+    return `SELECT ${list} FROM ${from}${order} LIMIT ${limit}`;
+  }
+  const past = `${cursor} > ${quoteLiteral(after, dialect)}`;
+  if (!retryKeys.length) return `SELECT ${list} FROM ${from} WHERE ${past}${order} LIMIT ${limit}`;
+  const carried = `${cursor} <= ${quoteLiteral(after, dialect)} AND (${retryKeyPredicate(retryKeys, dialect)})`;
+  return `SELECT ${list} FROM (SELECT ${list} FROM ${from} WHERE ${past} UNION ALL SELECT ${list} FROM ${from} WHERE ${carried}) AS ${quoteIdentifier('agent_retry', dialect)}${order} LIMIT ${limit}`;
 }

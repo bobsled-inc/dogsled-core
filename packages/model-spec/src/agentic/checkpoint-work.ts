@@ -160,3 +160,15 @@ export function attemptsAreConsistent(
   }
   return true;
 }
+
+/** The two questions a transition asks about the whole run. */
+export interface AgenticRunLookups {
+  hasOvercharge(): boolean;
+  hasAttempt(attemptId: string): boolean;
+}
+
+export function isOverchargedAttempt(
+  attempt: AgenticRunSnapshot['work'][number]['attempts'][number]
+) {
+  return attempt.reservation !== null && attempt.charge > attempt.reservation;
+}

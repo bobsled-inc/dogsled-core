@@ -32,6 +32,8 @@ vi.mock('../../../src/runner/config/loader.js', () => ({
   findDogsledProject: vi.fn().mockReturnValue(null),
 }));
 import { createCliAgenticHost } from '../../../src/runtime/cli-agentic-host.js';
+import { incrementalSelect, retryKeyPredicate } from '../../../src/runtime/agentic-host.js';
+import { normalizeAgenticInputValue } from '../../../src/runtime/agentic-input.js';
 import type { AgenticProbeContext } from '@bobsled-inc/model-spec/agentic';
 
 let directory: string;
@@ -124,6 +126,95 @@ describe('bounded agent input preparation', () => {
       undefined,
       { signal: expect.any(AbortSignal) }
     );
+  });
+  it('also reads the rows of keys an earlier run left to retry, in a branch of their own', async () => {
+    await (
+      await host()
+    ).prepare(
+      context({
+        incremental: {
+          cursor_field: 'updated_at',
+          after: 42,
+          batch: true,
+          retry_keys: [{ pair_id: "o'brien" }, { pair_id: 'p7' }],
+        },
+      })
+    );
+    expect(mocks.query).toHaveBeenCalledWith(
+      `SELECT "pair_id" FROM (SELECT "pair_id" FROM "main"."prepared" WHERE "updated_at" > 42 UNION ALL SELECT "pair_id" FROM "main"."prepared" WHERE "updated_at" <= 42 AND (("pair_id" = 'o''brien') OR ("pair_id" = 'p7'))) AS "agent_retry" ORDER BY "updated_at" LIMIT 3`,
+      undefined,
+      { signal: expect.any(AbortSignal) }
+    );
+  });
+  it.each([
+    [
+      'duckdb',
+      `("pair_id" = 'o''brien' AND "region" = 7 AND "active" = TRUE) OR ("pair_id" = 'p\\2' AND "region" = 1.5 AND "active" = FALSE)`,
+    ],
+    [
+      'postgres',
+      `("pair_id" = E'o''brien' AND "region" = 7 AND "active" = TRUE) OR ("pair_id" = E'p\\\\2' AND "region" = 1.5 AND "active" = FALSE)`,
+    ],
+    [
+      'snowflake',
+      `("PAIR_ID" = 'o''brien' AND "REGION" = 7 AND "ACTIVE" = TRUE) OR ("PAIR_ID" = 'p\\\\2' AND "REGION" = 1.5 AND "ACTIVE" = FALSE)`,
+    ],
+    [
+      'bigquery',
+      "(`pair_id` = 'o\\'brien' AND `region` = 7 AND `active` = TRUE) OR (`pair_id` = 'p\\\\2' AND `region` = 1.5 AND `active` = FALSE)",
+    ],
+    [
+      'databricks',
+      "(`pair_id` = 'o\\'brien' AND `region` = 7 AND `active` = TRUE) OR (`pair_id` = 'p\\\\2' AND `region` = 1.5 AND `active` = FALSE)",
+    ],
+  ] as const)('quotes retry keys for %s', (dialect, expected) => {
+    const keys = [
+      { pair_id: "o'brien", region: 7, active: true },
+      { pair_id: 'p\\2', region: 1.5, active: false },
+    ];
+    expect(retryKeyPredicate(keys, dialect)).toBe(expected);
+  });
+  it('does not carry date keys from Postgres, whose driver shifts them east of UTC', async () => {
+    const { selectIntegrationContexts } = await import('@bobsled-inc/model-spec/project');
+    const contexts = vi.mocked(selectIntegrationContexts);
+    const original = contexts.getMockImplementation();
+    contexts.mockReturnValue([
+      { integration: { handle: 'pg', integration: {} }, dialect: 'postgres' },
+      { integration: { handle: 'local', integration: {} }, dialect: 'duckdb' },
+    ] as never);
+    const previous = process.env['TZ'];
+    process.env['TZ'] = 'Europe/Athens';
+    try {
+      const created = await host();
+      expect(created.incrementalRetryKeyTypes!('pg')).not.toContain('date');
+      expect(created.incrementalRetryKeyTypes!('local')).toContain('date');
+      // Why: the driver's local-midnight Date for 2026-01-02 reads as the day before in UTC.
+      expect(normalizeAgenticInputValue(new Date(2026, 0, 2), 'date')).toBe('2026-01-01');
+    } finally {
+      if (previous === undefined) delete process.env['TZ'];
+      else process.env['TZ'] = previous;
+      if (original) contexts.mockImplementation(original);
+    }
+  });
+  it('keeps the statement for 1,000 keys of three columns well under 1 MB', () => {
+    const keys = Array.from({ length: 1000 }, (_, index) => ({
+      tenant: `tenant-${index % 7}`,
+      pair_id: `pair-${String(index).padStart(6, '0')}-${'x'.repeat(40)}`,
+      version: index,
+    }));
+    for (const dialect of ['duckdb', 'postgres', 'snowflake', 'bigquery', 'databricks'] as const) {
+      const sql = incrementalSelect({
+        columns: ['"tenant"', '"pair_id"', '"version"', '"updated_at"'],
+        from: '"main"."prepared"',
+        cursor: '"updated_at"',
+        after: 42,
+        retryKeys: keys,
+        ordered: true,
+        limit: 10_001,
+        dialect,
+      });
+      expect(Buffer.byteLength(sql)).toBeLessThan(200_000);
+    }
   });
   it('reads incremental batches in cursor order and returns one row past the limit', async () => {
     mocks.query.mockResolvedValue([{ pair_id: '1' }, { pair_id: '2' }, { pair_id: '3' }]);

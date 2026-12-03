@@ -325,6 +325,17 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         expect(final.work.filter((work) => work.assignment.step_id === 'review')).toHaveLength(1);
       });
 
+      it('applies an incremental plan with carried retry entries exactly as the transition does', async () => {
+        const scenario = await planScenario(true);
+        const session = await acquire((await open()).store, scenario.key);
+        const final = await replay(session, scenario);
+        expect(await session.read()).toEqual(final);
+        expect(final.retry_carried).toEqual([
+          expect.objectContaining({ key: { pair_id: 'p1' }, runs: 1 }),
+        ]);
+        expect(final.cursors_committed).toBe(true);
+      });
+
       it('saves an execution window', async () => {
         const session = await acquire((await open()).store, plan.key);
         const before = await session.create(plan.initial);
@@ -718,6 +729,73 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         await store.commit(cursorKey, signature, 'run-1', { pairs: 5 });
         const reopened = cursors(handle.reopen());
         expect(await reopened.begin(cursorKey, signature, 'run-2')).toEqual({ pairs: 5 });
+      });
+
+      describe('retry lists', () => {
+        const entry = (id: string, runs = 1) => ({
+          key: { pair_id: id },
+          runs,
+          step_id: 'assess',
+          kind: 'provider',
+          code: 'bad_request',
+        });
+        const retries = (store: AgenticCursorStore, runId: string) => {
+          if (!store.retries) throw new Error('The cursor store has no retries');
+          return store.retries(cursorKey, signature, runId);
+        };
+
+        it('commits a list with the cursor and hands it to the next owner, also on supersede', async () => {
+          const handle = await open();
+          const store = cursors(handle.store);
+          await store.begin(cursorKey, signature, 'run-1');
+          expect(await retries(store, 'run-1')).toEqual([]);
+          await store.commit(cursorKey, signature, 'run-1', { pairs: 5 }, [entry('p3')]);
+          const reopened = cursors(handle.reopen());
+          expect(await reopened.begin(cursorKey, signature, 'run-2')).toEqual({ pairs: 5 });
+          expect(await retries(reopened, 'run-2')).toEqual([entry('p3')]);
+          if (reopened.supersede) {
+            await reopened.supersede(cursorKey, signature, 'run-2', 'run-3');
+            expect(await retries(reopened, 'run-3')).toEqual([entry('p3')]);
+          }
+        });
+
+        it('replaces the list on commit, repeats a lost commit, and ignores a stale run', async () => {
+          const store = cursors((await open()).store);
+          await store.begin(cursorKey, signature, 'run-1');
+          await store.commit(cursorKey, signature, 'run-1', { pairs: 5 }, [entry('p3')]);
+          await store.begin(cursorKey, signature, 'run-2');
+          await store.commit(cursorKey, signature, 'run-2', { pairs: 8 }, [entry('p3', 2)]);
+          // A repeated commit after a lost reply changes nothing.
+          await store.commit(cursorKey, signature, 'run-2', { pairs: 8 }, [entry('p3', 2)]);
+          // A stale run's commit with older values is ignored, list and all.
+          await store.commit(cursorKey, signature, 'run-1', { pairs: 5 }, [entry('p9')]);
+          await store.begin(cursorKey, signature, 'run-3');
+          expect(await retries(store, 'run-3')).toEqual([entry('p3', 2)]);
+          await store.commit(cursorKey, signature, 'run-3', { pairs: 9 }, []);
+          await store.begin(cursorKey, signature, 'run-4');
+          expect(await retries(store, 'run-4')).toEqual([]);
+        });
+
+        it('reads the list only for the run that owns the key, and reserves nothing', async () => {
+          const store = cursors((await open()).store);
+          await store.begin(cursorKey, signature, 'run-1');
+          await expect(retries(store, 'run-2')).rejects.toBeInstanceOf(AgenticCursorConflict);
+          await store.commit(cursorKey, signature, 'run-1', { pairs: 5 }, [entry('p3')]);
+          // With no owner, a read refuses and leaves the key free for the next run.
+          await expect(retries(store, 'run-2')).rejects.toMatchObject({ code: 'conflict' });
+          expect(await store.begin(cursorKey, signature, 'run-3')).toEqual({ pairs: 5 });
+          expect(await retries(store, 'run-3')).toEqual([entry('p3')]);
+        });
+
+        it('keeps the list when a commit does not pass one', async () => {
+          const store = cursors((await open()).store);
+          await store.begin(cursorKey, signature, 'run-1');
+          await store.commit(cursorKey, signature, 'run-1', { pairs: 5 }, [entry('p3')]);
+          await store.begin(cursorKey, signature, 'run-2');
+          await store.commit(cursorKey, signature, 'run-2', { pairs: 8 });
+          await store.begin(cursorKey, signature, 'run-3');
+          expect(await retries(store, 'run-3')).toEqual([entry('p3')]);
+        });
       });
 
       it('repeats a lost commit without moving progress', async () => {

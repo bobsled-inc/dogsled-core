@@ -1,8 +1,14 @@
 import { loadState, updateLocalState } from '../compiler/state.js';
 import { z } from 'zod';
 import { digestAgenticState } from './state.js';
-import { AgenticCursorKeySchema, CursorRecordSchema, updateCursorRecord } from './cursor.js';
+import {
+  AgenticCursorKeySchema,
+  CursorRecordSchema,
+  agenticRetriesFor,
+  updateCursorRecord,
+} from './cursor.js';
 import type {
+  AgenticRetryEntry,
   AgenticCursorStore,
   AgenticCursorKey,
   AgenticCursorValues,
@@ -26,9 +32,10 @@ export function createLocalAgenticCursorStore(project: string): AgenticCursorSto
     signature: string,
     runId: string,
     values?: AgenticCursorValues,
-    previousRunId?: string
+    previousRunId?: string,
+    retry?: AgenticRetryEntry[]
   ) => {
-    let result: AgenticCursorValues = {};
+    let result!: CursorRecord;
     updateLocalState(project, (state) => {
       const index = Index.parse(state.agentic_cursors ?? {});
       const hash = digestAgenticState(AgenticCursorKeySchema.parse(key));
@@ -37,21 +44,25 @@ export function createLocalAgenticCursorStore(project: string): AgenticCursorSto
         signature,
         runId,
         values,
-        previousRunId
+        previousRunId,
+        retry
       );
-      result = record.values;
+      result = record;
       return { ...state, agentic_cursors: Index.parse({ ...index, [hash]: record }) };
     });
     return result;
   };
   return {
     supersede: async (key, signature, previousRunId, runId) =>
-      mutate(key, signature, runId, undefined, previousRunId),
+      mutate(key, signature, runId, undefined, previousRunId).values,
     async begin(key, signature, runId) {
-      return mutate(key, signature, runId);
+      return mutate(key, signature, runId).values;
     },
-    async commit(key, signature, runId, values) {
-      mutate(key, signature, runId, values);
+    async retries(key, signature, runId) {
+      return agenticRetriesFor(readLocalAgenticCursor(project, key), signature, runId);
+    },
+    async commit(key, signature, runId, values, retry) {
+      mutate(key, signature, runId, values, undefined, retry);
     },
   };
 }

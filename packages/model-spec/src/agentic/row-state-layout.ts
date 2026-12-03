@@ -61,6 +61,7 @@ const rowFields = [
   'definition',
   'plan_inputs',
   'cursor_values',
+  'retry_carried',
   'work',
 ] as const;
 
@@ -120,11 +121,10 @@ export function agenticCommandItems(
 ): AgenticRowItem[] {
   switch (command.type) {
     case 'seal_work': {
-      const { plan_inputs, cursor_values } = after;
-      const input =
-        plan_inputs || cursor_values
-          ? [{ kind: 'input' as const, data: JSON.stringify({ plan_inputs, cursor_values }) }]
-          : [];
+      // Absent fields leave the item as runs without carried keys always wrote it.
+      const { plan_inputs, cursor_values, retry_carried } = after;
+      const data = JSON.stringify({ plan_inputs, cursor_values, retry_carried });
+      const input = plan_inputs || cursor_values ? [{ kind: 'input' as const, data }] : [];
       return [...input, ...assignmentItems(after.work)];
     }
     case 'append_step':
@@ -327,6 +327,7 @@ export function rebuildAgenticSnapshot(
       } else if (kind === 'input') {
         if (value.plan_inputs !== undefined) snapshot.plan_inputs = value.plan_inputs;
         if (value.cursor_values !== undefined) snapshot.cursor_values = value.cursor_values;
+        if (value.retry_carried !== undefined) snapshot.retry_carried = value.retry_carried;
       } else if (kind === 'assignment') {
         work.push({ assignment: value, attempts: [] });
       } else {

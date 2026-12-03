@@ -415,7 +415,9 @@ export async function runAgenticProject(
       group.executionResults!.push({
         modelName: node.name,
         status: 'success',
-        ...(execution.failures.rows ? { agenticFailures: execution.failures } : {}),
+        ...(execution.failures.rows || execution.failures.retry_not_found
+          ? { agenticFailures: execution.failures }
+          : {}),
       });
     } catch (error) {
       result.ok = false;
@@ -451,7 +453,7 @@ function reportAgenticExecution(
   execution: AgenticExecutionResult
 ): void {
   warnings.push(...execution.warnings);
-  if (execution.failures.rows > 0) {
+  if (execution.failures.rows > 0 || execution.failures.retry_not_found) {
     warnings.push(
       describeAgenticFailures(modelName, execution.failures, execution.processedKeys.length)
     );

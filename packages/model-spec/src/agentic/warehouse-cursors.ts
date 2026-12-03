@@ -10,8 +10,19 @@ import {
   publicationTableSuffix,
   publicationType,
 } from './sql-publication-dialect.js';
-import { AgenticCursorKeySchema, CursorRecordSchema, updateCursorRecord } from './cursor.js';
-import type { AgenticCursorStore, AgenticCursorKey, AgenticCursorValues } from './cursor.js';
+import {
+  AgenticCursorKeySchema,
+  CursorRecordSchema,
+  agenticRetriesFor,
+  updateCursorRecord,
+} from './cursor.js';
+import type {
+  AgenticCursorStore,
+  AgenticCursorKey,
+  AgenticCursorValues,
+  AgenticRetryEntry,
+  CursorRecord,
+} from './cursor.js';
 import type { WarehouseCheckpointOptions } from './warehouse-state.js';
 import { AgenticStateError, digestAgenticState } from './state.js';
 
@@ -76,8 +87,9 @@ export function createWarehouseAgenticCursorStore(
     signature: string,
     runId: string,
     values?: AgenticCursorValues,
-    previousRunId?: string
-  ) => {
+    previousRunId?: string,
+    retry?: AgenticRetryEntry[]
+  ): Promise<CursorRecord> => {
     throwIfCancelled(options.signal);
     const runner = await openLimitedRunner(integration, options);
     try {
@@ -116,8 +128,8 @@ export function createWarehouseAgenticCursorStore(
       }
       const previous =
         raw === undefined ? null : CursorRecordSchema.parse(JSON.parse(raw as string));
-      const next = updateCursorRecord(previous, signature, runId, values, previousRunId);
-      if (JSON.stringify(next) === raw) return next.values;
+      const next = updateCursorRecord(previous, signature, runId, values, previousRunId, retry);
+      if (JSON.stringify(next) === raw) return next;
       const token = randomUUID();
       const expected =
         raw === undefined
@@ -142,7 +154,7 @@ export function createWarehouseAgenticCursorStore(
         }
         throw error;
       }
-      return next.values;
+      return next;
     } finally {
       await runner.close?.();
     }
@@ -183,11 +195,33 @@ export function createWarehouseAgenticCursorStore(
     }
   };
   return {
-    supersede: (key, signature, previousRunId, runId) =>
-      mutate(key, signature, runId, undefined, previousRunId),
-    begin: (key, signature, runId) => mutate(key, signature, runId),
-    async commit(key, signature, runId, values) {
-      await mutate(key, signature, runId, values);
+    supersede: async (key, signature, previousRunId, runId) =>
+      (await mutate(key, signature, runId, undefined, previousRunId)).values,
+    begin: async (key, signature, runId) => (await mutate(key, signature, runId)).values,
+    async retries(key, signature, runId) {
+      throwIfCancelled(options.signal);
+      const runner = await openLimitedRunner(integration, options);
+      try {
+        const db = sqlPublicationDb(runner, dialect, options.signal);
+        const hash = digestAgenticState(AgenticCursorKeySchema.parse(key));
+        const rows = await db.query(
+          `SELECT ${q('record')} FROM ${table} WHERE ${q('key')} = ${db.p(1)} LIMIT 2`,
+          [hash]
+        );
+        if (rows.length > 1) throw new AgenticStateError('corrupt');
+        const raw = rows[0]?.record;
+        if (raw !== undefined && (typeof raw !== 'string' || raw.length > 262144)) {
+          throw new AgenticStateError('corrupt');
+        }
+        const record =
+          raw === undefined ? null : CursorRecordSchema.parse(JSON.parse(raw as string));
+        return agenticRetriesFor(record, signature, runId);
+      } finally {
+        await runner.close?.();
+      }
+    },
+    async commit(key, signature, runId, values, retry) {
+      await mutate(key, signature, runId, values, undefined, retry);
     },
   };
 }

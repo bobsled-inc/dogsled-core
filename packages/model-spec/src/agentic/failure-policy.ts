@@ -5,6 +5,8 @@
  */
 import { isAgenticFailureBlocked } from './execution-window.js';
 import { AgenticStateError } from './state-errors.js';
+import { agenticRetryKeyId, agenticUncarriedKeyColumns } from './retry-keys.js';
+import type { JsonValue } from '@bobsled-inc/protocol';
 import type { AgenticRunSnapshot } from './state.js';
 
 type Work = AgenticRunSnapshot['work'][number];
@@ -63,18 +65,28 @@ export function resolveAgenticRowFailurePolicy(
 }
 
 /**
- * The policy of one invocation: the run option, else the model's limits, else the defaults. An
- * incremental cursor moves past the whole batch, so a skipped row of an incremental model would
- * never come back: such a model stops instead, and says so when skipping was asked for.
+ * The policy of one invocation: the run option, else the model's limits, else the defaults. The
+ * cursor of an incremental model moves past the whole batch, so such a model skips a row only
+ * when its host and cursor store can carry the row's key to the next run. Otherwise it stops,
+ * and says why when skipping was asked for.
  */
 export function agenticRunRowFailurePolicy(
   model: {
     name: string;
     limits: Parameters<typeof resolveAgenticRowFailurePolicy>[0];
     sources: Record<string, { incremental?: unknown }>;
+    materialization?: { keys: string[] };
   },
   override: AgenticRowFailureMode | undefined,
-  isRunFailure: AgenticRowFailurePolicy['isRunFailure']
+  isRunFailure: AgenticRowFailurePolicy['isRunFailure'],
+  retry: {
+    host: boolean;
+    cursors: boolean;
+    /** The input columns, which say whether each key can be matched exactly in the source. */
+    columns?: readonly { name: string; type: string }[];
+    /** The key column types the host matches exactly. Omitted: every type that can be. */
+    keyTypes?: readonly string[] | undefined;
+  } = { host: false, cursors: false }
 ): { policy: AgenticRowFailurePolicy; warnings: string[] } {
   if (override !== undefined && override !== 'skip' && override !== 'stop') {
     throw new AgenticStateError('limit', {
@@ -83,17 +95,31 @@ export function agenticRunRowFailurePolicy(
     });
   }
   const policy = resolveAgenticRowFailurePolicy(model.limits, { override, isRunFailure });
-  if (!Object.values(model.sources).some((source) => source.incremental)) {
+  const incremental = Object.values(model.sources).some((source) => source.incremental);
+  const uncarried = retry.columns
+    ? agenticUncarriedKeyColumns(model.materialization?.keys ?? [], retry.columns, retry.keyTypes)
+    : [];
+  if (
+    !incremental ||
+    policy.mode === 'stop' ||
+    (retry.host && retry.cursors && !uncarried.length)
+  ) {
     return { policy, warnings: [] };
   }
+  const missing = !retry.host
+    ? 'its host cannot read keys to retry (incrementalRetryKeys)'
+    : !retry.cursors
+      ? 'its cursor store cannot save keys to retry'
+      : `its key columns ${uncarried.map((name) => `"${name}"`).join(', ')} cannot be matched exactly in the source (only string, integer, boolean and date keys can)`;
+  // Said only when skipping was asked for; by default the run quietly keeps the old stop.
+  const asked = (override ?? model.limits.on_row_failure) === 'skip';
   return {
     policy: { ...policy, mode: 'stop' },
-    warnings:
-      (override ?? model.limits.on_row_failure) === 'skip'
-        ? [
-            `Agentic model "${model.name}" reads incremental input, so a row that fails for good still stops the run. limits.on_row_failure: skip applies to models without incremental sources.`,
-          ]
-        : [],
+    warnings: asked
+      ? [
+          `Agentic model "${model.name}" reads incremental input and ${missing}, so a row that fails for good stops the run instead of being tried again on the next run.`,
+        ]
+      : [],
   };
 }
 
@@ -276,13 +302,23 @@ export function agenticFailureThresholdStop(
   policy: Pick<AgenticRowFailurePolicy, 'maxFailedRows'>
 ): AgenticStateError | undefined {
   const reset = retryResetRevision(run);
+  // Keys carried from an earlier run are known to have failed; failing again says nothing new
+  // about the step, so work made only of them is left out of the count.
+  const keys = (run.definition as { resolved: { model: { materialization: { keys: string[] } } } })
+    .resolved.model.materialization.keys;
+  const carried = new Set(run.retry_carried?.map((entry) => agenticRetryKeyId(entry.key, keys)));
+  const onlyCarried = (work: Work) =>
+    carried.size > 0 &&
+    work.assignment.processed_keys.every((key) =>
+      carried.has(agenticRetryKeyId(key as Record<string, JsonValue>, keys))
+    );
   let total = 0;
   let accepted = 0;
   let open = 0;
   const settled: { revision: number; failure?: AgenticRowFailureReason }[] = [];
   const failures: AgenticRowFailureReason[] = [];
   for (const work of run.work) {
-    if (work.assignment.step_id !== stepId) continue;
+    if (work.assignment.step_id !== stepId || onlyCarried(work)) continue;
     total++;
     if (work.accepted) {
       accepted++;

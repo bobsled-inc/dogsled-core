@@ -72,8 +72,38 @@ assignment does. With `skip`, the default, the coordinator leaves it out and kee
 unless its failure is run-level (`auth`, `cancellation`, `rate_limited`, or what
 `AgenticHost.isRunFailure` names) or its step reaches `too_many_failed_rows`. These rules
 read only saved state, so group commit and a resumed run decide as one command at a time
-does. Models with an incremental source use `stop` for now. With `stop`, the first terminal
-assignment stops the run, as before.
+does. With `stop`, the first terminal assignment stops the run, as before.
+
+An incremental model skips a row only when its host sets `incrementalRetryKeys`, its cursor
+store implements `retries`, and every materialization key is a string, integer, boolean or date
+column; otherwise it uses `stop`, with a warning when `skip` was set explicitly. At preparation
+the coordinator reads the retry list that the cursor record holds for the run that owns the key,
+whatever the policy, and passes its keys to the host as `context.incremental.retry_keys`. A
+non-empty list with a host that can't read keys stops the run with `retry_keys_unsupported`
+before any call. A batch carries when the policy is `skip` or the list is non-empty: it freezes
+the carried entries that the host returned as `retry_carried` on `seal_work`, even when empty,
+and records how many it did not return as `plan_inputs[alias].retry_missing`. Rows of carried
+keys pass the cursor filter and never move the cursor down. Work made only of carried keys is
+left out of the failure limits.
+
+When a batch that carries commits its cursor, whatever the current invocation's options, it
+passes the next list to `AgenticCursorStore.commit` as a fifth argument, worked out only from
+the frozen run: each key that failed this run, with `runs` one more than its carried count,
+until it reaches `limits.row_retry_runs`. Keys that succeeded leave the list; a carried key the
+batch didn't reach, because it stopped short, stays. Before `complete`, the coordinator checks
+the list as long as any `row_retry_runs` could make it: at most 1,000 entries and 96 KiB, each
+entry valid; otherwise it stops with `too_many_failed_rows` (`carry_full` or `key_not_carried`).
+Kinds, codes and step IDs longer than an entry holds are shortened. A repeated commit saves the
+same list. A batch that does not carry commits without the fifth argument, which keeps the list.
+
+A cursor store that supports retries must save `retry` in the same atomic write that moves the
+cursor, replace it on a commit that passes a list (an empty list removes the field), keep it on
+a commit that passes none and when `begin` or `supersede` changes the owner, and return it from
+`retries` only to the owning run, as a read that reserves nothing (`agenticRetriesFor`). The shared
+`updateCursorRecord` does all of this for a store that keeps the record as JSON. A row store
+also keeps `retry_carried` out of the header summary: it travels in the `seal_work` input item.
+An older release reads a cursor record with a `retry` list as invalid, so a downgrade stops
+instead of skipping rows.
 
 The shared transition lets `complete` save a run whose unaccepted work is all terminal at
 that revision, and `append_step` seal a step after earlier work that is accepted or

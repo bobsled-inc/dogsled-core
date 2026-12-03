@@ -13,6 +13,8 @@ export interface AgenticAssignmentFailure {
   retryable?: boolean;
   /** Dogsled-generated validation summary of the last result; field names only. */
   detail?: string;
+  /** The row failed on an earlier run too and was carried to this one to try again. */
+  carried?: boolean;
 }
 
 /** An assignment could not finish. Its saved outcome holds the same structured error. */
@@ -34,8 +36,11 @@ export class AgenticAssignmentError extends Error {
                 : 'All attempts are used up. Fix the cause, then start a new run ID.'
               : 'The executor marked this failure as not retryable. Fix the cause, then resume with --agent-resume --agent-retry-failed.';
     const detail = failure.detail ? ` Last result: ${failure.detail}.` : '';
+    const carried = failure.carried
+      ? ' This row also failed on an earlier run and was tried again. With limits.on_row_failure: skip it is left out instead, and given up after limits.row_retry_runs runs in a row.'
+      : '';
     super(
-      `Agentic step "${failure.step_id}" assignment ${failure.shard_id} failed${cause} after ${attempts}.${detail} ${hint}`
+      `Agentic step "${failure.step_id}" assignment ${failure.shard_id} failed${cause} after ${attempts}.${detail} ${hint}${carried}`
     );
     this.name = 'AgenticAssignmentError';
   }
