@@ -114,9 +114,13 @@ For custom input preparation, follow these rules:
   fits.
 - If the host sets `incrementalRetryKeys: true`, it receives `context.incremental.retry_keys`,
   a list of materialization-key values. Return the rows past the cursor and the rows whose
-  key columns equal one of those keys, whatever their cursor, in the same order and limits.
-  Quote the key columns and values for the dialect. Without this flag, an incremental model
-  stops on a row that fails for good.
+  key columns equal one of those keys, whatever their cursor, in the same order and limits,
+  and return each row once, even when a carried key's row is also past the cursor. Query the
+  carried keys in a branch of their own, such as a `UNION ALL` of `cursor > after` and
+  `cursor <= after AND (keys)`, so that the cursor still prunes partitions and uses indexes.
+  Quote the key columns and escape the values for the dialect without relying on session
+  settings. Without this flag, an incremental model stops on a row that fails for good, and
+  a run whose cursor store holds carried keys stops before any call.
 
 Source adapters show the executor the message of a `CommandError`, so keep those
 messages free of credentials and row data.

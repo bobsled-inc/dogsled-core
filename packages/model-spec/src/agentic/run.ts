@@ -12,10 +12,9 @@ import type { AgenticPublisher, AgenticHost } from './publication.js';
 import { validateAgenticReceipt, validateAgenticReceipts } from './checkpoint-receipt.js';
 import { parseVerifiedCheckpointWithin } from './checkpoint-verified.js';
 import { jsonEqual } from './json-equal.js';
-import { isCancellationError, runCancellable, throwIfCancelled } from '@bobsled-inc/connections';
+import { throwIfCancelled } from '@bobsled-inc/connections';
 import type { JsonValue } from '@bobsled-inc/protocol';
 import { AgentAssignmentSchema } from './assignment.js';
-import { AgenticHostError } from './errors.js';
 import { assertAgenticPricing } from './spend.js';
 import { agenticDeadlinePassed, statementTimeoutReason } from './state-errors.js';
 import { scheduleAgenticAssignments } from './schedule.js';
@@ -35,8 +34,12 @@ import { agenticRunRowFailurePolicy, isAgenticWorkTerminal } from './failure-pol
 import type { AgenticRowFailureMode } from './failure-policy.js';
 import { summarizeAgenticFailures, type AgenticRowFailures } from './failure-summary.js';
 import { comparableDefinition } from './run-definition.js';
-import { AgenticRetryListSchema } from './cursor.js';
-import { assertAgenticRetryCapacity, nextAgenticRetryList } from './retry-carry.js';
+import { boundary, storage } from './run-boundaries.js';
+import {
+  agenticRetriesToCarry,
+  assertAgenticRetryCapacity,
+  nextAgenticRetryList,
+} from './retry-carry.js';
 
 export interface AgenticRunOptions {
   /** Explicit resume only: retry saved terminal failures, retaining answers, charges and attempt counts. */
@@ -80,29 +83,6 @@ export interface AgenticExecutionResult {
   failures: AgenticRowFailures;
   warnings: string[]; // Notices for the person running the model, safe to print.
 }
-async function boundary<T>(
-  signal: AbortSignal,
-  description: string,
-  operation: () => Promise<T>
-): Promise<T> {
-  try {
-    return await runCancellable(signal, operation);
-  } catch (error) {
-    if (isCancellationError(error, signal)) throw error;
-    throw new AgenticHostError(description, { cause: error });
-  }
-}
-async function storage<T>(operation: () => Promise<T>): Promise<T> {
-  try {
-    return await operation();
-  } catch (error) {
-    if (isCancellationError(error)) throw error;
-    // State errors carry only safe text; other store errors are attached, never printed.
-    if (error instanceof AgenticStateError) throw error;
-    throw new AgenticStateError('unavailable', {}, { cause: error });
-  }
-}
-
 export async function executeAgenticRun(
   host: Omit<ExperimentalAgenticProbe, 'publish'>,
   context: Omit<AgenticProbeContext, 'signal' | 'maxRows' | 'maxBytes'>,
@@ -235,9 +215,8 @@ async function executeOwnedAgenticRun(
   const rowPolicy = agenticRunRowFailurePolicy(model, options.onRowFailure, host.isRunFailure, {
     host: host.incrementalRetryKeys === true,
     cursors: typeof cursorStore?.retries === 'function',
+    columns: context.resolved.steps[0]!.input_columns,
   });
-  // Failed keys of an incremental batch travel with its cursor to the next run.
-  const carry = incremental && rowPolicy.policy.mode === 'skip';
   if (incremental && (!options.publisher || !cursorStore)) {
     throw new Error('Incremental agentic models require a durable publisher and cursor store');
   }
@@ -396,9 +375,13 @@ async function executeOwnedAgenticRun(
           )
         : undefined;
     const retryCarried =
-      carry && snapshot.status === 'preparing'
-        ? AgenticRetryListSchema.parse(
-            await storage(() => cursorStore!.retries!(cursorKey, cursorSignature, key.id))
+      incremental && snapshot.status === 'preparing'
+        ? await storage(() =>
+            agenticRetriesToCarry(cursorStore!, cursorKey, cursorSignature, key.id, {
+              mode: rowPolicy.policy.mode,
+              host,
+              model: model.name,
+            })
           )
         : undefined;
     const reusedCompletion = snapshot.status === 'execution_complete';
@@ -619,8 +602,11 @@ async function executeOwnedAgenticRun(
       }
     }
     boundedAgenticRows(findings, `The output of agentic model "${model.name}"`, limits);
-    const retry = carry ? nextAgenticRetryList(snapshot, rowPolicy.policy.retryRuns) : undefined;
-    if (retry && snapshot.status !== 'execution_complete') assertAgenticRetryCapacity(retry);
+    // As the batch decided at its seal. Checked at its longest (any row_retry_runs) before publishing.
+    const retry = snapshot.retry_carried
+      ? nextAgenticRetryList(snapshot, rowPolicy.policy.retryRuns)
+      : undefined;
+    if (retry) assertAgenticRetryCapacity(nextAgenticRetryList(snapshot, 10));
     if (snapshot.status !== 'execution_complete') {
       await checkpoint({
         type: 'complete',

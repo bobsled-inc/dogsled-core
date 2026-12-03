@@ -84,6 +84,8 @@ const PlanInputsSchema = z
         rows: z.array(AgenticJsonSchema).max(MAX_RUN_ROWS),
         // Set when the source had rows past this batch; a later run processes them.
         more: z.literal(true).optional(),
+        // Keys carried from the last run whose rows the source no longer returned.
+        retry_missing: z.number().int().positive().max(1000).optional(),
       })
       .strict()
   )

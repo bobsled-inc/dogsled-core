@@ -40,6 +40,8 @@ export async function executeAgenticPlan(
   const { limits, retryCarried, ...scheduling } = options;
   const keys = context.resolved.model.materialization.keys;
   const retryIds = new Set(retryCarried?.map((entry) => agenticRetryKeyId(entry.key, keys)));
+  // Carried keys whose rows the host returned, before the batch was cut.
+  const returned = new Set<string>();
   let snapshot = options.snapshot;
   const checkpoint = async (command: AgenticCheckpointCommand) => {
     snapshot = await options.checkpoint(command);
@@ -101,6 +103,13 @@ export async function executeAgenticPlan(
         });
       });
       throwIfCancelled(options.signal);
+      if (retryIds.size && Array.isArray(raw)) {
+        for (const row of raw) {
+          if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+          const id = agenticRetryKeyId(row as Record<string, JsonValue>, keys);
+          if (retryIds.has(id)) returned.add(id);
+        }
+      }
       const label = `Agentic input "${ref}"`;
       let rows: JsonValue[];
       let more = false;
@@ -149,6 +158,18 @@ export async function executeAgenticPlan(
         ...(more ? { more: true as const } : {}),
       };
     }
+    // A carried key whose row the source no longer returned leaves the list here, and is counted.
+    const carried = retryCarried?.filter((entry) =>
+      returned.has(agenticRetryKeyId(entry.key, keys))
+    );
+    const missing = (retryCarried?.length ?? 0) - (carried?.length ?? 0);
+    if (missing) {
+      for (const alias of Object.keys(inputs)) {
+        if (context.resolved.model.sources[alias]?.incremental) {
+          inputs[alias]!.retry_missing = missing;
+        }
+      }
+    }
     validateAgenticPlanInputs(context.resolved, inputs, limits);
     await checkpoint({
       type: 'seal_work',
@@ -157,7 +178,8 @@ export async function executeAgenticPlan(
       assignments: [],
       plan_inputs: inputs,
       ...(options.cursorValues ? { cursor_values: cursorValues } : {}),
-      ...(retryCarried?.length ? { retry_carried: retryCarried } : {}),
+      // Written even when empty: it records that this batch carries keys to the next run.
+      ...(carried ? { retry_carried: carried } : {}),
     });
   }
   const dispatchClock = { nextAt: 0 };

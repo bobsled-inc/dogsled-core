@@ -246,13 +246,24 @@ past the cursor, so Dogsled saves the failed keys with the cursor, in the same w
 next run reads the new rows and the rows of those keys, and calls the executor only for
 them. A key that fails `row_retry_runs` runs in a row, 3 by default, is given up: later
 runs don't ask for it, and the warning says how many keys were given up. A given-up key
-comes back when its source row changes and its cursor moves past the last batch. A run
-stops with `too_many_failed_rows` before it publishes when the keys to carry would be
-more than 1,000 or 96 KiB.
+comes back when its source row changes and its cursor moves past the last batch. A
+carried key whose row is no longer in the source leaves the list, and the warning counts
+it. A run stops with `too_many_failed_rows` before it publishes when the keys to carry
+would be more than 1,000 or 96 KiB, or a key is too long to carry. Rows that failed
+before don't count toward the failure limits when they fail again.
 
-A host that can't read keys to retry, or a cursor store that can't save them, makes an
-incremental model stop on a failed row as before. The run then prints a warning that
-says why. The built-in host and cursor stores support both.
+Carried keys are read on every run while the cursor store holds some, also with
+`on_row_failure: stop`; then a carried row that fails again stops the run, and the keys
+stay saved. A host that can't read keys to retry while some are saved stops the run
+before any model call, so the rows aren't lost.
+
+Dogsled carries keys only when every materialization key is a string, integer, boolean
+or date column, because those match the source exactly. Timestamp keys can lose
+sub-millisecond precision or shift time zones on the way through a driver, and decimal
+keys can lose digits. A model with such a key, a host that can't read keys to retry, or
+a cursor store that can't save them, makes an incremental model stop on a failed row as
+before. With `on_row_failure: skip` set explicitly, the run prints a warning that says
+why. The built-in host and cursor stores support retry keys.
 
 To keep the earlier behavior, where one failed row stops the run, set the following:
 

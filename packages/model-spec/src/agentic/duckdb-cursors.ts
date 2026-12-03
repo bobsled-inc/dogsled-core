@@ -1,4 +1,9 @@
-import { AgenticCursorKeySchema, CursorRecordSchema, updateCursorRecord } from './cursor.js';
+import {
+  AgenticCursorKeySchema,
+  CursorRecordSchema,
+  agenticRetriesFor,
+  updateCursorRecord,
+} from './cursor.js';
 import type {
   AgenticRetryEntry,
   AgenticCursorStore,
@@ -65,10 +70,10 @@ export function createDuckDbCursorStore(
     supersede: async (key, signature, previousRunId, runId) =>
       (await mutate(key, signature, runId, undefined, previousRunId)).values,
     begin: async (key, signature, runId) => (await mutate(key, signature, runId)).values,
-    // Reserving again for the owner changes nothing and returns the list that it holds.
-    retries: async (key, signature, runId) => (await mutate(key, signature, runId)).retry ?? [],
+    retries: (key, signature, runId) =>
+      operation(async (db) => agenticRetriesFor(await readDuckDbCursor(db, key), signature, runId)),
     async commit(key, signature, runId, values, retry) {
-      await mutate(key, signature, runId, values, undefined, retry ?? []);
+      await mutate(key, signature, runId, values, undefined, retry);
     },
   };
 }

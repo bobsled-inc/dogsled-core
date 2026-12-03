@@ -10,7 +10,12 @@ import {
   publicationTableSuffix,
   publicationType,
 } from './sql-publication-dialect.js';
-import { AgenticCursorKeySchema, CursorRecordSchema, updateCursorRecord } from './cursor.js';
+import {
+  AgenticCursorKeySchema,
+  CursorRecordSchema,
+  agenticRetriesFor,
+  updateCursorRecord,
+} from './cursor.js';
 import type {
   AgenticCursorStore,
   AgenticCursorKey,
@@ -193,10 +198,30 @@ export function createWarehouseAgenticCursorStore(
     supersede: async (key, signature, previousRunId, runId) =>
       (await mutate(key, signature, runId, undefined, previousRunId)).values,
     begin: async (key, signature, runId) => (await mutate(key, signature, runId)).values,
-    // Reserving again for the owner writes nothing and returns the list that it holds.
-    retries: async (key, signature, runId) => (await mutate(key, signature, runId)).retry ?? [],
+    async retries(key, signature, runId) {
+      throwIfCancelled(options.signal);
+      const runner = await openLimitedRunner(integration, options);
+      try {
+        const db = sqlPublicationDb(runner, dialect, options.signal);
+        const hash = digestAgenticState(AgenticCursorKeySchema.parse(key));
+        const rows = await db.query(
+          `SELECT ${q('record')} FROM ${table} WHERE ${q('key')} = ${db.p(1)} LIMIT 2`,
+          [hash]
+        );
+        if (rows.length > 1) throw new AgenticStateError('corrupt');
+        const raw = rows[0]?.record;
+        if (raw !== undefined && (typeof raw !== 'string' || raw.length > 262144)) {
+          throw new AgenticStateError('corrupt');
+        }
+        const record =
+          raw === undefined ? null : CursorRecordSchema.parse(JSON.parse(raw as string));
+        return agenticRetriesFor(record, signature, runId);
+      } finally {
+        await runner.close?.();
+      }
+    },
     async commit(key, signature, runId, values, retry) {
-      await mutate(key, signature, runId, values, undefined, retry ?? []);
+      await mutate(key, signature, runId, values, undefined, retry);
     },
   };
 }

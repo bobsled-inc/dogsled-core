@@ -6,16 +6,17 @@ import type { JsonValue } from '@bobsled-inc/protocol';
 import {
   AGENTIC_MAX_RETRY_BYTES,
   AGENTIC_MAX_RETRY_ENTRIES,
+  AgenticRetryEntrySchema,
+  AgenticRetryListSchema,
+  type AgenticCursorKey,
+  type AgenticCursorStore,
   type AgenticRetryEntry,
 } from './cursor.js';
+export { agenticRetryKeyId, agenticUncarriedKeyColumns } from './retry-keys.js';
+import { agenticRetryKeyId } from './retry-keys.js';
 import { agenticFailedKeys } from './failure-summary.js';
 import { AgenticStateError } from './state-errors.js';
-import { digestAgenticState, type AgenticRunSnapshot } from './state.js';
-
-/** A key's identity: its values in materialization-key order. */
-export function agenticRetryKeyId(row: Record<string, JsonValue>, keys: readonly string[]): string {
-  return digestAgenticState(keys.map((name) => row[name] ?? null));
-}
+import type { AgenticRunSnapshot } from './state.js';
 
 const materializationKeys = (run: AgenticRunSnapshot): string[] =>
   (run.definition as { resolved: { model: { materialization: { keys: string[] } } } }).resolved
@@ -28,13 +29,19 @@ export interface AgenticRetryOutcome {
   retryNextRun: number;
   /** Keys that failed `row_retry_runs` runs in a row and are no longer tried. */
   givenUp: number;
+  /** Carried keys whose rows the source no longer returned, so they left the list. */
+  notFound: number;
 }
+
+/** Kinds, codes and step IDs are for reporting, so a long one is shortened to fit an entry. */
+const clip = (value: string, max: number) => (value.length > max ? value.slice(0, max) : value);
 
 /**
  * The next list, worked out from the frozen run only, so a repeated commit saves the same list:
  * each key that failed this run with its count of failed runs in a row, until it reaches
- * `retryRuns`. Keys that succeeded leave the list, and so do carried keys the source no longer
- * returned. When the batch stopped short, a carried key it did not reach stays as it was.
+ * `retryRuns`. Keys that succeeded leave the list. The frozen carried entries are those whose
+ * rows the source returned; one that the batch did not reach, because it stopped short, stays
+ * as it was. Carried keys the source did not return left the list at preparation.
  */
 export function nextAgenticRetryList(
   run: AgenticRunSnapshot,
@@ -58,10 +65,16 @@ export function nextAgenticRetryList(
     const key = Object.fromEntries(
       keys.map((name) => [name, failed.key[name]])
     ) as AgenticRetryEntry['key'];
-    retry.push({ key, runs, step_id: failed.step_id, kind: failed.kind, code: failed.code });
+    retry.push({
+      key,
+      runs,
+      step_id: clip(failed.step_id, 1024),
+      kind: clip(failed.kind, 64),
+      code: clip(failed.code, 256),
+    });
   }
   const retryNextRun = retry.length;
-  if (carried.size && Object.values(run.plan_inputs ?? {}).some((input) => input.more)) {
+  if (carried.size) {
     const seen = new Set(
       run.work.flatMap((work) =>
         work.assignment.processed_keys.map((key) =>
@@ -73,18 +86,62 @@ export function nextAgenticRetryList(
       if (!seen.has(id) && !failedIds.has(id)) retry.push(entry);
     }
   }
-  return { retry, retryNextRun, givenUp };
+  const notFound = Math.max(
+    0,
+    ...Object.values(run.plan_inputs ?? {}).map((input) => input.retry_missing ?? 0)
+  );
+  return { retry, retryNextRun, givenUp, notFound };
 }
 
-/** Stops the run before it completes when the list would not fit in the cursor record. */
+/**
+ * Stops the run before it completes when the list cannot be saved with the cursor: too many
+ * keys or bytes, or a key that a retry entry cannot hold. Checked before `complete`, so nothing
+ * is published and the cursor does not move.
+ */
 export function assertAgenticRetryCapacity(outcome: AgenticRetryOutcome): void {
   const bytes = Buffer.byteLength(JSON.stringify(outcome.retry));
+  const hint =
+    'Fix the cause, then resume with --agent-resume --agent-retry-failed, or lower limits.max_failed_rows so that the run stops sooner.';
+  if (outcome.retry.some((entry) => !AgenticRetryEntrySchema.safeParse(entry).success)) {
+    throw new AgenticStateError('limit', {
+      reason: 'too_many_failed_rows',
+      detail: 'key_not_carried',
+      message: `A failed key cannot be carried to the next run: one of its values is longer than ${AGENTIC_MAX_RETRY_BYTES / 1024} KiB. Nothing was published and the cursor did not move.`,
+      hint,
+    });
+  }
   if (outcome.retry.length <= AGENTIC_MAX_RETRY_ENTRIES && bytes <= AGENTIC_MAX_RETRY_BYTES) {
     return;
   }
   throw new AgenticStateError('limit', {
     reason: 'too_many_failed_rows',
+    detail: 'carry_full',
     message: `${outcome.retry.length} failed keys would be carried to the next run, more than the ${AGENTIC_MAX_RETRY_ENTRIES.toLocaleString('en-US')} keys or ${AGENTIC_MAX_RETRY_BYTES / 1024} KiB that an incremental cursor holds (carry_full). Nothing was published and the cursor did not move.`,
-    hint: 'Fix the cause, then resume with --agent-resume --agent-retry-failed, or lower limits.max_failed_rows so that the run stops sooner.',
+    hint,
   });
+}
+
+/**
+ * The list a new batch carries, or undefined when it carries none. A batch carries when failed
+ * rows are skipped, and also whenever the store holds keys from an earlier run, so that a run
+ * with `on_row_failure: stop`, which stops on a carried row that fails again, never drops them.
+ * A host that cannot read the keys while the store holds some stops the run before any work.
+ */
+export async function agenticRetriesToCarry(
+  cursors: AgenticCursorStore,
+  key: AgenticCursorKey,
+  signature: string,
+  runId: string,
+  options: { mode: 'skip' | 'stop'; host: { incrementalRetryKeys?: true }; model: string }
+): Promise<AgenticRetryEntry[] | undefined> {
+  if (!cursors.retries) return undefined;
+  const listed = AgenticRetryListSchema.parse(await cursors.retries(key, signature, runId));
+  if (listed.length && options.host.incrementalRetryKeys !== true) {
+    throw new AgenticStateError('conflict', {
+      reason: 'retry_keys_unsupported',
+      message: `The last run of agentic model "${options.model}" left ${listed.length} failed ${listed.length === 1 ? 'key' : 'keys'} to try again, and this host cannot read keys to retry (incrementalRetryKeys).`,
+      hint: 'Run the model with a host that supports incrementalRetryKeys, such as the Dogsled CLI, so that those rows are not lost.',
+    });
+  }
+  return options.mode === 'skip' || listed.length ? listed : undefined;
 }

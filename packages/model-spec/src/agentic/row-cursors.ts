@@ -8,6 +8,7 @@ import { throwIfCancelled } from '@bobsled-inc/connections';
 import {
   AgenticCursorKeySchema,
   CursorRecordSchema,
+  agenticRetriesFor,
   updateCursorRecord,
   type AgenticCursorKey,
   type AgenticCursorStore,
@@ -198,10 +199,10 @@ export function createAgenticRowCursorStore(options: {
     supersede: async (key, signature, previousRunId, runId) =>
       (await mutate(key, signature, runId, undefined, previousRunId)).values,
     begin: async (key, signature, runId) => (await mutate(key, signature, runId)).values,
-    // Reserving again for the owner writes nothing and returns the list that it holds.
-    retries: async (key, signature, runId) => (await mutate(key, signature, runId)).retry ?? [],
+    retries: async (key, signature, runId) =>
+      agenticRetriesFor(await readAgenticRowCursor(backend, key), signature, runId),
     async commit(key, signature, runId, values, retry) {
-      await mutate(key, signature, runId, values, undefined, retry ?? []);
+      await mutate(key, signature, runId, values, undefined, retry);
     },
   };
 }

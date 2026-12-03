@@ -23,7 +23,8 @@ export const AgenticRetryEntrySchema = z
     key: z
       .record(
         z.string().min(1).max(256),
-        z.union([z.string().max(4096), z.number().finite(), z.boolean()])
+        // A key value can be as long as the whole list allows; the list's byte limit bounds it.
+        z.union([z.string().max(AGENTIC_MAX_RETRY_BYTES), z.number().finite(), z.boolean()])
       )
       .refine((key) => Object.keys(key).length >= 1 && Object.keys(key).length <= 256),
     /** Runs in a row in which the key failed. */
@@ -69,11 +70,12 @@ export interface AgenticCursorStore {
     runId: string
   ): Promise<AgenticCursorValues>;
   begin(key: AgenticCursorKey, signature: string, runId: string): Promise<AgenticCursorValues>;
-  /** The keys the last committed run left to retry, read for the run that owns the key. Optional:
-   * without it, an incremental model stops on a row that fails for good. */
+  /** The keys the last committed run left to retry. A read that changes nothing: it refuses a
+   * run that does not own the key. Optional: without it, an incremental model stops on a row
+   * that fails for good. */
   retries?(key: AgenticCursorKey, signature: string, runId: string): Promise<AgenticRetryEntry[]>;
-  /** Moves the cursor. A store with `retries` saves `retry` in the same atomic write, replacing
-   * the list; an empty or omitted list clears it. */
+  /** Moves the cursor. A store with `retries` saves `retry` in the same atomic write: a list
+   * replaces the stored one, an empty list clears it, and an omitted list keeps it. */
   commit(
     key: AgenticCursorKey,
     signature: string,
@@ -94,7 +96,9 @@ export function updateCursorRecord(
   z.string().min(1).max(1024).parse(runId);
   if (values) CursorValuesSchema.parse(values);
   if (retry !== undefined && !values) throw new AgenticStateError('conflict');
-  const retried = retry?.length ? { retry: AgenticRetryListSchema.parse(retry) } : {};
+  // An omitted list keeps the stored one, so a run that did not read it cannot drop it.
+  const kept = retry === undefined ? previous?.retry : retry;
+  const retried = kept?.length ? { retry: AgenticRetryListSchema.parse(kept) } : {};
   if (previousRunId !== undefined) {
     z.string().min(1).max(1024).parse(previousRunId);
     if (values || previousRunId === runId || !previous || previous.signature !== signature) {
@@ -139,6 +143,19 @@ export function updateCursorRecord(
     committedRun: previous?.committedRun ?? null,
     ...(previous?.retry ? { retry: previous.retry } : {}),
   };
+}
+/** The list a record holds for the run that owns it. Shared by the stores' `retries`. */
+export function agenticRetriesFor(
+  record: CursorRecord | null,
+  signature: string,
+  runId: string
+): AgenticRetryEntry[] {
+  if (!record || record.signature !== signature) throw new AgenticStateError('conflict');
+  if (record.activeRun !== runId) {
+    if (record.activeRun) throw new AgenticCursorConflict(record.activeRun);
+    throw new AgenticStateError('conflict');
+  }
+  return record.retry ?? [];
 }
 /** Preserve sub-millisecond precision and reject ambiguous timestamp ordering. */
 export function normalizeCursor(value: unknown, type: string): string | number {

@@ -17,7 +17,11 @@ import type {
   AgenticCursorValues,
   AgenticRetryEntry,
 } from '../../src/agentic/cursor.js';
-import { updateCursorRecord, type CursorRecord } from '../../src/agentic/cursor.js';
+import {
+  agenticRetriesFor,
+  updateCursorRecord,
+  type CursorRecord,
+} from '../../src/agentic/cursor.js';
 import { MemoryStateStore, runFixture } from '../unit/agentic/state-fixture.js';
 
 export interface AgenticStoreScenario {
@@ -101,9 +105,10 @@ function memoryCursors(): AgenticCursorStore {
   };
   return {
     begin: async (key, signature, runId) => mutate(key, signature, runId).values,
-    retries: async (key, signature, runId) => mutate(key, signature, runId).retry ?? [],
+    retries: async (key, signature, runId) =>
+      agenticRetriesFor(records.get(JSON.stringify(key)) ?? null, signature, runId),
     commit: async (key, signature, runId, values, retry) => {
-      mutate(key, signature, runId, values, retry ?? []);
+      mutate(key, signature, runId, values, retry);
     },
   };
 }

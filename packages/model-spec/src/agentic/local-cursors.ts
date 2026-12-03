@@ -1,7 +1,12 @@
 import { loadState, updateLocalState } from '../compiler/state.js';
 import { z } from 'zod';
 import { digestAgenticState } from './state.js';
-import { AgenticCursorKeySchema, CursorRecordSchema, updateCursorRecord } from './cursor.js';
+import {
+  AgenticCursorKeySchema,
+  CursorRecordSchema,
+  agenticRetriesFor,
+  updateCursorRecord,
+} from './cursor.js';
 import type {
   AgenticRetryEntry,
   AgenticCursorStore,
@@ -53,12 +58,11 @@ export function createLocalAgenticCursorStore(project: string): AgenticCursorSto
     async begin(key, signature, runId) {
       return mutate(key, signature, runId).values;
     },
-    // Reserving again for the owner changes nothing and returns the list that it holds.
     async retries(key, signature, runId) {
-      return mutate(key, signature, runId).retry ?? [];
+      return agenticRetriesFor(readLocalAgenticCursor(project, key), signature, runId);
     },
     async commit(key, signature, runId, values, retry) {
-      mutate(key, signature, runId, values, undefined, retry ?? []);
+      mutate(key, signature, runId, values, undefined, retry);
     },
   };
 }

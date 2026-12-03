@@ -32,7 +32,7 @@ vi.mock('../../../src/runner/config/loader.js', () => ({
   findDogsledProject: vi.fn().mockReturnValue(null),
 }));
 import { createCliAgenticHost } from '../../../src/runtime/cli-agentic-host.js';
-import { incrementalFilter } from '../../../src/runtime/agentic-host.js';
+import { incrementalSelect, retryKeyPredicate } from '../../../src/runtime/agentic-host.js';
 import type { AgenticProbeContext } from '@bobsled-inc/model-spec/agentic';
 
 let directory: string;
@@ -126,7 +126,7 @@ describe('bounded agent input preparation', () => {
       { signal: expect.any(AbortSignal) }
     );
   });
-  it('also reads the rows of keys an earlier run left to retry', async () => {
+  it('also reads the rows of keys an earlier run left to retry, in a branch of their own', async () => {
     await (
       await host()
     ).prepare(
@@ -140,7 +140,7 @@ describe('bounded agent input preparation', () => {
       })
     );
     expect(mocks.query).toHaveBeenCalledWith(
-      `SELECT "pair_id" FROM "main"."prepared" WHERE "updated_at" > 42 OR ("pair_id" = 'o''brien') OR ("pair_id" = 'p7') ORDER BY "updated_at" LIMIT 3`,
+      `SELECT "pair_id" FROM (SELECT "pair_id" FROM "main"."prepared" WHERE "updated_at" > 42 UNION ALL SELECT "pair_id" FROM "main"."prepared" WHERE "updated_at" <= 42 AND (("pair_id" = 'o''brien') OR ("pair_id" = 'p7'))) AS "agent_retry" ORDER BY "updated_at" LIMIT 3`,
       undefined,
       { signal: expect.any(AbortSignal) }
     );
@@ -148,30 +148,50 @@ describe('bounded agent input preparation', () => {
   it.each([
     [
       'duckdb',
-      `"c" > 5 OR ("pair_id" = 'o''brien' AND "region" = 7 AND "active" = TRUE) OR ("pair_id" = 'p\\2' AND "region" = 1.5 AND "active" = FALSE)`,
+      `("pair_id" = 'o''brien' AND "region" = 7 AND "active" = TRUE) OR ("pair_id" = 'p\\2' AND "region" = 1.5 AND "active" = FALSE)`,
     ],
     [
       'postgres',
-      `"c" > 5 OR ("pair_id" = 'o''brien' AND "region" = 7 AND "active" = TRUE) OR ("pair_id" = 'p\\2' AND "region" = 1.5 AND "active" = FALSE)`,
+      `("pair_id" = E'o''brien' AND "region" = 7 AND "active" = TRUE) OR ("pair_id" = E'p\\\\2' AND "region" = 1.5 AND "active" = FALSE)`,
     ],
     [
       'snowflake',
-      `"c" > 5 OR ("PAIR_ID" = 'o''brien' AND "REGION" = 7 AND "ACTIVE" = TRUE) OR ("PAIR_ID" = 'p\\\\2' AND "REGION" = 1.5 AND "ACTIVE" = FALSE)`,
+      `("PAIR_ID" = 'o''brien' AND "REGION" = 7 AND "ACTIVE" = TRUE) OR ("PAIR_ID" = 'p\\\\2' AND "REGION" = 1.5 AND "ACTIVE" = FALSE)`,
     ],
     [
       'bigquery',
-      "\"c\" > 5 OR (`pair_id` = 'o\\'brien' AND `region` = 7 AND `active` = TRUE) OR (`pair_id` = 'p\\\\2' AND `region` = 1.5 AND `active` = FALSE)",
+      "(`pair_id` = 'o\\'brien' AND `region` = 7 AND `active` = TRUE) OR (`pair_id` = 'p\\\\2' AND `region` = 1.5 AND `active` = FALSE)",
     ],
     [
       'databricks',
-      "\"c\" > 5 OR (`pair_id` = 'o''brien' AND `region` = 7 AND `active` = TRUE) OR (`pair_id` = 'p\\\\2' AND `region` = 1.5 AND `active` = FALSE)",
+      "(`pair_id` = 'o\\'brien' AND `region` = 7 AND `active` = TRUE) OR (`pair_id` = 'p\\\\2' AND `region` = 1.5 AND `active` = FALSE)",
     ],
   ] as const)('quotes retry keys for %s', (dialect, expected) => {
     const keys = [
       { pair_id: "o'brien", region: 7, active: true },
       { pair_id: 'p\\2', region: 1.5, active: false },
     ];
-    expect(incrementalFilter('"c"', 5, keys, dialect)).toBe(expected);
+    expect(retryKeyPredicate(keys, dialect)).toBe(expected);
+  });
+  it('keeps the statement for 1,000 keys of three columns well under 1 MB', () => {
+    const keys = Array.from({ length: 1000 }, (_, index) => ({
+      tenant: `tenant-${index % 7}`,
+      pair_id: `pair-${String(index).padStart(6, '0')}-${'x'.repeat(40)}`,
+      version: index,
+    }));
+    for (const dialect of ['duckdb', 'postgres', 'snowflake', 'bigquery', 'databricks'] as const) {
+      const sql = incrementalSelect({
+        columns: ['"tenant"', '"pair_id"', '"version"', '"updated_at"'],
+        from: '"main"."prepared"',
+        cursor: '"updated_at"',
+        after: 42,
+        retryKeys: keys,
+        ordered: true,
+        limit: 10_001,
+        dialect,
+      });
+      expect(Buffer.byteLength(sql)).toBeLessThan(200_000);
+    }
   });
   it('reads incremental batches in cursor order and returns one row past the limit', async () => {
     mocks.query.mockResolvedValue([{ pair_id: '1' }, { pair_id: '2' }, { pair_id: '3' }]);

@@ -284,6 +284,10 @@ describe.each([
         f.setCursorStore({ begin: local.begin, commit: local.commit, supersede: local.supersede! });
       }
       f.setTable(rows(1, 3));
+      // Said only when skipping was asked for, so a clean default run stays quiet.
+      expect((await f.run(`${missing}-0`)).warnings).toEqual([]);
+      f.model.limits.on_row_failure = 'skip';
+      f.setTable(rows(1, 4));
       const clean = await f.run(`${missing}-1`);
       expect(clean.warnings).toEqual([
         expect.stringContaining('so a row that fails for good stops the run'),
@@ -373,5 +377,231 @@ describe('carried keys in the checkpoint', () => {
     await f.run('run-2', { run: { id: 'run-2', mode: 'resume' } });
     expect(reads).toBe(1);
     expect(f.record()!.retry).toBeUndefined();
+  });
+});
+
+describe.each([
+  ['one command at a time', false],
+  ['group commit', true],
+])('carried keys are never dropped unread (%s)', { timeout: 60_000 }, (_name, groups) => {
+  /** Run 1 carries p3, the way every case below starts. */
+  async function carriedP3() {
+    const f = fixture(groups);
+    f.setTable(rows(1, 5));
+    f.fail(['p3']);
+    await f.run('run-1');
+    expect(f.record()!.retry).toEqual([expect.objectContaining({ key: { pair_id: 'p3' } })]);
+    f.fail([]);
+    f.calls.length = 0;
+    return f;
+  }
+
+  it('reads them in a run with on_row_failure: stop, and clears them once they succeed', async () => {
+    const f = await carriedP3();
+    f.setTable(rows(1, 6));
+    await f.run('run-2', { onRowFailure: 'stop' });
+    expect(f.requests.at(-1)?.retry_keys).toEqual([{ pair_id: 'p3' }]);
+    expect([...f.calls].sort()).toEqual(['p3', 'p6']);
+    expect(f.record()!.retry).toBeUndefined();
+  });
+
+  it('stops a run with on_row_failure: stop when a carried row fails again, keeping the list', async () => {
+    const f = await carriedP3();
+    f.fail(['p3']);
+    f.setTable(rows(1, 6));
+    await expect(f.run('run-2', { onRowFailure: 'stop' })).rejects.toBeInstanceOf(
+      AgenticAssignmentError
+    );
+    expect(f.record()!.retry).toEqual([expect.objectContaining({ key: { pair_id: 'p3' } })]);
+  });
+
+  it('carries the failures of a published run whose cursor commit was lost, resumed with stop', async () => {
+    const f = fixture(groups);
+    const local = createLocalAgenticCursorStore(f.dir);
+    let lost = true;
+    f.setCursorStore({
+      ...local,
+      commit: async (...args) => {
+        if (lost) {
+          lost = false;
+          throw new Error('Synthetic lost connection');
+        }
+        return local.commit(...args);
+      },
+    });
+    f.setTable(rows(1, 5));
+    f.fail(['p3']);
+    await expect(f.run('run-1')).rejects.toMatchObject({ code: 'unavailable' });
+    expect(f.published).toHaveLength(1);
+    await f.run('run-1', { run: { id: 'run-1', mode: 'resume' }, onRowFailure: 'stop' });
+    expect(f.record()).toMatchObject({
+      values: { pairs: 5 },
+      retry: [expect.objectContaining({ key: { pair_id: 'p3' }, runs: 1 })],
+    });
+  });
+
+  it('commits the same list again after a commit whose reply was lost', async () => {
+    const f = fixture(groups);
+    const local = createLocalAgenticCursorStore(f.dir);
+    let lost = true;
+    f.setCursorStore({
+      ...local,
+      commit: async (...args) => {
+        await local.commit(...args);
+        if (lost) {
+          lost = false;
+          throw new Error('Synthetic lost reply');
+        }
+      },
+    });
+    f.setTable(rows(1, 5));
+    f.fail(['p3']);
+    await expect(f.run('run-1')).rejects.toMatchObject({ code: 'unavailable' });
+    const saved = f.record();
+    await f.run('run-1', { run: { id: 'run-1', mode: 'resume' } });
+    expect(f.record()).toEqual(saved);
+  });
+
+  it('uses the row_retry_runs of the invocation that commits', async () => {
+    const f = fixture(groups);
+    const local = createLocalAgenticCursorStore(f.dir);
+    let lost = true;
+    f.setCursorStore({
+      ...local,
+      commit: async (...args) => {
+        if (lost) {
+          lost = false;
+          throw new Error('Synthetic lost connection');
+        }
+        return local.commit(...args);
+      },
+    });
+    f.setTable(rows(1, 5));
+    f.fail(['p3']);
+    await expect(f.run('run-1')).rejects.toMatchObject({ code: 'unavailable' });
+    f.model.limits.row_retry_runs = 1;
+    const result = await f.run('run-1', { run: { id: 'run-1', mode: 'resume' } });
+    expect(result.failures).toMatchObject({ rows: 1, retry_next_run: 0, given_up: 1 });
+    expect(f.record()!.retry).toBeUndefined();
+  });
+
+  it('stops before any call when the host cannot read the carried keys, keeping them', async () => {
+    const f = await carriedP3();
+    delete f.host.incrementalRetryKeys;
+    f.setTable(rows(1, 6));
+    await expect(f.run('run-2')).rejects.toMatchObject({
+      code: 'conflict',
+      reason: 'retry_keys_unsupported',
+    });
+    expect(f.calls).toEqual([]);
+    expect(f.record()!.retry).toEqual([expect.objectContaining({ key: { pair_id: 'p3' } })]);
+  });
+
+  it('counts a carried key whose row is gone, and drops it', async () => {
+    const f = await carriedP3();
+    f.setTable(rows(1, 6).filter((row) => row.pair_id !== 'p3'));
+    const result = await f.run('run-2');
+    expect(result.failures).toMatchObject({ rows: 0, retry_not_found: 1 });
+    expect(
+      describeAgenticFailures('pair_assessments', result.failures, result.processedKeys.length)
+    ).toBe(
+      'Agentic model "pair_assessments": 1 key to retry from an earlier run was not found in the source and will not be tried again.'
+    );
+    expect(f.record()!.retry).toBeUndefined();
+  });
+
+  it('drops a carried key whose row is gone even while a backlog waits', async () => {
+    const f = fixture(groups);
+    const store = memoryStoreWithLimits(groups);
+    f.setTable(rows(1, 1005));
+    f.fail(['p3']);
+    const first = await f.run('run-1', { stateStore: store });
+    expect(first.remainingInput).toHaveLength(0);
+    f.fail([]);
+    // A table larger than one batch: the next run has rows left over, and p3 is gone.
+    f.setTable(rows(1, 30_000).filter((row) => row.pair_id !== 'p3'));
+    const second = await f.run('run-2', { stateStore: store });
+    expect(second.remainingInput).toEqual(['undecided_pairs']);
+    expect(second.failures.retry_not_found).toBe(1);
+    expect(f.record()!.retry).toBeUndefined();
+  });
+
+  it('stops before publication when a failed key is too long to carry', async () => {
+    const f = fixture(groups);
+    const long = 'x'.repeat(100 * 1024);
+    f.setTable([...rows(1, 4), { pair_id: long, updated_at: 5 }]);
+    f.fail([long]);
+    const error = await f.run('run-1').catch((caught: unknown) => caught as Error);
+    expect(error).toMatchObject({ reason: 'too_many_failed_rows', detail: 'key_not_carried' });
+    expect(f.published).toEqual([]);
+    expect(f.record()!.values).toEqual({});
+  });
+});
+
+describe('carried keys in a plan', { timeout: 60_000 }, () => {
+  it('carry the keys of a group dropped because one member failed', async () => {
+    const f = fixture(false);
+    f.host.inputs.undecided_pairs = [
+      { name: 'pair_id', type: 'string', nullable: false },
+      { name: 'cluster_id', type: 'string', nullable: false },
+      { name: 'updated_at', type: 'integer', nullable: false },
+    ];
+    const first = f.model.plan.steps[0]!;
+    first.columns = [
+      { name: 'pair_id', type: 'string', nullable: false },
+      { name: 'cluster_id', type: 'string', nullable: false },
+      { name: 'assessment', type: 'string', nullable: false },
+    ];
+    f.model.plan.steps.push({
+      id: 'review',
+      source: { ref: first.id },
+      reduce: { over: first.id, group_by: ['cluster_id'] },
+      execution: { mode: 'llm_call' },
+      instructions: 'Review each cluster.',
+      columns: first.columns,
+    });
+    f.model.output.from = 'review';
+    const table = Array.from({ length: 6 }, (_, index) => ({
+      pair_id: `p${index}`,
+      cluster_id: `c${Math.floor(index / 2)}`,
+      updated_at: index + 1,
+    }));
+    f.setTable(table as unknown as Row[]);
+    f.host.executeAgent = async (request) => {
+      const keys = request.assignment.processed_keys as { pair_id: string }[];
+      if (request.assignment.step_id === 'assess' && keys[0]!.pair_id === 'p3') {
+        return {
+          contract_version: 2 as const,
+          attempt_id: request.assignment.attempt_id,
+          status: 'failed' as const,
+          usage,
+          error: { kind: 'provider' as const, code: 'bad_request', retryable: false },
+        };
+      }
+      const cluster = (request.assignment.input.rows[0] as { cluster_id: string }).cluster_id;
+      return {
+        contract_version: 2 as const,
+        attempt_id: request.assignment.attempt_id,
+        status: 'succeeded' as const,
+        usage,
+        rows: keys.map(({ pair_id }) => ({
+          pair_id,
+          cluster_id: cluster,
+          assessment: 'ok',
+          _dogsled_evidence: null,
+          _dogsled_confidence: null,
+          _dogsled_reason: null,
+        })),
+      };
+    };
+    await f.run('run-1');
+    expect(f.record()!.retry).toEqual([
+      expect.objectContaining({ key: { pair_id: 'p3' }, step_id: 'assess', code: 'bad_request' }),
+      expect.objectContaining({
+        key: { pair_id: 'p2' },
+        step_id: 'review',
+        code: 'upstream_failed',
+      }),
+    ]);
   });
 });

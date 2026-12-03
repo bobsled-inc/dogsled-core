@@ -20,6 +20,8 @@ export interface AgenticRowFailures {
   retry_next_run: number;
   /** Failed keys that later runs no longer try. */
   given_up: number;
+  /** Incremental models: carried keys whose rows the source no longer returned. Set when any. */
+  retry_not_found?: number;
 }
 
 export const AGENTIC_NO_ROW_FAILURES: Readonly<AgenticRowFailures> = Object.freeze({
@@ -78,11 +80,13 @@ export function agenticFailedKeys(
  */
 export function summarizeAgenticFailures(
   run: AgenticRunSnapshot,
-  retry?: { retryNextRun: number; givenUp: number }
+  retry?: { retryNextRun: number; givenUp: number; notFound?: number }
 ): AgenticRowFailures {
   const failed = agenticFailedKeys(run);
-  if (!failed.length) return { ...AGENTIC_NO_ROW_FAILURES, reasons: [], keys: [] };
+  const notFound = retry?.notFound ? { retry_not_found: retry.notFound } : {};
+  if (!failed.length) return { ...AGENTIC_NO_ROW_FAILURES, reasons: [], keys: [], ...notFound };
   return {
+    ...notFound,
     rows: failed.length,
     reasons: countAgenticFailureReasons(
       failed.map(({ step_id, kind, code }) => ({ step_id, kind, code })),
@@ -119,5 +123,9 @@ export function describeAgenticFailures(
         ]
           .filter(Boolean)
           .join(' ');
-  return `Agentic model "${modelName}": ${failures.rows} of ${total} rows failed and ${failures.rows === 1 ? 'was' : 'were'} not published (${reasons}${more}). ${failures.rows === 1 ? 'Its' : 'Their'} earlier output is kept. ${next}`.trimEnd();
+  const missing = failures.retry_not_found
+    ? `${failures.retry_not_found} ${failures.retry_not_found === 1 ? 'key' : 'keys'} to retry from an earlier run ${failures.retry_not_found === 1 ? 'was' : 'were'} not found in the source and will not be tried again.`
+    : '';
+  if (!failures.rows) return `Agentic model "${modelName}": ${missing}`;
+  return `Agentic model "${modelName}": ${failures.rows} of ${total} rows failed and ${failures.rows === 1 ? 'was' : 'were'} not published (${reasons}${more}). ${failures.rows === 1 ? 'Its' : 'Their'} earlier output is kept. ${next} ${missing}`.trimEnd();
 }

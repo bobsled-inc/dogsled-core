@@ -17,6 +17,8 @@ export interface PreparedPlanInput {
   rows: JsonValue[];
   /** The source had rows past this batch. */
   more?: true;
+  /** Carried keys whose rows the source did not return. */
+  retry_missing?: number;
 }
 export interface PlanDefinition {
   resolved: ResolvedAgenticModel;

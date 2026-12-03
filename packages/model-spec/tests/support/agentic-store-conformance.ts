@@ -776,10 +776,25 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
           expect(await retries(store, 'run-4')).toEqual([]);
         });
 
-        it('reads the list only for the run that owns the key', async () => {
+        it('reads the list only for the run that owns the key, and reserves nothing', async () => {
           const store = cursors((await open()).store);
           await store.begin(cursorKey, signature, 'run-1');
           await expect(retries(store, 'run-2')).rejects.toBeInstanceOf(AgenticCursorConflict);
+          await store.commit(cursorKey, signature, 'run-1', { pairs: 5 }, [entry('p3')]);
+          // With no owner, a read refuses and leaves the key free for the next run.
+          await expect(retries(store, 'run-2')).rejects.toMatchObject({ code: 'conflict' });
+          expect(await store.begin(cursorKey, signature, 'run-3')).toEqual({ pairs: 5 });
+          expect(await retries(store, 'run-3')).toEqual([entry('p3')]);
+        });
+
+        it('keeps the list when a commit does not pass one', async () => {
+          const store = cursors((await open()).store);
+          await store.begin(cursorKey, signature, 'run-1');
+          await store.commit(cursorKey, signature, 'run-1', { pairs: 5 }, [entry('p3')]);
+          await store.begin(cursorKey, signature, 'run-2');
+          await store.commit(cursorKey, signature, 'run-2', { pairs: 8 });
+          await store.begin(cursorKey, signature, 'run-3');
+          expect(await retries(store, 'run-3')).toEqual([entry('p3')]);
         });
       });
 

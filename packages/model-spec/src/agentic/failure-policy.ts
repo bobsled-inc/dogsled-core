@@ -5,6 +5,8 @@
  */
 import { isAgenticFailureBlocked } from './execution-window.js';
 import { AgenticStateError } from './state-errors.js';
+import { agenticRetryKeyId, agenticUncarriedKeyColumns } from './retry-keys.js';
+import type { JsonValue } from '@bobsled-inc/protocol';
 import type { AgenticRunSnapshot } from './state.js';
 
 type Work = AgenticRunSnapshot['work'][number];
@@ -73,10 +75,16 @@ export function agenticRunRowFailurePolicy(
     name: string;
     limits: Parameters<typeof resolveAgenticRowFailurePolicy>[0];
     sources: Record<string, { incremental?: unknown }>;
+    materialization?: { keys: string[] };
   },
   override: AgenticRowFailureMode | undefined,
   isRunFailure: AgenticRowFailurePolicy['isRunFailure'],
-  retry: { host: boolean; cursors: boolean } = { host: false, cursors: false }
+  retry: {
+    host: boolean;
+    cursors: boolean;
+    /** The input columns, which say whether each key can be matched exactly in the source. */
+    columns?: readonly { name: string; type: string }[];
+  } = { host: false, cursors: false }
 ): { policy: AgenticRowFailurePolicy; warnings: string[] } {
   if (override !== undefined && override !== 'skip' && override !== 'stop') {
     throw new AgenticStateError('limit', {
@@ -86,17 +94,30 @@ export function agenticRunRowFailurePolicy(
   }
   const policy = resolveAgenticRowFailurePolicy(model.limits, { override, isRunFailure });
   const incremental = Object.values(model.sources).some((source) => source.incremental);
-  if (!incremental || policy.mode === 'stop' || (retry.host && retry.cursors)) {
+  const uncarried = retry.columns
+    ? agenticUncarriedKeyColumns(model.materialization?.keys ?? [], retry.columns)
+    : [];
+  if (
+    !incremental ||
+    policy.mode === 'stop' ||
+    (retry.host && retry.cursors && !uncarried.length)
+  ) {
     return { policy, warnings: [] };
   }
-  const missing = retry.host
-    ? 'its cursor store cannot save keys to retry'
-    : 'its host cannot read keys to retry (incrementalRetryKeys)';
+  const missing = !retry.host
+    ? 'its host cannot read keys to retry (incrementalRetryKeys)'
+    : !retry.cursors
+      ? 'its cursor store cannot save keys to retry'
+      : `its key columns ${uncarried.map((name) => `"${name}"`).join(', ')} cannot be matched exactly in the source (only string, integer, boolean and date keys can)`;
+  // Said only when skipping was asked for; by default the run quietly keeps the old stop.
+  const asked = (override ?? model.limits.on_row_failure) === 'skip';
   return {
     policy: { ...policy, mode: 'stop' },
-    warnings: [
-      `Agentic model "${model.name}" reads incremental input and ${missing}, so a row that fails for good stops the run instead of being tried again on the next run.`,
-    ],
+    warnings: asked
+      ? [
+          `Agentic model "${model.name}" reads incremental input and ${missing}, so a row that fails for good stops the run instead of being tried again on the next run.`,
+        ]
+      : [],
   };
 }
 
@@ -279,13 +300,23 @@ export function agenticFailureThresholdStop(
   policy: Pick<AgenticRowFailurePolicy, 'maxFailedRows'>
 ): AgenticStateError | undefined {
   const reset = retryResetRevision(run);
+  // Keys carried from an earlier run are known to have failed; failing again says nothing new
+  // about the step, so work made only of them is left out of the count.
+  const keys = (run.definition as { resolved: { model: { materialization: { keys: string[] } } } })
+    .resolved.model.materialization.keys;
+  const carried = new Set(run.retry_carried?.map((entry) => agenticRetryKeyId(entry.key, keys)));
+  const onlyCarried = (work: Work) =>
+    carried.size > 0 &&
+    work.assignment.processed_keys.every((key) =>
+      carried.has(agenticRetryKeyId(key as Record<string, JsonValue>, keys))
+    );
   let total = 0;
   let accepted = 0;
   let open = 0;
   const settled: { revision: number; failure?: AgenticRowFailureReason }[] = [];
   const failures: AgenticRowFailureReason[] = [];
   for (const work of run.work) {
-    if (work.assignment.step_id !== stepId) continue;
+    if (work.assignment.step_id !== stepId || onlyCarried(work)) continue;
     total++;
     if (work.accepted) {
       accepted++;
