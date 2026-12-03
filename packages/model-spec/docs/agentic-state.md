@@ -105,8 +105,16 @@ it. A later step drops every group that holds a key an earlier step lost and rep
 keys as `upstream_failed`. Publication and the run result list processed keys of accepted
 output work only. Runs whose work is all accepted keep the same publication identity.
 
-An older release reads a run that completed with failed work as `corrupt`. Finish such
-runs before you downgrade.
+An older release reads a run that skipped work as `corrupt`: a completed run, and also a plan
+still running once a later step was sealed after a skipped row. Finish and publish every run
+that skipped rows before you downgrade, and don't reuse their run IDs afterwards.
+
+The failure limits count terminal failures saved since the latest execution window with
+`retry_failed`, leave out interrupted attempts, and are off when `max_failed_rows` allows
+every assignment of the step. A lost key whose group in a later step is unknown, because the
+grouping column comes only from the failed step's answer, drops every group of that step.
+Work that a later sealed step read is always left out under `skip`, whatever the host's
+`isRunFailure` says in a later invocation.
 
 An empty result is still accepted work. `processedKeys` records its keys even when
 `rows` is empty. An empty prepared input seals an empty work set and completes.

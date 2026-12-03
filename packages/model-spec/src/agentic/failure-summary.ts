@@ -31,8 +31,10 @@ export const AGENTIC_NO_ROW_FAILURES: Readonly<AgenticRowFailures> = Object.free
 });
 
 /**
- * Every key a run left out, once each, with the reason of the step that first lost it: its own
- * failure, or `validation`/`upstream_failed` for a group dropped because a member failed earlier.
+ * Every key a run left out of its output, once each, with the reason of the step that first lost
+ * it: its own failure, or `validation`/`upstream_failed` for a group dropped because a member
+ * failed earlier. A key the output step published is not listed, even if a step after the output
+ * step failed it.
  */
 export function agenticFailedKeys(
   run: AgenticRunSnapshot
@@ -49,6 +51,16 @@ export function agenticFailedKeys(
     failed.push({ key: structuredClone(row), ...reason });
   };
   if (run.work.every((work) => work.accepted)) return failed;
+  // What publication holds: processed keys of accepted output work.
+  const output = (run.definition as { resolved: { model: { output: { from: string } } } }).resolved
+    .model.output.from;
+  for (const work of run.work) {
+    if (!work.accepted || (run.plan_inputs && work.assignment.step_id !== output)) continue;
+    for (const key of work.assignment.processed_keys) {
+      const row = key as Record<string, JsonValue>;
+      seen.add(digestAgenticState(keys.map((name) => row[name])));
+    }
+  }
   for (const work of run.work) {
     if (work.accepted) continue;
     const reason = { step_id: work.assignment.step_id, ...agenticSavedFailure(work) };

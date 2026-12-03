@@ -217,7 +217,14 @@ export function isAgenticRunFailure(
   policy: Pick<AgenticRowFailurePolicy, 'isRunFailure'>
 ): boolean {
   if (policy.isRunFailure) return policy.isRunFailure({ kind: error.kind, code: error.code });
-  return error.kind === 'auth' || error.kind === 'cancellation' || error.code === 'rate_limited';
+  // A refused source request points at the step's configuration, not at one row. A used-up
+  // turn limit stays a row failure: some rows need more turns than others.
+  return (
+    error.kind === 'auth' ||
+    error.kind === 'cancellation' ||
+    error.code === 'rate_limited' ||
+    error.code === 'source_access_denied'
+  );
 }
 
 /** Kind and code pairs with their counts, most frequent first, then by kind and code. */
@@ -246,56 +253,84 @@ function describeReasons(reasons: readonly AgenticRowFailureReason[]): string {
   return top.length > 3 ? `${shown}, and others` : shown;
 }
 
+/** Where a work item settled: its last finish, or the start of an attempt that was cut off. */
+const settledAt = (work: Work): number => {
+  const last = work.attempts.at(-1);
+  return last?.finish_revision ?? last?.start_revision ?? 0;
+};
+
+/** The revision of the latest explicit retry window: failures saved before it no longer count. */
+const retryResetRevision = (run: AgenticRunSnapshot): number =>
+  run.execution_windows?.filter((window) => window.retry_failed).at(-1)?.revision ?? -1;
+
 /**
- * Whether the failed assignments of one step stop the run: the first assignments of the step to
- * settle all failed, which points at a broken step rather than a bad row, or more failed than
- * `limits.max_failed_rows` allows.
+ * Whether the failed assignments of one step stop the run. Counted are failures saved since the
+ * latest explicit retry (`--agent-retry-failed`), so a retry starts the count again; the rows
+ * that failed before it stay left out. Attempts cut off by a crash are not counted: they say
+ * nothing about the step. The rules, in order:
+ * - `all_rows_failed`: every assignment of the step settled and none was accepted;
+ * - `first_rows_failed`: the first five (or all, when fewer) to settle all failed;
+ * - `max_failed_rows`: at least five failed and more than `limits.max_failed_rows` allows.
+ * A `max_failed_rows` that allows every assignment of the step turns all three off.
  */
 export function agenticFailureThresholdStop(
   run: AgenticRunSnapshot,
   stepId: string,
   policy: Pick<AgenticRowFailurePolicy, 'maxFailedRows'>
 ): AgenticStateError | undefined {
+  const reset = retryResetRevision(run);
   let total = 0;
+  let accepted = 0;
+  let open = 0;
   const settled: { revision: number; failure?: AgenticRowFailureReason }[] = [];
   const failures: AgenticRowFailureReason[] = [];
   for (const work of run.work) {
     if (work.assignment.step_id !== stepId) continue;
     total++;
-    const last = work.attempts.at(-1);
     if (work.accepted) {
-      settled.push({ revision: last?.finish_revision ?? last?.start_revision ?? 0 });
+      accepted++;
+      if (settledAt(work) > reset) settled.push({ revision: settledAt(work) });
       continue;
     }
     const failure = agenticTerminalFailure(run, work);
-    if (!failure) continue;
+    if (!failure) {
+      open++;
+      continue;
+    }
+    if (failure.code === INTERRUPTED.code && failure.kind === INTERRUPTED.kind) continue;
+    if (settledAt(work) <= reset) continue;
     failures.push(failure);
-    settled.push({ revision: last?.finish_revision ?? last?.start_revision ?? 0, failure });
+    settled.push({ revision: settledAt(work), failure });
   }
-  if (failures.length < AGENTIC_MIN_FAILED_ROWS) return undefined;
-  const hint =
-    'Fix the cause, then resume with --agent-resume --agent-retry-failed, or raise limits.max_failed_rows.';
-  const first = settled
-    .sort((left, right) => left.revision - right.revision)
-    .slice(0, AGENTIC_FIRST_ROWS_CHECKED);
-  if (first.length === AGENTIC_FIRST_ROWS_CHECKED && first.every((item) => item.failure)) {
-    return new AgenticStateError('limit', {
-      reason: 'too_many_failed_rows',
-      message: `The first ${AGENTIC_FIRST_ROWS_CHECKED} assignments of step "${stepId}" to finish all failed (${describeReasons(first.map((item) => item.failure!))}), so the step itself looks broken. ${failures.length} of ${total} assignments of the step have failed.`,
-      hint,
-    });
-  }
+  if (!failures.length) return undefined;
   const { maxFailedRows } = policy;
-  const over =
+  const allowed =
     'count' in maxFailedRows
-      ? failures.length > maxFailedRows.count
-      : failures.length * 100 > maxFailedRows.percent * total;
-  if (!over) return undefined;
+      ? maxFailedRows.count
+      : Math.floor((maxFailedRows.percent * total) / 100);
+  if (allowed >= total) return undefined;
   const limit =
     'count' in maxFailedRows ? String(maxFailedRows.count) : `${maxFailedRows.percent}%`;
-  return new AgenticStateError('limit', {
-    reason: 'too_many_failed_rows',
-    message: `${failures.length} of ${total} assignments of step "${stepId}" failed (${describeReasons(failures)}), more than limits.max_failed_rows (${limit}) allows.`,
-    hint,
-  });
+  const hint = `Fix the cause, then resume with --agent-resume --agent-retry-failed: the count starts again, and the rows that failed stay out and are tried on the next run. Or set limits.max_failed_rows to at least ${total} (or "100%") and resume to accept them.`;
+  const stop = (detail: string, message: string) =>
+    new AgenticStateError('limit', { reason: 'too_many_failed_rows', detail, message, hint });
+  if (open === 0 && accepted === 0) {
+    return stop(
+      'all_rows_failed',
+      `All ${total} assignments of step "${stepId}" failed (${describeReasons(failures)}), so the step itself looks broken.`
+    );
+  }
+  const firstCount = Math.min(AGENTIC_FIRST_ROWS_CHECKED, total);
+  const first = settled.sort((left, right) => left.revision - right.revision).slice(0, firstCount);
+  if (first.length === firstCount && first.every((item) => item.failure)) {
+    return stop(
+      'first_rows_failed',
+      `The first ${firstCount} assignments of step "${stepId}" to finish all failed (${describeReasons(first.map((item) => item.failure!))}), so the step itself looks broken. ${failures.length} of ${total} assignments of the step have failed.`
+    );
+  }
+  if (failures.length < AGENTIC_MIN_FAILED_ROWS || failures.length <= allowed) return undefined;
+  return stop(
+    'max_failed_rows',
+    `${failures.length} of ${total} assignments of step "${stepId}" failed (${describeReasons(failures)}), more than limits.max_failed_rows (${limit}) allows.`
+  );
 }

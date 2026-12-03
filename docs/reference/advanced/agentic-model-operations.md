@@ -263,31 +263,31 @@ and
 
 The following table lists common problems and what to do about them:
 
-| Symptom                                                 | Check and next step                                                                                      |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `Agentic execution requires an agentic host`            | Pass `--agent-executor`, or set `agentic.host` in the library API.                                       |
-| Model profile missing                                   | Match `llm.profile` to a role under `platform.models` in `dogsled.yml`.                                  |
-| Input or output limit exceeded                          | Select less work upstream. Don't truncate a group or advance past omitted rows.                          |
-| `spend_cap_reached`                                     | Raise the cap and resume. Dogsled keeps saved answers and doesn't repeat them.                           |
-| `estimate_exceeds_cap`                                  | The first step's input alone is over the cap. Raise the cap or select fewer rows.                        |
-| `pricing_unknown`                                       | Dogsled has no built-in price for the model. Use `limits.tokens` as the cap instead.                     |
-| Assignment failed after N attempts                      | Read the error kind and code in the message, fix the cause, and then follow the printed hint.            |
-| `too_many_failed_rows`                                  | Fix the cause, then resume with `--agent-retry-failed`, or raise `limits.max_failed_rows` and resume.    |
-| `auth` error `auth_failed` from the reference executors | Fix the profile's API key, and then resume with `--agent-resume --agent-retry-failed`.                   |
-| `run_in_progress`                                       | Another process is running this ID. Wait for it or stop it, and then resume.                             |
-| `run_not_found`                                         | No run with this ID is saved. Check the ID, or run without `--agent-resume`.                             |
-| `source_access_denied`                                  | The executor kept requesting a source or operation that the step doesn't allow. Check `context_sources`. |
-| `too_many_rows`, `row_too_large`, `batch_too_large`     | The message names the input and the limit. Select fewer rows, or use an incremental input.               |
-| `cursor_tie_too_large`                                  | Use a cursor field with more distinct values, such as a more precise timestamp or an ID.                 |
-| `more rows are waiting`                                 | An incremental run processed one batch. Run the model again for the next batch.                          |
-| Checkpoint conflict (`definition_changed`)              | Restore the matching definition and settings, or start a new run for the new definition.                 |
-| Cursor busy or active owner                             | Wait for the owner or resume its run. A fresh start can't take a live lease.                             |
-| Old run must resume                                     | Resume the old run to reconcile its prepared or confirmed publication before another batch starts.       |
-| Source or tool denied                                   | Check aliases, `context_sources`, the host's `supportedTools`, and paid-source approval.                 |
-| Target schema mismatch                                  | Plan an explicit migration or rebuild of the target, and a fresh run.                                    |
-| Final check fails                                       | Inspect the retained stage findings and the authored check. The old target stays intact.                 |
-| Supplied regular state requires a checkpoint store      | Configure `checkpoint_store`, or supply `agentic.stateStore`.                                            |
-| `skills`, `execution`, or `publish` rejected            | Agentic models don't support these fields. Remove them; the output goes to the model's target.           |
+| Symptom                                                 | Check and next step                                                                                                                                  |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Agentic execution requires an agentic host`            | Pass `--agent-executor`, or set `agentic.host` in the library API.                                                                                   |
+| Model profile missing                                   | Match `llm.profile` to a role under `platform.models` in `dogsled.yml`.                                                                              |
+| Input or output limit exceeded                          | Select less work upstream. Don't truncate a group or advance past omitted rows.                                                                      |
+| `spend_cap_reached`                                     | Raise the cap and resume. Dogsled keeps saved answers and doesn't repeat them.                                                                       |
+| `estimate_exceeds_cap`                                  | The first step's input alone is over the cap. Raise the cap or select fewer rows.                                                                    |
+| `pricing_unknown`                                       | Dogsled has no built-in price for the model. Use `limits.tokens` as the cap instead.                                                                 |
+| Assignment failed after N attempts                      | Read the error kind and code in the message, fix the cause, and then follow the printed hint.                                                        |
+| `too_many_failed_rows`                                  | Fix the cause and resume with `--agent-retry-failed`, which restarts the count, or raise `limits.max_failed_rows` (`"100%"` accepts all) and resume. |
+| `auth` error `auth_failed` from the reference executors | Fix the profile's API key, and then resume with `--agent-resume --agent-retry-failed`.                                                               |
+| `run_in_progress`                                       | Another process is running this ID. Wait for it or stop it, and then resume.                                                                         |
+| `run_not_found`                                         | No run with this ID is saved. Check the ID, or run without `--agent-resume`.                                                                         |
+| `source_access_denied`                                  | The executor kept requesting a source or operation that the step doesn't allow. Check `context_sources`.                                             |
+| `too_many_rows`, `row_too_large`, `batch_too_large`     | The message names the input and the limit. Select fewer rows, or use an incremental input.                                                           |
+| `cursor_tie_too_large`                                  | Use a cursor field with more distinct values, such as a more precise timestamp or an ID.                                                             |
+| `more rows are waiting`                                 | An incremental run processed one batch. Run the model again for the next batch.                                                                      |
+| Checkpoint conflict (`definition_changed`)              | Restore the matching definition and settings, or start a new run for the new definition.                                                             |
+| Cursor busy or active owner                             | Wait for the owner or resume its run. A fresh start can't take a live lease.                                                                         |
+| Old run must resume                                     | Resume the old run to reconcile its prepared or confirmed publication before another batch starts.                                                   |
+| Source or tool denied                                   | Check aliases, `context_sources`, the host's `supportedTools`, and paid-source approval.                                                             |
+| Target schema mismatch                                  | Plan an explicit migration or rebuild of the target, and a fresh run.                                                                                |
+| Final check fails                                       | Inspect the retained stage findings and the authored check. The old target stays intact.                                                             |
+| Supplied regular state requires a checkpoint store      | Configure `checkpoint_store`, or supply `agentic.stateStore`.                                                                                        |
+| `skills`, `execution`, or `publish` rejected            | Agentic models don't support these fields. Remove them; the output goes to the model's target.                                                       |
 
 Keep raw provider errors and source responses out of public logs. For custom hosts,
 trusted diagnostic causes can contain private data, so remove sensitive details before

@@ -587,7 +587,7 @@ export function applyParsedCommand(
   }
   if (command.expected_revision !== state.revision || state.status !== 'running') conflict();
   if (command.type === 'complete') {
-    if (!isAgenticRunSettled(state)) conflict();
+    if (!isAgenticRunSettled(state)) conflict(); // Terminal work too: the coordinator stops runs.
     if (now >= deadlineTime(agenticDeadlineAt(state))) {
       throw agenticDeadlinePassed('before the run completed');
     }

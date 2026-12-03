@@ -591,3 +591,199 @@ describe('checkpoints of runs with failed rows', () => {
     expect(AgenticRunSnapshotSchema.safeParse(open).success).toBe(false);
   });
 });
+
+const badRequest = (request: AgentExecutorRequest) =>
+  failed(request, { kind: 'provider', code: 'bad_request', retryable: false });
+
+describe.each([
+  ['one command at a time', false],
+  ['group commit', true],
+])('the failure limits (%s)', { timeout: 60_000 }, (_name, groups) => {
+  it('can be resumed after a stop that counted used-up attempts, with an explicit retry', async () => {
+    const f = setup(20, groups, 1);
+    f.host.executeAgent = async (request) =>
+      failed(request, { kind: 'timeout', code: 'deadline', retryable: true });
+    const stopped = await f.run().catch((caught: unknown) => caught as Error);
+    expect(stopped).toMatchObject({ reason: 'too_many_failed_rows', detail: 'first_rows_failed' });
+    expect(stopped.message).toContain('--agent-retry-failed');
+    f.host.executeAgent = async (request) => succeeded(request);
+    // A plain resume counts the same failures, so it stops the same way.
+    await expect(f.resume()).rejects.toMatchObject({ detail: 'first_rows_failed' });
+    const result = await f.resume({ retryFailedAssignments: true });
+    expect(result.failures.rows).toBe(5);
+    expect(result.processedKeys).toHaveLength(15);
+  });
+
+  it('can be resumed after a stop by allowing every row with max_failed_rows', async () => {
+    const f = setup(20, groups, 1);
+    f.host.executeAgent = async (request) => badRequest(request);
+    await expect(f.run()).rejects.toMatchObject({ reason: 'too_many_failed_rows' });
+    f.model.limits.max_failed_rows = '100%';
+    f.host.executeAgent = async (request) => succeeded(request);
+    const result = await f.resume();
+    expect(result.failures.rows).toBe(5);
+    expect(result.processedKeys).toHaveLength(15);
+  });
+
+  it('does not count attempts cut off by a crash toward the limits', async () => {
+    const f = setup(20, groups, 8);
+    f.host.executeAgent = async (request) => {
+      if (pair(request) === 'p0') {
+        await delay(5);
+        throw new Error('Synthetic executor failure');
+      }
+      await delay(1_000, undefined, { signal: request.signal }).catch(() => undefined);
+      return succeeded(request);
+    };
+    await expect(f.run({ maxAttempts: 1 })).rejects.toBeInstanceOf(AgenticHostError);
+    const cut = f.stateStore.state().work.filter((work) => work.attempts.length).length;
+    expect(cut).toBeGreaterThanOrEqual(5);
+    f.host.executeAgent = async (request) => succeeded(request);
+    const result = await f.resume({ maxAttempts: 1 });
+    expect(result.failures.reasons).toEqual([
+      { step_id: 'assess', kind: 'internal', code: 'interrupted', count: cut },
+    ]);
+    expect(result.processedKeys).toHaveLength(20 - cut);
+  });
+
+  it('stops a step of fewer than five rows when all of them fail', async () => {
+    const f = setup(3, groups);
+    f.host.executeAgent = async (request) => badRequest(request);
+    await expect(f.run()).rejects.toMatchObject({
+      reason: 'too_many_failed_rows',
+      detail: 'all_rows_failed',
+    });
+    const allowed = setup(3, groups);
+    allowed.model.limits.max_failed_rows = '100%';
+    allowed.host.executeAgent = async (request) => badRequest(request);
+    expect((await allowed.run()).failures.rows).toBe(3);
+  });
+
+  it('stops a reduce step whose only group fails', async () => {
+    const w = benchmarkWorkload(5, 'plan', 1000);
+    const succeed = w.host.executeAgent;
+    w.host.executeAgent = async (request) =>
+      request.assignment.step_id === 'review' ? badRequest(request) : succeed(request);
+    await expect(
+      executeAgenticRun(
+        w.host,
+        { ...w.context(), resolved: resolveAgenticModel(w.model, w.host) },
+        {
+          projectDirectory: '/not-used',
+          stateStore: memoryStore(groups),
+          run: { id: 'one-group', mode: 'start' },
+        }
+      )
+    ).rejects.toMatchObject({ detail: 'all_rows_failed' });
+  });
+
+  it('stops the run for a refused source request, which points at configuration', async () => {
+    const f = setup(4, groups);
+    f.host.executeAgent = async (request) =>
+      pair(request) === 'p1'
+        ? failed(request, { kind: 'validation', code: 'source_access_denied', retryable: false })
+        : succeeded(request);
+    await expect(f.run()).rejects.toBeInstanceOf(AgenticAssignmentError);
+  });
+});
+
+describe.each([
+  ['one command at a time', false],
+  ['group commit', true],
+])(
+  'a plan whose later step needs what a failed row would have said (%s)',
+  { timeout: 60_000 },
+  (_name, groups) => {
+    it('drops every group of the later step: classify each row, then summarise each class', async () => {
+      const p = plan(groups);
+      // The source has no class: the first step's answer gives it.
+      p.host.inputs.undecided_pairs = [
+        { name: 'pair_id', type: 'string', nullable: false },
+        { name: 'evidence', type: 'string', nullable: false },
+      ];
+      p.host.prepare = async () =>
+        Array.from({ length: 8 }, (_, index) => ({ pair_id: `p${index}`, evidence: 'e' }));
+      p.host.executeAgent = async (request) => {
+        const keys = request.assignment.processed_keys as { pair_id: string }[];
+        if (request.assignment.step_id === 'assess' && keys[0]!.pair_id === 'p5') {
+          return badRequest(request);
+        }
+        return {
+          ...succeeded(request),
+          rows: keys.map(({ pair_id }) => ({
+            pair_id,
+            cluster_id: `c${Math.floor(Number(pair_id.slice(1)) / 4)}`,
+            assessment: 'ok',
+            _dogsled_evidence: null,
+            _dogsled_confidence: null,
+            _dogsled_reason: null,
+          })),
+        };
+      };
+      const result = await executeAgenticRun(p.host, p.context(), p.options);
+      expect(
+        p.stateStore.state().work.filter((work) => work.assignment.step_id === 'review')
+      ).toEqual([]);
+      expect(result.processedKeys).toEqual([]);
+      expect(result.failures.rows).toBe(8);
+      expect(result.failures.reasons).toEqual([
+        { step_id: 'review', kind: 'validation', code: 'upstream_failed', count: 7 },
+        { step_id: 'assess', kind: 'provider', code: 'bad_request', count: 1 },
+      ]);
+    });
+
+    it('reports no failed rows when only a step after the output step failed', async () => {
+      const p = plan(groups);
+      p.model.output.from = 'assess';
+      const succeed = p.host.executeAgent;
+      p.host.executeAgent = async (request) =>
+        request.assignment.step_id === 'review' && request.assignment.group_key.cluster_id === 'c1'
+          ? badRequest(request)
+          : succeed(request);
+      const result = await executeAgenticRun(p.host, p.context(), p.options);
+      expect(result.processedKeys).toHaveLength(8);
+      expect(result.failures.rows).toBe(0);
+    });
+
+    it('keeps work a later step read left out, even if the host now calls its failure run-level', async () => {
+      const p = plan(groups);
+      const succeed = p.host.executeAgent;
+      p.host.executeAgent = async (request) => {
+        if (request.assignment.step_id === 'review') throw new Error('Synthetic executor failure');
+        return request.assignment.group_key.pair_id === 'p5'
+          ? failed(request, { kind: 'provider', code: 'odd_reply', retryable: false })
+          : succeed(request);
+      };
+      await expect(executeAgenticRun(p.host, p.context(), p.options)).rejects.toBeInstanceOf(
+        AgenticHostError
+      );
+      p.host.executeAgent = succeed;
+      p.host.isRunFailure = (error) => error.code === 'odd_reply';
+      const result = await executeAgenticRun(p.host, p.context(), {
+        ...p.options,
+        run: { id: 'plan-rows', mode: 'resume' },
+      });
+      expect(result.failures.rows).toBe(4);
+    });
+  }
+);
+
+describe('one command at a time and group commit', () => {
+  it('stop at the same row with the same message', { timeout: 60_000 }, async () => {
+    const stop = async (groups: boolean) => {
+      const f = setup(20, groups, 1);
+      f.host.executeAgent = async (request) =>
+        pair(request) === 'p0' ? succeeded(request) : badRequest(request);
+      const error = await f.run().catch((caught: unknown) => caught as Error);
+      const finished = f.stateStore
+        .state()
+        .work.filter((work) => work.attempts.some((attempt) => attempt.outcome))
+        .map((work) => work.assignment.group_key.pair_id);
+      return { message: error.message, finished };
+    };
+    const single = await stop(false);
+    const grouped = await stop(true);
+    expect(single.message).toContain('too_many_failed_rows');
+    expect(grouped).toEqual(single);
+  });
+});
