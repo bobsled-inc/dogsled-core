@@ -45,6 +45,29 @@ describe('RateLimiter', () => {
     vi.restoreAllMocks();
   });
 
+  it('sends 100 requests at once and then 50 per second without rate_limit', async () => {
+    vi.useFakeTimers();
+    try {
+      const limiter = new RateLimiter();
+      let acquired = 0;
+      const requests = Array.from({ length: 101 }, () =>
+        limiter.acquire().then(() => {
+          acquired += 1;
+        })
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(acquired).toBe(100);
+      await vi.advanceTimersByTimeAsync(19);
+      expect(acquired).toBe(100);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(acquired).toBe(101);
+      await Promise.all(requests);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('acquires tokens without delay when burst available', async () => {
     const limiter = new RateLimiter({ requestsPerSecond: 100, burst: 10 });
     const start = Date.now();

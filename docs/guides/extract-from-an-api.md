@@ -65,6 +65,14 @@ sends a request. List every variable that the integration reads in `auth_env_var
 token stays out of your files, and Dogsled keeps it out of its output, logs, and state
 files.
 
+`rate_limit` caps how fast the integration sends requests: `requests_per_second` is the
+steady rate, and `burst` is the most requests that it sends at once after a quiet
+period. Without `rate_limit`, an HTTP integration sends up to 50 requests per second,
+with bursts of up to 100. Set a lower rate for an API that documents a lower limit. When
+the API answers HTTP 429, Dogsled waits as long as its `Retry-After` header asks and
+sends the request again. For more information, see
+[Timeouts and retries](#timeouts-and-retries).
+
 ## Describe a resource
 
 A resource is one endpoint that becomes one table. The `tickets` resource reads

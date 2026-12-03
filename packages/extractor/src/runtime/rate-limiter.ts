@@ -44,11 +44,12 @@ export interface RateLimiterOptions {
 
 /**
  * Defaults of a request that changes data. A read uses `READ_RETRY_ON` and
- * `READ_MAX_RETRIES` where the options set none.
+ * `READ_MAX_RETRIES` where the options set none. An integration without
+ * `rate_limit` sends up to 50 requests per second, with bursts of up to 100.
  */
 export const DEFAULT_RATE_LIMIT: RateLimiterOptions = {
-  requestsPerSecond: 10,
-  burst: 20,
+  requestsPerSecond: 50,
+  burst: 100,
   retryOn: [429, 503],
   ...DEFAULT_RETRY_BACKOFF,
 };

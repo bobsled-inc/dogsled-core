@@ -20,7 +20,7 @@ Before writing YAML, collect:
 - **Base URL**: The API's HTTPS origin (e.g., `https://api.example.com`) -- no path segments
 - **Auth mechanism**: Which auth type applies: `bearer_token`, `basic`, `api_key`, `oauth_client_credentials`, `none`
 - **Pagination strategy**: How the API paginates: `link_header`, `cursor`, `offset`, `page_number`, `next_url`, `none`
-- **Rate limits**: Documented rate limits (default: 10 req/s, burst 20)
+- **Rate limits**: Documented rate limits (default: 50 req/s, burst 100)
 - **Target endpoints**: Which API endpoints to extract from
 - **Response format**: Where records live in the JSON response (JSONPath)
 
