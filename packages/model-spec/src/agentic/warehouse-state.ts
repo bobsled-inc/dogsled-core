@@ -7,7 +7,11 @@ import {
   type ResolveRunnerOptions,
 } from '@bobsled-inc/connections';
 import { caseName, quoteIdentifier } from '../compiler/dialect.js';
-import { atomicPublication, sqlPublicationDb } from './sql-publication-storage.js';
+import {
+  atomicPublication,
+  ensureWarehouseSchema,
+  sqlPublicationDb,
+} from './sql-publication-storage.js';
 import { openLimitedRunner } from './warehouse-statement-limit.js';
 import {
   publicationLiteral,
@@ -87,8 +91,9 @@ export function createWarehouseCheckpointStore(
           ? 'unix_millis(current_timestamp())'
           : 'CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)';
   const lit = (value: string | number) => publicationLiteral(value, sqlDialect);
+  const knownDatasets = new Set<string>();
   return {
-    cursors: createWarehouseAgenticCursorStore(integration, options),
+    cursors: createWarehouseAgenticCursorStore(integration, options, knownDatasets),
     limits,
     async acquire(rawKey) {
       throwIfCancelled(options.signal);
@@ -152,7 +157,7 @@ export function createWarehouseCheckpointStore(
       };
       let timer: ReturnType<typeof setInterval> | undefined;
       try {
-        await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+        await ensureWarehouseSchema(db, namespace, sqlDialect, knownDatasets);
         await db.run(
           `CREATE TABLE IF NOT EXISTS ${control}${suffix} AS SELECT CAST('' AS ${textType}) AS ${q('owner')}, CAST(0 AS ${intType}) AS ${q('expires')}, CAST('' AS ${textType}) AS ${q('token')}, CAST('' AS ${textType}) AS ${q('snapshot')}`
         );
@@ -393,6 +398,7 @@ export function createWarehouseCheckpointStore(
             }),
         };
       } catch (error) {
+        knownDatasets.delete(namespace);
         if (timer) clearInterval(timer);
         await runner.close?.();
         throw error;

@@ -32,14 +32,17 @@ export function postgresIntegration(): PostgresIntegration {
   };
 }
 
-/** The opt-in cloud suites' integration when it is a Snowflake one. They also accept BigQuery
- * and Databricks, which the row store does not support yet. */
+export async function readCheckpointIntegration(path: string): Promise<IntegrationFile> {
+  return IntegrationFileSchema.parse(
+    await interpolateSecrets(parse(await readFile(path, 'utf8')), new EnvSecretResolver())
+  );
+}
+
+/** The opt-in cloud suites' integration when it is a Snowflake one. */
 export async function snowflakeIntegration(): Promise<SnowflakeIntegration | undefined> {
   const path = process.env.DOGSLED_MODEL_SPEC_CHECKPOINT_INTEGRATION;
   if (!path || !process.env.DOGSLED_MODEL_SPEC_CHECKPOINT_SCHEMA) return undefined;
-  const integration: IntegrationFile = IntegrationFileSchema.parse(
-    await interpolateSecrets(parse(await readFile(path, 'utf8')), new EnvSecretResolver())
-  );
+  const integration = await readCheckpointIntegration(path);
   return integration.source_type === 'snowflake' ? integration : undefined;
 }
 

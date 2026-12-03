@@ -45,18 +45,48 @@ export function sqlPublicationDb(
 }
 export type PublicationDb = ReturnType<typeof sqlPublicationDb>;
 export type PublicationNames = ReturnType<typeof publicationNames>;
+
+/** BigQuery checks dataset creation permission even when CREATE SCHEMA would be a no-op. */
+export async function ensureWarehouseSchema(
+  db: PublicationDb,
+  namespace: string,
+  dialect: PublicationDialect,
+  knownDatasets?: Set<string>
+): Promise<void> {
+  if (dialect !== 'bigquery') {
+    await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+    return;
+  }
+  if (knownDatasets?.has(namespace)) return;
+  try {
+    await db.query(`SELECT table_name FROM ${namespace}.INFORMATION_SCHEMA.TABLES LIMIT 1`);
+  } catch (error) {
+    if (!isMissingBigQueryDataset(error)) throw error;
+    await db.run(`CREATE SCHEMA IF NOT EXISTS ${namespace}`);
+  }
+  knownDatasets?.add(namespace);
+}
+
+function isMissingBigQueryDataset(error: unknown): boolean {
+  for (let depth = 0; depth < 8 && error instanceof Error; depth++, error = error.cause) {
+    if (/\bNot found: Dataset\s/i.test(error.message)) return true;
+  }
+  return false;
+}
+
 export async function initPublication(
   db: PublicationDb,
   names: PublicationNames,
-  dialect: PublicationDialect
+  dialect: PublicationDialect,
+  knownDatasets?: Set<string>
 ) {
   const text = publicationType('string', dialect);
   const integer = publicationType('integer', dialect);
   const q = (name: string) => quoteIdentifier(name, dialect);
   const suffix = publicationTableSuffix(dialect);
-  await db.run(`CREATE SCHEMA IF NOT EXISTS ${names.storageNamespace}`);
+  await ensureWarehouseSchema(db, names.storageNamespace, dialect, knownDatasets);
   if (names.storageNamespace !== names.namespace) {
-    await db.run(`CREATE SCHEMA IF NOT EXISTS ${names.namespace}`);
+    await ensureWarehouseSchema(db, names.namespace, dialect, knownDatasets);
   }
   // Atomic CTAS creates exactly one control row; warehouse PKs are not always enforced.
   await db.run(

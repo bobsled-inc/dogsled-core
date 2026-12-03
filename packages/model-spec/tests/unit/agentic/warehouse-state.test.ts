@@ -182,7 +182,7 @@ describe.each(checkpointIntegrations)(
         run: vi.fn(async () => {
           throw new SqlCancelledError();
         }),
-        query: vi.fn(),
+        query: vi.fn(async () => []),
         supportsBindings: true,
         close,
       });

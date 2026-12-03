@@ -6,6 +6,8 @@ Each section lists the changes that first shipped in that version. A version wit
 
 ## Unreleased
 
+- Agentic checkpoints, incremental cursors, and publication can use pre-created BigQuery datasets with dataset-scoped access. Dogsled checks dataset metadata before asking BigQuery to create a dataset.
+
 - A source token in a verified query now means the same in `dogsled vq` as in `dogsled model validate`, and Ossie export keeps queries that have parameters.
   - `dogsled vq` reads `{CONNECTION.SOURCE}`, where `CONNECTION` is the source's `connection` field, as `dogsled model validate`, `dogsled model compile --include-metadata` and Ossie export do. Before, it read the first part as the source's `integration`, so a source whose integration and connection differ had no token that both `dogsled vq` and `dogsled model validate` accepted. API sources that share a name with another source now work when you name them by connection. Before, `dogsled vq` could not find them.
   - A token that names the source's integration, such as `{jsonplaceholder.users}`, still runs when no other source shares the source's name. A run prints a `DOGSLED_VQ_INTEGRATION_SOURCE_TOKEN` warning on standard error for each such token, and the warning names the connection form. `dogsled model validate` still rejects the integration form.

@@ -794,14 +794,25 @@ chunks. Successful writes remove superseded chunks. Run tables don't expire
 automatically. Stop all owners before operator cleanup, and keep runs needed for
 resume or publication recovery.
 
-The checkpoint schema needs permissions to create schemas and tables and to run
-`SELECT`, `INSERT`, `UPDATE`, and `DELETE`. The built-in warehouse publisher also uses
+The checkpoint schema needs permissions to create tables and to run
+`SELECT`, `INSERT`, `UPDATE`, and `DELETE`. PostgreSQL, Snowflake, and Databricks also
+need permission to create the schema, even when it exists. The built-in warehouse publisher also uses
 this schema name for control, stage-manifest, receipt, staging-data, and processed-key
 tables. Publication tables stay in the output database or catalog and use its
 integration, so publication and its receipt can commit together. To keep checkpoints and
 publication tables in one physical schema, configure the checkpoint integration
 with the same database or catalog as the model output.
 Final output still uses the model's configured destination.
+
+For BigQuery, pre-create the checkpoint, publication, and output datasets in the location
+configured on their connections. Give each
+integration access to read table metadata and write tables in its datasets, and to
+run jobs in its project. Dogsled only requires `bigquery.datasets.create` when it
+needs to create a missing dataset.
+
+The BigQuery warehouse checkpoint store can surface table update rate limits or
+transaction aborts when several workers try to take over an expired lease or start
+incremental cursors concurrently.
 
 Without a configured checkpoint store, warehouse publication uses the target schema by
 default. DuckDB uses its separate `_dogsled_agentic_publication` schema. Hosts that

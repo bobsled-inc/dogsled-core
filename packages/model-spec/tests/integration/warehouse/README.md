@@ -59,6 +59,34 @@ Set `DOGSLED_MODEL_SPEC_CHECKPOINT_RUNNERS` to the absolute path of an ES module
 `CustomRunnerRegistry` as `customRunners`, and both this suite and the benchmark below connect
 through it. The module runs as test code, so point it only at code you trust.
 
+For BigQuery, impersonate a service account with job access to one project and
+write permissions on one pre-created test dataset. Set these variables before
+running either suite.
+
+- Set `DOGSLED_MODEL_SPEC_BIGQUERY_CHECKPOINT=1` and `DOGSLED_MODEL_SPEC_BIGQUERY_GUARD=1`
+  to enable the suites.
+- Set `BIGQUERY_PROJECT_ID`, `BIGQUERY_DATASET`, and `BIGQUERY_LOCATION` to the test dataset's
+  project, name, and location.
+- Set both `BIGQUERY_IMPERSONATE_SERVICE_ACCOUNT` and
+  `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` to the test service account's email.
+  Set both `BIGQUERY_IMPERSONATED_ADC_FILE` and `GOOGLE_APPLICATION_CREDENTIALS` to the
+  path of its impersonated ADC configuration.
+- Set `DOGSLED_MODEL_SPEC_CHECKPOINT_INTEGRATION` to the path of a BigQuery integration
+  YAML file with `adc` auth and the matching connection settings. Set
+  `DOGSLED_MODEL_SPEC_CHECKPOINT_SCHEMA` to the dataset name.
+- Set `DOGSLED_MODEL_SPEC_CHECKPOINT_RUNNERS` to the path of an ES module that exports a
+  `customRunners` registry with a `bigquery` factory for `adc` auth. Have the factory
+  use the impersonated credentials.
+
+The suite checks the runner's identity, uses randomly prefixed tables in the test dataset,
+and drops only those tables. It reports the expected legacy provider contention count
+separately so you can distinguish it from capability skips. Run conformance and the benchmark
+separately. To run the BigQuery warehouse conformance suite, use:
+
+```sh
+pnpm exec vitest run tests/integration/warehouse/bigquery-store-conformance.test.ts
+```
+
 `row-store-contention.bench.test.ts` measures statements per assignment, latency per statement
 and how header updates behave as runs are added. It runs with
 `CHECKPOINT_BENCHMARK=1`, on PostgreSQL with the settings below, on Snowflake with the same two
@@ -66,6 +94,9 @@ variables, on the emulator with Snowflake's timing with `CHECKPOINT_BENCHMARK_EM
 of them together. See the
 [benchmark](../../../docs/checkpoint-transport-benchmark.md#row-store-header-tables) and
 [group commit](../../../docs/agentic-group-commit.md#reproduce) for its settings.
+
+For the BigQuery baseline, use the same guarded connection and set
+`CHECKPOINT_BENCHMARK_STORE=warehouse` and `CHECKPOINT_BENCHMARK_GROUP_COMMIT=off`.
 
 `../agentic-row-limits.bench.test.ts` measures one run at the row store's limits, up to 10,000
 assignments: checkpoint cost, setup, completion, resume and peak memory. It runs the same way, and
@@ -119,7 +150,8 @@ For Snowflake, BigQuery, or Databricks, set:
 - `DOGSLED_MODEL_SPEC_CHECKPOINT_INTEGRATION`: external integration YAML path.
 - `DOGSLED_MODEL_SPEC_CHECKPOINT_SCHEMA`: dedicated schema name inside the integration's database or catalog.
 
-Then run `cloud-checkpoint-store.test.ts`. It creates and drops only the exact
+Then run `cloud-checkpoint-store.test.ts`. For BigQuery, also use the guarded settings
+in [Agentic store conformance](#agentic-store-conformance). The test creates and drops only the exact
 run tables for a random test execution. It does not drop the configured schema.
 Both settings are required when either is present. Keep credentials outside the
 repository. This test checks checkpoint durability and ownership with a fake

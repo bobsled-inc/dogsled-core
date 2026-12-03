@@ -403,7 +403,7 @@ for (const dialect of Object.keys(configs) as PublicationDialect[]) {
       const publisher = await createSqlAgenticPublisher(configs[dialect]);
       const controller = new AbortController();
       await publisher.preflight(db.context, controller.signal);
-      expect(db.runner.run).toHaveBeenCalledWith(expect.stringContaining('CREATE SCHEMA'), {
+      expect(db.runner.run).toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE'), {
         signal: controller.signal,
       });
       expect(db.runner.query).toHaveBeenCalledWith(

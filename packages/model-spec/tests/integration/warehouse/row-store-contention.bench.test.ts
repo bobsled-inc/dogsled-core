@@ -5,13 +5,19 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { resolveRunner, type IntegrationFile } from '@bobsled-inc/connections';
 import { snowflakeRowDialect } from '../../../src/agentic/warehouse-row-dialects.js';
 import { createWarehouseRowStore } from '../../../src/agentic/warehouse-row-state.js';
 import { caseName, quoteIdentifier } from '../../../src/compiler/dialect.js';
 import { runContention, type ContentionRunResult } from '../../support/row-store-contention-run.js';
 import type { ContentionWorkerOptions } from '../../support/row-store-contention-worker.js';
+import {
+  bigQueryCheckpointDataset,
+  bigQueryCheckpointEnabled,
+  scopeBigQueryCheckpointTables,
+  verifyBigQueryCheckpointIdentity,
+} from '../../support/bigquery-checkpoint-dataset.js';
 import {
   hostRunners,
   postgresIntegration,
@@ -46,10 +52,17 @@ if (settings.headerTables) {
 const worker = fileURLToPath(
   new URL('../../support/row-store-contention-worker.ts', import.meta.url)
 );
+const bigquery =
+  enabled && bigQueryCheckpointEnabled ? await bigQueryCheckpointDataset() : undefined;
+if (bigquery && (settings.store !== 'warehouse' || settings.groupCommit.includes(true))) {
+  throw new Error(
+    'The BigQuery warehouse benchmark requires the warehouse store and group commit off'
+  );
+}
 const snowflake = enabled ? await snowflakeIntegration() : undefined;
 const runners = enabled ? await hostRunners() : {};
 type Engine = {
-  engine: 'postgres' | 'snowflake' | 'emulator';
+  engine: 'postgres' | 'snowflake' | 'bigquery' | 'emulator';
   integration: () => IntegrationFile;
 };
 const engines: Engine[] = [
@@ -57,6 +70,7 @@ const engines: Engine[] = [
     ? [{ engine: 'postgres' as const, integration: postgresIntegration }]
     : []),
   ...(snowflake ? [{ engine: 'snowflake' as const, integration: () => snowflake }] : []),
+  ...(bigquery ? [{ engine: 'bigquery' as const, integration: () => bigquery.integration }] : []),
   // Snowflake's timing on the emulator, fitted to one real sample. A prediction, not a proof.
   ...(enabled && env.CHECKPOINT_BENCHMARK_EMULATOR === '1'
     ? [{ engine: 'emulator' as const, integration: () => ({}) as IntegrationFile }]
@@ -103,7 +117,11 @@ async function measure(engine: Engine, scenario: Scenario) {
     quoteIdentifier(caseName(name, integration.source_type), integration.source_type);
   const database = integration.source_type === 'snowflake' ? integration.connection.database : null;
   const prefix = env.DOGSLED_MODEL_SPEC_CHECKPOINT_SCHEMA ?? 'bench';
-  const schema = `${prefix}_contention_${randomUUID().replaceAll('-', '')}`;
+  const bigQueryScope =
+    engine.engine === 'bigquery' ? scopeBigQueryCheckpointTables(bigquery!) : undefined;
+  const schema = bigQueryScope
+    ? bigquery!.schema
+    : `${prefix}_contention_${randomUUID().replaceAll('-', '')}`;
   // PostgreSQL truncates a longer name, which could cut the random part off what gets dropped.
   if (engine.engine === 'postgres' && Buffer.byteLength(schema) > 63) {
     throw new Error('The schema prefix is too long for PostgreSQL');
@@ -113,12 +131,16 @@ async function measure(engine: Engine, scenario: Scenario) {
   const storeRunners = slow ? { customRunners: slow.customRunners } : runners;
   try {
     // Create the tables first, so that the runs measure work rather than setup.
-    const first = await createWarehouseRowStore(integration, { schema, ...storeRunners }).acquire({
-      scope: 'bench',
-      model: 'setup',
-      id: 'setup',
-    });
-    await first.release();
+    if (!bigQueryScope) {
+      const first = await createWarehouseRowStore(integration, { schema, ...storeRunners }).acquire(
+        {
+          scope: 'bench',
+          model: 'setup',
+          id: 'setup',
+        }
+      );
+      await first.release();
+    }
     const options = (index: number) => ({
       store: settings.store,
       schema,
@@ -142,11 +164,12 @@ async function measure(engine: Engine, scenario: Scenario) {
       const outputs = Array.from({ length: scenario.runs }, (_, index) =>
         join(directory, `${index}.json`)
       );
-      await Promise.all(
+      const exits = await Promise.allSettled(
         outputs.map(async (output, index) => {
           const workerOptions: ContentionWorkerOptions = {
             ...options(index),
-            engine: engine.engine as 'postgres' | 'snowflake',
+            engine: engine.engine as ContentionWorkerOptions['engine'],
+            ...(bigQueryScope ? { tablePrefix: bigQueryScope.prefix } : {}),
             ...(settings.headerTables ? { headerTables: settings.headerTables } : {}),
             startAt,
             output,
@@ -160,6 +183,7 @@ async function measure(engine: Engine, scenario: Scenario) {
           expect(code).toBe(0);
         })
       );
+      for (const exit of exits) if (exit.status === 'rejected') throw exit.reason;
       results = outputs.map(
         (output) => JSON.parse(readFileSync(output, 'utf8')) as ContentionRunResult
       );
@@ -174,11 +198,15 @@ async function measure(engine: Engine, scenario: Scenario) {
       Math.max(...results.map((result) => result.finishedAt)) -
       Math.min(...results.map((result) => result.startedAt));
     const assignments = scenario.runs * settings.assignments;
+    const calls = results.reduce((sum, result) => sum + result.calls.length, 0);
     const total = Object.values(statements).reduce((sum, kind) => sum + kind.count, 0);
     const header = statements.header_update;
     const commits = results.reduce((sum, result) => sum + result.commits, 0);
     return {
       elapsedMs: Math.round(elapsedMs),
+      calls,
+      callsPerMinute: round((calls * 60_000) / elapsedMs),
+      statementsPerCall: calls ? round(total / calls) : null,
       statementsPerAssignment: round(total / assignments),
       rowInsertsPerAssignment: round((statements.row_insert?.count ?? 0) / assignments),
       headerUpdatesPerAssignment: round((header?.count ?? 0) / assignments),
@@ -204,6 +232,8 @@ async function measure(engine: Engine, scenario: Scenario) {
     rmSync(directory, { recursive: true, force: true });
     if (emulator) {
       await emulator.close();
+    } else if (bigQueryScope) {
+      await bigQueryScope.cleanup();
     } else {
       const runner = await resolveRunner(integration, runners);
       try {
@@ -228,6 +258,7 @@ const label = (scenario: Scenario) =>
 // Opt-in measurement, not a regression gate. Real runs and a synthetic model call. On a real
 // engine each run has a process of its own.
 describe.skipIf(!engines.length)('row store contention', () => {
+  if (bigquery) beforeAll(() => verifyBigQueryCheckpointIdentity(bigquery), 120_000);
   for (const engine of engines) {
     it.each(scenarios.map((scenario) => [label(scenario), scenario] as const))(
       `${engine.engine}: %s`,
