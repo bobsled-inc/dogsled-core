@@ -1,6 +1,8 @@
 import {
   isCancellationError,
+  redactBigQueryAppendError,
   resolveRunner,
+  SqlCancelledError,
   type IntegrationFile,
   type ResolveRunnerOptions,
   type SqlQueryRunner,
@@ -117,6 +119,18 @@ export function limitRunner(
     ...(runner.query && {
       query: (...args: Parameters<SqlQueryRunner>) =>
         limit(args[2]?.signal, () => runner.query!(...args)),
+    }),
+    ...(runner.appendRows && {
+      appendRows: (...args: Parameters<NonNullable<SqlRunnerModule['appendRows']>>) =>
+        limit(args[2]?.signal, async () => {
+          try {
+            await runner.appendRows!(...args);
+          } catch (error) {
+            if (isCancellationError(error, args[2]?.signal)) throw new SqlCancelledError();
+            // A late failure also reaches onTimeout through the lease error's cause.
+            throw redactBigQueryAppendError(error, args[1].length);
+          }
+        }),
     }),
     ...(runner.close && {
       close: async () => {

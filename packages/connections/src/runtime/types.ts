@@ -73,6 +73,31 @@ export type SqlUnloader = (
   opts: UnloadOptions
 ) => Promise<UnloadResult>;
 
+export interface SqlAppendTarget {
+  project: string;
+  dataset: string;
+  table: string;
+}
+
+export interface SqlAppendRow {
+  /** Stable identity within the target table. Delivery can still be duplicated. */
+  id: string;
+  data: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Writes only to the supplied target after validating it. Send each id as the provider's
+ * insert ID and split submissions to fit request limits. Resolve only after all requests
+ * are acknowledged without row errors. Reject on any row error, including errors in
+ * a successful HTTP response. A failure or cancellation can leave some rows in the table.
+ * Keep row payloads out of errors and their causes.
+ */
+export type SqlAppendRows = (
+  target: SqlAppendTarget,
+  rows: readonly SqlAppendRow[],
+  options?: SqlExecOptions
+) => Promise<void>;
+
 /**
  * Concrete runner handed back to Model Spec. `close()` is optional — embedded
  * runners (DuckDB in-memory) may have nothing to clean up.
@@ -82,6 +107,8 @@ export interface SqlRunnerModule {
   dryRun?: SqlDryRunner;
   query?: SqlQueryRunner;
   streamQueryRows?: SqlStreamRowsRunner;
+  /** Optional streaming append capability, supported by the BigQuery runner. */
+  appendRows?: SqlAppendRows;
   unload?: SqlUnloader;
   supportsBindings?: boolean;
   close?: () => Promise<void>;

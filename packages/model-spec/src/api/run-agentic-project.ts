@@ -11,6 +11,7 @@ import {
   validateQueryTag,
 } from '@bobsled-inc/connections';
 import { buildSecretResolver } from '../integrations.js';
+import { createBigQueryCheckpointStore } from '../agentic/bigquery-checkpoint-store.js';
 import { createWarehouseCheckpointStore } from '../agentic/warehouse-state.js';
 import { createSqlAgenticPublisher } from '../agentic/sql-publisher.js';
 import { executeAgenticRun, formatAgenticError, resolveAgenticModel } from '../agentic/index.js';
@@ -317,34 +318,39 @@ export async function runAgenticProject(
         );
         const credentialsTokenCommand =
           options.credentialsTokenCommand ?? process.env['DOGSLED_CREDENTIALS_TOKEN_COMMAND'];
-        stateStore =
-          integration.source_type === 'duckdb'
-            ? configuredDuckDbStore(
-                project.cwd,
-                checkpointConfig,
-                integration,
-                await interpolateSecrets(context.integration.integration, secretResolver),
-                options.signal
-              )
-            : createWarehouseCheckpointStore(integration, {
-                schema: checkpointConfig.schema,
-                ...(checkpointConfig.database === undefined
-                  ? {}
-                  : { database: checkpointConfig.database }),
-                ...(checkpointConfig.lease_seconds === undefined
-                  ? {}
-                  : { leaseMs: checkpointConfig.lease_seconds * 1000 }),
-                ...(options.signal ? { signal: options.signal } : {}),
-                secretResolver,
-                customRunners: options.customRunners,
-                warehouse: options.warehouse,
-                queryTag: validateQueryTag(options.queryTag),
-                tokenProvider:
-                  options.tokenProvider ??
-                  (credentialsTokenCommand
-                    ? createTokenCommandProvider(credentialsTokenCommand)
-                    : undefined),
-              });
+        if (integration.source_type === 'duckdb') {
+          stateStore = configuredDuckDbStore(
+            project.cwd,
+            checkpointConfig,
+            integration,
+            await interpolateSecrets(context.integration.integration, secretResolver),
+            options.signal
+          );
+        } else {
+          const settings = {
+            schema: checkpointConfig.schema,
+            ...(checkpointConfig.database === undefined
+              ? {}
+              : { database: checkpointConfig.database }),
+            ...(checkpointConfig.lease_seconds === undefined
+              ? {}
+              : { leaseMs: checkpointConfig.lease_seconds * 1000 }),
+            ...(options.signal ? { signal: options.signal } : {}),
+            secretResolver,
+            customRunners: options.customRunners,
+            warehouse: options.warehouse,
+            queryTag: validateQueryTag(options.queryTag),
+            tokenProvider:
+              options.tokenProvider ??
+              (credentialsTokenCommand
+                ? createTokenCommandProvider(credentialsTokenCommand)
+                : undefined),
+          };
+          stateStore =
+            integration.source_type === 'bigquery'
+              ? createBigQueryCheckpointStore(integration, settings)
+              : createWarehouseCheckpointStore(integration, settings);
+        }
       }
       const persistence = {
         ...options.agentic,

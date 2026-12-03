@@ -6,6 +6,9 @@ Each section lists the changes that first shipped in that version. A version wit
 
 ## Unreleased
 
+- All BigQuery agentic checkpoint stores use a streaming append log with group commit. They hold 10,000 rows and 16 MiB per batch. Finished runs expire after 30 days by default. Finish unfinished warehouse-store runs on the previous Dogsled version before upgrading. An unfinished non-incremental run starts over and repeats paid calls. An unfinished incremental run can hold its cursor and cause `cursor_held_elsewhere` after the upgrade. Resume and finish it with the previous version to release the cursor. The append store carries completed incremental cursor values into its cursor table on first use.
+- BigQuery's built-in SQL runner reports affected row counts for DML from the completed job's `numDmlAffectedRows` when available.
+
 - Agentic checkpoints, incremental cursors, and publication can use pre-created BigQuery datasets with dataset-scoped access. Dogsled checks dataset metadata before asking BigQuery to create a dataset.
 
 - A source token in a verified query now means the same in `dogsled vq` as in `dogsled model validate`, and Ossie export keeps queries that have parameters.

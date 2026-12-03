@@ -32,11 +32,14 @@ const maxAttempts = 32;
 /** The version of a first row whose carried record has not landed. Its empty record does not mean
  * "no progress": a crash here must lead back to the previous store, not to starting over. */
 const awaitingRecord = -1;
+export const AGENTIC_CURSOR_RECORD_LIMIT = 256 * 1024;
 
 /** A stored cursor record. An empty one is a key with no progress yet. */
 export function parseAgenticCursorRecord(raw: unknown): CursorRecord | null {
   if (raw === '') return null;
-  if (typeof raw !== 'string' || raw.length > 262144) throw new AgenticStateError('corrupt');
+  if (typeof raw !== 'string' || raw.length > AGENTIC_CURSOR_RECORD_LIMIT) {
+    throw new AgenticStateError('corrupt');
+  }
   try {
     return CursorRecordSchema.parse(JSON.parse(raw));
   } catch {

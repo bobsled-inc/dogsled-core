@@ -26,13 +26,21 @@ import type {
   UnloadOptions,
   UnloadResult,
 } from '../types.js';
+import { bigQueryAppendRows, type BigQueryStreamingDataset } from './bigquery-append.js';
 
 // ---------------------------------------------------------------------------
 // Structural driver interface — compiles without @google-cloud/bigquery
 // ---------------------------------------------------------------------------
 
 interface BigQueryJobLike {
-  getQueryResults(): Promise<[Record<string, unknown>[], ...unknown[]]>;
+  getQueryResults(): Promise<
+    [
+      Record<string, unknown>[],
+      unknown?,
+      { numDmlAffectedRows?: string | number | null }?,
+      ...unknown[],
+    ]
+  >;
   /**
    * Requests server-side cancellation of the running job — this is what stops
    * BigQuery burning slots after the caller aborts. `Job.cancel(): Promise<CancelResponse>`
@@ -62,6 +70,7 @@ interface BigQueryClientLike {
     dryRun?: boolean;
     useQueryCache?: boolean;
   }): Promise<[BigQueryJobLike, ...unknown[]]>;
+  dataset?: BigQueryStreamingDataset;
 }
 
 // ---------------------------------------------------------------------------
@@ -238,19 +247,20 @@ export async function buildBigQueryRunner(
   // create-then-abort race (abort landing between the pre-flight guard and the
   // job handle existing) without a hand-rolled re-check.
   const run = async (sql: string, options?: SqlExecOptions): Promise<SqlRunResult> => {
-    const job = await runCancellable(options?.signal, async (register) => {
+    const rc = await runCancellable(options?.signal, async (register) => {
       const [created] = await authRetry(
         () => client.createQueryJob({ query: sql, location, ...jobLimit }),
         options?.signal
       );
       register(() => cancelBigQueryJob(created));
-      await authRetry(() => created.getQueryResults(), options?.signal);
-      return created;
+      const [, , completed] = await authRetry(() => created.getQueryResults(), options?.signal);
+      return (
+        completed?.numDmlAffectedRows ?? created.metadata?.statistics?.query?.numDmlAffectedRows
+      );
     });
-    const rc = job.metadata?.statistics?.query?.numDmlAffectedRows;
-    if (rc !== undefined) {
-      const n = parseInt(rc, 10);
-      if (Number.isFinite(n)) return { rowCount: n };
+    if (typeof rc === 'number' || (typeof rc === 'string' && /^\d+$/.test(rc))) {
+      const n = Number(rc);
+      if (Number.isSafeInteger(n) && n >= 0) return { rowCount: n };
     }
     return {};
   };
@@ -333,5 +343,21 @@ export async function buildBigQueryRunner(
     };
   };
 
-  return { run, dryRun, query, unload, supportsBindings: true, close };
+  const appendRows =
+    client.dataset &&
+    bigQueryAppendRows(
+      client.dataset.bind(client),
+      (project) => project === projectId || (connection.project_ids?.includes(project) ?? false),
+      authRetry
+    );
+
+  return {
+    run,
+    dryRun,
+    query,
+    unload,
+    supportsBindings: true,
+    close,
+    ...(appendRows && { appendRows }),
+  };
 }

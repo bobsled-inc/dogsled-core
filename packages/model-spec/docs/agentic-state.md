@@ -691,8 +691,9 @@ checkpoint and cursor storage.
 Publication staging tables and receipts still use the output target's catalog and
 the configured checkpoint schema, so output changes and receipts commit atomically.
 A checkpoint database override doesn't redirect output or publication metadata.
-For BigQuery, set one `connection.project_id` on the integration. Keep credentials in
-the integration's secret mechanism.
+For BigQuery, set one `connection.project_id` on the integration. The configured
+store uses the [BigQuery append log](#bigquery-append-log). Keep credentials in the
+integration's secret mechanism.
 
 The CLI resolves this store automatically. Library callers can use the same
 configuration or supply an `AgenticStateStore`. An unknown checkpoint integration is an
@@ -810,8 +811,8 @@ integration access to read table metadata and write tables in its datasets, and 
 run jobs in its project. Dogsled only requires `bigquery.datasets.create` when it
 needs to create a missing dataset.
 
-The BigQuery warehouse checkpoint store can surface table update rate limits or
-transaction aborts when several workers try to take over an expired lease or start
+The legacy BigQuery warehouse checkpoint store can surface table update rate limits
+or transaction aborts when several workers try to take over an expired lease or start
 incremental cursors concurrently.
 
 Without a configured checkpoint store, warehouse publication uses the target schema by
@@ -823,8 +824,94 @@ Finish existing runs before you upgrade or change this schema. Start a fresh run
 after the change. Dogsled doesn't move or delete existing publication tables. Keep old
 receipts and stages until no run needs them for recovery. The run identity includes
 configured schema changes, so they can't silently redirect a resumed run.
-Caller-supplied SQL runners must preserve transaction connection identity and must
-not replay writes after an ambiguous transport failure.
+Caller-supplied SQL runners must preserve transaction connection identity and
+leave ambiguous writes for the state store to recover.
+
+### BigQuery append log
+
+Every configured BigQuery checkpoint store uses the append log. It uses shared tables
+in the configured dataset. The log table
+`__dogsled_bq_checkpoint_log` clusters immutable rows by run generation.
+The run key picks one of 32 header shards. Each shard stores leases and has a guard
+table that serializes first placement. The `__dogsled_bq_checkpoint_cursors`
+table stores incremental cursor records and updates them by compare-and-swap.
+
+A save uses the same content-addressed definition, input, assignment, and attempt
+rows as the [warehouse row store](#warehouse-row-store). It sends the changed rows
+with `tabledata.insertAll`, then appends the commit with its parent, revision, epoch,
+summary, and head. Row IDs include the run generation. The store tolerates
+identical duplicates and checks the content it reads. The built-in runner splits
+streaming requests at 500 rows or before their encoded size reaches 8 MB.
+
+Claiming a lease raises its epoch. A takeover records the previous checkpoint
+with the new epoch, which makes a late commit from the prior owner lose its place
+in the chain. Renewal runs every third of the lease. After a commit, the store checks
+the owner, epoch, and lease against BigQuery's clock in one header read. It renews
+and checks again if less than a third of the lease remains. The first save of a
+session also checks that the commit is visible. An ambiguous commit reply requires
+an epoch increase before reading again. The store records the first acknowledged
+checkpoint in the header, so a previously saved run with missing history reports
+`corrupt`. On resume the store follows the highest epoch at each step of the chain.
+
+Keep the log table as long as its header tables exist. Dropping, truncating, or
+recreating the log can discard checkpoint history. If the store reports missing
+commit history, restore the log before resuming the run.
+
+Group commit saves waiting starts and finishes together. Each paid call starts
+after its start is durable. A stopped run can repeat up to the number of calls
+in flight, including calls that returned before their finishes were saved. With
+eight slots, that means at most eight repeated calls. A batch can hold 10,000
+rows and 16 MiB. A complete checkpoint can hold 128 MiB.
+
+A live benchmark used 100 synthetic assignments per run, group commit, instant model calls,
+and eight calls in flight per run. It completed every run in both samples:
+
+| Concurrent runs | Calls per minute, total | Calls per minute, per run | Statement errors and retries |
+| --------------: | ----------------------: | ------------------------: | ---------------------------: |
+|              16 |                   2,272 |                       142 |                        2 / 2 |
+|              32 |                   3,075 |                        96 |                      28 / 28 |
+
+Use 16 concurrent runs per dataset as a conservative starting limit. The 32-run sample
+completed, but its higher retry count shows more BigQuery contention. Benchmark your
+project before raising the limit; quotas and query load vary by project and location.
+
+The store uses SQL to check lease expiry against BigQuery's clock. A live probe read the
+header immediately after 12 DML updates with `tabledata.list` in all 12 trials (420 ms
+median, compared with 1,070 ms for a query). The store keeps the SQL read because the
+table-data API can't evaluate lease expiry on BigQuery's clock in that same read.
+
+BigQuery bills query jobs by bytes processed, with a 10 MB minimum per query and per
+referenced table. Streaming inserts are billed by inserted rows, with a 1 KB minimum per
+row. For more information, see [BigQuery pricing](https://cloud.google.com/bigquery/pricing).
+
+For an existing dataset, grant `bigquery.tables.create`, `bigquery.tables.updateData`,
+`bigquery.tables.getData`, `bigquery.tables.get`, and `bigquery.tables.list`.
+Also grant `bigquery.jobs.create` in the project that runs the SQL jobs.
+`bigquery.datasets.create` is needed only if Dogsled creates a missing dataset.
+Library hosts can call `createBigQueryCheckpointStore` and supply a runner with
+the optional `appendRows` method. The method receives a target, rows with stable
+insert IDs, and optional cancellation. Validate the target and write only to that
+target. Send the IDs as `insertId` and split requests to fit BigQuery's limits.
+Resolve only after every request is acknowledged. Reject a response with any
+per-row insert errors, including errors in an HTTP 200 response. Keep row payloads
+out of the returned error and its causes.
+
+After a successful lease claim, the store can sweep the header shard in the background,
+at most once a day per store instance. It checks up to 32 runs and removes finished runs
+after 30 days by default. The older store kept these runs. The sweep keeps live owners,
+runs that still need recovery, and the run being opened. It waits at least two hours
+after the last lease activity so streamed rows can leave the buffer. The deletion
+transaction rechecks the epoch and lease. A failed cleanup does not stop the run.
+
+Finish unfinished runs with the previous Dogsled version before upgrading. After
+the upgrade, an unfinished non-incremental run starts over and repeats paid calls.
+An incremental run whose last legacy run still owns the cursor reports
+`cursor_held_elsewhere`. To recover, use the previous Dogsled version to resume and
+finish that run, then upgrade. The first use of each incremental key carries
+completed values from `__dogsled_cursors` in the same dataset.
+
+For BigQuery DML, the built-in runner's `run()` method reports `rowCount` from the
+completed job's `numDmlAffectedRows` when available.
 
 Cloud support needs live verification for each configured integration. The
 credentialed test is `tests/integration/warehouse/cloud-checkpoint-store.test.ts`.

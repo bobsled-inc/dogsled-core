@@ -235,7 +235,17 @@ export async function insertAgenticRows(
  * read can stop or extend its lease.
  */
 export async function readAgenticWrites(
-  { db, dialect, table, hash }: AgenticRunRows,
+  {
+    db,
+    dialect,
+    table,
+    hash,
+  }: Omit<AgenticRunRows, 'db' | 'dialect'> & {
+    db: {
+      query(sql: string, params?: readonly SqlParamValue[]): Promise<Record<string, unknown>[]>;
+    };
+    dialect: Pick<AgenticRowDialect, 'identifier' | 'bind'>;
+  },
   head: string,
   revision: number,
   sweepOrphans: boolean,
