@@ -62,8 +62,8 @@ auth: # Required (see Auth Types)
   type: bearer_token
   token_env: GITHUB_READ_TOKEN
 rate_limit: # Optional (defaults shown)
-  requests_per_second: 10
-  burst: 20
+  requests_per_second: 50
+  burst: 100
   retry_on: [429, 503]
   max_retries: 3
   backoff: exponential # exponential | fixed
