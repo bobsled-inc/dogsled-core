@@ -39,6 +39,18 @@ export const RateLimitConfigSchema = z
   })
   .strict();
 
+/** The highest `rate_limit.max_in_flight` that an HTTP transport accepts. */
+export const MAX_PAGE_REQUESTS_IN_FLIGHT = 16;
+
+/**
+ * An HTTP transport can also let one `offset` or `page_number` listing keep
+ * up to `max_in_flight` page requests running. The rate limit still applies
+ * to every request.
+ */
+export const HttpRateLimitConfigSchema = RateLimitConfigSchema.extend({
+  max_in_flight: z.number().int().min(1).max(MAX_PAGE_REQUESTS_IN_FLIGHT).optional(),
+}).strict();
+
 export const HttpTransportSchema = z
   .object({
     type: z.literal('http'),
@@ -50,7 +62,7 @@ export const HttpTransportSchema = z
     auth: AuthSchema.optional(),
     timeout_ms: z.number().int().positive().optional(),
     retry: RetryConfigSchema.optional(),
-    rate_limit: RateLimitConfigSchema.optional(),
+    rate_limit: HttpRateLimitConfigSchema.optional(),
   })
   .strict();
 

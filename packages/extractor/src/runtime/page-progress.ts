@@ -1,5 +1,7 @@
 import { ExtractorPaginationError } from './errors.js';
 
+import type { FetchedPage, PageResult } from './pagination.js';
+
 export type WarnFn = (message: string) => Promise<void>;
 
 const EMPTY_PAGE_LIMIT = 10_000;
@@ -81,6 +83,71 @@ export function createOffsetProgress(probeAfterFirstPage: boolean): OffsetProgre
       longestPage = Math.max(longestPage, served);
       return served > 0 && !shorterThanEarlier;
     },
+  };
+}
+
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+interface PendingPage<TRequest, TResponse> {
+  request: TRequest;
+  controller: AbortController;
+  result: Promise<Settled<TResponse>>;
+}
+
+/**
+ * Page requests sent ahead of the page that the listing reads next, read back
+ * in the order they were sent. A response that arrives early waits for the
+ * ones before it. `cancel()` aborts the requests that are still pending and
+ * drops their results, failures included, because the listing never reads them.
+ */
+export class PageWindow<TRequest, TResponse> {
+  private readonly pending: Array<PendingPage<TRequest, TResponse>> = [];
+
+  constructor(
+    private readonly send: (request: TRequest, signal: AbortSignal) => Promise<TResponse>
+  ) {}
+
+  /** Requests sent and not yet read, including responses that wait their turn. */
+  get size(): number {
+    return this.pending.length;
+  }
+
+  add(request: TRequest): void {
+    const controller = new AbortController();
+    let response: Promise<TResponse>;
+    try {
+      response = this.send(request, controller.signal);
+    } catch (error) {
+      response = Promise.reject(error);
+    }
+    const result = response.then(
+      (value): Settled<TResponse> => ({ ok: true, value }),
+      (error: unknown): Settled<TResponse> => ({ ok: false, error })
+    );
+    this.pending.push({ request, controller, result });
+  }
+
+  /** Wait for the oldest request and remove it. Throws the error that it failed with. */
+  async next(): Promise<{ request: TRequest; response: TResponse }> {
+    const oldest = this.pending.shift();
+    if (!oldest) throw new Error('No page request is pending.');
+    const settled = await oldest.result;
+    if (!settled.ok) throw settled.error;
+    return { request: oldest.request, response: settled.value };
+  }
+
+  cancel(): void {
+    for (const page of this.pending.splice(0)) page.controller.abort();
+  }
+}
+
+export function pageOf(response: FetchedPage, records?: unknown[]): PageResult {
+  return {
+    data: response.data,
+    headers: response.headers,
+    status: response.status,
+    ...(records === undefined ? {} : { records }),
+    ...(response.input === undefined ? {} : { input: response.input }),
   };
 }
 

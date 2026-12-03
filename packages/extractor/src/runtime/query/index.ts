@@ -5,7 +5,7 @@ import { classifyMcpError, ExtractorConfigError, toExtractorMcpRuntimeError } fr
 import { McpExtractorClient } from '../mcp-client.js';
 import { RateLimiter } from '../rate-limiter.js';
 import { paginateMcpTool } from '../mcp-pagination.js';
-import { paginate } from '../pagination.js';
+import { pageRequestSignal, paginate } from '../pagination.js';
 import { extractRecords, mapOutput, withOutputContext } from '../response-mapper.js';
 import { buildApiIntegrationSpec } from '../api-integration-spec.js';
 import { compileQueryToMcpArgs } from './mcp-backend.js';
@@ -332,7 +332,7 @@ export async function queryResource<TRecord = Record<string, unknown>>(
     for await (const page of paginate(
       integration,
       httpResource,
-      async (queryParams, url) => {
+      async (queryParams, url, pageSignal) => {
         attemptedPageCount += 1;
         if (
           options.limit === undefined &&
@@ -355,7 +355,7 @@ export async function queryResource<TRecord = Record<string, unknown>>(
           headers:
             etagEligible && requestCount === 1 ? { 'If-None-Match': options.etag! } : undefined,
           allowStatus: etagEligible && requestCount === 1 ? [304] : undefined,
-          signal: options.signal,
+          signal: pageRequestSignal(options.signal, pageSignal),
           beforeRequestAttempt: options.beforeRequestAttempt,
         });
         const responseEtag =

@@ -27,7 +27,7 @@ import {
 import { emitLintAndDriftWarnings } from '../runtime/lint-report.js';
 import { McpExtractorClient } from '../runtime/mcp-client.js';
 import { paginateMcpTool } from '../runtime/mcp-pagination.js';
-import { paginate } from '../runtime/pagination.js';
+import { pageRequestSignal, paginate, type PageFetcher } from '../runtime/pagination.js';
 import { RecordFilterTracker } from '../runtime/record-filters.js';
 import { logRequestRetry } from '../runtime/retry-diagnostics.js';
 import {
@@ -238,16 +238,12 @@ export async function extractResource({
     }
     const httpClient = client as ExtractorClient;
     const resourceApi = resource.api;
-    let resolvedInputs: Readonly<Record<string, unknown>> | undefined;
     let isFirstRequest = true;
     const cursorIncremental =
       incrementalConfig?.strategy === undefined || incrementalConfig.strategy === 'cursor'
         ? incrementalConfig
         : undefined;
-    const fetcher = async (
-      queryParams?: Record<string, string | number | boolean>,
-      url?: string
-    ) => {
+    const fetcher: PageFetcher = async (queryParams, url, pageSignal) => {
       const nextQueryParams: Record<string, string | number | boolean> = {
         ...(initialParams ?? {}),
         ...(queryParams ?? {}),
@@ -266,28 +262,28 @@ export async function extractResource({
 
       signal?.throwIfAborted();
       apiCalls += 1;
-      return httpClient.request({
-        ...(signal ? { signal } : {}),
+      const requestSignal = pageRequestSignal(signal, pageSignal);
+      let input: Readonly<Record<string, unknown>> | undefined;
+      const response = await httpClient.request({
+        ...(requestSignal ? { signal: requestSignal } : {}),
         operation: { api: resourceApi, input: resource.input },
         queryParams: nextQueryParams,
         url,
         input: requestInputs,
-        onResolvedInput: (input) => {
-          resolvedInputs = input;
+        onResolvedInput: (resolved) => {
+          input = resolved;
         },
         onRetry: (retry) => logRequestRetry(logger, resource.name, retry),
       });
+      return { ...response, ...(input === undefined ? {} : { input }) };
     };
-    const pages = paginate(
+    yield* paginate(
       integrationSpec,
       resource as HttpApiResourceSpec,
       fetcher,
       (message) => logger.warn(message),
       { baseUrl: httpClient.getBaseUrl() }
     );
-    for await (const page of pages) {
-      yield { ...page, input: resolvedInputs };
-    }
   }
 
   const cursorField = incrementalCursorField;

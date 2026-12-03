@@ -13,7 +13,12 @@ import { makeProvider, makeResource } from '../../helpers/fixtures.js';
 /** More pages than the 10,000-page stop that pagination used to apply. */
 const PAGES_PAST_OLD_CAP = 10_005;
 
-type Message = { type: string; level?: string; message?: string; record?: { id?: number } };
+type Message = {
+  type: string;
+  level?: string;
+  message?: string;
+  record?: { id?: number; page_offset?: number };
+};
 
 function makeHarness() {
   const lines: string[] = [];
@@ -120,5 +125,49 @@ describe('extractResource with many pages', () => {
     expect(request).toHaveBeenCalledTimes(2);
     expect(save).not.toHaveBeenCalled();
     expect(harness.messages().find((message) => message.type === 'STATE')).toBeUndefined();
+  });
+
+  it('maps each record with the input of the request that returned its page', async () => {
+    const integration = makeProvider('https://api.example.com/', {
+      rate_limit: { requests_per_second: 1000, burst: 1000, max_in_flight: 4 },
+    });
+    const client = new ExtractorClient({ integration });
+    let inFlight = 0;
+    let peak = 0;
+    vi.spyOn(client, 'request').mockImplementation(async (options: RequestOptions) => {
+      const offset = Number(options.queryParams?.['offset']);
+      options.onResolvedInput?.({ offset });
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      // Later pages answer first.
+      for (let turn = 0; turn < 10 - offset; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      inFlight -= 1;
+      const items = offset < 8 ? [{ id: offset }, { id: offset + 1 }] : [];
+      return { data: items, headers: new Headers(), status: 200 };
+    });
+    const resource = makeResource({
+      name: 'items',
+      input: { offset: { type: 'integer' } },
+      api: { endpoint: '/items', method: 'GET', query_params: { limit: '2' } },
+      output: {
+        id: { type: 'integer', path: '$.id' },
+        page_offset: { type: 'integer', path: '$.__input__.offset' },
+      },
+      extract: { record_path: '$', pagination: { type: 'offset' } },
+    });
+    const harness = makeHarness();
+
+    await extractResource({ ...harness, integration, resource, client, opts: {} });
+
+    const records = harness
+      .messages()
+      .filter((message) => message.type === 'RECORD')
+      .map((message) => message.record);
+    expect(records).toEqual(
+      [0, 1, 2, 3, 4, 5, 6, 7].map((id) => ({ id, page_offset: id - (id % 2) }))
+    );
+    expect(peak).toBe(4);
   });
 });

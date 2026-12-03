@@ -319,6 +319,18 @@ times by default. An activation sync also retries on its own, as its `error_hand
 setting specifies. For more information about actions and syncs, see
 [Send data to other systems](syncs-and-actions.md).
 
+## Rate limits
+
+`rate_limit` sets how fast Dogsled sends requests to the API. It applies to every
+request of the integration, including retries and the requests of every resource that
+a run reads. It has the following fields:
+
+- `requests_per_second`: the steady rate.
+- `burst`: the most requests that Dogsled sends at once after a quiet period.
+- `max_in_flight`: optional. The most page requests that one `offset` or `page_number`
+  listing keeps in flight, from 1 to 16. The default is 1, which reads one page at a
+  time. For more information, see [Parallel page requests](#parallel-page-requests).
+
 ## Pagination types
 
 Set `extract.pagination.type` to one of the following values:
@@ -344,6 +356,53 @@ records.
 Model Context Protocol (MCP) resources use their own pagination types, and
 `mcp_offset` moves its offset the same way. For more information, see
 [Extract from MCP servers](extract-from-mcp.md).
+
+### Parallel page requests
+
+A listing requests one page at a time by default, so an API that takes 200 ms to answer
+each page serves at most five pages per second. An `offset` or `page_number` listing
+can request the pages that follow before the current page arrives. To let each listing
+keep up to four page requests in flight, set `max_in_flight` in the integration:
+
+```yaml
+transport:
+  type: http
+  base_url: https://api.example.com/v1
+  rate_limit:
+    requests_per_second: 20
+    burst: 20
+    max_in_flight: 4
+```
+
+The rate limit still applies to every request, so raise `requests_per_second` and
+`burst` with `max_in_flight`. In this example, four requests in flight at 200 ms each
+reach 20 requests per second.
+
+Parallel reading needs a `record_path` that names the whole page, such as `$.items` or
+`$.items[*]`; with a filter or a slice, a listing reads one page at a time.
+
+Dogsled reads the first page alone. An `offset` listing then requests offsets one
+first-page length apart, and a `page_number` listing requests the next page numbers.
+Dogsled emits the pages in order and cancels the requests that it sent past the page
+where the listing ends. The following rules keep the records and the saved state the
+same as when Dogsled reads one page at a time:
+
+- An `offset` listing never requests an offset at or past the `total_path` count. When
+  a page that doesn't end the listing holds a different number of items than the first
+  page, the offsets that Dogsled requested ahead no longer start where the API's pages
+  start. Dogsled drops those requests and reads the rest of the listing one page at a
+  time.
+- A `page_number` listing never requests a page after `total_pages_path`.
+
+A `page_number` listing with more than one request in flight also ends at a page that
+is shorter than the longest page before it, even without `per_page_param`. This rule
+stops a listing on an API that answers every page number past the end with its last
+page. On an API that can return a short page before the end, keep `max_in_flight` at 1.
+
+When a listing ends, or when `--limit` stops a run, up to `max_in_flight` minus 1 of
+the requests that the listing sent ahead go unused. `cursor`, `link_header`, and
+`next_url` listings learn each request from the previous response, so they always read
+one page at a time. MCP transports don't accept `max_in_flight`.
 
 ## Incremental strategies
 

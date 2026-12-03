@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { paginate } from '../../src/runtime/pagination.js';
+import { IntegrationSpecSchema } from '../../src/schemas/integration.js';
+import { pageRequestSignal, paginate } from '../../src/runtime/pagination.js';
 import {
   makeProvider as makeBaseProvider,
   makeResource as makeBaseResource,
@@ -704,6 +705,262 @@ describe('offset pagination advances by the rows each page holds', () => {
   });
 });
 
+describe('paginate with max_in_flight', () => {
+  it.each(['offset', 'page_number'] as const)(
+    'emits %s pages in order while later responses arrive first',
+    async (type) => {
+      const api = overlappingApi(listingBody(type, 200));
+
+      const records = await collectRecords(
+        paginate(parallelProvider(4), listingResource(type), api.fetcher, warn)
+      );
+
+      expect(records).toEqual(ids(0, 200));
+      expect(api.answered).not.toEqual([...api.answered].sort((a, b) => a - b));
+      expect(api.peak).toBe(4);
+    }
+  );
+
+  it.each([
+    ['offset', { total: 95 }, [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]],
+    ['page_number', { total_pages: 10 }, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]],
+  ] as const)('never requests a %s page past the total', async (type, meta, positions) => {
+    const rows = type === 'offset' ? 95 : 100;
+    const api = overlappingApi((params) => ({
+      items: listingBody(type, rows)(params),
+      ...meta,
+    }));
+
+    const records = await collectRecords(
+      paginate(parallelProvider(4), listingResource(type, { withTotal: true }), api.fetcher, warn)
+    );
+
+    expect(records).toEqual(ids(0, rows));
+    expect(api.requests.map((params) => params[type === 'offset' ? 'offset' : 'page'])).toEqual(
+      positions
+    );
+    expect(api.peak).toBe(4);
+  });
+
+  it.each([
+    ['offset', 'an empty', 0],
+    ['offset', 'a short', 3],
+    ['page_number', 'an empty', 0],
+    ['page_number', 'a short', 3],
+  ] as const)(
+    'ends a %s listing at %s page and drops the pages after it',
+    async (type, _kind, gapLength) => {
+      // Rows 50 to 59 are missing or cut short, and the pages after them hold rows again.
+      const full = listingBody(type, 200);
+      const api = overlappingApi((params) => {
+        const items = full(params) as Array<{ id: number }>;
+        return items[0]?.id === 50 ? items.slice(0, gapLength) : items;
+      });
+
+      const records = await collectRecords(
+        paginate(parallelProvider(4), listingResource(type), api.fetcher, warn)
+      );
+
+      expect(records).toEqual(ids(0, 50 + gapLength));
+      expect(api.peak).toBe(4);
+      expect(api.inFlight).toBe(0);
+    }
+  );
+
+  it('reads on one page at a time after a page that moves the offsets requested ahead', async () => {
+    // The first page holds 8 rows and later pages hold 10, so offsets 16, 24 and 32 split pages.
+    const api = overlappingApi((params) => {
+      const offset = Number(params['offset']);
+      return ids(offset, Math.min(100, offset + (offset === 0 ? 8 : 10)));
+    });
+
+    const records = await collectRecords(
+      paginate(parallelProvider(4), listingResource('offset'), api.fetcher, warn)
+    );
+
+    expect(records).toEqual(ids(0, 100));
+    expect(api.requests.map((params) => params['offset'])).toEqual([
+      0, 8, 16, 24, 32, 18, 28, 38, 48, 58, 68, 78, 88, 98,
+    ]);
+    expect(api.inFlightAtSend.slice(5)).toEqual([1, 1, 1, 1, 1, 1, 1, 1, 1]);
+  });
+
+  it('ends a page_number listing on a server that repeats its short last page', async () => {
+    // Page 4 holds the last 4 rows, and every later page number returns page 4 again.
+    const api = overlappingApi((params) => {
+      const page = Math.min(4, Number(params['page']));
+      return ids((page - 1) * 10, Math.min(34, page * 10));
+    });
+    const resource = makeResource({
+      extract: { record_path: '$', pagination: { type: 'page_number', page_param: 'page' } },
+    });
+
+    const records = await collectRecords(
+      paginate(parallelProvider(4), resource, api.fetcher, warn)
+    );
+
+    expect(records).toEqual(ids(0, 34));
+    expect(api.requests.length).toBeLessThanOrEqual(4 + 4);
+  });
+
+  it('cancels the requests in flight when the caller aborts', async () => {
+    const api = overlappingApi(listingBody('offset', 1_000));
+    const caller = new AbortController();
+    const reason = new DOMException('Extraction timed out.', 'TimeoutError');
+    let sentAtAbort = 0;
+    const fetcher = async (params: Params, url?: string, signal?: AbortSignal) => {
+      caller.signal.throwIfAborted();
+      return api.fetcher(params, url, pageRequestSignal(caller.signal, signal));
+    };
+
+    let pages = 0;
+    const read = (async () => {
+      for await (const _page of paginate(
+        parallelProvider(4),
+        listingResource('offset'),
+        fetcher,
+        warn
+      )) {
+        pages += 1;
+        if (pages === 3) {
+          setImmediate(() => {
+            sentAtAbort = api.requests.length;
+            caller.abort(reason);
+          });
+        }
+      }
+    })();
+
+    await expect(read).rejects.toBe(reason);
+    expect(api.canceled).toBeGreaterThan(1);
+    expect(api.inFlight).toBe(0);
+    expect(api.requests).toHaveLength(sentAtAbort);
+  });
+
+  it('sends at most max_in_flight - 1 requests past the page where the caller stops', async () => {
+    const api = overlappingApi(listingBody('offset', 1_000));
+
+    const records: unknown[] = [];
+    for await (const result of paginate(
+      parallelProvider(4),
+      listingResource('offset'),
+      api.fetcher,
+      warn
+    )) {
+      records.push(...(result.records ?? []));
+      if (records.length >= 25) break;
+    }
+
+    expect(records).toEqual(ids(0, 30));
+    // The caller needed 3 pages; 3 more were in flight when it stopped.
+    expect(api.requests).toHaveLength(3 + 3);
+    expect(api.inFlight).toBe(0);
+    expect(api.answered.length + api.canceled).toBe(api.requests.length);
+  });
+
+  it('asks only for the records that a record limit still needs', async () => {
+    const api = overlappingApi(listingBody('offset', 1_000));
+
+    const records = await collectRecords(
+      paginate(parallelProvider(8), listingResource('offset'), api.fetcher, warn, {
+        recordLimit: 25,
+      })
+    );
+
+    expect(records).toEqual(ids(0, 25));
+    expect(api.requests).toEqual([
+      { offset: 0, limit: 10 },
+      { offset: 10, limit: 10 },
+      { offset: 20, limit: 5 },
+    ]);
+    expect(api.peak).toBe(2);
+  });
+
+  it.each([
+    ['offset', '$.items[?(@.id >= 0)]'],
+    ['offset', '$.items[0:10]'],
+    ['page_number', '$.items[?(@.id >= 0)]'],
+    ['page_number', '$.items[0:10]'],
+  ] as const)(
+    'reads a %s listing one page at a time when record_path %s selects part of a page',
+    async (type, recordPath) => {
+      const api = overlappingApi((params) => ({ items: listingBody(type, 100)(params) }));
+      const resource = listingResource(type, { recordPath });
+      const unset = overlappingApi((params) => ({ items: listingBody(type, 100)(params) }));
+
+      const records = await collectRecords(
+        paginate(parallelProvider(4), resource, api.fetcher, warn)
+      );
+      await collectRecords(paginate(makeProvider(), resource, unset.fetcher, warn));
+
+      expect(records).toEqual(ids(0, 100));
+      expect(api.requests).toEqual(unset.requests);
+      expect(api.peak).toBe(1);
+    }
+  );
+
+  it('fails after 10,000 consecutive pages without records, counted in the order they are emitted', async () => {
+    // Every page holds 10 items. Only the pages at index 0 and 5,000 hold records; the
+    // others hold numbers. Page 5,000 answers before the three pages ahead of it.
+    const message = 'Pagination continued after 10,000 consecutive empty pages.';
+    const pageWarn = vi.fn(async () => undefined);
+    const api = overlappingApi(
+      (params) => {
+        const offset = Number(params['offset']);
+        return offset === 0 || offset === 50_000
+          ? ids(offset, offset + 10)
+          : Array.from({ length: 10 }, (_, index) => offset + index);
+      },
+      undefined,
+      16_000
+    );
+
+    let pages = 0;
+    const read = (async () => {
+      for await (const _page of paginate(
+        parallelProvider(4),
+        listingResource('offset'),
+        api.fetcher,
+        pageWarn
+      )) {
+        pages += 1;
+      }
+    })();
+
+    await expect(read).rejects.toThrow(message);
+    expect(pageWarn).toHaveBeenCalledWith(message);
+    // Pages 0 to 14,999 are emitted; page 15,000 is the 10,000th empty page after page 5,000.
+    expect(pages).toBe(15_000);
+    expect(api.peak).toBe(4);
+  });
+
+  it('reads one page at a time when an integration sets max_in_flight to 1', async () => {
+    const integration = IntegrationSpecSchema.parse({
+      spec_version: '1',
+      type: 'integration',
+      name: 'github',
+      transport: {
+        type: 'http',
+        base_url: 'https://api.example.com',
+        rate_limit: { requests_per_second: 1000, burst: 1000, max_in_flight: 1 },
+      },
+    });
+    for (const type of ['offset', 'page_number'] as const) {
+      const configured = overlappingApi(listingBody(type, 95));
+      const unset = overlappingApi(listingBody(type, 95));
+
+      const records = await collectRecords(
+        paginate(integration, listingResource(type), configured.fetcher, warn)
+      );
+      await collectRecords(paginate(makeProvider(), listingResource(type), unset.fetcher, warn));
+
+      expect(records).toEqual(ids(0, 95));
+      expect(configured.requests).toEqual(unset.requests);
+      expect(configured.peak).toBe(1);
+    }
+  });
+});
+
 /** Rows `from` to `to - 1` as records. */
 function ids(from: number, to: number): Array<{ id: number }> {
   return Array.from({ length: to - from }, (_, index) => ({ id: from + index }));
@@ -739,5 +996,118 @@ function makeResource(overrides: Record<string, unknown> = {}) {
     integration: 'github',
     endpoint: '/issues',
     ...overrides,
+  });
+}
+
+function parallelProvider(maxInFlight: number) {
+  return makeProvider({
+    rate_limit: { requests_per_second: 1000, burst: 1000, max_in_flight: maxInFlight },
+  });
+}
+
+/** A 10-row page of an `offset` or `page_number` listing over `rows` rows. */
+function listingBody(type: 'offset' | 'page_number', rows: number) {
+  return (params: NonNullable<Params>): unknown => {
+    const first =
+      type === 'offset'
+        ? Number(params['offset'])
+        : (Number(params['page']) - 1) * Number(params['per_page']);
+    const size = type === 'offset' ? Number(params['limit']) : Number(params['per_page']);
+    return ids(first, Math.max(first, Math.min(rows, first + size)));
+  };
+}
+
+function listingResource(
+  type: 'offset' | 'page_number',
+  options: { withTotal?: boolean; recordPath?: string } = {}
+) {
+  const recordPath = options.recordPath ?? (options.withTotal ? '$.items' : '$');
+  if (type === 'offset') {
+    return makeResource({
+      api: { endpoint: '/issues', method: 'GET', query_params: { limit: '10' } },
+      extract: {
+        record_path: recordPath,
+        pagination: {
+          type: 'offset',
+          offset_param: 'offset',
+          limit_param: 'limit',
+          ...(options.withTotal ? { total_path: '$.total' } : {}),
+        },
+      },
+    });
+  }
+  return makeResource({
+    api: { endpoint: '/issues', method: 'GET', query_params: { per_page: '10' } },
+    extract: {
+      record_path: recordPath,
+      pagination: {
+        type: 'page_number',
+        page_param: 'page',
+        per_page_param: 'per_page',
+        ...(options.withTotal ? { total_pages_path: '$.total_pages' } : {}),
+      },
+    },
+  });
+}
+
+/**
+ * A fake API whose responses arrive out of order: request `n` answers after
+ * `delay(n)` turns of the event loop, so later requests often answer first.
+ * It records every request, the order of the answers, the requests in flight
+ * when each one was sent, and the requests that were aborted before they answered.
+ */
+function overlappingApi(
+  body: (params: NonNullable<Params>) => unknown,
+  delay: (n: number) => number = (n) => (n * 3) % 5,
+  maxRequests = 500
+) {
+  const api = {
+    requests: [] as Array<NonNullable<Params>>,
+    answered: [] as number[],
+    inFlightAtSend: [] as number[],
+    inFlight: 0,
+    peak: 0,
+    canceled: 0,
+    fetcher: async (params: Params, _url?: string, signal?: AbortSignal) => {
+      const n = api.requests.length;
+      if (n >= maxRequests) throw new Error('pagination did not stop');
+      api.requests.push(params ?? {});
+      api.inFlight += 1;
+      api.peak = Math.max(api.peak, api.inFlight);
+      api.inFlightAtSend.push(api.inFlight);
+      await waitTurns(delay(n), signal, () => {
+        api.inFlight -= 1;
+        api.canceled += 1;
+      });
+      api.inFlight -= 1;
+      api.answered.push(n);
+      return page(body(params ?? {}));
+    },
+  };
+  return api;
+}
+
+/** Wait `turns` turns of the event loop, or until `signal` aborts, which calls `onCancel`. */
+function waitTurns(turns: number, signal: AbortSignal | undefined, onCancel: () => void) {
+  return new Promise<void>((resolve, reject) => {
+    const cancel = () => {
+      onCancel();
+      reject(signal?.reason);
+    };
+    if (signal?.aborted) {
+      cancel();
+      return;
+    }
+    signal?.addEventListener('abort', cancel, { once: true });
+    const step = (left: number) => {
+      if (signal?.aborted) return;
+      if (left > 0) {
+        setImmediate(() => step(left - 1));
+        return;
+      }
+      signal?.removeEventListener('abort', cancel);
+      resolve();
+    };
+    step(turns);
   });
 }
