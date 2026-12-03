@@ -56,6 +56,31 @@ describe('IntegrationSpecSchema', () => {
     expect(httpResult.success).toBe(false);
     expect(headerResult.success).toBe(false);
   });
+
+  it('accepts rate_limit.max_in_flight from 1 to 16 on an HTTP transport only', () => {
+    const integration = (transport: Record<string, unknown>) =>
+      IntegrationSpecSchema.safeParse({
+        spec_version: '1',
+        name: 'acme',
+        type: 'integration',
+        transport,
+      }).success;
+    const http = (maxInFlight: unknown) =>
+      integration({
+        base_url: 'https://api.example.com',
+        rate_limit: { requests_per_second: 20, burst: 20, max_in_flight: maxInFlight },
+      });
+
+    expect([1, 4, 16].map(http)).toEqual([true, true, true]);
+    expect([0, 17, 2.5, '4'].map(http)).toEqual([false, false, false, false]);
+    expect(
+      integration({
+        type: 'mcp_http',
+        url: 'https://mcp.example.com/mcp',
+        rate_limit: { requests_per_second: 20, burst: 20, max_in_flight: 4 },
+      })
+    ).toBe(false);
+  });
 });
 
 describe('ResourceSpecSchema', () => {

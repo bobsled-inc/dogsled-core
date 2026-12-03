@@ -34,6 +34,7 @@ const ALIAS_MAP: Record<string, string> = {
   // Integration spec
   rateLimit: 'rate_limit',
   requestsPerSecond: 'requests_per_second',
+  maxInFlight: 'max_in_flight',
   retryOn: 'retry_on',
   maxRetries: 'max_retries',
   retryAfterHeader: 'retry_after_header',

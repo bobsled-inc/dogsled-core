@@ -9,20 +9,14 @@ import type { ClientResponse } from './client.js';
 import {
   createCycleDetector,
   createEmptyPageCounter,
-  createOffsetProgress,
   failPagination,
+  pageOf,
   type WarnFn,
 } from './page-progress.js';
-import {
-  countPageItems,
-  extractCursorValue,
-  extractNumberValue,
-  extractRecords,
-} from './response-mapper.js';
+import { paginateOffset, paginatePageNumber } from './positional-pagination.js';
+import { extractCursorValue, extractRecords } from './response-mapper.js';
 
 export type { WarnFn } from './page-progress.js';
-
-const INPUT_TEMPLATE_RE = /^\s*\$\{\{\s*input\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}\s*$/;
 
 export interface PageResult {
   data: unknown;
@@ -30,41 +24,44 @@ export interface PageResult {
   status: number;
   /** Pre-extracted records when available (avoids re-extraction by caller). */
   records?: unknown[];
+  /** The request input that produced the page, when the fetcher reports it. */
+  input?: Readonly<Record<string, unknown>>;
 }
 
+/** A page response, with the request input that produced it when the fetcher reports it. */
+export interface FetchedPage extends ClientResponse {
+  input?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Fetches one page. A request that a listing sends ahead of the page it reads
+ * next gets a `signal`, which aborts when the listing no longer needs the page.
+ */
 export type PageFetcher = (
   params?: Record<string, string | number | boolean>,
-  url?: string
-) => Promise<ClientResponse>;
+  url?: string,
+  signal?: AbortSignal
+) => Promise<FetchedPage>;
+
+/** The signal for a page request: the caller's signal and the page's own, when there is one. */
+export function pageRequestSignal(
+  callerSignal: AbortSignal | undefined,
+  pageSignal: AbortSignal | undefined
+): AbortSignal | undefined {
+  if (!pageSignal) return callerSignal;
+  return callerSignal ? AbortSignal.any([callerSignal, pageSignal]) : pageSignal;
+}
 
 export interface PaginateOptions {
   baseUrl?: string;
   recordLimit?: number;
 }
 
-function getDefaultPageSize(resource: HttpApiResourceSpec, paramName: string): number {
-  const template = resource.api.query_params?.[paramName];
-  if (template && !INPUT_TEMPLATE_RE.test(template)) {
-    const numericValue = Number(template);
-    return Number.isFinite(numericValue) ? numericValue : 100;
-  }
-
-  const inputMatch = typeof template === 'string' ? template.match(INPUT_TEMPLATE_RE) : null;
-  if (!inputMatch?.[1]) {
-    return 100;
-  }
-
-  const inputSchema = resource.input[inputMatch[1]];
-  if (!inputSchema || inputSchema.default === undefined) {
-    return 100;
-  }
-
-  const numericValue = Number(inputSchema.default);
-  return Number.isFinite(numericValue) ? numericValue : 100;
-}
-
-function pageOf(response: ClientResponse, records: unknown[]): PageResult {
-  return { data: response.data, headers: response.headers, status: response.status, records };
+/** The page requests that one listing may have in flight: `rate_limit.max_in_flight`, or 1. */
+function maxPageRequestsInFlight(integration: ApiIntegrationSpec): number {
+  return integration.transport.type === 'http'
+    ? (integration.transport.rate_limit?.max_in_flight ?? 1)
+    : 1;
 }
 
 function getHttpBaseUrl(integration: ApiIntegrationSpec): string {
@@ -72,12 +69,6 @@ function getHttpBaseUrl(integration: ApiIntegrationSpec): string {
     return integration.transport.base_url;
   }
   throw new Error(`paginate() requires an HTTP integration, got "${integration.transport.type}".`);
-}
-
-function boundedPageSize(defaultPageSize: number, remainingRecords: number | undefined): number {
-  return remainingRecords === undefined
-    ? defaultPageSize
-    : Math.max(1, Math.min(defaultPageSize, remainingRecords));
 }
 
 export async function* paginate(
@@ -96,8 +87,7 @@ export async function* paginate(
   const pagination = resource.extract?.pagination;
 
   if (!pagination || pagination.type === 'none') {
-    const response = await fetcher();
-    yield { data: response.data, headers: response.headers, status: response.status };
+    yield pageOf(await fetcher());
     return;
   }
 
@@ -114,10 +104,23 @@ export async function* paginate(
       yield* paginateCursor(pagination, resource, fetcher, warn);
       break;
     case 'offset':
-      yield* paginateOffset(pagination, resource, fetcher, warn, options?.recordLimit);
+      yield* paginateOffset(
+        pagination,
+        resource,
+        fetcher,
+        warn,
+        options?.recordLimit,
+        maxPageRequestsInFlight(integration)
+      );
       break;
     case 'page_number':
-      yield* paginatePageNumber(pagination, resource, fetcher, options?.recordLimit);
+      yield* paginatePageNumber(
+        pagination,
+        resource,
+        fetcher,
+        options?.recordLimit,
+        maxPageRequestsInFlight(integration)
+      );
       break;
     case 'next_url':
       yield* paginateNextUrl(
@@ -220,108 +223,6 @@ async function* paginateCursor(
       await failPagination(warn, 'Pagination repeated an HTTP cursor.');
     }
     response = await fetcher({ [pagination.cursor_param]: cursor });
-  }
-}
-
-async function* paginateOffset(
-  pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'offset' }>,
-  resource: HttpApiResourceSpec,
-  fetcher: PageFetcher,
-  warn: WarnFn,
-  recordLimit?: number
-): AsyncGenerator<PageResult> {
-  const offsetParam = pagination.offset_param ?? 'offset';
-  const limitParam = pagination.limit_param ?? 'limit';
-  const defaultLimit = getDefaultPageSize(resource, limitParam);
-  const progress = createOffsetProgress(recordLimit === undefined);
-  const tooManyEmptyPages = createEmptyPageCounter();
-  let remainingRecords = recordLimit;
-  let total: number | undefined;
-
-  for (let first = true; ; first = false) {
-    if (total !== undefined && progress.offset >= total) return;
-
-    const limit = boundedPageSize(defaultLimit, remainingRecords);
-    const response = await fetcher({ [offsetParam]: progress.offset, [limitParam]: limit });
-    const served = countPageItems(response.data, resource);
-    const records = extractRecords(response.data, resource);
-    if (!first && (served ?? records.length) === 0) return;
-
-    const more = progress.next({ served, records: records.length, requested: limit });
-    if (tooManyEmptyPages(records.length) && more) {
-      await failPagination(warn, 'Pagination continued after 10,000 consecutive empty pages.');
-    }
-    yield pageOf(response, records);
-
-    if (first && pagination.total_path) {
-      total = extractNumberValue(response.data, pagination.total_path);
-    }
-    remainingRecords =
-      remainingRecords === undefined ? undefined : Math.max(0, remainingRecords - records.length);
-    if (!more || remainingRecords === 0) return;
-  }
-}
-
-async function* paginatePageNumber(
-  pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'page_number' }>,
-  resource: HttpApiResourceSpec,
-  fetcher: PageFetcher,
-  recordLimit?: number
-): AsyncGenerator<PageResult> {
-  const pageParam = pagination.page_param ?? 'page';
-  const perPageParam = pagination.per_page_param;
-  const defaultPerPage = perPageParam ? getDefaultPageSize(resource, perPageParam) : undefined;
-  let remainingRecords = recordLimit;
-  let perPage =
-    defaultPerPage === undefined ? undefined : boundedPageSize(defaultPerPage, remainingRecords);
-  let page = pagination.start_page ?? 1;
-
-  const response = await fetcher({
-    [pageParam]: page,
-    ...(perPageParam && perPage !== undefined ? { [perPageParam]: perPage } : {}),
-  });
-  const firstRecords = extractRecords(response.data, resource);
-  yield pageOf(response, firstRecords);
-
-  const totalPages = pagination.total_pages_path
-    ? extractNumberValue(response.data, pagination.total_pages_path)
-    : undefined;
-
-  if (recordLimit !== undefined) {
-    remainingRecords = Math.max(0, recordLimit - firstRecords.length);
-    if (
-      firstRecords.length === 0 ||
-      (perPage !== undefined && firstRecords.length < perPage) ||
-      remainingRecords === 0
-    ) {
-      return;
-    }
-  }
-
-  page += 1;
-  while (true) {
-    if (totalPages !== undefined && page > totalPages) {
-      break;
-    }
-
-    perPage =
-      defaultPerPage === undefined ? undefined : boundedPageSize(defaultPerPage, remainingRecords);
-    const nextResponse = await fetcher({
-      [pageParam]: page,
-      ...(perPageParam && perPage !== undefined ? { [perPageParam]: perPage } : {}),
-    });
-    const records = extractRecords(nextResponse.data, resource);
-    if (records.length === 0) {
-      break;
-    }
-    yield pageOf(nextResponse, records);
-    remainingRecords =
-      remainingRecords === undefined ? undefined : Math.max(0, remainingRecords - records.length);
-    page += 1;
-
-    if ((perPage !== undefined && records.length < perPage) || remainingRecords === 0) {
-      break;
-    }
   }
 }
 
