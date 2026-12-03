@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 
+import { listValue } from '@duckdb/node-api';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { runProjectPipeline, type PipelineResourceMetrics } from '../../src/pipeline/index.js';
@@ -299,7 +300,9 @@ async function runOnce(
   tls: { cert: string; key: string },
   caFile: string
 ) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), `dogsled-api-bench-${name}-`));
+  // The apostrophe checks that no step of the run, the Parquet read included, splices a path
+  // into SQL or YAML unquoted.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), `dogsled-api-bench-${name}-acme's-`));
   const api = await startPagedApi(
     {
       rows: s.rows,
@@ -339,8 +342,8 @@ async function runOnce(
         ? [{ n: 0, ids: 0 }]
         : await queryPersistentDb(
             ':memory:',
-            `SELECT count(*)::BIGINT AS n, count(DISTINCT id)::BIGINT AS ids
-             FROM read_parquet('${path.join(outputDir, '**', '*.parquet')}')`
+            'SELECT count(*)::BIGINT AS n, count(DISTINCT id)::BIGINT AS ids FROM read_parquet($1)',
+            [listValue(parquet)]
           );
     const { loader, summary } = readLog(logFile);
     return report(name, s, {
@@ -418,7 +421,8 @@ function report(name: string, s: Scenario, m: Measured) {
     rowsServed: stats.rowsServed,
     rowsLoaded: m.rowsLoaded,
     distinctIds: m.distinctIds,
-    complete: m.distinctIds === s.rows,
+    // Without a loader there is no output to read, so count the rows the extractor emitted.
+    complete: discardLoad ? m.metrics?.recordsExtracted === s.rows : m.distinctIds === s.rows,
     servedRanges: stats.servedRanges.length <= 8 ? stats.servedRanges : stats.servedRanges.length,
     mbServed: round(mb(stats.bytesServed), 1),
     parquetMb: round(mb(m.parquetBytes), 1),
@@ -509,8 +513,7 @@ describe.skipIf(!enabled)('API extraction throughput benchmark', () => {
       );
       for (const run of runs) {
         expect(run.metrics?.recordsExtracted).toBe(run.rowsServed);
-        if (discardLoad) continue;
-        expect(run.rowsLoaded).toBe(run.rowsServed);
+        if (!discardLoad) expect(run.rowsLoaded).toBe(run.rowsServed);
         if (s.complete) expect(run.complete).toBe(true);
       }
     },

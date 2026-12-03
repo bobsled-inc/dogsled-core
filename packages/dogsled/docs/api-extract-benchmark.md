@@ -41,10 +41,11 @@ when its response ends.
 
 ### Rate limits
 
-An HTTP integration without `rate_limit` sends at most 10 requests per second, with a
-burst of 20. Most scenarios set `requests_per_second` and `burst` to 100,000 so that the
-limit never applies and the results show the pipeline itself. The `default-rate-limit`
-scenario keeps the default.
+An HTTP integration without `rate_limit` uses the default rate limit, which was 10
+requests per second with a burst of 20 in the version measured in [Results](#results).
+Most scenarios set `requests_per_second` and `burst` to 100,000 so that the limit never
+applies and the results show the pipeline itself. The `default-rate-limit` scenario keeps
+the default.
 
 ## Report
 
@@ -212,9 +213,10 @@ The following points are measured:
   default (the loader's `--buffer-size`, a pipeline's `buffer_size`). With a loader that
   drops its input, the stalls disappear and the same listing runs three times as fast.
   DuckDB's conversion to Parquet took 138 ms in all 20 flushes together.
-- **Without `rate_limit`, an integration reads at most 10 pages per second** after a burst
-  of 20. `default-rate-limit` spent 99% of its time outside HTTP, with a median of 99 ms
-  between a response and the next request; the API answered in under 1 ms.
+- **Without `rate_limit`, the default rate limit sets the pace.** At the measured default of
+  10 requests per second after a burst of 20, `default-rate-limit` read 11.4 pages per
+  second and spent 99% of its time outside HTTP, with a median of 99 ms between a response
+  and the next request; the API answered in under 1 ms.
 - **Fully overlapped fetching saves little in these runs.** `overlappedMs` equals the
   larger of the two sides, so the headroom equals the smaller side: 10% of
   `request-bound`, 2% of `request-bound-full`, and 5–6% of the loader-bound runs. Part of
