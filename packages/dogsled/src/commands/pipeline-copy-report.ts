@@ -1,8 +1,10 @@
+import type { WriteStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
 import { CommandError } from '@bobsled-inc/protocol';
 
+import { buildLogMessage, writeLogLine } from './pipeline-log-lines.js';
 import type { PipelineSummary } from './pipeline-summary.js';
 
 /** A report of 10,000 lines with 1,024-byte keys stays well under this. */
@@ -49,5 +51,23 @@ export async function fillCopyReportChecksums(
     } finally {
       await fs.rm(temp, { force: true });
     }
+  }
+}
+
+/**
+ * Fills the copy reports after the run, as `fillCopyReportChecksums` does. A failure leaves the
+ * report as the extractor wrote it and logs a warning: it never changes how the run ended.
+ */
+export async function fillCopyReports(
+  summary: PipelineSummary,
+  runDir: string,
+  logStream?: WriteStream
+): Promise<void> {
+  try {
+    await fillCopyReportChecksums(summary, runDir);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const message = `Could not add the destination checksums to the copy report: ${reason}`;
+    writeLogLine(JSON.stringify(buildLogMessage('warn', message)), logStream);
   }
 }

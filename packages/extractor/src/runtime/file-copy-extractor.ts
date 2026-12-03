@@ -238,9 +238,12 @@ export async function extractFileCopyResource({
   // Each download and each SFTP read listens to the signal.
   if (signal) setMaxListeners(0, signal);
 
-  const reportPath = report
-    ? copyReportPath(report.stateDir, integrationName, resource.name)
-    : undefined;
+  // A `--limit` preview writes no report and leaves the last one alone: the report describes a
+  // run whose state was saved.
+  const reportPath =
+    report && limit == null
+      ? copyReportPath(report.stateDir, integrationName, resource.name)
+      : undefined;
   // A run that fails must not leave an earlier run's report where a host would look for its own.
   if (reportPath) await removeCopyReport(reportPath);
 
@@ -304,6 +307,7 @@ export async function extractFileCopyResource({
     let bytesCopied = 0;
     let sequence = 0;
     const outcomes: CopyOutcome[] = [];
+    let unpinnedTold = false;
 
     let lastProgress = Date.now();
     let stallTold = false;
@@ -402,6 +406,13 @@ export async function extractFileCopyResource({
           );
           continue;
         }
+        if (downloaded.pinned === false && !unpinnedTold) {
+          unpinnedTold = true;
+          await logger.warn(
+            `The source gives no size or modified time for an open file, so ${resource.name} ` +
+              'cannot pin its downloads to the listed version. It checks their size only.'
+          );
+        }
         staged.set(downloaded.path, bytes);
         lastProgress = Date.now();
         await emitter.emitFile(
@@ -447,6 +458,16 @@ export async function extractFileCopyResource({
       await dropDeleted();
     }
     if (failure !== undefined) throw failure.error;
+    const changedAtSource = outcomes.length - filesCopied;
+    // When every file changed at the source, the pins are more likely wrong than the files.
+    if (selected.length > 0 && changedAtSource === selected.length) {
+      throw new ExtractorDataError(
+        `Every file that ${resource.name} chose to copy (${selected.length}) changed at the ` +
+          'source after it was listed, so the run copied nothing. If the files are still being ' +
+          'written, run again later. If they are not, the source answers reads in a way that ' +
+          'Dogsled cannot pin to the listing; the warnings name each file and the reason.'
+      );
+    }
 
     // A file that changed at the source stays unread: the cutoff keeps a retry token for it, or
     // stays behind it, as for any file a run could not read.
@@ -454,7 +475,6 @@ export async function extractFileCopyResource({
       if (outcome.status === 'copied') tracker.read(outcome.entry);
       else tracker.failed(outcome.entry);
     }
-    const changedAtSource = outcomes.length - filesCopied;
 
     let reportShown: { path: string; omitted: number } | undefined;
     if (report && reportPath) {

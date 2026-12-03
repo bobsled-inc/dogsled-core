@@ -79,6 +79,8 @@ export interface TestSftpServerOptions {
   denyOpendir?: boolean;
   /** Refuse every STAT with permission denied, like `sftp-server -P stat`. */
   denyStat?: boolean;
+  /** Answer every FSTAT with a failure status, as servers without FSTAT do. */
+  denyFstat?: boolean;
 }
 
 export interface TestSftpServer {
@@ -211,7 +213,7 @@ function serveSftp(
     })
     .on('FSTAT', async (reqid, handle) => {
       const entry = handles.get(handle.readUInt32BE(0));
-      if (!entry?.fd) return sftp.status(reqid, STATUS_CODE.FAILURE);
+      if (!entry?.fd || options.denyFstat) return sftp.status(reqid, STATUS_CODE.FAILURE);
       sftp.attrs(reqid, attrsOf(await entry.fd.stat(), options) as never);
     })
     .on('STAT', async (reqid, remote) => {

@@ -137,7 +137,13 @@ export class LocalFileStorageClient implements FileStorageClient {
     // that is still being written is reported as changed instead of copied part way.
     const pinned = options?.pinVersion === true && file.etag !== undefined;
     if (pinned) await this.assertVersion(sourcePath, file.etag!);
-    await copyFile(sourcePath, targetPath);
+    try {
+      await copyFile(sourcePath, targetPath);
+    } catch (error) {
+      // Removed after the listing, or while the copy ran.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      throw new SourceChangedError('the folder no longer has the file', error as Error);
+    }
     if (pinned) await this.assertVersion(sourcePath, file.etag!);
     return { file, path: targetPath, bytes_downloaded: file.size ?? (await stat(targetPath)).size };
   }

@@ -200,10 +200,10 @@ function createDigest(algorithm: ChecksumAlgorithm): Digest {
   }
 }
 
-/** The checksum of some bytes, in base64 as S3 and GCS give it. */
-export function checksumOf(algorithm: ChecksumAlgorithm, bytes: Buffer): string {
+/** The checksum of bytes given in one or more pieces, in base64 as S3 and GCS give it. */
+export function checksumOf(algorithm: ChecksumAlgorithm, ...pieces: Buffer[]): string {
   const digest = createDigest(algorithm);
-  digest.update(bytes);
+  for (const piece of pieces) digest.update(piece);
   return digest.digest().toString('base64');
 }
 

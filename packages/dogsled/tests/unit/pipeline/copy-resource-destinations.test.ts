@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { PassThrough } from 'node:stream';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { runProjectPipeline } from '../../../src/pipeline/index.js';
 import { loadDogsledConfig, validateDogsledConfig } from '../../../src/runner/config/loader.js';
@@ -277,6 +277,34 @@ describe('the copy report of a pipeline run', () => {
       JSON.stringify(entries[1]),
       JSON.stringify(entries[2]),
     ]);
+  });
+
+  it('warns and keeps the run successful when it cannot fill in the report', async () => {
+    const projectRoot = makeProject(S3_LANDING, ['landing']);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const result = await runProjectPipeline(
+        { projectRoot, pipelineName: 'drops', quiet: true },
+        {
+          spawn: (_command, args) => {
+            if (!args.includes('--integration')) {
+              return fakeChild(true, [wrote('2026/a.pdf', 'sha256:AAAA')]);
+            }
+            // A report that is not JSON Lines cannot be read back.
+            fs.mkdirSync(path.dirname(path.join(projectRoot, REPORT)), { recursive: true });
+            fs.writeFileSync(path.join(projectRoot, REPORT), 'not json\n');
+            return fakeChild(false, [metric]);
+          },
+        }
+      );
+
+      expect(result).toMatchObject({ exitCode: 0, status: 'success', errors: [] });
+      expect(fs.readFileSync(path.join(projectRoot, REPORT), 'utf8')).toBe('not json\n');
+      const written = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+      expect(written).toContain('Could not add the destination checksums to the copy report');
+    } finally {
+      stderr.mockRestore();
+    }
   });
 });
 

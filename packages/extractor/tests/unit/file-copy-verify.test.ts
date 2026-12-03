@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import { createRequire } from 'node:module';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { Readable } from 'node:stream';
@@ -14,6 +17,7 @@ import { LocalFileStorageClient } from '../../src/runtime/clients/local-file-cli
 import { S3FileStorageClient } from '../../src/runtime/clients/s3-file-client.js';
 import { sftpError } from '../../src/runtime/clients/sftp-errors.js';
 import { ControlLogger } from '../../src/runtime/control.js';
+import { SourceChangedError } from '../../src/runtime/errors.js';
 import { Emitter } from '../../src/runtime/emitter.js';
 import { COPY_REPORT_MAX_ENTRIES, writeCopyReport } from '../../src/runtime/copy-report.js';
 import { extractFileCopyResource } from '../../src/runtime/file-copy-extractor.js';
@@ -103,6 +107,7 @@ interface RunOptions {
   source?: IntegrationSpec;
   spec?: ReturnType<typeof resource>;
   runDir?: string;
+  limit?: number;
 }
 
 async function run(client: FileStorageClient, state: ExtractorState, options: RunOptions = {}) {
@@ -121,6 +126,7 @@ async function run(client: FileStorageClient, state: ExtractorState, options: Ru
     advanceState: true,
     pollMs: 2,
     nowMs: () => Date.UTC(2030, 0, 1),
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
     ...(options.runDir
       ? { report: { runDir: options.runDir, stateDir: path.join(options.runDir, '.extractor') } }
       : {}),
@@ -185,6 +191,8 @@ function fakeS3(
     serve?: (object: S3Object, attempt: number) => Buffer;
     /** Fails the body stream of one GET, as the SDK does when its own checksum check fails. */
     breakBody?: (object: S3Object, attempt: number) => Error | undefined;
+    /** Fails every GET with this S3 error name and HTTP status. */
+    failGet?: { name: string; status: number };
     endpoint?: string;
     bucket?: string;
   } = {}
@@ -212,6 +220,7 @@ function fakeS3(
     }
     const { input } = command as GetObjectCommand;
     gets.push(input);
+    if (options.failGet) throw failure(options.failGet.name, options.failGet.status);
     const object = (options.stored ?? listed).find((candidate) => candidate.key === input['Key']);
     if (!object) throw failure('NoSuchKey', 404);
     if (input['IfMatch'] !== undefined && input['IfMatch'] !== `"${object.etag}"`) {
@@ -331,6 +340,50 @@ describe('copy extractor: S3 downloads are pinned to the listed version', () => 
     expect(state.streams['landing/drops']?.retry).toBeUndefined();
   });
 
+  it('sends the ETag back exactly as S3 listed it, uppercase included', async () => {
+    const runDir = await tempRunDir();
+    const upper = s3Object('a.csv', 0, 'alpha', md5Hex('alpha').toUpperCase());
+    const s3 = fakeS3([upper]);
+
+    const { loader, metrics } = await run(s3.client, { streams: {} }, { runDir });
+
+    expect(s3.gets[0]?.['IfMatch']).toBe(`"${md5Hex('alpha').toUpperCase()}"`);
+    expect(loader.copies.get('a.csv')?.toString()).toBe('alpha');
+    const [line] = await readReport(runDir, metrics?.['copy_report']);
+    expect(line).toMatchObject({
+      source_version: `etag:${md5Hex('alpha').toUpperCase()}`,
+      check: 'md5',
+      source_checksum: `md5:${b64('md5', 'alpha')}`,
+    });
+  });
+
+  it.each([
+    ['NoSuchBucket', 404],
+    ['NotFound', 404],
+  ])('fails the run on %s, which is not a change to one file', async (name, status) => {
+    const s3 = fakeS3([s3Object('a.csv', 0, 'alpha')], { failGet: { name, status } });
+
+    const { error, store } = await runFailing(s3.client, { streams: {} });
+
+    expect(error?.name).toBe(name);
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
+  it('fails the run when every file it chose changed at the source', async () => {
+    const listed = [s3Object('a.csv', 0, 'alpha'), s3Object('b.csv', 1, 'bravo')];
+    const stored = listed.map((object) => ({ ...object, etag: md5Hex(`${object.key} 2`) }));
+
+    const { error, loader, store } = await runFailing(fakeS3(listed, { stored }).client, {
+      streams: {},
+    });
+
+    expect(error?.message).toMatch(
+      /^Every file that drops chose to copy \(2\) changed at the source after it was listed/
+    );
+    expect(loader.copies.size).toBe(0);
+    expect(store.save).not.toHaveBeenCalled();
+  });
+
   it('skips a file deleted after the listing instead of failing the run', async () => {
     const listed = [s3Object('a.csv', 0, 'alpha'), s3Object('gone.csv', 1, 'gone')];
 
@@ -339,7 +392,7 @@ describe('copy extractor: S3 downloads are pinned to the listed version', () => 
     });
 
     expect([...loader.copies.keys()]).toEqual(['a.csv']);
-    expect(warnings[0]).toMatch(/S3 no longer has the object \(HTTP 404\)/);
+    expect(warnings[0]).toMatch(/S3 no longer has the object \(NoSuchKey\)/);
   });
 });
 
@@ -586,9 +639,173 @@ describe('copy extractor: GCS', () => {
   });
 });
 
+/**
+ * The extractor loads `@google-cloud/storage` only at run time and doesn't depend on it, so these
+ * tests borrow the loader's copy and run it against a local server that answers as GCS does.
+ */
+const storageLibrary = createRequire(new URL('../../../loader/package.json', import.meta.url))(
+  '@google-cloud/storage'
+) as typeof import('@google-cloud/storage');
+
+interface GcsServerObject {
+  name: string;
+  generation: string;
+  body: Buffer;
+}
+
+async function gcsServer(
+  objects: GcsServerObject[],
+  options: {
+    /** What downloads find, when it differs from the listing. */
+    stored?: GcsServerObject[];
+    /** Answers this GET with a stored hash that the bytes don't match. */
+    wrongHash?: (object: GcsServerObject, attempt: number) => boolean;
+    /** Answers every download as if the bucket had been deleted after the listing. */
+    bucketGone?: boolean;
+  } = {}
+): Promise<{ client: FileStorageClient; attempts: Map<string, number> }> {
+  const attempts = new Map<string, number>();
+  const hashOf = (body: Buffer) => {
+    const crc32c = new storageLibrary.CRC32C();
+    crc32c.update(body);
+    return `crc32c=${crc32c.toString()},md5=${b64('md5', body)}`;
+  };
+  const notFound = (res: import('node:http').ServerResponse, message: string) => {
+    res.statusCode = 404;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ error: { code: 404, message } }));
+  };
+  const server: Server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const objectPath = /^\/storage\/v1\/b\/landing-bucket\/o\/(.+)$/.exec(url.pathname);
+    if (url.pathname === '/storage/v1/b/landing-bucket/o') {
+      res.setHeader('content-type', 'application/json');
+      res.end(
+        JSON.stringify({
+          items: objects.map((object) => ({
+            name: object.name,
+            generation: object.generation,
+            size: String(object.body.length),
+            md5Hash: b64('md5', object.body),
+            updated: at(0),
+            timeCreated: at(0),
+          })),
+        })
+      );
+      return;
+    }
+    if (objectPath && url.searchParams.get('alt') === 'media') {
+      if (options.bucketGone) return notFound(res, 'The specified bucket does not exist.');
+      const name = decodeURIComponent(objectPath[1]!);
+      const object = (options.stored ?? objects).find(
+        (candidate) =>
+          candidate.name === name && candidate.generation === url.searchParams.get('generation')
+      );
+      if (!object) return notFound(res, `No such object: landing-bucket/${name}`);
+      const attempt = (attempts.get(name) ?? 0) + 1;
+      attempts.set(name, attempt);
+      const wrong = options.wrongHash?.(object, attempt) === true;
+      res.setHeader('x-goog-hash', hashOf(wrong ? Buffer.from('other') : object.body));
+      res.setHeader('x-goog-stored-content-encoding', 'identity');
+      res.end(object.body);
+      return;
+    }
+    notFound(res, 'Not Found');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  servers.push(server);
+  const storage = new storageLibrary.Storage({
+    apiEndpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    projectId: 'example-project',
+    retryOptions: { autoRetry: false },
+  });
+  const client = await GcsFileStorageClient.create({ bucket: 'landing-bucket' }, { type: 'adc' }, {
+    bucket: storage.bucket('landing-bucket'),
+  } as unknown as Parameters<typeof GcsFileStorageClient.create>[2]);
+  return { client, attempts };
+}
+
+const servers: Server[] = [];
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+describe('copy extractor: GCS through @google-cloud/storage', () => {
+  const object = (name: string, body: string, generation = '7'): GcsServerObject => ({
+    name: `incoming/${name}`,
+    generation,
+    body: Buffer.from(body),
+  });
+
+  it('downloads again when the library finds a hash mismatch, and fails after three', async () => {
+    const recovers = await gcsServer([object('a.csv', 'alpha')], {
+      wrongHash: (_object, attempt) => attempt === 1,
+    });
+    const { loader, warnings } = await run(
+      recovers.client,
+      { streams: {} },
+      {
+        source: integration('gcs'),
+      }
+    );
+    expect(loader.copies.get('a.csv')?.toString()).toBe('alpha');
+    expect(warnings).toEqual([
+      expect.stringMatching(
+        /stored CRC32C or MD5 does not match\. Downloading it again \(2 of 3\)/
+      ),
+    ]);
+
+    const never = await gcsServer([object('a.csv', 'alpha')], { wrongHash: () => true });
+    const { error } = await runFailing(
+      never.client,
+      { streams: {} },
+      {
+        source: integration('gcs'),
+      }
+    );
+    expect(error?.message).toMatch(/does not match, in 3 downloads/);
+    expect(never.attempts.get('incoming/a.csv')).toBe(3);
+  });
+
+  it('skips an object whose listed generation is gone', async () => {
+    // b.csv is replaced after the listing: only generation 8 is left.
+    const listed = [object('a.csv', 'alpha'), object('b.csv', 'bravo')];
+    const { client } = await gcsServer(listed, {
+      stored: [listed[0]!, object('b.csv', 'bravo 2', '8')],
+    });
+
+    const { loader, warnings } = await run(client, { streams: {} }, { source: integration('gcs') });
+
+    expect([...loader.copies.keys()]).toEqual(['a.csv']);
+    expect(warnings[0]).toMatch(/GCS no longer has generation 7 of the object \(HTTP 404\)/);
+  });
+
+  it('fails the run when the bucket is gone, which is not a change to one file', async () => {
+    const { client } = await gcsServer([object('a.csv', 'alpha')], { bucketGone: true });
+
+    const { error, store } = await runFailing(
+      client,
+      { streams: {} },
+      {
+        source: integration('gcs'),
+      }
+    );
+
+    expect(error?.message).toMatch(/The specified bucket does not exist/);
+    expect(error).not.toBeInstanceOf(SourceChangedError);
+    expect(store.save).not.toHaveBeenCalled();
+  });
+});
+
 describe('copy extractor: SFTP', () => {
   /** An SFTP client stand-in that enforces `expected` as the real one does. */
-  function fakeSftp(files: Array<{ name: string; body: string; mtime: number }>, changed?: string) {
+  function fakeSftp(
+    files: Array<{ name: string; body: string; mtime: number }>,
+    changed?: string,
+    unpinned = false
+  ) {
     const options: DownloadFileOptions[] = [];
     const client: FileStorageClient = {
       async *list() {
@@ -607,7 +824,12 @@ describe('copy extractor: SFTP', () => {
         const file = files.find((candidate) => `incoming/${candidate.name}` === listed.path)!;
         if (listed.path === `incoming/${changed}`) throw sftpError('SFTP_FILE_CHANGED', 'download');
         await writeFile(target, file.body);
-        return { file: listed, path: target, bytes_downloaded: file.body.length };
+        return {
+          file: listed,
+          path: target,
+          bytes_downloaded: file.body.length,
+          ...(unpinned ? { pinned: false } : {}),
+        };
       },
       async close() {},
     };
@@ -620,6 +842,28 @@ describe('copy extractor: SFTP', () => {
     await run(sftp.client, { streams: {} }, { source: integration('sftp') });
 
     expect(sftp.options[0]?.expected).toEqual({ size: 5, mtimeSeconds: 1_700_000_000 });
+  });
+
+  it('copies unpinned, checks size only, and says so once, when the server cannot pin', async () => {
+    const runDir = await tempRunDir();
+    const files = [
+      { name: 'a.csv', body: 'alpha', mtime: 1_700_000_000 },
+      { name: 'b.csv', body: 'bravo', mtime: 1_700_000_100 },
+    ];
+
+    const { loader, warnings, metrics } = await run(
+      fakeSftp(files, undefined, true).client,
+      { streams: {} },
+      { source: integration('sftp'), runDir }
+    );
+
+    expect([...loader.copies.keys()].sort()).toEqual(['a.csv', 'b.csv']);
+    expect(warnings).toEqual([expect.stringMatching(/cannot pin its downloads/)]);
+    const lines = await readReport(runDir, metrics?.['copy_report']);
+    expect(lines).toEqual([
+      expect.objectContaining({ check: 'size', status: 'copied' }),
+      expect.objectContaining({ check: 'size', status: 'copied' }),
+    ]);
   });
 
   it('skips a file whose size or time changed, and copies it on the next run', async () => {
@@ -643,6 +887,7 @@ describe('copy extractor: local folder', () => {
   it('skips a file that changes after the listing instead of copying it part way', async () => {
     const base = await tempRunDir();
     await writeFile(path.join(base, 'growing.log'), 'line 1\n');
+    await writeFile(path.join(base, 'done.log'), 'done\n');
     const local = new LocalFileStorageClient({ base_directory: base });
     // The listing finishes, then a writer appends to the file before the copy reads it.
     const client: FileStorageClient = {
@@ -661,8 +906,20 @@ describe('copy extractor: local folder', () => {
 
     const { loader, warnings } = await run(client, { streams: {} }, { source, spec });
 
-    expect(loader.copies.size).toBe(0);
+    expect([...loader.copies.keys()]).toEqual(['done.log']);
     expect(warnings[0]).toMatch(/its size or modified time is not what the listing gave/);
+  });
+
+  it('reports a file removed while it is copied as a change at the source', async () => {
+    const base = await tempRunDir();
+    const local = new LocalFileStorageClient({ base_directory: base });
+    // Unpinned, nothing looks at the file before the copy reads it.
+    const download = local.download(
+      { path: 'gone.log', uri: 'file:///gone.log', size: 4 },
+      path.join(base, 'out', 'gone.log')
+    );
+    await expect(download).rejects.toThrow(SourceChangedError);
+    await expect(download).rejects.toMatchObject({ reason: 'the folder no longer has the file' });
   });
 });
 
@@ -765,6 +1022,29 @@ describe('copy extractor: the per-file report and the METRIC counts', () => {
     expect(lines).toHaveLength(COPY_REPORT_MAX_ENTRIES);
     expect(JSON.parse(lines[0]!)).toMatchObject({ source_key: 'k00000' });
     expect(JSON.parse(lines.at(-1)!)).toMatchObject({ source_key: 'k09999' });
+  });
+
+  it('leaves the last report alone in a --limit preview, and counts what the limit leaves', async () => {
+    const runDir = await tempRunDir();
+    const state: ExtractorState = { streams: {} };
+    const listed = ['a', 'b', 'c', 'd'].map((name, index) => s3Object(`${name}.csv`, index, name));
+    const first = await run(fakeS3([listed[0]!]).client, state, { runDir });
+    const report = path.join(runDir, first.metrics!['copy_report'] as string);
+    const durable = await readFile(report, 'utf8');
+
+    const preview = await run(fakeS3(listed).client, state, { runDir, limit: 1 });
+
+    expect([...preview.loader.copies.keys()]).toEqual(['b.csv']);
+    expect(preview.metrics).toMatchObject({
+      files_listed: 4,
+      files_already_copied: 1,
+      files_selected: 1,
+      files_deferred: 2,
+      files_processed: 1,
+      files_skipped: 3,
+    });
+    expect(preview.metrics).not.toHaveProperty('copy_report');
+    await expect(readFile(report, 'utf8')).resolves.toBe(durable);
   });
 
   it('removes an earlier report when a run fails, so a host never reads a stale one', async () => {

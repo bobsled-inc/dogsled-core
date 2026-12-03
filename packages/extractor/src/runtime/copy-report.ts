@@ -56,7 +56,8 @@ export function copyReportPath(
 /** The listed version a copy pinned, in a form that is the same for the same version. */
 export function sourceVersion(sourceType: string, file: ListedFile): string | null {
   if (sourceType === 'gcs') return file.generation ? `generation:${file.generation}` : null;
-  if (sourceType === 's3') return file.etag ? `etag:${file.etag}` : null;
+  const etag = file.etagAsListed ?? file.etag;
+  if (sourceType === 's3') return etag ? `etag:${etag}` : null;
   const modified =
     file.last_modified instanceof Date ? file.last_modified.toISOString() : file.last_modified;
   if (file.size === undefined && modified === undefined) return null;

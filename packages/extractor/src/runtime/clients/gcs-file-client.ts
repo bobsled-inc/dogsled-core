@@ -10,7 +10,7 @@ import type {
   ListFilesOptions,
   SourceChecksum,
 } from '../../framework/core/index.js';
-import { ExtractorConfigError, SourceChangedError } from '../errors.js';
+import { ContentMismatchError, ExtractorConfigError, SourceChangedError } from '../errors.js';
 
 async function importModule(specifier: string): Promise<Record<string, unknown>> {
   // The caller supplies only the literal optional dependency name below.
@@ -166,12 +166,22 @@ export class GcsFileStorageClient implements FileStorageClient {
           ...(options?.asStored ? { decompress: false } : {}),
         });
     } catch (error) {
-      // The listed generation is gone: the object was replaced or deleted after the listing.
       const code = (error as { code?: unknown } | undefined)?.code;
-      if (file.generation && (code === 404 || code === 412)) {
+      const cause = error instanceof Error ? error : undefined;
+      // The library checks the bytes against the object's stored hash as they arrive.
+      if (code === 'CONTENT_DOWNLOAD_MISMATCH') {
+        throw new ContentMismatchError(
+          'the GCS client found that the stored CRC32C or MD5 does not match',
+          cause
+        );
+      }
+      // The listed generation is gone: the object was replaced or deleted after the listing. A
+      // missing bucket answers 404 too, and fails the run.
+      const noSuchObject = code === 404 && /No such object/.test(cause?.message ?? '');
+      if (file.generation && (noSuchObject || code === 412)) {
         throw new SourceChangedError(
           `GCS no longer has generation ${file.generation} of the object (HTTP ${code})`,
-          error instanceof Error ? error : undefined
+          cause
         );
       }
       throw error;

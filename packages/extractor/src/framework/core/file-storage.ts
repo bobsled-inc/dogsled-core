@@ -260,6 +260,8 @@ export interface ListedFile {
    */
   created?: string;
   etag?: string;
+  /** S3: the ETag exactly as the store listed it, without quotes. `etag` is lowercased. */
+  etagAsListed?: string;
   generation?: string;
   size?: number;
   /** GCS: the stored object's checksums, base64 as GCS gives them. A composite object has no MD5. */
@@ -283,6 +285,11 @@ export interface DownloadedFile {
   bytes_downloaded: number;
   /** Set only for a pinned or as-stored download: the checksum to compare the bytes with. */
   checksum?: SourceChecksum;
+  /**
+   * False when a pinned download could not tell which version it read, as on an SFTP server
+   * whose FSTAT gives no size or modified time. Its bytes are checked by size only.
+   */
+  pinned?: boolean;
 }
 
 export interface ListFilesOptions {
@@ -329,7 +336,10 @@ export interface DownloadFileOptions {
    * generation, and SFTP pins with `expected`.
    */
   pinVersion?: boolean;
-  /** SFTP only: fail with SFTP_FILE_CHANGED unless the remote file still has this size and mtime. */
+  /**
+   * SFTP only: fail with SFTP_FILE_CHANGED unless the remote file still has this size and mtime.
+   * A server whose FSTAT gives neither is read unpinned, and the result says `pinned: false`.
+   */
   expected?: ExpectedRemoteFile;
   /** SFTP only, requires `expected`: pass the same object and target to resume after a retryable failure. */
   progress?: DownloadProgress;

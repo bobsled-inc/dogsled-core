@@ -25,8 +25,8 @@ import {
 } from '../errors.js';
 import { globToRegExp } from './path-glob.js';
 
-/** An ETag as S3 lists it, without quotes: hex, and `-<parts>` for a multipart upload. */
-const PINNABLE_ETAG = /^[0-9a-f]+(?:-\d+)?$/;
+/** An ETag that can go back in `If-Match` as it was listed: visible ASCII with no quote. */
+const SENDABLE_ETAG = /^[\x21\x23-\x7e]+$/;
 
 interface S3GetObjectResponse {
   Body?: NodeJS.ReadableStream;
@@ -247,11 +247,13 @@ export class S3FileStorageClient implements FileStorageClient {
         if (!matcher.test(object.Key)) {
           continue;
         }
+        const etag = object.ETag?.replace(/^"|"$/g, '');
         yield {
           path: object.Key,
           uri: `s3://${this.bucket}/${object.Key}`,
           last_modified: object.LastModified?.toISOString(),
-          etag: object.ETag?.replace(/^"|"$/g, '').toLowerCase(),
+          etag: etag?.toLowerCase(),
+          ...(etag !== undefined ? { etagAsListed: etag } : {}),
           size: object.Size,
         };
         emitted += 1;
@@ -267,10 +269,10 @@ export class S3FileStorageClient implements FileStorageClient {
   ): Promise<DownloadedFile> {
     await mkdir(path.dirname(targetPath), { recursive: true });
     const pin = options?.pinVersion === true;
-    // The listing keeps the ETag without its quotes. Only an ETag of that plain form can be sent
-    // back: anything else would never match, and the file would be skipped on every run.
+    // The ETag goes back exactly as S3 listed it; `etag` is lowercased for file-state tokens.
+    const listedEtag = file.etagAsListed ?? file.etag;
     const ifMatch =
-      pin && file.etag && PINNABLE_ETAG.test(file.etag) ? `"${file.etag}"` : undefined;
+      pin && listedEtag && SENDABLE_ETAG.test(listedEtag) ? `"${listedEtag}"` : undefined;
     let response: S3GetObjectResponse;
     try {
       response = (await this.client.send(
@@ -282,14 +284,15 @@ export class S3FileStorageClient implements FileStorageClient {
         })
       )) as S3GetObjectResponse;
     } catch (error) {
-      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
-        ?.httpStatusCode;
+      const failure = error as { $metadata?: { httpStatusCode?: number }; name?: unknown };
       const cause = error instanceof Error ? error : undefined;
-      if (ifMatch && status === 412) {
+      if (ifMatch && failure?.$metadata?.httpStatusCode === 412) {
         throw new SourceChangedError('S3 has another version of the object (HTTP 412)', cause);
       }
-      if (pin && status === 404) {
-        throw new SourceChangedError('S3 no longer has the object (HTTP 404)', cause);
+      // Only a missing key is a change at the source. A missing bucket, or a 404 that names no
+      // key, fails the run.
+      if (pin && failure?.name === 'NoSuchKey') {
+        throw new SourceChangedError('S3 no longer has the object (NoSuchKey)', cause);
       }
       throw error;
     }
