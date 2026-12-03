@@ -1,5 +1,15 @@
-import { extractCursorValue, extractNumberValue, extractRecords } from './response-mapper.js';
-import { createEmptyPageCounter, failPagination, type WarnFn } from './page-progress.js';
+import {
+  countPageItems,
+  extractCursorValue,
+  extractNumberValue,
+  extractRecords,
+} from './response-mapper.js';
+import {
+  createEmptyPageCounter,
+  createOffsetProgress,
+  failPagination,
+  type WarnFn,
+} from './page-progress.js';
 import type { PageResult } from './pagination.js';
 
 import type { ApiResourceSpec as ResourceSpec } from '../types/index.js';
@@ -100,31 +110,22 @@ async function* paginateMcpOffset(
   const offsetArg = pagination.offset_argument;
   const limitArg = pagination.limit_argument;
   const limit = pagination.limit_value;
-  let offset = 0;
+  const progress = createOffsetProgress();
+  let total: number | undefined;
 
-  const data = await fetcher({ [offsetArg]: offset, [limitArg]: limit });
-  const firstRecords = extractRecords(data, resource);
-  yield { data, headers: new Headers(), status: 200, records: firstRecords };
+  for (let first = true; ; first = false) {
+    if (total !== undefined && progress.offset >= total) return;
 
-  const total = pagination.total_path ? extractNumberValue(data, pagination.total_path) : undefined;
+    const data = await fetcher({ [offsetArg]: progress.offset, [limitArg]: limit });
+    const served = countPageItems(data, resource);
+    if (served === 0 && !first) return;
 
-  offset += limit;
-  while (true) {
-    if (total !== undefined && offset >= total) {
-      break;
+    yield { data, headers: new Headers(), status: 200, records: extractRecords(data, resource) };
+
+    if (first && pagination.total_path) {
+      total = extractNumberValue(data, pagination.total_path);
     }
-
-    const nextData = await fetcher({ [offsetArg]: offset, [limitArg]: limit });
-    const records = extractRecords(nextData, resource);
-    if (records.length === 0) {
-      break;
-    }
-    yield { data: nextData, headers: new Headers(), status: 200, records };
-    offset += limit;
-
-    if (records.length < limit) {
-      break;
-    }
+    if (!progress.next(served, limit)) return;
   }
 }
 

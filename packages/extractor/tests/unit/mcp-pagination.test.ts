@@ -158,6 +158,27 @@ describe('paginateMcpTool reads every page', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it('reads every MCP row when the tool serves fewer rows than limit_value', async () => {
+    const warn = vi.fn(async () => undefined);
+    const offsets: number[] = [];
+    const fetcher = async (args: Arguments) => {
+      const offset = Number(args?.['offset']);
+      offsets.push(offset);
+      if (offsets.length > 20) throw new Error('pagination did not stop');
+      const end = Math.min(5, offset + 2);
+      return {
+        items: Array.from({ length: Math.max(0, end - offset) }, (_, i) => ({ id: offset + i })),
+      };
+    };
+
+    const records = await collectRecords(
+      paginateMcpTool(toolResource(offsetPagination(4)), fetcher, warn)
+    );
+
+    expect(records).toEqual([0, 1, 2, 3, 4].map((id) => ({ id })));
+    expect(offsets).toEqual([0, 2, 4]);
+  });
+
   it('follows MCP page numbers past 10,000 pages', async () => {
     const warn = vi.fn(async () => undefined);
     let calls = 0;

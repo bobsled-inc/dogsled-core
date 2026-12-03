@@ -324,8 +324,15 @@ Set `extract.pagination.type` to one of the following values:
 | `page_number` | Increments a page number.                          | `page_param`, `per_page_param`, `total_pages_path`, `start_page` (all optional) |
 | `next_url`    | Requests the URL found in the response.            | `next_url_path`                                                                 |
 
-Model Context Protocol (MCP) resources use their own pagination types. For more
-information, see [Extract from MCP servers](extract-from-mcp.md).
+An `offset` listing moves the offset by the number of items that each page returned,
+not by the limit that it asked for. An API that returns fewer items than the limit,
+such as one with a lower maximum page size, is still read in full. The listing ends at
+an empty page, when the offset reaches the `total_path` count, or at a page that is
+shorter than an earlier page.
+
+Model Context Protocol (MCP) resources use their own pagination types, and
+`mcp_offset` moves its offset the same way. For more information, see
+[Extract from MCP servers](extract-from-mcp.md).
 
 ## Incremental strategies
 

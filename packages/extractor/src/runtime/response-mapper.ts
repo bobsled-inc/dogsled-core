@@ -39,15 +39,22 @@ export function withOutputContext(
   };
 }
 
-export function extractRecords(
+function extractAtRecordPath(
   data: unknown,
   recordPathOrResource: ApiResourceSpec | string
-): unknown[] {
+): unknown {
   const recordPath =
     typeof recordPathOrResource === 'string'
       ? recordPathOrResource
       : (recordPathOrResource.extract?.record_path ?? DEFAULT_RECORD_PATH);
-  const extracted = extractJsonPath(data, recordPath);
+  return extractJsonPath(data, recordPath);
+}
+
+export function extractRecords(
+  data: unknown,
+  recordPathOrResource: ApiResourceSpec | string
+): unknown[] {
+  const extracted = extractAtRecordPath(data, recordPathOrResource);
 
   if (Array.isArray(extracted)) {
     return extracted.filter((item) => isObject(item));
@@ -56,6 +63,19 @@ export function extractRecords(
     return [extracted];
   }
   return [];
+}
+
+/**
+ * Count the items a page holds at its record path, including any that
+ * `extractRecords()` leaves out, because an offset counts the server's positions.
+ */
+export function countPageItems(
+  data: unknown,
+  recordPathOrResource: ApiResourceSpec | string
+): number {
+  const extracted = extractAtRecordPath(data, recordPathOrResource);
+  if (Array.isArray(extracted)) return extracted.length;
+  return isObject(extracted) ? 1 : 0;
 }
 
 export interface MapResponseOptions {

@@ -32,6 +32,40 @@ export function createEmptyPageCounter(): (recordCount: number) => boolean {
   };
 }
 
+export interface OffsetProgress {
+  /** The offset of the next page. */
+  readonly offset: number;
+  /**
+   * Record a page that asked for `requested` items and held `served`. Returns
+   * whether the listing may have another page.
+   */
+  next(served: number, requested: number): boolean;
+}
+
+/**
+ * Advance an offset listing by the items each page held, not by the limit it
+ * asked for. A server that serves fewer items than the limit, such as one that
+ * caps its page size, is then read in full instead of skipping the positions
+ * between its page and the limit. A short page ends the listing only when an
+ * earlier page was longer, because the first short page may be the server's cap;
+ * otherwise the next request decides, and an empty page ends the listing.
+ */
+export function createOffsetProgress(): OffsetProgress {
+  let offset = 0;
+  let longestPage = 0;
+  return {
+    get offset() {
+      return offset;
+    },
+    next(served, requested) {
+      offset += served;
+      const shorterThanEarlier = served < Math.min(requested, longestPage);
+      longestPage = Math.max(longestPage, served);
+      return served > 0 && !shorterThanEarlier;
+    },
+  };
+}
+
 export async function failPagination(warn: WarnFn, message: string): Promise<never> {
   await warn(message);
   throw new ExtractorPaginationError(message);

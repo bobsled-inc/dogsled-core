@@ -582,6 +582,96 @@ describe('paginate reads every page', () => {
   });
 });
 
+describe('offset pagination advances by the rows each page holds', () => {
+  it('reads every row when the API serves fewer rows than the limit asks for', async () => {
+    const api = offsetApi(5, (limit) => Math.min(limit, 2));
+
+    const records = await collectRecords(
+      paginate(makeProvider(), offsetResource('4'), api.fetcher, warn)
+    );
+
+    expect(records).toEqual(ids(0, 5));
+    expect(api.offsets).toEqual([0, 2, 4]);
+  });
+
+  it('reads no row twice when the API serves more rows than the limit asks for', async () => {
+    const api = offsetApi(7, () => 3);
+
+    const records = await collectRecords(
+      paginate(makeProvider(), offsetResource('2'), api.fetcher, warn)
+    );
+
+    expect(records).toEqual(ids(0, 7));
+    expect(api.offsets).toEqual([0, 3, 6]);
+  });
+
+  it('stops at total_path without another request when the API caps its pages', async () => {
+    const api = offsetApi(
+      4,
+      (limit) => Math.min(limit, 2),
+      (items) => ({ items, total: 4 })
+    );
+    const resource = makeResource({
+      api: { endpoint: '/issues', method: 'GET', query_params: { limit: '4' } },
+      extract: {
+        record_path: '$.items',
+        pagination: { type: 'offset', limit_param: 'limit', total_path: '$.total' },
+      },
+    });
+
+    const records = await collectRecords(paginate(makeProvider(), resource, api.fetcher, warn));
+
+    expect(records).toEqual(ids(0, 4));
+    expect(api.offsets).toEqual([0, 2]);
+  });
+
+  it('counts items that are not records toward the offset and the page length', async () => {
+    const responses: Record<number, unknown[]> = {
+      0: [{ id: 0 }, { id: 1 }, { id: 2 }],
+      3: [{ id: 3 }, null, { id: 5 }],
+      6: [{ id: 6 }],
+    };
+    const offsets: number[] = [];
+    const fetcher = async (params: Params) => {
+      const offset = Number(params?.['offset']);
+      offsets.push(offset);
+      return page(responses[offset] ?? []);
+    };
+
+    const records = await collectRecords(
+      paginate(makeProvider(), offsetResource('3'), fetcher, warn)
+    );
+
+    expect(records).toEqual([{ id: 0 }, { id: 1 }, { id: 2 }, { id: 3 }, { id: 5 }, { id: 6 }]);
+    expect(offsets).toEqual([0, 3, 6]);
+  });
+});
+
+/** Rows `from` to `to - 1` as records. */
+function ids(from: number, to: number): Array<{ id: number }> {
+  return Array.from({ length: to - from }, (_, index) => ({ id: from + index }));
+}
+
+/**
+ * An offset API over `rowCount` rows that serves `pageLength(limit)` rows per
+ * request, as a server that caps or ignores the limit does.
+ */
+function offsetApi(
+  rowCount: number,
+  pageLength: (limit: number) => number,
+  body: (items: Array<{ id: number }>) => unknown = (items) => items
+) {
+  const offsets: number[] = [];
+  const fetcher = async (params: Params) => {
+    const offset = Number(params?.['offset']);
+    offsets.push(offset);
+    if (offsets.length > 20) throw new Error('pagination did not stop');
+    const end = Math.min(rowCount, offset + pageLength(Number(params?.['limit'])));
+    return page(body(ids(offset, Math.max(offset, end))));
+  };
+  return { offsets, fetcher };
+}
+
 function makeProvider(overrides: Record<string, unknown> = {}) {
   return makeBaseProvider('https://api.example.com', { name: 'github', ...overrides });
 }
