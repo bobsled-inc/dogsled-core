@@ -206,8 +206,7 @@ With the default `on_row_failure: skip`, Dogsled leaves such a row out:
 
 In a plan with several steps, a later step never reads part of a group. When a row
 fails in one step, Dogsled drops each group of a later step that the row belongs to
-and reports the group's other keys with the code `upstream_failed`. Dogsled finds the
-group from the failed row's input columns. When the grouping column comes only from the
+and reports the group's other keys with the code `upstream_failed`. Dogsled finds the group from what any earlier step saw of the failed row, such as its input columns, however many steps back the row failed. When the grouping column comes only from the
 earlier step's answer, such as a class that the first step assigns and the second step
 summarizes, the failed row could belong to any group. Dogsled then drops every group of
 that step for this run and reports their keys as `upstream_failed`. The step publishes

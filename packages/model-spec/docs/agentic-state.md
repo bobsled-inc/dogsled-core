@@ -121,8 +121,10 @@ that skipped rows before you downgrade, and don't reuse their run IDs afterwards
 
 The failure limits count terminal failures saved since the latest execution window with
 `retry_failed`, leave out interrupted attempts, and are off when `max_failed_rows` allows
-every assignment of the step. A lost key whose group in a later step is unknown, because the
-grouping column comes only from the failed step's answer, drops every group of that step.
+every assignment of the step. Each lost key carries the best-known row for it: its fields as earlier steps' inputs and
+dropped groups saw them, nearer steps first. A later step finds the lost key's group from that
+row; a lost key whose grouping values no step knows, because the grouping column comes only
+from the failed step's answer, drops every group of that step.
 Work that a later sealed step read is always left out under `skip`, whatever the host's
 `isRunFailure` says in a later invocation.
 

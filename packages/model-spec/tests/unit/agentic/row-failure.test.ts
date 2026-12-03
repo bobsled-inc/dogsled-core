@@ -18,6 +18,7 @@ import type {
 import { createAgenticProgress } from '../../../src/agentic/progress.js';
 import { agenticPublicationData } from '../../../src/agentic/publication.js';
 import { resolveAgenticModel } from '../../../src/agentic/resolve.js';
+import type { AgenticStep } from '../../../src/agentic/model.js';
 import { benchmarkWorkload } from '../../support/agentic-benchmark.js';
 import { MemoryStateStore, runFixture } from './state-fixture.js';
 
@@ -787,3 +788,81 @@ describe('one command at a time and group commit', () => {
     expect(grouped).toEqual(single);
   });
 });
+
+/** assess (map) → verify (map over assess, by pair) → review (reduce over verify, by cluster). */
+function threeSteps(groups: boolean) {
+  const p = plan(groups);
+  const [assess, review] = p.model.plan.steps as [AgenticStep, AgenticStep];
+  const verify = {
+    ...structuredClone(assess),
+    id: 'verify',
+    source: { ref: assess.id },
+    map: { over: assess.id, group_by: ['pair_id'] },
+  } as AgenticStep;
+  if (!('reduce' in review)) throw new Error('Expected a reduce step');
+  review.source = { ref: 'verify' };
+  review.reduce.over = 'verify';
+  p.model.plan.steps.splice(1, 0, verify);
+  return p;
+}
+
+describe.each([
+  ['one command at a time', false],
+  ['group commit', true],
+])(
+  'a plan of three steps with a row that fails in the first (%s)',
+  { timeout: 60_000 },
+  (_name, groups) => {
+    it('drops only the group of the last step that the failed row belongs to', async () => {
+      const p = threeSteps(groups);
+      const succeed = p.host.executeAgent;
+      p.host.executeAgent = async (request) =>
+        request.assignment.step_id === 'assess' && request.assignment.group_key.pair_id === 'p5'
+          ? badRequest(request)
+          : succeed(request);
+      const result = await executeAgenticRun(p.host, p.context(), p.options);
+      const review = p.stateStore
+        .state()
+        .work.filter((work) => work.assignment.step_id === 'review');
+      expect(review.map((work) => work.assignment.group_key)).toEqual([{ cluster_id: 'c0' }]);
+      expect(sortedKeys(result.processedKeys)).toEqual(['p0', 'p1', 'p2', 'p3']);
+      expect(result.failures.reasons).toEqual([
+        { step_id: 'review', kind: 'validation', code: 'upstream_failed', count: 3 },
+        { step_id: 'assess', kind: 'provider', code: 'bad_request', count: 1 },
+      ]);
+    });
+
+    it('still drops the whole last step when nothing upstream knows the failed row’s group', async () => {
+      const p = threeSteps(groups);
+      p.host.inputs.undecided_pairs = [
+        { name: 'pair_id', type: 'string', nullable: false },
+        { name: 'evidence', type: 'string', nullable: false },
+      ];
+      p.host.prepare = async () =>
+        Array.from({ length: 8 }, (_, index) => ({ pair_id: `p${index}`, evidence: 'e' }));
+      p.host.executeAgent = async (request) => {
+        const keys = request.assignment.processed_keys as { pair_id: string }[];
+        if (request.assignment.step_id === 'assess' && keys[0]!.pair_id === 'p5') {
+          return badRequest(request);
+        }
+        return {
+          ...succeeded(request),
+          rows: keys.map(({ pair_id }) => ({
+            pair_id,
+            cluster_id: `c${Math.floor(Number(pair_id.slice(1)) / 4)}`,
+            assessment: 'ok',
+            _dogsled_evidence: null,
+            _dogsled_confidence: null,
+            _dogsled_reason: null,
+          })),
+        };
+      };
+      const result = await executeAgenticRun(p.host, p.context(), p.options);
+      expect(
+        p.stateStore.state().work.filter((work) => work.assignment.step_id === 'review')
+      ).toEqual([]);
+      expect(result.processedKeys).toEqual([]);
+      expect(result.failures.rows).toBe(8);
+    });
+  }
+);
