@@ -412,25 +412,24 @@ export async function runFileLoader(
   // file is in flight at most, files keep their order, DuckDB converts one file at a time, and
   // the temp folder never holds more than one buffer's files.
   let writing: Promise<void> = Promise.resolve();
-  let writeFailure: { error: unknown } | undefined;
+  let writeFailure: Error | undefined;
 
   const finishWrite = async (): Promise<void> => {
     await writing;
-    if (writeFailure !== undefined) throw writeFailure.error;
+    if (writeFailure !== undefined) throw writeFailure;
   };
 
   const writeBuffer = async (buffer: RecordBuffer, stream: string): Promise<void> => {
+    if (buffer.recordCount === 0) return;
     await finishWrite();
     const flushedPath = await buffer.flush();
     if (!flushedPath) return;
     writing = convertAndPublish(flushedPath, stream, true, DEFAULT_JSONL_ENCODING).catch(
       (error: unknown) => {
-        writeFailure ??= { error };
+        writeFailure ??= error instanceof Error ? error : new Error(String(error));
         // A failed write fails the run. Stop reading, so the run does not wait for a sender that
         // may send nothing more.
-        if (!input.destroyed && !input.readableEnded) {
-          input.destroy(error instanceof Error ? error : new Error(String(error)));
-        }
+        if (!input.destroyed && !input.readableEnded) input.destroy(writeFailure);
       }
     );
   };
@@ -438,7 +437,7 @@ export async function runFileLoader(
   try {
     for await (const message of readProtocol(input)) {
       if (copyFailure !== undefined) throw copyFailure.error;
-      if (writeFailure !== undefined) throw writeFailure.error;
+      if (writeFailure !== undefined) throw writeFailure;
       switch (message.type) {
         case 'SCHEMA': {
           const safeStream = sanitizeStreamName(message.stream);

@@ -150,6 +150,11 @@ export class RecordBuffer {
     return false;
   }
 
+  /** Records waiting for the next flush. */
+  get recordCount(): number {
+    return this.records.length;
+  }
+
   /** Buffer a record without writing anything. Returns whether the buffer is due to flush. */
   push(record: Record<string, unknown>): boolean {
     // Sample the first SAMPLE_SIZE records for byte-size estimation.

@@ -54,15 +54,17 @@ describe('RecordBuffer', () => {
 
   it('writes every record whole and in order when a flush takes several writes', async () => {
     const buffer = new RecordBuffer({ stream: 'issues', flushThreshold: 10, tempDir });
-    // About 3 MB of records, so the file is written in more than one chunk.
-    const records = Array.from({ length: 5 }, (_, id) => ({ id, body: `${id}`.repeat(600_000) }));
+    // Records of 600,000 UTF-16 units, so the file takes several writes of about 1 MiB, with
+    // two-byte and four-byte characters (a surrogate pair) on both sides of each boundary.
+    const records = Array.from({ length: 5 }, (_, id) => ({ id, body: 'ż😀'.repeat(200_000) }));
     for (const record of records) await buffer.addRecord(record);
 
     const flushedPath = await buffer.flush();
 
-    expect(fs.readFileSync(flushedPath!, 'utf-8')).toBe(
-      records.map((record) => `${JSON.stringify(record)}\n`).join('')
-    );
+    const expected = records.map((record) => `${JSON.stringify(record)}\n`).join('');
+    const written = fs.readFileSync(flushedPath!);
+    expect(written.length).toBe(Buffer.byteLength(expected));
+    expect(written.toString('utf-8')).toBe(expected);
   });
 
   it('cleans up written temp files', async () => {

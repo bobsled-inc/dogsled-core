@@ -320,6 +320,13 @@ Dogsled redacts credential-shaped values from the returned errors, warnings, met
 event callbacks. When the pipeline fails, Dogsled reports a resource that has protocol
 metrics but no attributable child error as `unknown`.
 
+Discard the returned `state` when `status` isn't `success`. In a pipeline with one
+destination that isn't staged, the extractor saves a Resource's cursor as soon as it sends
+the Resource's STATE message, while the loader can still be writing the last files. When
+those writes fail, the returned state can be past up to two `buffer_size` buffers of each
+stream's records that never reached the destination. Pipelines with several destinations
+and staged runs save state only after the load.
+
 ## Agentic models in a library host
 
 Use `@bobsled-inc/dogsled/agentic` to create the same input and source host that the CLI
