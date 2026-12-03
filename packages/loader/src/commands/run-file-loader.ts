@@ -194,6 +194,9 @@ export async function runFileLoader(
   ): Promise<void> => {
     const safeStream = sanitizeStreamName(stream);
     const outputIndex = nextOutputIndex(outputIndexes, safeStream);
+    // Read before the first await: a file written while the loop reads on keeps the columns of
+    // its own records when a SCHEMA message changes them meanwhile.
+    const columns = schemas.get(stream)?.columns;
     const destinationPath = `${safeStream}/${streamSubfolder}${safeStream}-${outputIndex}${formatDef.extension}`;
     const stagedFile = staged
       ? await staged.reserve((await fs.stat(sourcePath)).size, formatDef.extension)
@@ -218,7 +221,7 @@ export async function runFileLoader(
             outputPath: tempOutputPath,
             format: rawConfig.format,
             sourceEncoding,
-            columns: schemas.get(stream)?.columns,
+            columns,
           });
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -404,24 +407,49 @@ export async function runFileLoader(
     if (copyFailure !== undefined) throw copyFailure.error;
   };
 
+  // A buffer's file is converted and published while the loop reads on. Before the loop writes
+  // the next buffer, converts a BATCH, forwards a STATE or ends, it waits for that file. So one
+  // file is in flight at most, files keep their order, DuckDB converts one file at a time, and
+  // the temp folder never holds more than one buffer's files.
+  let writing: Promise<void> = Promise.resolve();
+  let writeFailure: { error: unknown } | undefined;
+
+  const finishWrite = async (): Promise<void> => {
+    await writing;
+    if (writeFailure !== undefined) throw writeFailure.error;
+  };
+
+  const writeBuffer = async (buffer: RecordBuffer, stream: string): Promise<void> => {
+    await finishWrite();
+    const flushedPath = await buffer.flush();
+    if (!flushedPath) return;
+    writing = convertAndPublish(flushedPath, stream, true, DEFAULT_JSONL_ENCODING).catch(
+      (error: unknown) => {
+        writeFailure ??= { error };
+        // A failed write fails the run. Stop reading, so the run does not wait for a sender that
+        // may send nothing more.
+        if (!input.destroyed && !input.readableEnded) {
+          input.destroy(error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+    );
+  };
+
   try {
     for await (const message of readProtocol(input)) {
       if (copyFailure !== undefined) throw copyFailure.error;
+      if (writeFailure !== undefined) throw writeFailure.error;
       switch (message.type) {
         case 'SCHEMA': {
           const safeStream = sanitizeStreamName(message.stream);
           // Flush any records buffered under the previous schema before updating
           const existingBuffer = buffers.get(safeStream);
-          if (existingBuffer) {
-            const flushedPath = await existingBuffer.flush();
-            if (flushedPath) {
-              await convertAndPublish(flushedPath, safeStream, true, DEFAULT_JSONL_ENCODING);
-            }
-          }
+          if (existingBuffer) await writeBuffer(existingBuffer, safeStream);
           schemas.set(safeStream, message.schema);
           break;
         }
         case 'BATCH': {
+          await finishWrite();
           const safeStream = sanitizeStreamName(message.stream);
           for (const uri of message.manifest) {
             await convertAndPublish(fileUriToPath(uri), safeStream, false, message.encoding);
@@ -440,10 +468,7 @@ export async function runFileLoader(
             _time_extracted: message.time_extracted,
           };
           const buffer = getOrCreateBuffer(safeStream);
-          const flushedPath = await buffer.addRecord(record);
-          if (flushedPath) {
-            await convertAndPublish(flushedPath, safeStream, true, DEFAULT_JSONL_ENCODING);
-          }
+          if (buffer.push(record)) await writeBuffer(buffer, safeStream);
           break;
         }
         case 'REPLACE':
@@ -453,14 +478,12 @@ export async function runFileLoader(
           await startCopy(message);
           break;
         case 'STATE': {
-          // STATE says the stream's earlier files are done, so wait for their writes.
+          // STATE says the stream's earlier records and files are done, so wait for their writes.
           await finishCopies();
           const safeStream = sanitizeStreamName(message.stream);
           const buffer = buffers.get(safeStream);
-          const flushedPath = (await buffer?.flush()) ?? null;
-          if (flushedPath) {
-            await convertAndPublish(flushedPath, safeStream, true, DEFAULT_JSONL_ENCODING);
-          }
+          if (buffer) await writeBuffer(buffer, safeStream);
+          await finishWrite();
 
           await writeLine(stdout, `${JSON.stringify(message)}\n`);
           statesForwarded += 1;
@@ -475,11 +498,9 @@ export async function runFileLoader(
     }
 
     for (const [stream, buffer] of buffers) {
-      const flushedPath = await buffer.flush();
-      if (flushedPath) {
-        await convertAndPublish(flushedPath, stream, true, DEFAULT_JSONL_ENCODING);
-      }
+      await writeBuffer(buffer, stream);
     }
+    await finishWrite();
 
     for (const [stream, count] of flushCounts) {
       logger.metric('flush_count', count, { stream });
@@ -502,6 +523,8 @@ export async function runFileLoader(
       statesForwarded,
     };
   } finally {
+    // A file still in flight uses DuckDB and the temp folder, so let it end before both go.
+    await writing;
     for (const buffer of buffers.values()) {
       await buffer.cleanup();
     }

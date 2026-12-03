@@ -178,6 +178,28 @@ With `API_EXTRACT_BENCHMARK_LOAD=discard`, `loader-bound` took 1,888 ms instead 
 earlier single run of `loader-bound` took 17,702 ms, almost all of it in stalls, so
 loader-bound times vary more than the others.
 
+### 2026-12-03: the loader reads on while it writes a file
+
+The loader now converts and writes one file while it reads the next buffer, and it writes
+its temporary JSON Lines file in chunks of about 1 MiB instead of one write per record.
+Before the change, one flush of 10,000 rows of 512 bytes spent 157 ms writing the temporary
+file, 8 ms converting it to Parquet, and under 1 ms publishing it locally. Chunked writes
+take about 10 ms.
+
+The following table shows medians of three samples before and after the change, on a
+developer laptop (Apple silicon, macOS) with Node.js 24.20.0 and other programs running.
+`loader-bound-full` ran as the `custom` scenario with the same settings:
+
+| Scenario            | Wall ms before | Wall ms after | Stalls ms before | Stalls ms after | Loader CPU ms before | Loader CPU ms after |
+| ------------------- | -------------: | ------------: | ---------------: | --------------: | -------------------: | ------------------: |
+| `loader-bound`      |          7,496 |         2,451 |      4,931 (66%) |        168 (7%) |                6,446 |               1,906 |
+| `loader-bound-full` |         26,898 |        10,249 |     18,990 (71%) |        842 (8%) |               24,412 |               8,114 |
+
+The longest gap between a response and the next request fell from 472 ms to 20 ms in
+`loader-bound`. In five back-to-back samples of `loader-bound`, the median run took 3,306 ms
+with the loader and 3,484 ms with a loader that drops its input, so extraction, not the
+loader, now sets the pace of these runs.
+
 ### Every page of a long listing
 
 `page-count` read all 10,500 pages and loaded all 105,000 rows, one request at a time.

@@ -254,6 +254,37 @@ describe('staged file loads', () => {
     ).rejects.toThrow(/did not finish/);
   });
 
+  it('converts each staged file with the columns of its own records when a SCHEMA changes them', async () => {
+    const columns: string[][] = [];
+    await runFileLoader(localConfig(path.join(tempDir, 'output'), 'parquet'), {
+      createDuckDbWriter: async () => ({
+        async convertFile(options) {
+          columns.push((options.columns ?? []).map((column) => column.name));
+          await fs.writeFile(options.outputPath, 'converted');
+        },
+        async close() {},
+      }),
+      input: Readable.from([
+        schema('orders'),
+        record('orders', 1),
+        line({
+          type: 'SCHEMA',
+          stream: 'orders',
+          schema: { columns: [{ name: 'id', type: 'integer' }] },
+          key_properties: [],
+          load_strategy: 'append',
+        }),
+        record('orders', 2),
+      ]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      staged: staged(),
+      freeDiskBytes: roomyDisk,
+    });
+
+    expect(columns).toEqual([['id', 'doc'], ['id']]);
+  });
+
   it('preserves the completed files and manifest when a later load reuses the directory', async () => {
     const config = localConfig(path.join(tempDir, 'output'), 'jsonl');
     const run = (lines: string[]) =>
