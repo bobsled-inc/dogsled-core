@@ -106,7 +106,11 @@ function stepInput(run: AgenticRunSnapshot, ref: string): InputData {
 
 /** The keys a step was given that its accepted work does not cover. */
 export interface AgenticStepLoss {
-  /** Every key the step's output lacks, by key digest: its own failures and what it dropped. */
+  /**
+   * Every key the step's output lacks, by key digest: its own failures and what it dropped. Each
+   * value is the best-known row for the key: its key fields and any other fields seen for it in
+   * the rows of this step and of earlier ones, so a later step can still tell its group.
+   */
   lost: Map<string, Row>;
   /** Keys of downstream groups dropped because a member failed upstream; none failed itself. */
   dropped: Row[];
@@ -122,6 +126,11 @@ interface StepGroups {
   /** Upstream losses and the keys of the groups this step dropped for them. */
   lost: Map<string, Row>;
   dropped: Row[];
+}
+
+/** Adds what `row` says about a key to what is known; the nearer step's values win. */
+function learn(known: Map<string, Row>, id: string, row: Row): void {
+  known.set(id, { ...known.get(id), ...row });
 }
 
 /** A key's identity: the digest of its fields in materialization-key order. */
@@ -166,7 +175,12 @@ function stepLoss(run: AgenticRunSnapshot, stepIndex: number, memo: LossMemo): A
     if (work.assignment.step_id !== stepId || work.accepted) continue;
     for (const key of work.assignment.processed_keys) {
       const row = fields(key as Row, keys);
-      lost.set(digestAgenticState(row), row);
+      const id = digestAgenticState(row);
+      learn(lost, id, { ...work.assignment.group_key, ...row });
+      // The failed work's own input rows hold what an earlier step knew about the key.
+      for (const input of work.assignment.input.rows as Row[]) {
+        if (hasFields(input, keys) && keyIdentity(input, keys) === id) learn(lost, id, input);
+      }
     }
   }
   const loss = { lost, dropped };
@@ -191,8 +205,8 @@ export function stepGroups(
   const refs = agenticStepRefs(step);
   const keys = resolved.model.materialization.keys;
   const tainted = new Set<string>();
-  // Lost keys whose group in this step is known, from a row or a failed marker.
-  const placed = new Set<string>();
+  // What is known about each lost key, from earlier steps and from this step's inputs.
+  const known = new Map(upstream);
   const byInput = refs.map((ref) => {
     const data = stepInput(run, ref);
     const groups = new Map<string, { key: Row; rows: JsonValue[]; keys: Row[] }>();
@@ -201,8 +215,7 @@ export function stepGroups(
       const key = fields(row, grouping.group_by);
       const identity = digestAgenticState(key);
       if (isLost(row)) {
-        tainted.add(identity);
-        placed.add(keyIdentity(row, keys));
+        learn(known, keyIdentity(row, keys), row);
         return;
       }
       let group = groups.get(identity);
@@ -214,12 +227,8 @@ export function stepGroups(
       if (output) group.rows.push(row);
     };
     for (const row of data.rows) add(row as Row, true);
-    // A failed key whose grouping fields are known marks its group.
     for (const marker of data.failedMarkers) {
-      if (hasFields(marker, grouping.group_by) && hasFields(marker, keys)) {
-        tainted.add(digestAgenticState(fields(marker, grouping.group_by)));
-        placed.add(keyIdentity(marker, keys));
-      }
+      if (hasFields(marker, keys)) learn(known, keyIdentity(marker, keys), marker);
     }
     // Markers cannot invent grouping fields introduced only by an output row.
     let outputKeys: Set<string> | undefined;
@@ -239,13 +248,23 @@ export function stepGroups(
     }
     return { ref, data, groups };
   });
-  // A lost key with no known group, such as one whose grouping column only the failed step's
-  // answer would have given, could belong to any group, so every group is dropped.
-  if ([...upstream.keys()].some((id) => !placed.has(id))) {
+  // A lost key marks the group its best-known row names. One whose grouping values nothing
+  // knows, such as a column that only the failed step's answer would have given, could belong
+  // to any group, so every group is dropped.
+  let unknown = false;
+  for (const id of upstream.keys()) {
+    const row = known.get(id)!;
+    if (hasFields(row, grouping.group_by)) {
+      tainted.add(digestAgenticState(fields(row, grouping.group_by)));
+    } else {
+      unknown = true;
+    }
+  }
+  if (unknown) {
     for (const input of byInput) for (const id of input.groups.keys()) tainted.add(id);
   }
   // A group that lost a member upstream is dropped whole: a partial reduce is never published.
-  const lost = new Map(upstream);
+  const lost = known;
   const dropped: Row[] = [];
   for (const id of tainted) {
     for (const input of byInput) {
@@ -254,9 +273,12 @@ export function stepGroups(
       input.groups.delete(id);
       for (const key of unique(group.keys)) {
         const identity = digestAgenticState(key);
-        if (lost.has(identity)) continue;
-        lost.set(identity, key);
-        dropped.push(key);
+        const isNew = !lost.has(identity);
+        learn(lost, identity, { ...group.key, ...key });
+        for (const row of group.rows as Row[]) {
+          if (keyIdentity(row, keys) === identity) learn(lost, identity, row);
+        }
+        if (isNew) dropped.push(key);
       }
     }
   }
