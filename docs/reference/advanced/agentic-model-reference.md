@@ -208,22 +208,38 @@ In a plan with several steps, a later step never reads part of a group. When a r
 fails in one step, Dogsled drops each group of a later step that the row belongs to
 and reports the group's other keys with the code `upstream_failed`. Dogsled finds the
 group from the failed row's input columns. When the grouping column comes only from the
-earlier step's answer, the failed row has no value for it, so it belongs to no group.
+earlier step's answer, such as a class that the first step assigns and the second step
+summarizes, the failed row could belong to any group. Dogsled then drops every group of
+that step for this run and reports their keys as `upstream_failed`. The step publishes
+nothing, and its earlier output stays in the target.
 
 Some failures still stop the whole run, because they mean that the run, not one row,
 is broken:
 
-- The executor reports an `auth` or `cancellation` failure, or a `rate_limited`
-  failure that outlasts the attempts. A library host can name its own codes with
+- The executor reports an `auth` or `cancellation` failure, a `rate_limited` failure
+  that outlasts the attempts, or a `source_access_denied` failure, which points at the
+  step's configuration. A library host can name its own codes with
   `AgenticHost.isRunFailure`.
 - The executor throws, the checkpoint store fails, the run loses ownership, or the run
   reaches its deadline or spend cap.
-- Too many rows of one step fail. The run stops with `too_many_failed_rows` when the
-  first five rows of a step to finish all failed, which points at a broken prompt or
-  configuration, or when at least five rows failed and more than `max_failed_rows`
-  allows. The rows that finished are saved, and nothing is published. Fix the cause,
-  and then resume with `--agent-resume --agent-retry-failed`, or raise
-  `limits.max_failed_rows` and resume.
+- Too many rows of one step fail. The run stops with `too_many_failed_rows` in these
+  cases. The error's `detail` says which one:
+  - `all_rows_failed`: every row of the step failed, however few rows it has.
+  - `first_rows_failed`: the first five rows of the step to finish all failed, which
+    points at a broken prompt or configuration.
+  - `max_failed_rows`: at least five rows failed and more than `max_failed_rows` allows.
+
+  Attempts cut off by a crash don't count toward these limits. A `max_failed_rows` that
+  allows every row of the step, such as `"100%"`, turns all three off.
+
+  The rows that finished are saved, and nothing is published. To continue, do one of
+  the following:
+  - Fix the cause, and then resume with `--agent-resume --agent-retry-failed`. The count
+    starts again from the retry. Rows that failed before it get one more attempt when
+    their failure wasn't retryable; rows that used all their attempts stay left out and
+    are tried on the next run.
+  - Set `limits.max_failed_rows` high enough, or to `"100%"`, and resume with
+    `--agent-resume` to accept the failed rows.
 
 Models with an incremental source still stop on a failed row, because the next run
 reads only rows past the cursor and wouldn't try the row again. When such a model sets

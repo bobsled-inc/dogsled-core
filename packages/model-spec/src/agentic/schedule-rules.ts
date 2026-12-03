@@ -153,6 +153,9 @@ export function createScheduleRules(
   /** Whether the policy leaves this work out: it failed for good, and not for the whole run. */
   function isSkipped(state: AgenticRunSnapshot, work: Work): boolean {
     if (policy.mode !== 'skip') return false;
+    // A later step already read this work. It can never run again, so it stays left out even if
+    // this invocation's host would call its failure run-level.
+    if (!work.accepted && isAgenticWorkFrozen(state, work)) return true;
     const failure = agenticTerminalFailure(state, work);
     return failure !== undefined && !isAgenticRunFailure(failure, policy);
   }

@@ -191,6 +191,8 @@ export function stepGroups(
   const refs = agenticStepRefs(step);
   const keys = resolved.model.materialization.keys;
   const tainted = new Set<string>();
+  // Lost keys whose group in this step is known, from a row or a failed marker.
+  const placed = new Set<string>();
   const byInput = refs.map((ref) => {
     const data = stepInput(run, ref);
     const groups = new Map<string, { key: Row; rows: JsonValue[]; keys: Row[] }>();
@@ -200,6 +202,7 @@ export function stepGroups(
       const identity = digestAgenticState(key);
       if (isLost(row)) {
         tainted.add(identity);
+        placed.add(keyIdentity(row, keys));
         return;
       }
       let group = groups.get(identity);
@@ -211,11 +214,11 @@ export function stepGroups(
       if (output) group.rows.push(row);
     };
     for (const row of data.rows) add(row as Row, true);
-    // A failed key whose grouping fields are known marks its group. One produced only by the
-    // failed step itself is unknown, so that key belongs to no group.
+    // A failed key whose grouping fields are known marks its group.
     for (const marker of data.failedMarkers) {
-      if (hasFields(marker, grouping.group_by)) {
+      if (hasFields(marker, grouping.group_by) && hasFields(marker, keys)) {
         tainted.add(digestAgenticState(fields(marker, grouping.group_by)));
+        placed.add(keyIdentity(marker, keys));
       }
     }
     // Markers cannot invent grouping fields introduced only by an output row.
@@ -236,6 +239,11 @@ export function stepGroups(
     }
     return { ref, data, groups };
   });
+  // A lost key with no known group, such as one whose grouping column only the failed step's
+  // answer would have given, could belong to any group, so every group is dropped.
+  if ([...upstream.keys()].some((id) => !placed.has(id))) {
+    for (const input of byInput) for (const id of input.groups.keys()) tainted.add(id);
+  }
   // A group that lost a member upstream is dropped whole: a partial reduce is never published.
   const lost = new Map(upstream);
   const dropped: Row[] = [];

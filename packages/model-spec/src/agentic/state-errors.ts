@@ -19,6 +19,8 @@ export type AgenticStateErrorCode =
 export interface AgenticErrorDetail {
   /** Stable machine-readable cause within the code, such as `spend_cap_reached`. */
   reason?: string;
+  /** Stable machine-readable detail within the reason, such as which limit fired. */
+  detail?: string;
   /** Replaces the default message for the code. */
   message?: string;
   /** What the user can do next. Appended to the message. */
@@ -54,6 +56,7 @@ export const statementTimeoutReason = 'statement_timeout';
 
 export class AgenticStateError extends Error {
   readonly reason?: string;
+  readonly detail?: string;
   readonly hint?: string;
   readonly retryAfterMs?: number;
   /** `cause` may hold storage or driver text; formatters show only its type and code. */
@@ -68,6 +71,7 @@ export class AgenticStateError extends Error {
     super(`Agentic state ${label}: ${message}${detail.hint ? ` ${detail.hint}` : ''}`, options);
     this.name = 'AgenticStateError';
     if (detail.reason !== undefined) this.reason = detail.reason;
+    if (detail.detail !== undefined) this.detail = detail.detail;
     if (detail.hint !== undefined) this.hint = detail.hint;
     if (detail.retryAfterMs !== undefined) this.retryAfterMs = detail.retryAfterMs;
   }
