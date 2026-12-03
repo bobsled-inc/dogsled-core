@@ -328,7 +328,10 @@ An `offset` listing moves the offset by the number of items that each page retur
 not by the limit that it asked for. An API that returns fewer items than the limit,
 such as one with a lower maximum page size, is still read in full. The listing ends at
 an empty page, when the offset reaches the `total_path` count, or at a page that is
-shorter than an earlier page.
+shorter than an earlier page. When `record_path` can select only part of a page, such as a
+filter, the offset moves by the limit instead, and the listing ends at a page with fewer
+records than the limit. An offset listing fails after 10,000 consecutive pages without
+records.
 
 Model Context Protocol (MCP) resources use their own pagination types, and
 `mcp_offset` moves its offset the same way. For more information, see

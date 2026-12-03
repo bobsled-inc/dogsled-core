@@ -1,4 +1,4 @@
-import { hasFanOutOutputOrigin, isObject } from '../framework/core/index.js';
+import { hasFanOutOutputOrigin, isObject, parseJsonPathTokens } from '../framework/core/index.js';
 import { extractJsonPath, mapOutput } from '../framework/runtime/index.js';
 
 import { DEFAULT_RECORD_PATH } from '../constants.js';
@@ -39,15 +39,20 @@ export function withOutputContext(
   };
 }
 
+/** `$.items[*]` names the same page as `$.items`. */
+const WHOLE_ARRAY_SUFFIX = /\[\*\]$/;
+
+function recordPathOf(recordPathOrResource: ApiResourceSpec | string): string {
+  return typeof recordPathOrResource === 'string'
+    ? recordPathOrResource
+    : (recordPathOrResource.extract?.record_path ?? DEFAULT_RECORD_PATH);
+}
+
 function extractAtRecordPath(
   data: unknown,
   recordPathOrResource: ApiResourceSpec | string
 ): unknown {
-  const recordPath =
-    typeof recordPathOrResource === 'string'
-      ? recordPathOrResource
-      : (recordPathOrResource.extract?.record_path ?? DEFAULT_RECORD_PATH);
-  return extractJsonPath(data, recordPath);
+  return extractJsonPath(data, recordPathOf(recordPathOrResource));
 }
 
 export function extractRecords(
@@ -66,16 +71,20 @@ export function extractRecords(
 }
 
 /**
- * Count the items a page holds at its record path, including any that
- * `extractRecords()` leaves out, because an offset counts the server's positions.
+ * Count the items of the page array that the record path names, including any
+ * that `extractRecords()` leaves out, because an offset counts the server's
+ * positions. Returns `undefined` when the path can select only part of the page,
+ * such as a filter or a slice, or names something other than an array.
  */
 export function countPageItems(
   data: unknown,
   recordPathOrResource: ApiResourceSpec | string
-): number {
-  const extracted = extractAtRecordPath(data, recordPathOrResource);
-  if (Array.isArray(extracted)) return extracted.length;
-  return isObject(extracted) ? 1 : 0;
+): number | undefined {
+  const pagePath = recordPathOf(recordPathOrResource).replace(WHOLE_ARRAY_SUFFIX, '');
+  if (!parseJsonPathTokens(pagePath)) return undefined;
+  const page = extractJsonPath(data, pagePath);
+  if (page === undefined || page === null) return 0;
+  return Array.isArray(page) ? page.length : undefined;
 }
 
 export interface MapResponseOptions {

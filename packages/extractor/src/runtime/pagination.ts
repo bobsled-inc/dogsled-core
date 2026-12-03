@@ -114,7 +114,7 @@ export async function* paginate(
       yield* paginateCursor(pagination, resource, fetcher, warn);
       break;
     case 'offset':
-      yield* paginateOffset(pagination, resource, fetcher, options?.recordLimit);
+      yield* paginateOffset(pagination, resource, fetcher, warn, options?.recordLimit);
       break;
     case 'page_number':
       yield* paginatePageNumber(pagination, resource, fetcher, options?.recordLimit);
@@ -227,12 +227,14 @@ async function* paginateOffset(
   pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'offset' }>,
   resource: HttpApiResourceSpec,
   fetcher: PageFetcher,
+  warn: WarnFn,
   recordLimit?: number
 ): AsyncGenerator<PageResult> {
   const offsetParam = pagination.offset_param ?? 'offset';
   const limitParam = pagination.limit_param ?? 'limit';
   const defaultLimit = getDefaultPageSize(resource, limitParam);
-  const progress = createOffsetProgress();
+  const progress = createOffsetProgress(recordLimit === undefined);
+  const tooManyEmptyPages = createEmptyPageCounter();
   let remainingRecords = recordLimit;
   let total: number | undefined;
 
@@ -242,9 +244,13 @@ async function* paginateOffset(
     const limit = boundedPageSize(defaultLimit, remainingRecords);
     const response = await fetcher({ [offsetParam]: progress.offset, [limitParam]: limit });
     const served = countPageItems(response.data, resource);
-    if (served === 0 && !first) return;
-
     const records = extractRecords(response.data, resource);
+    if (!first && (served ?? records.length) === 0) return;
+
+    const more = progress.next({ served, records: records.length, requested: limit });
+    if (tooManyEmptyPages(records.length) && more) {
+      await failPagination(warn, 'Pagination continued after 10,000 consecutive empty pages.');
+    }
     yield pageOf(response, records);
 
     if (first && pagination.total_path) {
@@ -252,7 +258,7 @@ async function* paginateOffset(
     }
     remainingRecords =
       remainingRecords === undefined ? undefined : Math.max(0, remainingRecords - records.length);
-    if (!progress.next(served, limit) || remainingRecords === 0) return;
+    if (!more || remainingRecords === 0) return;
   }
 }
 
