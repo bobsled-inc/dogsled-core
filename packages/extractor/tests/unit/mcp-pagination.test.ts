@@ -50,6 +50,27 @@ function pageNumberPagination(perPage: number): McpPagination {
   };
 }
 
+/**
+ * An MCP tool over `rowCount` rows that serves at most `cap` rows a page. With
+ * `clamp`, it answers every page number past the end with its last page.
+ */
+function cappedPageTool(rowCount: number, cap: number, clamp = false) {
+  const pages: number[] = [];
+  const fetcher = async (args: Arguments) => {
+    if (pages.length >= 20) throw new Error('pagination did not stop');
+    const size = Math.min(cap, Number(args?.['per_page']));
+    const lastPage = Math.ceil(rowCount / size);
+    const page = Number(args?.['page']);
+    pages.push(page);
+    const first = ((clamp ? Math.min(lastPage, page) : page) - 1) * size;
+    const end = Math.min(rowCount, first + size);
+    return {
+      items: Array.from({ length: Math.max(0, end - first) }, (_, i) => ({ id: first + i })),
+    };
+  };
+  return { pages, fetcher };
+}
+
 async function collectRecords(pages: AsyncIterable<{ records?: unknown[] }>): Promise<unknown[]> {
   const records: unknown[] = [];
   for await (const page of pages) records.push(...(page.records ?? []));
@@ -232,6 +253,34 @@ describe('paginateMcpTool reads every page', () => {
     expect(records.at(-1)).toEqual({ id: PAGES_PAST_OLD_CAP });
     expect(calls).toBe(PAGES_PAST_OLD_CAP + 1);
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('reads every MCP page when the tool serves fewer rows than per_page_value', async () => {
+    const warn = vi.fn(async () => undefined);
+    const tool = cappedPageTool(14, 4);
+
+    const records = await collectRecords(
+      paginateMcpTool(toolResource(pageNumberPagination(10)), tool.fetcher, warn)
+    );
+
+    expect(records).toEqual(Array.from({ length: 14 }, (_, id) => ({ id })));
+    expect(tool.pages).toEqual([1, 2, 3, 4]);
+  });
+
+  it('fails an MCP page-number listing on a tool that repeats its full last page', async () => {
+    const message =
+      'Pagination received 10 identical pages in a row, each with fewer records than the page ' +
+      'size it asked for. The API may answer page numbers past the end with its last page; set ' +
+      'total_pages_path to the page count that the API reports.';
+    const warn = vi.fn(async () => undefined);
+    // 12 rows in pages of 4, and every page number after 3 returns page 3 again.
+    const tool = cappedPageTool(12, 4, true);
+
+    await expect(
+      collectRecords(paginateMcpTool(toolResource(pageNumberPagination(10)), tool.fetcher, warn))
+    ).rejects.toThrow(message);
+    expect(warn).toHaveBeenCalledWith(message);
+    expect(tool.pages).toHaveLength(12);
   });
 
   it.each([offsetPagination(1), pageNumberPagination(1)])(

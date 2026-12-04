@@ -7,6 +7,7 @@ import {
 import {
   createEmptyPageCounter,
   createOffsetProgress,
+  createPageNumberProgress,
   failPagination,
   type WarnFn,
 } from './page-progress.js';
@@ -43,7 +44,7 @@ export async function* paginateMcpTool(
       yield* paginateMcpOffset(pagination, resource, fetcher, warn);
       return;
     case 'mcp_page_number':
-      yield* paginateMcpPageNumber(pagination, resource, fetcher);
+      yield* paginateMcpPageNumber(pagination, resource, fetcher, warn);
       return;
     case 'link_header':
     case 'cursor':
@@ -139,7 +140,8 @@ async function* paginateMcpOffset(
 async function* paginateMcpPageNumber(
   pagination: Extract<ResourceSpec['extract']['pagination'], { type: 'mcp_page_number' }>,
   resource: ResourceSpec,
-  fetcher: McpPageFetcher
+  fetcher: McpPageFetcher,
+  warn: WarnFn
 ): AsyncGenerator<PageResult> {
   const pageArg = pagination.page_argument;
   const perPageArg = pagination.per_page_argument;
@@ -148,28 +150,33 @@ async function* paginateMcpPageNumber(
 
   const data = await fetcher({ [pageArg]: currentPage, [perPageArg]: perPage });
   const firstRecords = extractRecords(data, resource);
-  yield { data, headers: new Headers(), status: 200, records: firstRecords };
-
   const totalPages = pagination.total_pages_path
     ? extractNumberValue(data, pagination.total_pages_path)
     : undefined;
+  const progress = createPageNumberProgress({
+    totalPages,
+    probeAfterFirstPage: true,
+    readsAhead: false,
+    warn,
+  });
+  let more = await progress.next({
+    served: countPageItems(data, resource),
+    records: firstRecords,
+    requested: perPage,
+  });
+  yield { data, headers: new Headers(), status: 200, records: firstRecords };
 
   currentPage += 1;
-  while (true) {
-    if (totalPages !== undefined && currentPage > totalPages) {
-      break;
-    }
-
+  while (more && (totalPages === undefined || currentPage <= totalPages)) {
     const nextData = await fetcher({ [pageArg]: currentPage, [perPageArg]: perPage });
     const records = extractRecords(nextData, resource);
-    if (records.length === 0) {
-      break;
-    }
+    more = await progress.next({
+      served: countPageItems(nextData, resource),
+      records,
+      requested: perPage,
+    });
+    if (records.length === 0) return;
     yield { data: nextData, headers: new Headers(), status: 200, records };
     currentPage += 1;
-
-    if (records.length < perPage) {
-      break;
-    }
   }
 }

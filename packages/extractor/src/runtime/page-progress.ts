@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import { ExtractorPaginationError } from './errors.js';
 
 import type { FetchedPage, PageResult } from './pagination.js';
@@ -5,6 +7,14 @@ import type { FetchedPage, PageResult } from './pagination.js';
 export type WarnFn = (message: string) => Promise<void>;
 
 const EMPTY_PAGE_LIMIT = 10_000;
+
+/** Identical short pages in a row that fail a page-number listing without a page total. */
+const IDENTICAL_PAGE_LIMIT = 10;
+
+const IDENTICAL_PAGES_MESSAGE =
+  `Pagination received ${IDENTICAL_PAGE_LIMIT} identical pages in a row, each with fewer ` +
+  'records than the page size it asked for. The API may answer page numbers past the end ' +
+  'with its last page; set total_pages_path to the page count that the API reports.';
 
 /**
  * Detect loops in HTTP continuations with one checkpoint. Doubling the interval
@@ -31,6 +41,33 @@ export function createEmptyPageCounter(): (recordCount: number) => boolean {
   return (recordCount) => {
     emptyPages = recordCount === 0 ? emptyPages + 1 : 0;
     return emptyPages >= EMPTY_PAGE_LIMIT;
+  };
+}
+
+interface ShortPageRule {
+  /** The most items a page has held so far. */
+  readonly longestPage: number;
+  /** Record a page of `served` items and return whether it is short. */
+  isShort(served: number, requested: number): boolean;
+}
+
+/**
+ * A page is short when it holds fewer items than both the size it asked for
+ * and the longest page before it. The first page is never short, so a server
+ * that caps its pages below the size asked for sets the length that later
+ * pages are measured against, instead of ending the listing at its second page.
+ */
+function createShortPageRule(): ShortPageRule {
+  let longestPage = 0;
+  return {
+    get longestPage() {
+      return longestPage;
+    },
+    isShort(served, requested) {
+      const short = served < Math.min(requested, longestPage);
+      longestPage = Math.max(longestPage, served);
+      return short;
+    },
   };
 }
 
@@ -65,7 +102,7 @@ export interface OffsetProgress {
  */
 export function createOffsetProgress(probeAfterFirstPage: boolean): OffsetProgress {
   let offset = 0;
-  let longestPage = 0;
+  const lengths = createShortPageRule();
   let first = true;
   return {
     get offset() {
@@ -79,9 +116,121 @@ export function createOffsetProgress(probeAfterFirstPage: boolean): OffsetProgre
         return records >= requested || (wasFirst && probeAfterFirstPage);
       }
       offset += served;
-      const shorterThanEarlier = served < Math.min(requested, longestPage);
-      longestPage = Math.max(longestPage, served);
-      return served > 0 && !shorterThanEarlier;
+      return served > 0 && !lengths.isShort(served, requested);
+    },
+  };
+}
+
+/**
+ * Return whether a page is the `IDENTICAL_PAGE_LIMIT`th in a row with the same
+ * records as the page before and fewer records than the page size it asked
+ * for. A page of the full size resets the count, so an API that serves the
+ * size it was asked for can repeat a page any number of times.
+ */
+function createIdenticalPageCounter(): (
+  records: readonly unknown[],
+  requested: number | undefined
+) => boolean {
+  let previous: readonly unknown[] | undefined;
+  let identicalPages = 0;
+  return (records, requested) => {
+    const repeated =
+      requested !== undefined &&
+      records.length < requested &&
+      previous !== undefined &&
+      isDeepStrictEqual(records, previous);
+    identicalPages = repeated ? identicalPages + 1 : 1;
+    previous = records;
+    return identicalPages >= IDENTICAL_PAGE_LIMIT;
+  };
+}
+
+export interface NumberedPage {
+  /** Items in the page array, or `undefined` when the record path selects part of it. */
+  readonly served: number | undefined;
+  /** Records the page produced. */
+  readonly records: readonly unknown[];
+  /** The page size the request asked for, or `undefined` when it asked for none. */
+  readonly requested: number | undefined;
+}
+
+export interface PageNumberListingOptions {
+  /** The page count at `total_pages_path` on the first page. */
+  readonly totalPages: number | undefined;
+  /** Whether the first page continues the listing whatever it holds. */
+  readonly probeAfterFirstPage: boolean;
+  /** Whether the listing sends page requests ahead of the page that it reads. */
+  readonly readsAhead: boolean;
+  readonly warn: WarnFn;
+}
+
+export interface PageNumberProgress {
+  /** The most items a page has held so far. */
+  readonly longestPage: number;
+  /**
+   * Record the next page and return whether the listing may have another.
+   * Fails the listing, before the caller emits the page, when the page is the
+   * tenth identical short page in a row and the listing has no page total.
+   */
+  next(page: NumberedPage): Promise<boolean>;
+}
+
+/**
+ * Where a page-number listing ends. The caller stops after `totalPages`, and
+ * a page without records ends the listing, except a first page when
+ * `probeAfterFirstPage` is set. With a page total, every other page continues
+ * the listing. Without one, a short page ends it, by the rule that offset
+ * listings use (`createShortPageRule`), so a server that caps its pages below
+ * the size asked for is read in full. A listing that asks for no page size has
+ * no short page, unless it reads ahead: then a page shorter than the longest
+ * before it ends the listing whatever size it asked for.
+ *
+ * A record path that selects part of a page has only a match count. That
+ * listing ends at a page with fewer records than the size it asked for,
+ * except the first page when `probeAfterFirstPage` is set, with or without a
+ * page total.
+ *
+ * Reading past a page with fewer records than it asked for lets a server that
+ * answers every page number past the end with its last page repeat that page
+ * forever. Without a page total, the tenth identical such page in a row fails
+ * the listing.
+ */
+export function createPageNumberProgress({
+  totalPages,
+  probeAfterFirstPage,
+  readsAhead,
+  warn,
+}: PageNumberListingOptions): PageNumberProgress {
+  const lengths = createShortPageRule();
+  const isIdenticalPageLimit = createIdenticalPageCounter();
+  let first = true;
+  return {
+    get longestPage() {
+      return lengths.longestPage;
+    },
+    async next({ served, records, requested }) {
+      const wasFirst = first;
+      first = false;
+      const identicalPageLimit = isIdenticalPageLimit(records, requested);
+      let more: boolean;
+      if (records.length === 0) {
+        more = wasFirst && probeAfterFirstPage;
+      } else if (served === undefined) {
+        more =
+          requested === undefined ||
+          records.length >= requested ||
+          (wasFirst && probeAfterFirstPage);
+      } else {
+        const short = lengths.isShort(
+          served,
+          readsAhead ? Number.POSITIVE_INFINITY : (requested ?? 0)
+        );
+        more = !short || totalPages !== undefined;
+      }
+      if (identicalPageLimit && more && totalPages === undefined) {
+        await failPagination(warn, IDENTICAL_PAGES_MESSAGE);
+      }
+      return more;
     },
   };
 }
