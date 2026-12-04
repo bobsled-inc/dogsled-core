@@ -239,7 +239,11 @@ The counters are `records_emitted`, `api_calls`, `duration_ms`, `batch_files`,
 `seed_rows_executed`, `documents_emitted`, `chunks_emitted`, `parse_errors_emitted`, and
 the embedding counters `embedding_api_calls`, `embedding_tokens_processed`,
 `embedding_tokens_truncated`, `embedding_duration_ms`, `embedding_records_processed`, and
-`embedding_inputs_rejected`. A message carries only the counters that apply.
+`embedding_inputs_rejected`. A copy resource adds `files_selected`, `files_deferred`,
+`files_already_copied`, `files_changed_at_source`, and `copy_report_omitted`, and names
+its per-file report in `copy_report`, a path relative to the extractor's folder. For
+what they mean, see [Copy files as they are](../guides/extract-from-files.md#copy-files-as-they-are).
+A message carries only the counters that apply.
 
 ### The `PIPELINE_SUMMARY` message
 

@@ -130,6 +130,7 @@ export class S3Destination implements FileDestination {
     const metadata = options?.copy ? encodeObjectMetadata(options.metadata) : undefined;
     const client = await this.getClient();
 
+    let stored: string | undefined;
     await withRetry(async () => {
       const body = fs.createReadStream(localPath);
       try {
@@ -141,18 +142,23 @@ export class S3Destination implements FileDestination {
           ContentType: contentType,
           ...(metadata ? { Metadata: metadata } : {}),
         };
+        let response: unknown;
         if (this.providedClient) {
-          await client.send({ input });
+          response = await client.send({ input });
         } else {
           const { PutObjectCommand } = await import('@aws-sdk/client-s3');
-          await client.send(new PutObjectCommand(input));
+          response = await client.send(new PutObjectCommand(input));
         }
+        // S3 checks the SHA-256 the SDK sends with the body, and returns it.
+        const sha256 = (response as { ChecksumSHA256?: unknown } | undefined)?.ChecksumSHA256;
+        stored = typeof sha256 === 'string' && sha256 !== '' ? `sha256:${sha256}` : undefined;
       } catch (err) {
         body.destroy();
         throw err;
       }
     }, S3_RETRY_OPTIONS);
 
+    if (stored !== undefined) options?.onStoredChecksum?.(stored);
     return `s3://${this.bucketName}/${objectKey}`;
   }
 

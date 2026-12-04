@@ -120,6 +120,27 @@ describe('S3Destination', () => {
     expect(uploads[0]!.checksumAlgorithm).toBe('SHA256');
   });
 
+  it('hands on the SHA-256 that S3 returns for the stored object, and nothing when it returns none', async () => {
+    const responses: unknown[] = [
+      { ChecksumSHA256: 'n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=' },
+      {},
+    ];
+    const client = {
+      async send(command: { input: Record<string, unknown> }): Promise<unknown> {
+        (command.input['Body'] as fs.ReadStream).destroy();
+        return responses.shift();
+      },
+    };
+    const destination = new S3Destination({ bucket: 'target-test-bucket', client });
+    const stored: string[] = [];
+    const onStoredChecksum = (checksum: string) => stored.push(checksum);
+
+    await destination.publish(tmpFile, 'a.pdf', { copy: true, onStoredChecksum });
+    await destination.publish(tmpFile, 'b.pdf', { copy: true, onStoredChecksum });
+
+    expect(stored).toEqual(['sha256:n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=']);
+  });
+
   it('sets content-type when format is provided', async () => {
     const { client, uploads } = mockS3Client();
 

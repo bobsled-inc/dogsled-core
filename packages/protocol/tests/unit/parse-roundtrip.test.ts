@@ -259,6 +259,35 @@ describe('parse round-trips', () => {
     expect(parseStderrMessage(JSON.parse(JSON.stringify(progress)))).toEqual(progress);
   });
 
+  it('keeps the counts and the report path of a copy Resource on METRIC', () => {
+    const metric = {
+      _v: PROTOCOL_VERSION,
+      type: 'METRIC',
+      stream: 'drops',
+      metrics: {
+        files_listed: 6,
+        files_skipped: 4,
+        files_processed: 2,
+        bytes_downloaded: 9,
+        files_selected: 3,
+        files_deferred: 1,
+        files_already_copied: 1,
+        files_changed_at_source: 1,
+        copy_report: '.extractor/copy-reports/landing/drops.ndjson',
+        copy_report_omitted: 0,
+        records_emitted: 0,
+      },
+      time: '2026-12-01T16:00:00.000Z',
+    } satisfies MetricMessage;
+    expect(parseStderrMessage(JSON.parse(JSON.stringify(metric)))).toEqual(metric);
+
+    for (const copyReport of [42, '']) {
+      expect(() =>
+        parseStderrMessage({ ...metric, metrics: { ...metric.metrics, copy_report: copyReport } })
+      ).toThrow('copy_report must be a non-empty string');
+    }
+  });
+
   it('round-trips LOG with optional event + attributes', () => {
     const log = {
       _v: PROTOCOL_VERSION,

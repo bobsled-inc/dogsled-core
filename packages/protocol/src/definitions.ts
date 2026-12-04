@@ -230,6 +230,18 @@ export interface MetricMessage {
     files_skipped?: number;
     files_processed?: number;
     bytes_downloaded?: number;
+    /** Copy Resources: files this run chose to copy, at most `max_files_per_run`. */
+    files_selected?: number;
+    /** Copy Resources: files to copy that the cap left for a later run. */
+    files_deferred?: number;
+    /** Copy Resources: files an earlier run copied, which the saved state skips. */
+    files_already_copied?: number;
+    /** Copy Resources: files skipped because they changed at the source after the listing. */
+    files_changed_at_source?: number;
+    /** Copy Resources: the per-file report, as a path relative to the extractor's folder. */
+    copy_report?: string;
+    /** Copy Resources: files the report leaves out because it holds 10,000 lines at most. */
+    copy_report_omitted?: number;
     estimated_requests?: number;
     estimated_credits?: number;
     estimate_confidence?: 'exact' | 'upper_bound' | 'unknown';

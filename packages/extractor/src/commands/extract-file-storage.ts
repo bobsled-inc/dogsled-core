@@ -40,6 +40,7 @@ export async function runFileStorageResourceExtraction({
   limit,
   startedAt,
   circuitBreaker,
+  copyReport,
 }: {
   integration: IntegrationSpec;
   resource: FileResourceSpec | FileCopyResourceSpec;
@@ -54,6 +55,8 @@ export async function runFileStorageResourceExtraction({
   limit?: number;
   startedAt: number;
   circuitBreaker: ResourceCircuitBreaker;
+  /** Where a copy Resource writes its per-file report, and the folder its path is relative to. */
+  copyReport?: { runDir: string; stateDir: string };
 }): Promise<FileStorageCommandResult> {
   const controller = new AbortController();
   const abortForSignal = (signal: NodeJS.Signals): void => {
@@ -104,8 +107,16 @@ export async function runFileStorageResourceExtraction({
       }
       // Loaded only for a copy, like the dialect clients of warehouse sources.
       const { extractFileCopyResource } = await import('../runtime/file-copy-extractor.js');
-      const copied = await extractFileCopyResource({ ...shared, resource });
-      completed = `${copied.filesCopied} file(s), ${copied.bytesCopied} bytes copied`;
+      const copied = await extractFileCopyResource({
+        ...shared,
+        resource,
+        ...(copyReport ? { report: copyReport } : {}),
+      });
+      completed =
+        `${copied.filesCopied} file(s), ${copied.bytesCopied} bytes copied` +
+        (copied.filesChangedAtSource > 0
+          ? `, ${copied.filesChangedAtSource} skipped as changed at the source`
+          : '');
     } else {
       recordCount = (await extractFileStorageResource({ ...shared, resource })).recordCount;
       completed = `${recordCount} records`;

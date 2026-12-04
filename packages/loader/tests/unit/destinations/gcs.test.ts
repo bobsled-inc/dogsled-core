@@ -55,6 +55,23 @@ describe('GcsDestination', () => {
     ]);
   });
 
+  it('hands on the CRC32C that GCS stored for the upload', async () => {
+    const storage = {
+      bucket: () => ({
+        upload: async () => [{ metadata: {} }, { crc32c: '4waSgw==' }],
+      }),
+    };
+    const destination = new GcsDestination({ bucket: 'target-test-bucket', storage });
+    const stored: string[] = [];
+
+    await destination.publish('/tmp/a.pdf', 'a.pdf', {
+      copy: true,
+      onStoredChecksum: (checksum) => stored.push(checksum),
+    });
+
+    expect(stored).toEqual(['crc32c:4waSgw==']);
+  });
+
   it('uploads without prefix', async () => {
     const { storage, uploads } = mockStorage();
 

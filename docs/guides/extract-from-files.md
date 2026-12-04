@@ -533,13 +533,9 @@ the new file, fit in 1 GiB. When no file is waiting, it always takes the next on
 larger file still copies on its own. The loader writes up to eight files at a time and
 deletes each temporary file after its write.
 
-A file that disappears between the listing and the download fails the run, and the next
-run lists the files again. The extractor saves state only after the loader has written
-and deleted every file that it sent, so a failed run copies the same files again. Its
-`STATE` line carries only the run time and a record count of 0, and the extractor saves
-the rest of the state itself. A file that is still being written when a run reads it
-from a local folder or an SFTP server is copied as it stands, and copied again when its
-size or time next changes.
+The extractor saves state only after the loader has written and deleted every file that
+it sent, so a failed run copies the same files again. Its `STATE` line carries only the
+run time and a record count of 0, and the extractor saves the rest of the state itself.
 
 A copy needs a loader that reads the extractor's output through a pipe. Run it with
 `dogsled pipeline`, or pipe `dogsled extract run` into `dogsled load run`. The extractor
@@ -559,8 +555,140 @@ Project validation refuses a `dogsled.yml` pipeline that lists more than one. A
 one entry.
 
 A copy sends no rows, so `PIPELINE_SUMMARY` shows 0 records. Read the `METRIC` line
-instead: every successful run reports `files_processed` and `bytes_downloaded`, which
-are 0 when the run copied nothing.
+instead. Every successful run reports the following counts, which are 0 when they don't
+apply:
+
+- `files_listed`: every key that the listing returned, including folder placeholders.
+- `files_already_copied`: files that an earlier run copied, which the saved state skips.
+- `files_selected`: files that the run chose to copy, oldest first, at most
+  `max_files_per_run`.
+- `files_deferred`: files still to copy that the cap leaves for a later run.
+- `files_processed` and `bytes_downloaded`: the files and bytes that the run copied.
+- `files_changed_at_source`: files that the run skipped because they changed at the
+  source after the listing.
+- `files_skipped`: `files_listed` minus `files_processed`. It mixes files copied before,
+  files left for a later run, files that changed at the source, and folder placeholders,
+  so read the other counts to tell them apart.
+
+### How a copy checks each file
+
+Each download reads the version of the file that the listing named:
+
+- **S3:** the extractor sends `If-Match` with the ETag exactly as the listing gave it. This
+  needs no permission beyond `s3:GetObject`.
+- **Google Cloud Storage:** the extractor reads the listed generation.
+- **SFTP:** the extractor checks that the file has the listed size and modified time when
+  it opens the file and after it reads the last byte. A server whose `FSTAT` gives no
+  size or modified time, or refuses `FSTAT`, can't say which version the extractor read.
+  The extractor then reads the file unpinned, checks its size only, and logs a warning
+  once per run.
+- **Local folder:** the extractor checks the file's size and modified time before and
+  after it copies the file.
+
+When the source has another version of a file, or no longer has it, the extractor skips
+the file with a warning and copies the rest. The run doesn't mark the file copied, so
+the next run lists it again and copies the version that it finds then. If the saved
+cutoff moves past a skipped file, the file keeps a retry token, as a file that a run
+couldn't read does. A file that is still being written when a run reads it is skipped
+the same way. Only a missing object counts as a change. A missing bucket, or any other
+error, fails the run.
+
+When every file that a run chose to copy changed at the source, the run copies nothing
+and fails, because pins that never match more likely mean a source that Dogsled can't pin
+than files that all changed at once. The warnings name each file and the reason. A run
+in which only some files changed copies the rest and succeeds.
+
+Before the extractor sends a file to the loader, it compares the downloaded bytes with
+the listing. The size must equal the listed size, and when the source gives a checksum
+for the version that the extractor read, the checksum of the bytes must match it. The S3
+and Google Cloud Storage client libraries also check a stored checksum while they
+download. When any of these checks fails, the extractor downloads the file again, up to
+three downloads in all. If the third download fails too, the run fails before it sends
+the file and saves no state.
+
+The `check` field of the [copy report](#the-copy-report) says what the extractor
+compared:
+
+| Value      | What the extractor compared                                                                                                                                                                                     |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `checksum` | A checksum that the source stores for the object: an S3 full-object checksum (CRC-64/NVME, CRC-32, CRC-32C, SHA-1, or SHA-256), or the MD5 of a Google Cloud Storage object, or its CRC-32C when it has no MD5. |
+| `md5`      | The MD5 of the bytes with an S3 ETag that is an MD5, as described after this table.                                                                                                                             |
+| `size`     | Only the size, because the source keeps no checksum that Dogsled can compare.                                                                                                                                   |
+| `none`     | Nothing, because the listing gave no size and the source gave no checksum.                                                                                                                                      |
+
+A file that is _size checked_ is the version that the listing named, with the number of
+bytes that the listing gave, but Dogsled can't show that each byte matches the source.
+Files from SFTP, including an SFTP server that can't pin, and local folders are size
+checked. So are S3 multipart objects without a
+full-object checksum, because S3 keeps a _composite_ checksum for them, which is a
+checksum of the checksums of the parts.
+
+An S3 ETag is the MD5 of the object's bytes only for some objects, so Dogsled reads an
+ETag as an MD5 only when all of the following are true:
+
+- The ETag is 32 hexadecimal digits. A multipart upload's ETag ends in `-` and the
+  number of parts.
+- S3 doesn't store the object with SSE-KMS, DSSE-KMS, or SSE-C encryption, which give
+  an ETag that isn't the MD5. Objects that are unencrypted or use SSE-S3 qualify.
+- The bucket is a general purpose bucket. A directory bucket, whose name ends in
+  `--x-s3`, sets ETags that aren't the MD5.
+- The integration sets no `endpoint`. Other S3-compatible stores set their own ETags.
+
+When S3 also stores a full-object checksum, the extractor compares that instead.
+
+### The copy report
+
+Each successful copy run writes a report with one line of JSON for each file that it
+chose to copy. The report is at `STATE_DIR/copy-reports/INTEGRATION/RESOURCE.ndjson`,
+where `STATE_DIR` is the extractor's `state_dir`, `.extractor` unless you set it. The
+`METRIC` line names the file as `copy_report`, a path relative to the folder that the
+extractor runs in, and `runProjectPipeline` returns the same path as
+`metrics.resources.RESOURCE.copyReport`. A run removes the previous report when it
+starts, so a run that fails leaves no report. A `--limit` preview saves no state, so it
+writes no report, names none on its `METRIC` line, and leaves the last report in place.
+
+A line is similar to the following:
+
+```json
+{
+  "source_key": "incoming/2026/report.csv",
+  "relative_key": "2026/report.csv",
+  "size": 20,
+  "source_version": "etag:9b2cf535f27731c974343645a3985328",
+  "check": "md5",
+  "source_checksum": "md5:myz1NfJ3Mcl0NDZFo5hTKA==",
+  "destination_checksum": "sha256:n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=",
+  "status": "copied",
+  "reason": null
+}
+```
+
+Each line has the following fields:
+
+| Field                  | Description                                                                                                                                                                                   |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `source_key`           | The file's key in the source, without a bucket, scheme, or host.                                                                                                                              |
+| `relative_key`         | The file's key below the resource's folder at the destination.                                                                                                                                |
+| `size`                 | The bytes copied, or the listed size of a skipped file.                                                                                                                                       |
+| `source_version`       | The version that the extractor read: `etag:ETAG` on S3, with the ETag as S3 listed it, `generation:NUMBER` on Google Cloud Storage, and `size:BYTES,modified:TIME` on SFTP and local folders. |
+| `check`                | How the extractor checked the file, as described in [How a copy checks each file](#how-a-copy-checks-each-file), or `null` for a skipped file.                                                |
+| `source_checksum`      | `ALGORITHM:BASE64`, the checksum that the extractor compared, or `null`.                                                                                                                      |
+| `destination_checksum` | `ALGORITHM:BASE64`, the checksum that the destination computed when it stored the file: `sha256` from S3 or `crc32c` from Google Cloud Storage. Otherwise `null`.                             |
+| `status`               | `copied`, or `skipped_changed_at_source` for a file that changed at the source after the listing.                                                                                             |
+| `reason`               | Why the extractor skipped the file, or `null`.                                                                                                                                                |
+
+Checksums are base64, as S3 and Google Cloud Storage show them, and a CRC is in
+big-endian byte order. The loader logs the checksum that the destination computed for
+each file, and `dogsled pipeline` writes it into the report after the run. A `local`
+destination, or `dogsled extract run` piped into `dogsled load run`, leaves
+`destination_checksum` as `null`. If the pipeline can't write the checksums into the
+report, it logs a warning and leaves the report as the extractor wrote it; the run's
+result doesn't change.
+
+The lines are sorted by `source_key`, and they hold no time other than the source's
+own, so the same run gives the same report. A report holds at most 10,000 lines, the
+first by `source_key`; the `METRIC` line counts the rest as `copy_report_omitted`. The
+report names no bucket, host, credential, or signed URL.
 
 S3 and Google Cloud Storage objects keep their bytes but not their own metadata, such as
 content type. Google Cloud Storage objects stored with `Content-Encoding: gzip` are

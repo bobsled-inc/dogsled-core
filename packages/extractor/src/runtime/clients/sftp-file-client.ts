@@ -28,7 +28,7 @@ import {
   sshKeyBlobType,
   sshKeyFingerprint,
 } from '../../framework/core/index.js';
-import { ExtractorConfigError, ExtractorDataError } from '../errors.js';
+import { ExtractorConfigError, ExtractorDataError, SourceChangedError } from '../errors.js';
 import { fixedFolder, globToRegExp } from './path-glob.js';
 import { sftpError, type SftpErrorCode } from './sftp-errors.js';
 
@@ -152,8 +152,13 @@ async function writeAll(out: FileHandle, chunk: Buffer, position: number): Promi
   }
 }
 
-function assertPinned(attrs: Stats | undefined, expected: ExpectedRemoteFile): void {
-  if (attrs?.size !== expected.size || attrs?.mtime !== expected.mtimeSeconds) {
+/** Whether FSTAT gave both fields a pin compares. Some servers leave one out or refuse FSTAT. */
+function hasPinFields(attrs: Stats | undefined): attrs is Stats {
+  return attrs?.size !== undefined && attrs.mtime !== undefined;
+}
+
+function assertPinned(attrs: Stats, expected: ExpectedRemoteFile): void {
+  if (attrs.size !== expected.size || attrs.mtime !== expected.mtimeSeconds) {
     throw sftpError('SFTP_FILE_CHANGED', 'download');
   }
 }
@@ -363,7 +368,7 @@ export class SftpFileStorageClient implements FileStorageClient {
         signal
       );
     } catch (error) {
-      throw this.fileError(error, file.path);
+      throw this.downloadError(error, file.path, expected);
     }
     if (!isInside(realBase, realPath)) {
       throw new ExtractorDataError(`SFTP file ${file.path} resolves outside base_directory`);
@@ -382,13 +387,19 @@ export class SftpFileStorageClient implements FileStorageClient {
       }
       progress.boundTo = boundTo;
     }
+    let pinned: boolean;
     try {
       // Download the resolved path so a later symlink swap cannot redirect the read.
-      await this.readRanges(realPath, targetPath, file.size, options);
+      pinned = await this.readRanges(realPath, targetPath, file.size, options);
     } catch (error) {
-      throw this.fileError(error, file.path);
+      throw this.downloadError(error, file.path, expected);
     }
-    return { file, path: targetPath, bytes_downloaded: (await stat(targetPath)).size };
+    return {
+      file,
+      path: targetPath,
+      bytes_downloaded: (await stat(targetPath)).size,
+      ...(expected && !pinned ? { pinned: false } : {}),
+    };
   }
 
   /**
@@ -396,14 +407,16 @@ export class SftpFileStorageClient implements FileStorageClient {
    * timeout, written at their offsets. The size comes from FSTAT or the listing; when
    * neither has it, one sequential read runs until EOF. With `expected` the FSTATs at
    * open and after the last READ must match it, and an early EOF fails; `progress` skips
-   * chunks an earlier attempt already wrote.
+   * chunks an earlier attempt already wrote. Only an FSTAT that gives both size and mtime
+   * can fail the pin. Without them a download reads unpinned and returns false, and a resume
+   * fails, because it cannot show that its earlier chunks are of the same version.
    */
   private async readRanges(
     remotePath: string,
     targetPath: string,
     listedSize: number | undefined,
     options: DownloadFileOptions = {}
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { signal, expected, progress } = options;
     const completed = progress?.completedChunks;
     const handle = await this.run<Buffer>(
@@ -422,7 +435,9 @@ export class SftpFileStorageClient implements FileStorageClient {
           }
         );
       const attrs = await fstat();
-      if (expected) assertPinned(attrs, expected);
+      let pinned = expected !== undefined && hasPinFields(attrs);
+      if (expected && !pinned && progress) throw sftpError('SFTP_FILE_CHANGED', 'download');
+      if (pinned) assertPinned(attrs!, expected!);
       const size = attrs?.size ?? listedSize;
       let next = 0;
       let stop = false;
@@ -458,7 +473,7 @@ export class SftpFileStorageClient implements FileStorageClient {
           while (offset < end) {
             const bytesRead = await readAt(offset, end - offset);
             if (bytesRead === 0) {
-              if (expected) throw sftpError('SFTP_FILE_CHANGED', 'download');
+              if (pinned) throw sftpError('SFTP_FILE_CHANGED', 'download');
               stop = true; // EOF: the file is shorter than expected (or size was unknown)
               return;
             }
@@ -477,7 +492,13 @@ export class SftpFileStorageClient implements FileStorageClient {
       const results = await Promise.allSettled(Array.from({ length: workers }, guarded));
       const failed = results.find((result) => result.status === 'rejected');
       if (failed) throw failed.reason;
-      if (expected) assertPinned(await fstat(), expected);
+      if (pinned) {
+        const after = await fstat();
+        if (hasPinFields(after)) assertPinned(after, expected!);
+        else if (progress) throw sftpError('SFTP_FILE_CHANGED', 'download');
+        else pinned = false;
+      }
+      return pinned;
     } finally {
       await out.close();
       await this.run<void>('close', (done) => this.sftp.close(handle, done), signal).catch(
@@ -564,6 +585,26 @@ export class SftpFileStorageClient implements FileStorageClient {
       return sftpError('SFTP_PERMISSION_DENIED', 'list', error);
     }
     return this.fileError(error, this.connection.base_directory);
+  }
+
+  /** A pinned download that finds the file gone reports a change at the source. */
+  private downloadError(
+    error: unknown,
+    filePath: string,
+    expected: ExpectedRemoteFile | undefined
+  ): unknown {
+    if (
+      expected &&
+      !(error instanceof DogsledRuntimeError) &&
+      localErrorCode(error) === undefined &&
+      sftpStatus(error) === SFTP_STATUS_NO_SUCH_FILE
+    ) {
+      return new SourceChangedError(
+        'the SFTP server no longer has the file',
+        error instanceof Error ? error : undefined
+      );
+    }
+    return this.fileError(error, filePath);
   }
 
   private fileError(error: unknown, filePath: string): unknown {

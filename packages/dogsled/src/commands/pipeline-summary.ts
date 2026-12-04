@@ -28,7 +28,14 @@ export interface StreamSummary {
   /** Set when the extractor emits a `resource_skip` PROGRESS event for this stream. */
   skipped?: boolean;
   skipped_reason?: SkippedReason;
+  /** A copy Resource's per-file report, relative to the folder the extractor ran in. */
+  copy_report?: string;
+  /** The checksum the destination stored for each file a copy wrote, by relative key. */
+  destination_checksums?: Map<string, string>;
 }
+
+/** Destination checksums kept for one stream; a copy report holds 10,000 lines at most. */
+export const MAX_DESTINATION_CHECKSUMS = 100_000;
 
 /** A staged load that stopped for disk or time, in the loader's plain words. */
 export interface PipelineStop {
@@ -108,6 +115,9 @@ function parseStderrLine(summary: PipelineSummary, line: string, loaderRowRegex:
 
     if (message?.type === 'METRIC') {
       const stream = getOrCreateStream(summary, message.stream);
+      if (message.metrics.copy_report !== undefined) {
+        stream.copy_report = message.metrics.copy_report;
+      }
       stream.records_emitted += message.metrics.records_emitted ?? 0;
       stream.api_calls +=
         (message.metrics.api_calls ?? 0) + (message.metrics.embedding_api_calls ?? 0);
@@ -148,6 +158,20 @@ function parseStderrLine(summary: PipelineSummary, line: string, loaderRowRegex:
       const reason = message.data?.['reason'];
       if (typeof reason === 'string' && isSkippedReason(reason)) {
         stream.skipped_reason = reason;
+      }
+    }
+
+    // The loader names the checksum its destination stored for each file a copy wrote.
+    if (
+      parsed['level'] === 'info' &&
+      typeof parsed['stream'] === 'string' &&
+      typeof parsed['relative_key'] === 'string' &&
+      typeof parsed['destination_checksum'] === 'string'
+    ) {
+      const stream = getOrCreateStream(summary, parsed['stream']);
+      stream.destination_checksums ??= new Map();
+      if (stream.destination_checksums.size < MAX_DESTINATION_CHECKSUMS) {
+        stream.destination_checksums.set(parsed['relative_key'], parsed['destination_checksum']);
       }
     }
 
@@ -219,6 +243,8 @@ export function mergeSummary(target: PipelineSummary, source: PipelineSummary): 
       existing.error_code = existing.error_code ?? stream.error_code;
       existing.skipped = existing.skipped || stream.skipped;
       existing.skipped_reason = existing.skipped_reason ?? stream.skipped_reason;
+      existing.copy_report ??= stream.copy_report;
+      existing.destination_checksums ??= stream.destination_checksums;
     } else {
       target.streams.set(name, { ...stream });
     }

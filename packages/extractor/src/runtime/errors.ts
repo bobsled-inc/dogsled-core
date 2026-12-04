@@ -267,6 +267,31 @@ export class ExtractorDataError extends Error {
   }
 }
 
+/**
+ * A pinned download found another version of the file than the listing named, or no file. The
+ * file changed or went away at the source after it was listed. `reason` names no bucket or host.
+ */
+export class SourceChangedError extends ExtractorDataError {
+  constructor(
+    readonly reason: string,
+    cause?: Error
+  ) {
+    super(`The file changed at the source after it was listed: ${reason}`, cause);
+    this.name = 'SourceChangedError';
+  }
+}
+
+/** A download's bytes do not match the checksum the source stores for the version it read. */
+export class ContentMismatchError extends ExtractorDataError {
+  constructor(
+    readonly reason: string,
+    cause?: Error
+  ) {
+    super(`The downloaded bytes do not match the source: ${reason}`, cause);
+    this.name = 'ContentMismatchError';
+  }
+}
+
 export type ExtractorError = ExtractorTransientError | ExtractorConfigError | ExtractorDataError;
 
 // ── Failure reason classification ──

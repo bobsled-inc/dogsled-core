@@ -61,7 +61,7 @@ A file Resource with `source.kind: copy` cannot be previewed with `dogsled extra
 dogsled extract run --integration <source> <resource> --limit 5 | dogsled load run --dest local --format jsonl --output-dir ./preview
 ```
 
-A pipeline with a copy Resource takes one destination, of type `local`, `s3` or `gcs`. `PIPELINE_SUMMARY` counts rows, so it shows 0 records for a copy. Read the `METRIC` line instead. It carries `files_processed` and `bytes_downloaded`, which are both 0 when a run copied nothing.
+A pipeline with a copy Resource takes one destination, of type `local`, `s3` or `gcs`. `PIPELINE_SUMMARY` counts rows, so it shows 0 records for a copy. Read the `METRIC` line instead. It carries `files_processed` and `bytes_downloaded`, which are both 0 when a run copied nothing, and `files_changed_at_source`, the files skipped because they changed at the source after the listing; the next run copies them. `copy_report` names a per-file report of what the run copied and how it checked each file.
 
 If an applicable check fails, do not run past it. `scaffold-test` is
 not applicable to MCP, warehouse/database, or file-storage sources. Use

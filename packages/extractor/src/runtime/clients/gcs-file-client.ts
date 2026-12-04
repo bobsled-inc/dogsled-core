@@ -8,8 +8,9 @@ import type {
   FileStorageClient,
   ListedFile,
   ListFilesOptions,
+  SourceChecksum,
 } from '../../framework/core/index.js';
-import { ExtractorConfigError } from '../errors.js';
+import { ContentMismatchError, ExtractorConfigError, SourceChangedError } from '../errors.js';
 
 async function importModule(specifier: string): Promise<Record<string, unknown>> {
   // The caller supplies only the literal optional dependency name below.
@@ -37,6 +38,8 @@ type GcsFile = {
     generation?: string;
     etag?: string;
     size?: string | number;
+    md5Hash?: string;
+    crc32c?: string;
   };
   download(options: { destination: string; decompress?: boolean }): Promise<unknown>;
 };
@@ -47,6 +50,14 @@ function toIsoString(value: string | undefined): string | undefined {
   }
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+}
+
+/** MD5 where GCS keeps one, which it does not for a composite object; otherwise CRC32C. */
+function listedChecksum(file: ListedFile): SourceChecksum | undefined {
+  const { md5, crc32c } = file.checksums ?? {};
+  if (md5) return { algorithm: 'md5', value: md5, check: 'checksum' };
+  if (crc32c) return { algorithm: 'crc32c', value: crc32c, check: 'checksum' };
+  return undefined;
 }
 
 export class GcsFileStorageClient implements FileStorageClient {
@@ -117,6 +128,7 @@ export class GcsFileStorageClient implements FileStorageClient {
           return;
         }
         const size = file.metadata?.size === undefined ? undefined : Number(file.metadata.size);
+        const { md5Hash, crc32c } = file.metadata ?? {};
         yield {
           path: file.name,
           uri: `gs://${this.bucketName}/${file.name}`,
@@ -125,6 +137,14 @@ export class GcsFileStorageClient implements FileStorageClient {
           etag: file.metadata?.etag,
           generation: file.metadata?.generation,
           size: Number.isFinite(size) ? size : undefined,
+          ...(md5Hash || crc32c
+            ? {
+                checksums: {
+                  ...(md5Hash ? { md5: md5Hash } : {}),
+                  ...(crc32c ? { crc32c } : {}),
+                },
+              }
+            : {}),
         };
         emitted += 1;
       }
@@ -138,13 +158,42 @@ export class GcsFileStorageClient implements FileStorageClient {
     options?: DownloadFileOptions
   ): Promise<DownloadedFile> {
     await mkdir(path.dirname(targetPath), { recursive: true });
-    await this.bucket
-      .file(file.path, file.generation ? { generation: file.generation } : undefined)
-      .download({
-        destination: targetPath,
-        ...(options?.asStored ? { decompress: false } : {}),
-      });
-    return { file, path: targetPath, bytes_downloaded: file.size ?? 0 };
+    try {
+      await this.bucket
+        .file(file.path, file.generation ? { generation: file.generation } : undefined)
+        .download({
+          destination: targetPath,
+          ...(options?.asStored ? { decompress: false } : {}),
+        });
+    } catch (error) {
+      const code = (error as { code?: unknown } | undefined)?.code;
+      const cause = error instanceof Error ? error : undefined;
+      // The library checks the bytes against the object's stored hash as they arrive.
+      if (code === 'CONTENT_DOWNLOAD_MISMATCH') {
+        throw new ContentMismatchError(
+          'the GCS client found that the stored CRC32C or MD5 does not match',
+          cause
+        );
+      }
+      // The listed generation is gone: the object was replaced or deleted after the listing. A
+      // missing bucket answers 404 too, and fails the run.
+      const noSuchObject = code === 404 && /No such object/.test(cause?.message ?? '');
+      if (file.generation && (noSuchObject || code === 412)) {
+        throw new SourceChangedError(
+          `GCS no longer has generation ${file.generation} of the object (HTTP ${code})`,
+          cause
+        );
+      }
+      throw error;
+    }
+    // The listed checksums are of the stored bytes, so they apply only to a download as stored.
+    const checksum = options?.asStored ? listedChecksum(file) : undefined;
+    return {
+      file,
+      path: targetPath,
+      bytes_downloaded: file.size ?? 0,
+      ...(checksum ? { checksum } : {}),
+    };
   }
 
   async close(): Promise<void> {

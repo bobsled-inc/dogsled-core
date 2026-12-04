@@ -6,7 +6,9 @@ import * as path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-import type { ListedFile } from '../framework/core/index.js';
+import { DogsledRuntimeError } from '@bobsled-inc/protocol';
+
+import type { DownloadedFile, ExpectedRemoteFile, ListedFile } from '../framework/core/index.js';
 import {
   FILE_DEFAULT_LOOKBACK_SECONDS,
   FILE_DEFAULT_MAX_TRACKED_FILES,
@@ -16,9 +18,23 @@ import type { ExtractorState, IntegrationSpec } from '../types/index.js';
 import { fixedFolder } from './clients/path-glob.js';
 import type { ControlLogger } from './control.js';
 import type { Emitter } from './emitter.js';
-import { ExtractorConfigError, ExtractorDataError } from './errors.js';
+import { fileChecksum } from './checksums.js';
+import {
+  copyReportPath,
+  removeCopyReport,
+  sourceVersion,
+  writeCopyReport,
+  type CopyCheck,
+  type CopyReportEntry,
+} from './copy-report.js';
+import {
+  ContentMismatchError,
+  ExtractorConfigError,
+  ExtractorDataError,
+  SourceChangedError,
+} from './errors.js';
 import { createFileStorageClient } from './file-storage-client.js';
-import { FileStateTracker, fileScope } from './file-state.js';
+import { FileStateTracker, fileScope, type FileEntry } from './file-state.js';
 import { getFileStorageSourceType, streamKey } from './file-storage-extractor.js';
 import type { StateStore, StreamBookmark } from './state.js';
 
@@ -38,6 +54,9 @@ const DEFAULT_PING_MS = 1000;
 
 /** After this long without progress, say what the run is waiting for. */
 const STALL_NOTICE_MS = 5000;
+
+/** Downloads of one version of a file whose size or checksum does not match, before the run fails. */
+const COPY_ATTEMPTS = 3;
 
 export interface FileCopyOptions {
   integration: IntegrationSpec;
@@ -59,11 +78,19 @@ export interface FileCopyOptions {
   pingMs?: number;
   /** The run's clock. On S3 and GCS the settled point stays `lookback_seconds` behind it. */
   nowMs?: () => number;
+  /**
+   * Write a per-file report under `stateDir` and name it in METRIC relative to `runDir`, the
+   * folder the extractor runs in. Without it the run writes no report.
+   */
+  report?: { runDir: string; stateDir: string };
 }
 
 export interface FileCopyResult {
   filesCopied: number;
   bytesCopied: number;
+  filesChangedAtSource: number;
+  /** The report's path, when the run wrote one. */
+  reportPath?: string;
 }
 
 /** A name from the source, made safe to print: control and format characters become \uXXXX. */
@@ -85,6 +112,69 @@ function isoTime(value: string | Date | undefined): string | undefined {
   const iso = new Date(time).toISOString();
   return iso.length === 24 ? iso : undefined;
 }
+
+/** Why a pinned download found another version, or undefined when the failure is another one. */
+function changeAtSource(error: unknown): string | undefined {
+  if (error instanceof SourceChangedError) return error.reason;
+  if (error instanceof DogsledRuntimeError && error.code === 'SFTP_FILE_CHANGED') {
+    return 'the SFTP server gives another size or modified time for the file';
+  }
+  return undefined;
+}
+
+/** The size and time an SFTP download must find, from the listing, when it has both. */
+function expectedOf(file: ListedFile): ExpectedRemoteFile | undefined {
+  const modified =
+    file.last_modified === undefined ? Number.NaN : new Date(file.last_modified).getTime();
+  if (file.size === undefined || Number.isNaN(modified)) return undefined;
+  return { size: file.size, mtimeSeconds: Math.round(modified / 1000) };
+}
+
+interface Verified {
+  check: CopyCheck;
+  sourceChecksum: string | null;
+  /** What did not match, in words; undefined when the file passed. */
+  mismatch?: string;
+}
+
+/**
+ * Compares a downloaded file with its listing: the size first, then the source's checksum for the
+ * version that was read, when the source gives one.
+ */
+async function verifyDownload(
+  file: ListedFile,
+  downloaded: DownloadedFile,
+  bytes: number,
+  signal: AbortSignal | undefined
+): Promise<Verified> {
+  const { checksum } = downloaded;
+  const verified: Verified = {
+    check: checksum?.check ?? (file.size === undefined ? 'none' : 'size'),
+    sourceChecksum: checksum ? `${checksum.algorithm}:${checksum.value}` : null,
+  };
+  if (file.size !== undefined && bytes !== file.size) {
+    return {
+      ...verified,
+      mismatch: `downloaded ${bytes} bytes where the listing gives ${file.size}`,
+    };
+  }
+  if (checksum) {
+    const actual = await fileChecksum(downloaded.path, checksum.algorithm, signal);
+    if (actual !== checksum.value) {
+      return {
+        ...verified,
+        mismatch:
+          `downloaded bytes with ${checksum.algorithm} ${actual} where the source gives ` +
+          checksum.value,
+      };
+    }
+  }
+  return verified;
+}
+
+type CopyOutcome =
+  | { status: 'copied'; entry: FileEntry; bytes: number; verified: Verified }
+  | { status: 'skipped_changed_at_source'; entry: FileEntry; reason: string };
 
 /** Whether the file is still there. Any other failure is not a sign the loader wrote it. */
 const exists = (file: string): Promise<boolean> =>
@@ -117,6 +207,7 @@ export async function extractFileCopyResource({
   pollMs = DEFAULT_POLL_MS,
   pingMs = DEFAULT_PING_MS,
   nowMs = Date.now,
+  report,
 }: FileCopyOptions): Promise<FileCopyResult> {
   const sourceType = getFileStorageSourceType(integration);
   if (sourceType === undefined || sourceType === 'vercel_blob') {
@@ -147,6 +238,15 @@ export async function extractFileCopyResource({
   // Each download and each SFTP read listens to the signal.
   if (signal) setMaxListeners(0, signal);
 
+  // A `--limit` preview writes no report and leaves the last one alone: the report describes a
+  // run whose state was saved.
+  const reportPath =
+    report && limit == null
+      ? copyReportPath(report.stateDir, integrationName, resource.name)
+      : undefined;
+  // A run that fails must not leave an earlier run's report where a host would look for its own.
+  if (reportPath) await removeCopyReport(reportPath);
+
   const client = await createFileStorageClient(integration);
   let tempDir: string | undefined;
   let removeAtExit: (() => void) | undefined;
@@ -154,6 +254,7 @@ export async function extractFileCopyResource({
     // List everything: a client's `maxFiles` counts files from the start of the listing,
     // including ones an earlier run already copied.
     let listed = 0;
+    let alreadyCopied = 0;
     for await (const file of client.list({ path: resource.source.path, signal })) {
       signal?.throwIfAborted();
       listed += 1;
@@ -165,8 +266,10 @@ export async function extractFileCopyResource({
       const entry = tracker.classify(file);
       // The tracker keeps the oldest `maxFiles` in memory: only they can be taken.
       if (entry) tracker.offer(entry);
+      else alreadyCopied += 1;
     }
     const selected = tracker.select();
+    const deferred = tracker.leftUnread;
 
     for (const { file } of selected) {
       if (!file.path.startsWith(folder)) {
@@ -203,6 +306,8 @@ export async function extractFileCopyResource({
     let filesCopied = 0;
     let bytesCopied = 0;
     let sequence = 0;
+    const outcomes: CopyOutcome[] = [];
+    let unpinnedTold = false;
 
     let lastProgress = Date.now();
     let stallTold = false;
@@ -241,38 +346,96 @@ export async function extractFileCopyResource({
       }
     };
 
-    const copyOne = async (file: ListedFile): Promise<void> => {
+    const copyOne = async (entry: FileEntry): Promise<void> => {
+      const { file } = entry;
       // The name is only for this run: the loader gets the key from the message, and a key can be
       // longer than a file name may be.
       const target = path.join(created, String((sequence += 1)));
-      const downloaded = await client.download(file, target, { signal, asStored: true });
-      const bytes = (await stat(downloaded.path)).size;
-      if (bytes > maxFileSize) {
-        throw new ExtractorDataError(
-          `${printable(file.uri)} is ${bytes} bytes, over max_file_size_bytes (${maxFileSize}). ` +
-            'Raise limits.max_file_size_bytes, or move the file out of the copied folder.'
+      // Every download reads the version the listing named, or fails as a change at the source.
+      const expected = sourceType === 'sftp' ? expectedOf(file) : undefined;
+      for (let attempt = 1; ; attempt += 1) {
+        let downloaded: DownloadedFile | undefined;
+        let mismatch: string | undefined;
+        try {
+          downloaded = await client.download(file, target, {
+            signal,
+            asStored: true,
+            pinVersion: true,
+            ...(expected ? { expected } : {}),
+          });
+        } catch (error) {
+          if (error instanceof ContentMismatchError) {
+            mismatch = error.reason;
+          } else {
+            const reason = changeAtSource(error);
+            if (reason === undefined) throw error;
+            // Never marked copied, so the next run lists the file again and copies what it finds.
+            await rm(target, { force: true });
+            outcomes.push({ status: 'skipped_changed_at_source', entry, reason });
+            await logger.warn(
+              `Skipping ${printable(file.uri)}: it changed at the source after it was listed ` +
+                `(${reason}). The next run copies the version that it lists.`
+            );
+            return;
+          }
+        }
+        let bytes = 0;
+        let verified: Verified | undefined;
+        if (downloaded) {
+          bytes = (await stat(downloaded.path)).size;
+          if (bytes > maxFileSize) {
+            throw new ExtractorDataError(
+              `${printable(file.uri)} is ${bytes} bytes, over max_file_size_bytes (${maxFileSize}). ` +
+                'Raise limits.max_file_size_bytes, or move the file out of the copied folder.'
+            );
+          }
+          verified = await verifyDownload(file, downloaded, bytes, signal);
+          mismatch = verified.mismatch;
+        }
+        if (mismatch !== undefined || !downloaded || !verified) {
+          await rm(target, { force: true });
+          if (attempt >= COPY_ATTEMPTS) {
+            throw new ExtractorDataError(
+              `${printable(file.uri)}: ${mismatch}, in ${COPY_ATTEMPTS} downloads of the ` +
+                'same version. The run stops before it sends the file.'
+            );
+          }
+          await logger.warn(
+            `${printable(file.uri)}: ${mismatch}. Downloading it again ` +
+              `(${attempt + 1} of ${COPY_ATTEMPTS}).`
+          );
+          continue;
+        }
+        if (downloaded.pinned === false && !unpinnedTold) {
+          unpinnedTold = true;
+          await logger.warn(
+            `The source gives no size or modified time for an open file, so ${resource.name} ` +
+              'cannot pin its downloads to the listed version. It checks their size only.'
+          );
+        }
+        staged.set(downloaded.path, bytes);
+        lastProgress = Date.now();
+        await emitter.emitFile(
+          resource.name,
+          pathToFileURL(downloaded.path).href,
+          file.path.slice(folder.length),
+          bytes,
+          { key: file.path, modified: isoTime(file.last_modified) }
         );
+        outcomes.push({ status: 'copied', entry, bytes, verified });
+        filesCopied += 1;
+        bytesCopied += bytes;
+        return;
       }
-      staged.set(downloaded.path, bytes);
-      lastProgress = Date.now();
-      await emitter.emitFile(
-        resource.name,
-        pathToFileURL(downloaded.path).href,
-        file.path.slice(folder.length),
-        bytes,
-        { key: file.path, modified: isoTime(file.last_modified) }
-      );
-      filesCopied += 1;
-      bytesCopied += bytes;
     };
 
-    for (const { file } of selected) {
+    for (const entry of selected) {
       // A file with no listed size could be as large as a file may be, so it is reserved that much.
-      const bytes = file.size ?? maxFileSize;
+      const bytes = entry.file.size ?? maxFileSize;
       await admit(bytes);
       if (failure !== undefined) break;
       downloading += bytes;
-      const task: Promise<void> = copyOne(file)
+      const task: Promise<void> = copyOne(entry)
         .catch((error: unknown) => {
           failure ??= { error };
         })
@@ -295,8 +458,54 @@ export async function extractFileCopyResource({
       await dropDeleted();
     }
     if (failure !== undefined) throw failure.error;
+    const changedAtSource = outcomes.length - filesCopied;
+    // When every file changed at the source, the pins are more likely wrong than the files.
+    if (selected.length > 0 && changedAtSource === selected.length) {
+      throw new ExtractorDataError(
+        `Every file that ${resource.name} chose to copy (${selected.length}) changed at the ` +
+          'source after it was listed, so the run copied nothing. If the files are still being ' +
+          'written, run again later. If they are not, the source answers reads in a way that ' +
+          'Dogsled cannot pin to the listing; the warnings name each file and the reason.'
+      );
+    }
 
-    for (const entry of selected) tracker.read(entry);
+    // A file that changed at the source stays unread: the cutoff keeps a retry token for it, or
+    // stays behind it, as for any file a run could not read.
+    for (const outcome of outcomes) {
+      if (outcome.status === 'copied') tracker.read(outcome.entry);
+      else tracker.failed(outcome.entry);
+    }
+
+    let reportShown: { path: string; omitted: number } | undefined;
+    if (report && reportPath) {
+      const entries = outcomes.map((outcome): CopyReportEntry => {
+        const { file } = outcome.entry;
+        const copied = outcome.status === 'copied';
+        return {
+          source_key: file.path,
+          relative_key: file.path.slice(folder.length),
+          size: copied ? outcome.bytes : (file.size ?? null),
+          source_version: sourceVersion(sourceType, file),
+          check: copied ? outcome.verified.check : null,
+          source_checksum: copied ? outcome.verified.sourceChecksum : null,
+          destination_checksum: null,
+          status: outcome.status,
+          reason: copied ? null : outcome.reason,
+        };
+      });
+      const { omitted } = await writeCopyReport(reportPath, entries);
+      if (omitted > 0) {
+        await logger.warn(
+          `The copy report of ${resource.name} lists the first ${entries.length - omitted} files ` +
+            `by source key and leaves out ${omitted}.`
+        );
+      }
+      reportShown = {
+        path: path.relative(report.runDir, reportPath).split(path.sep).join('/'),
+        omitted,
+      };
+    }
+
     const next = tracker.next();
     for (const warning of next.warnings) await logger.warn(warning);
     const bookmark: StreamBookmark = {
@@ -316,13 +525,26 @@ export async function extractFileCopyResource({
     });
     await logger.metric(resource.name, {
       files_listed: listed,
+      // Kept as it was: every listed file this run did not copy, whatever the reason.
       files_skipped: listed - filesCopied,
       files_processed: filesCopied,
       bytes_downloaded: bytesCopied,
+      files_selected: selected.length,
+      files_deferred: deferred,
+      files_already_copied: alreadyCopied,
+      files_changed_at_source: changedAtSource,
+      ...(reportShown
+        ? { copy_report: reportShown.path, copy_report_omitted: reportShown.omitted }
+        : {}),
       records_emitted: 0,
-    } as Parameters<ControlLogger['metric']>[1]);
+    });
 
-    return { filesCopied, bytesCopied };
+    return {
+      filesCopied,
+      bytesCopied,
+      filesChangedAtSource: changedAtSource,
+      ...(reportPath && reportShown ? { reportPath } : {}),
+    };
   } finally {
     if (removeAtExit) process.removeListener('exit', removeAtExit);
     try {

@@ -28,7 +28,11 @@ import type {
   SftpHostKeyPin,
 } from '../../src/framework/core/index.js';
 import { SftpFileStorageClient } from '../../src/runtime/clients/sftp-file-client.js';
-import { ExtractorConfigError, ExtractorDataError } from '../../src/runtime/errors.js';
+import {
+  ExtractorConfigError,
+  ExtractorDataError,
+  SourceChangedError,
+} from '../../src/runtime/errors.js';
 import { SFTP_ERROR_CODES } from '../../src/runtime/index.js';
 import {
   generateTestKey,
@@ -592,19 +596,41 @@ describe('SFTP pinned downloads', () => {
     expect(server.stats.reads).toBe(0);
   });
 
-  it.each([{ omitSize: true }, { omitMtime: true }])(
-    'fails instead of skipping the check when FSTAT lacks a field: %o',
-    async (omit) => {
+  it.each([{ omitSize: true }, { omitMtime: true }, { denyFstat: true }])(
+    'reads unpinned and says so when FSTAT cannot give size and mtime: %o',
+    async (options) => {
       const { name, target } = await pinnedFile();
-      const server = await serve(omit);
+      const server = await serve(options);
       const client = await pinnedConnect(server.port);
-      await expectSftpCode(
-        client.download(file(name, content.length), target, { expected: pinned }),
-        'SFTP_FILE_CHANGED'
-      );
-      expect(server.stats.reads).toBe(0);
+      const downloaded = await client.download(file(name, content.length), target, {
+        expected: pinned,
+      });
+      expect(downloaded.pinned).toBe(false);
+      expect((await readFile(target)).equals(content)).toBe(true);
     }
   );
+
+  it('still refuses to resume when FSTAT cannot give size and mtime', async () => {
+    const { name, target } = await pinnedFile();
+    const server = await serve({ denyFstat: true });
+    const client = await pinnedConnect(server.port);
+    const progress: DownloadProgress = { completedChunks: new Set() };
+    await expectSftpCode(
+      client.download(file(name, content.length), target, { expected: pinned, progress }),
+      'SFTP_FILE_CHANGED'
+    );
+    expect(server.stats.reads).toBe(0);
+  });
+
+  it('says a download that matched its pin is pinned', async () => {
+    const { name, target } = await pinnedFile();
+    const server = await serve();
+    const client = await pinnedConnect(server.port);
+    const downloaded = await client.download(file(name, content.length), target, {
+      expected: pinned,
+    });
+    expect(downloaded.pinned).toBeUndefined();
+  });
 
   it('fails when the file changes during the read', async () => {
     const { name, remote, target } = await pinnedFile();
@@ -617,6 +643,18 @@ describe('SFTP pinned downloads', () => {
       client.download(file(name, content.length), target, { expected: pinned }),
       'SFTP_FILE_CHANGED'
     );
+  });
+
+  it('reports a file deleted after the listing as a change at the source', async () => {
+    const { name, remote, target } = await pinnedFile();
+    await rm(remote);
+    const server = await serve();
+    const client = await pinnedConnect(server.port);
+    const download = client.download(file(name, content.length), target, { expected: pinned });
+    await expect(download).rejects.toThrow(SourceChangedError);
+    await expect(download).rejects.toMatchObject({
+      reason: 'the SFTP server no longer has the file',
+    });
   });
 
   it('fails on a short read instead of returning a partial file', async () => {

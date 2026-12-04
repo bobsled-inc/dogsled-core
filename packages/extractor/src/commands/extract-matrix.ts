@@ -80,6 +80,8 @@ export interface ExtractResourcesWithMatricesParams {
   state: ExtractorState;
   stateStore: StateStore;
   batchDir: string;
+  /** Where a copy Resource writes its per-file report, and the folder its path is relative to. */
+  copyReport?: { runDir: string; stateDir: string };
   cliInputs: Record<string, string>;
   resourceInputsMap: ResourceInputsMap | undefined;
   forEachCache: Map<string, ForEachRecord[]>;
@@ -108,6 +110,7 @@ export async function extractResourcesWithMatrices(
     state,
     stateStore,
     batchDir,
+    copyReport,
     cliInputs,
     resourceInputsMap,
     forEachCache,
@@ -584,6 +587,7 @@ export async function extractResourcesWithMatrices(
         queryTag: opts.queryTag,
         startedAt,
         circuitBreaker,
+        ...(copyReport ? { copyReport } : {}),
       });
       if (dispatch.handled) {
         totalRecords += dispatch.recordsEmitted;

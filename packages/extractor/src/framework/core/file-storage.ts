@@ -260,14 +260,36 @@ export interface ListedFile {
    */
   created?: string;
   etag?: string;
+  /** S3: the ETag exactly as the store listed it, without quotes. `etag` is lowercased. */
+  etagAsListed?: string;
   generation?: string;
   size?: number;
+  /** GCS: the stored object's checksums, base64 as GCS gives them. A composite object has no MD5. */
+  checksums?: { md5?: string; crc32c?: string };
+}
+
+export type ChecksumAlgorithm = 'crc32' | 'crc32c' | 'crc64nvme' | 'sha1' | 'sha256' | 'md5';
+
+/** A checksum the source gives for the version a download read. */
+export interface SourceChecksum {
+  algorithm: ChecksumAlgorithm;
+  /** The digest's bytes, big-endian for a CRC, in base64 as S3 and GCS give them. */
+  value: string;
+  /** `checksum`: the store keeps it for the object. `md5`: an S3 ETag that is the content's MD5. */
+  check: 'checksum' | 'md5';
 }
 
 export interface DownloadedFile {
   file: ListedFile;
   path: string;
   bytes_downloaded: number;
+  /** Set only for a pinned or as-stored download: the checksum to compare the bytes with. */
+  checksum?: SourceChecksum;
+  /**
+   * False when a pinned download could not tell which version it read, as on an SFTP server
+   * whose FSTAT gives no size or modified time. Its bytes are checked by size only.
+   */
+  pinned?: boolean;
 }
 
 export interface ListFilesOptions {
@@ -307,7 +329,17 @@ export interface DownloadFileOptions {
   signal?: AbortSignal;
   /** GCS only: keep a gzip-encoded object's stored bytes. Without it the client decompresses them. */
   asStored?: boolean;
-  /** SFTP only: fail with SFTP_FILE_CHANGED unless the remote file still has this size and mtime. */
+  /**
+   * Read only the version the listing named, or fail with `SourceChangedError`. S3 sends
+   * `If-Match` with the listed ETag and asks for the stored checksum; a local folder compares
+   * the file's size and modified time before and after the copy. GCS always reads the listed
+   * generation, and SFTP pins with `expected`.
+   */
+  pinVersion?: boolean;
+  /**
+   * SFTP only: fail with SFTP_FILE_CHANGED unless the remote file still has this size and mtime.
+   * A server whose FSTAT gives neither is read unpinned, and the result says `pinned: false`.
+   */
   expected?: ExpectedRemoteFile;
   /** SFTP only, requires `expected`: pass the same object and target to resume after a retryable failure. */
   progress?: DownloadProgress;

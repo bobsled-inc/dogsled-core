@@ -26,6 +26,11 @@ export interface PipelineResourceMetrics {
   error?: string;
   cause?: SerializedErrorCause;
   skippedReason?: string;
+  /**
+   * A copy Resource's per-file report, NDJSON, as a path relative to the Project root. Set when
+   * the extractor finished the Resource. The METRIC line names it as `copy_report`.
+   */
+  copyReport?: string;
 }
 
 export interface PipelineRunMetrics {
@@ -205,6 +210,7 @@ export function pipelineRunMetricsFromSummary(
     resources: Object.fromEntries(
       Object.entries(message.streams).map(([resource, stream]) => {
         const cause = summary.streams.get(resource)?.cause;
+        const copyReport = summary.streams.get(resource)?.copy_report;
         return [
           resource,
           {
@@ -218,6 +224,7 @@ export function pipelineRunMetricsFromSummary(
             ...(stream.error ? { error: redact(stream.error) } : {}),
             ...(cause ? { cause: structuredClone(cause) } : {}),
             ...(stream.skipped_reason ? { skippedReason: redact(stream.skipped_reason) } : {}),
+            ...(copyReport ? { copyReport } : {}),
           },
         ];
       })
