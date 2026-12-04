@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Writable } from 'node:stream';
@@ -18,6 +19,14 @@ import { buildSchemaMessage, type SchemaResourceLike } from './schema-message.js
 
 export type OutputMode = 'stdout' | 'file';
 
+/** How long a stream's messages waited for the reader, counting time when several waited once. */
+interface StreamWait {
+  /** Waited time that no METRIC reported yet. */
+  ms: number;
+  /** When the last waiting message counted was written. */
+  countedUntil: number;
+}
+
 export interface EmitterOptions {
   stdoutStream?: Writable;
   createWriteStream?: (filePath: string) => Writable;
@@ -34,8 +43,10 @@ export class Emitter {
   private readonly writeChains = new Map<string, Promise<void>>();
   /** Per channel, the writes that began and ended a wait for 'drain', in order. */
   private readonly drains = new Map<string, { begun: number; ended: number }>();
-  /** Per stream, how long its writes waited for the reader, not yet reported. */
-  private readonly outputWaitMs = new Map<string, number>();
+  /** The waits of each stream, outside `withOwnOutputWait`. */
+  private readonly outputWaits = new Map<string, StreamWait>();
+  /** The waits of each stream inside one `withOwnOutputWait` call. */
+  private readonly outputWaitScope = new AsyncLocalStorage<Map<string, StreamWait>>();
   private outputDirCreated = false;
 
   constructor(mode: OutputMode = 'stdout', outputDir = 'output', options: EmitterOptions = {}) {
@@ -153,13 +164,24 @@ export class Emitter {
    * The `output_wait_ms` METRIC field: how long the stream's messages waited for the reader, such
    * as a loader that is writing a file, to take earlier output. A message waited from when it was
    * queued until it was written if its write, or one queued before it, had to wait for 'drain'.
-   * Each wait is reported once, and never as more than `durationMs`, the stream's `duration_ms`,
-   * which includes it.
+   * Time when several messages waited, such as those of `for_each` iterations, counts once. Each
+   * wait is reported once, and never as more than `durationMs`, the stream's `duration_ms`, which
+   * includes it.
    */
   takeOutputWait(stream: string, durationMs: number): { output_wait_ms?: number } {
-    const waitedMs = Math.min(Math.round(this.outputWaitMs.get(stream) ?? 0), durationMs);
-    this.outputWaitMs.delete(stream);
+    const wait = this.currentOutputWaits().get(stream);
+    const waitedMs = Math.min(Math.round(wait?.ms ?? 0), durationMs);
+    if (wait) wait.ms = 0;
     return waitedMs > 0 ? { output_wait_ms: waitedMs } : {};
+  }
+
+  /**
+   * Runs `work` with waits of its own: `takeOutputWait` inside it reports only what the messages
+   * written inside it waited. The input-matrix cells of a Resource run at once and each send a
+   * METRIC with its own `duration_ms`, so each must report its own wait.
+   */
+  withOwnOutputWait<T>(work: () => Promise<T>): Promise<T> {
+    return this.outputWaitScope.run(new Map(), work);
   }
 
   /**
@@ -238,6 +260,26 @@ export class Emitter {
     return handle;
   }
 
+  private currentOutputWaits(): Map<string, StreamWait> {
+    return this.outputWaitScope.getStore() ?? this.outputWaits;
+  }
+
+  /**
+   * Counts the part of a message's wait, from `queuedAt` until now, that the stream's earlier
+   * waiting messages did not cover. A stream's messages are queued and written in order, so the
+   * counted time is the union of their waits.
+   */
+  private countOutputWait(waits: Map<string, StreamWait>, stream: string, queuedAt: number): void {
+    const now = performance.now();
+    let wait = waits.get(stream);
+    if (!wait) {
+      wait = { ms: 0, countedUntil: queuedAt };
+      waits.set(stream, wait);
+    }
+    wait.ms += Math.max(0, now - Math.max(queuedAt, wait.countedUntil));
+    wait.countedUntil = now;
+  }
+
   private drainsOf(channel: string): { begun: number; ended: number } {
     let drains = this.drains.get(channel);
     if (!drains) {
@@ -258,6 +300,7 @@ export class Emitter {
     // still going on when it was queued, or began before it was written.
     const endedBefore = drains.ended;
     const queuedAt = performance.now();
+    const waits = this.currentOutputWaits();
     const next = (this.writeChains.get(channel) ?? Promise.resolve())
       .catch(() => undefined)
       .then(async () => {
@@ -285,10 +328,7 @@ export class Emitter {
     this.writeChains.set(channel, next);
     await next;
     if (messageStream !== undefined && drains.begun > endedBefore) {
-      this.outputWaitMs.set(
-        messageStream,
-        (this.outputWaitMs.get(messageStream) ?? 0) + performance.now() - queuedAt
-      );
+      this.countOutputWait(waits, messageStream, queuedAt);
     }
   }
 }

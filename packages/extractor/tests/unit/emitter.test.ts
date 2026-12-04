@@ -383,6 +383,30 @@ describe('Emitter', () => {
     expect(emitter.takeOutputWait('pulls', 150)).toEqual({ output_wait_ms: 150 });
   });
 
+  it('counts the time that messages of one stream wait together once', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const lines: string[] = [];
+    const reader = Object.assign(new EventEmitter(), {
+      write(line: string): boolean {
+        lines.push(line);
+        return lines.length > 1;
+      },
+    });
+    const emitter = new Emitter('stdout', 'output', {
+      stdoutStream: reader as unknown as Writable,
+    });
+
+    // Eight for_each iterations each write a record while the reader is full.
+    const writes = Array.from({ length: 8 }, (_, id) => emitter.emitRecord('items', { id }));
+    await vi.waitFor(() => expect(lines).toHaveLength(1));
+    now += 200;
+    reader.emit('drain');
+    await Promise.all(writes);
+
+    expect(emitter.takeOutputWait('items', 10_000)).toEqual({ output_wait_ms: 200 });
+  });
+
   it('emitBatch writes valid BATCH message with _v, stream, encoding, manifest', async () => {
     const stdoutStream = new FakeWritable();
     const emitter = new Emitter('stdout', 'output', {

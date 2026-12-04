@@ -136,7 +136,7 @@ export async function extractResourcesWithMatrices(
       });
       return matrixSchemaPromise;
     };
-    await runWithConcurrency(matrixInputs, matrixConcurrency, async (matrixInput) => {
+    const extractCell = async (matrixInput: (typeof matrixInputs)[number]): Promise<void> => {
       const matrixLabel =
         Object.keys(matrixInput).length > 0 ? ` (${JSON.stringify(matrixInput)})` : '';
       const matrixMetadata: JsonObject =
@@ -711,7 +711,11 @@ export async function extractResourcesWithMatrices(
           apiCalls: 0,
         });
       }
-    });
+    };
+    // The cells run at once and each sends a METRIC, so each reports what its own messages waited.
+    await runWithConcurrency(matrixInputs, matrixConcurrency, (matrixInput) =>
+      emitter.withOwnOutputWait(() => extractCell(matrixInput))
+    );
   }
   return { totalRecords, failedResources };
 }
