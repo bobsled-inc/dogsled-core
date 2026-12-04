@@ -252,8 +252,12 @@ A message carries only the counters that apply.
 
 `output_wait_ms` is the part of `duration_ms` that the stream's messages waited for the
 reader of standard output, such as a loader that is writing a file, to take earlier
-messages. `dogsled extract run` adds it to the message that carries a Resource's
-`duration_ms` when it's above 0.
+messages. Time when several messages waited at once, such as those of `for_each`
+iterations, counts once. `dogsled extract run` adds it to the message that carries a
+Resource's `duration_ms` when it's above 0. The extractor measures the wait only where
+standard output makes it wait for the reader, as a pipe does on Linux and macOS. On
+Windows, Node.js writes to a pipe synchronously, so the time spent blocked stays in
+`duration_ms` and `output_wait_ms` stays 0.
 
 ### The `PIPELINE_SUMMARY` message
 
