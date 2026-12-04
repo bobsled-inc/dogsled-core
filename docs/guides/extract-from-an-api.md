@@ -366,11 +366,18 @@ page without records. When `record_path` can select only part of a page, a
 for.
 
 Some APIs answer every page number past the end with their last page. When that page
-is as long as the pages before it, nothing in it ends the listing. Without
-`total_pages_path`, a `page_number` listing fails after 10 identical pages in a row with
-fewer records than the page size that it asked for. Pages that hold the full page size
-never count toward this limit. For an API that repeats its last page, set
-`total_pages_path` to the page count that it reports.
+is as long as the pages before it, nothing in it ends the listing, and neither does a
+`total_pages_path` that holds another count, such as the number of items. A
+`page_number` listing fails after 10 identical pages in a row with fewer records than the
+page size that it asked for. Pages that hold the full page size never count toward this
+limit. For an API that repeats its last page, set `total_pages_path` to the page count
+that it reports. If the repeated pages are real data, set the page size that the listing
+asks for to the API's maximum page size.
+
+This limit doesn't catch an API that repeats its last page with different records each
+time, such as a timestamp in each record, when that page is as long as the longest page
+before it. Without a page count, such a listing doesn't end. Set `total_pages_path` to the
+page count that the API reports.
 
 Model Context Protocol (MCP) resources use their own pagination types. `mcp_offset`
 moves its offset the same way, and `mcp_page_number`, which asks for `per_page_value`

@@ -8,13 +8,27 @@ export type WarnFn = (message: string) => Promise<void>;
 
 const EMPTY_PAGE_LIMIT = 10_000;
 
-/** Identical short pages in a row that fail a page-number listing without a page total. */
+/** Identical short pages in a row that fail a page-number listing. */
 const IDENTICAL_PAGE_LIMIT = 10;
 
-const IDENTICAL_PAGES_MESSAGE =
+const IDENTICAL_PAGES =
   `Pagination received ${IDENTICAL_PAGE_LIMIT} identical pages in a row, each with fewer ` +
-  'records than the page size it asked for. The API may answer page numbers past the end ' +
-  'with its last page; set total_pages_path to the page count that the API reports.';
+  'records than the page size that it asked for.';
+
+const REAL_PAGE_SIZE =
+  'If the pages are real data, set the page size that the listing asks for to the ' +
+  "API's maximum page size.";
+
+/** The guard's message for a listing without `total_pages_path`. */
+const IDENTICAL_PAGES_MESSAGE =
+  `${IDENTICAL_PAGES} The API may answer page numbers past the end with its last page: set ` +
+  `total_pages_path to the page count that the API reports. ${REAL_PAGE_SIZE}`;
+
+/** The guard's message for a listing with `total_pages_path`, which counts past the end. */
+const IDENTICAL_PAGES_BEFORE_TOTAL_MESSAGE =
+  `${IDENTICAL_PAGES} The API may answer page numbers past the end with its last page, and ` +
+  'total_pages_path may name another count, such as the number of items: point it at the ' +
+  `page count. ${REAL_PAGE_SIZE}`;
 
 /**
  * Detect loops in HTTP continuations with one checkpoint. Doubling the interval
@@ -125,22 +139,21 @@ export function createOffsetProgress(probeAfterFirstPage: boolean): OffsetProgre
  * Return whether a page is the `IDENTICAL_PAGE_LIMIT`th in a row with the same
  * records as the page before and fewer records than the page size it asked
  * for. A page of the full size resets the count, so an API that serves the
- * size it was asked for can repeat a page any number of times.
+ * size it was asked for can repeat a page any number of times. Only a short
+ * page is kept for the next comparison.
  */
 function createIdenticalPageCounter(): (
   records: readonly unknown[],
   requested: number | undefined
 ) => boolean {
-  let previous: readonly unknown[] | undefined;
+  let previousShortPage: readonly unknown[] | undefined;
   let identicalPages = 0;
   return (records, requested) => {
+    const short = requested !== undefined && records.length < requested;
     const repeated =
-      requested !== undefined &&
-      records.length < requested &&
-      previous !== undefined &&
-      isDeepStrictEqual(records, previous);
+      short && previousShortPage !== undefined && isDeepStrictEqual(records, previousShortPage);
     identicalPages = repeated ? identicalPages + 1 : 1;
-    previous = records;
+    previousShortPage = short ? records : undefined;
     return identicalPages >= IDENTICAL_PAGE_LIMIT;
   };
 }
@@ -170,7 +183,7 @@ export interface PageNumberProgress {
   /**
    * Record the next page and return whether the listing may have another.
    * Fails the listing, before the caller emits the page, when the page is the
-   * tenth identical short page in a row and the listing has no page total.
+   * tenth identical short page in a row.
    */
   next(page: NumberedPage): Promise<boolean>;
 }
@@ -192,8 +205,11 @@ export interface PageNumberProgress {
  *
  * Reading past a page with fewer records than it asked for lets a server that
  * answers every page number past the end with its last page repeat that page
- * forever. Without a page total, the tenth identical such page in a row fails
- * the listing.
+ * forever, or up to a page total that counts something else, such as items.
+ * The tenth identical such page in a row fails the listing. A server that
+ * changes the records of the repeated page every time, such as with a
+ * timestamp, isn't caught: no rule based on length can tell its full last page
+ * from the pages of a server that caps its page size.
  */
 export function createPageNumberProgress({
   totalPages,
@@ -227,8 +243,11 @@ export function createPageNumberProgress({
         );
         more = !short || totalPages !== undefined;
       }
-      if (identicalPageLimit && more && totalPages === undefined) {
-        await failPagination(warn, IDENTICAL_PAGES_MESSAGE);
+      if (identicalPageLimit && more) {
+        await failPagination(
+          warn,
+          totalPages === undefined ? IDENTICAL_PAGES_MESSAGE : IDENTICAL_PAGES_BEFORE_TOTAL_MESSAGE
+        );
       }
       return more;
     },
