@@ -86,6 +86,7 @@ export async function runExtractIntentPlan({
         });
 
     const stepStartedAt = Date.now();
+    emitter.startOutputWait(step.step.id);
     let stepRecords = 0;
     let stepApiCalls = 0;
     try {

@@ -164,15 +164,24 @@ export class Emitter {
    * The `output_wait_ms` METRIC field: how long the stream's messages waited for the reader, such
    * as a loader that is writing a file, to take earlier output. A message waited from when it was
    * queued until it was written if its write, or one queued before it, had to wait for 'drain'.
-   * Time when several messages waited, such as those of `for_each` iterations, counts once. Each
-   * wait is reported once, and never as more than `durationMs`, the stream's `duration_ms`, which
-   * includes it.
+   * Time when several messages waited, such as those of `for_each` iterations, counts once. It
+   * counts from the last `startOutputWait` for the stream. Each wait is reported once, and never as
+   * more than `durationMs`, the stream's `duration_ms`, which includes it.
    */
   takeOutputWait(stream: string, durationMs: number): { output_wait_ms?: number } {
     const wait = this.currentOutputWaits().get(stream);
     const waitedMs = Math.min(Math.round(wait?.ms ?? 0), durationMs);
     if (wait) wait.ms = 0;
     return waitedMs > 0 ? { output_wait_ms: waitedMs } : {};
+  }
+
+  /**
+   * Starts the stream's wait where its `duration_ms` starts: it drops what the stream waited so far
+   * and counts only the time from now. A wait before the duration, such as a slow SCHEMA write,
+   * would otherwise move extraction time into `output_wait_ms`.
+   */
+  startOutputWait(stream: string): void {
+    this.currentOutputWaits().set(stream, { ms: 0, countedUntil: performance.now() });
   }
 
   /**
