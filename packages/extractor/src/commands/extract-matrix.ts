@@ -392,6 +392,7 @@ export async function extractResourcesWithMatrices(
         await emitMatrixSchema();
 
         const startedAt = Date.now();
+        emitter.startOutputWait(resource.name);
         let totalForEachRecords = 0;
         let totalForEachApiCalls = 0;
         const primaryKeyTracker = new FanOutPrimaryKeyTracker(resource as ApiResourceSpec);
@@ -565,6 +566,7 @@ export async function extractResourcesWithMatrices(
         ...matrixMetadata,
       });
       const startedAt = Date.now();
+      emitter.startOutputWait(resource.name);
 
       // Single dispatch over source_kind, per the SourceKind Dispatch
       // Contract. Case bodies live in runtime/dispatch.ts.
