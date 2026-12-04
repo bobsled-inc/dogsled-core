@@ -129,6 +129,7 @@ export async function runExtractIntentPlan({
         records_emitted: stepRecords,
         api_calls: stepApiCalls,
         duration_ms: durationMs,
+        ...emitter.takeOutputWait(step.step.id, durationMs),
         estimated_requests: step.estimated_requests,
         estimated_credits: step.estimated_credits,
         estimate_confidence: step.estimate_confidence,

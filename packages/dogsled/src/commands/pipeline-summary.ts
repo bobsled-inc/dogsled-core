@@ -27,8 +27,11 @@ export interface StreamSummary {
   records_emitted: number;
   rows_loaded: number;
   api_calls: number;
+  /** Extraction and embedding time, less `output_wait_ms`. */
   extract_ms: number;
   load_ms: number;
+  /** Time the extractor waited for the next stage to take its output. */
+  output_wait_ms?: number;
   error?: string;
   error_code?: string;
   cause?: SerializedErrorCause;
@@ -166,8 +169,12 @@ function parseStderrLine(summary: PipelineSummary, line: string, loaderRowRegex:
       stream.records_emitted += message.metrics.records_emitted ?? 0;
       stream.api_calls +=
         (message.metrics.api_calls ?? 0) + (message.metrics.embedding_api_calls ?? 0);
-      stream.extract_ms +=
-        (message.metrics.duration_ms ?? 0) + (message.metrics.embedding_duration_ms ?? 0);
+      // An extractor reports the time it waited for its reader inside `duration_ms`, which is
+      // not extraction; an extractor without `output_wait_ms` did not measure it.
+      const durationMs = message.metrics.duration_ms ?? 0;
+      const outputWaitMs = Math.min(Math.max(message.metrics.output_wait_ms ?? 0, 0), durationMs);
+      if (outputWaitMs > 0) stream.output_wait_ms = (stream.output_wait_ms ?? 0) + outputWaitMs;
+      stream.extract_ms += durationMs - outputWaitMs + (message.metrics.embedding_duration_ms ?? 0);
     }
 
     if (message?.type === 'LOG' && message.level === 'error') {
@@ -236,9 +243,10 @@ function parseStderrLine(summary: PipelineSummary, line: string, loaderRowRegex:
         typeof parsed['rowsAffected'] === 'number'
           ? parsed['rowsAffected']
           : Number(parsed['rowsAffected']);
-      if (structuredStream && Number.isFinite(loadMs) && Number.isFinite(rowsAffected)) {
+      // A file destination reports the time it wrote each file but no rows.
+      if (structuredStream && Number.isFinite(loadMs)) {
         const stream = getOrCreateStream(summary, structuredStream);
-        stream.rows_loaded += rowsAffected;
+        if (Number.isFinite(rowsAffected)) stream.rows_loaded += rowsAffected;
         stream.load_ms += loadMs;
       } else if (loadMatch && Number.isFinite(loadMs)) {
         const stream = getOrCreateStream(summary, loadMatch[1]!);
@@ -281,6 +289,9 @@ export function mergeSummary(target: PipelineSummary, source: PipelineSummary): 
       existing.records_emitted += stream.records_emitted;
       existing.api_calls += stream.api_calls;
       existing.extract_ms += stream.extract_ms;
+      if (stream.output_wait_ms !== undefined) {
+        existing.output_wait_ms = (existing.output_wait_ms ?? 0) + stream.output_wait_ms;
+      }
       existing.rows_loaded += stream.rows_loaded;
       existing.load_ms += stream.load_ms;
       existing.error = mergeStreamError(existing.error, stream.error);
@@ -347,7 +358,8 @@ export function buildPipelineSummaryMessage(
             api_calls: stream.api_calls,
             extract_ms: stream.extract_ms,
             load_ms: stream.load_ms,
-            duration_ms: stream.extract_ms + stream.load_ms,
+            duration_ms: stream.extract_ms + (stream.output_wait_ms ?? 0) + stream.load_ms,
+            ...(stream.output_wait_ms ? { output_wait_ms: stream.output_wait_ms } : {}),
             ...(stream.error ? { error: stream.error } : {}),
             ...(stream.error && stream.error_code ? { error_code: stream.error_code } : {}),
             ...(status === 'skipped' && stream.skipped_reason

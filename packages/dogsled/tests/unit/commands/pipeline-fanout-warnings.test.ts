@@ -33,6 +33,10 @@ describe('fan-out load count warnings', () => {
     expect(warnings({ name: 'bucket', type: 's3' }, {})).toEqual([]);
   });
 
+  it('does not warn when a file destination reports the time it wrote a stream but no rows', () => {
+    expect(warnings({ name: 'archive', type: 'local' }, { orders: {} })).toEqual([]);
+  });
+
   it('still warns when a database destination reports no rows', () => {
     expect(warnings({ name: 'warehouse', type: 'duckdb' }, {})).toEqual([
       'Destination "warehouse" did not report any loaded rows for stream "orders" after extracting 5 records.',

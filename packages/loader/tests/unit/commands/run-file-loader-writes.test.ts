@@ -56,7 +56,7 @@ interface Write extends Convert {
  * A conversion records itself before its first await, so a check right after the loader takes a
  * line shows whether that line started one.
  */
-function startLoader(options: { conversionError?: Error } = {}) {
+function startLoader(options: { conversionError?: Error; logFormat?: 'text' | 'json' } = {}) {
   const input = new Readable({ objectMode: true, highWaterMark: 1, read() {} });
   const send = (...messages: object[]): void => {
     for (const message of messages) input.push(`${JSON.stringify(message)}\n`);
@@ -65,9 +65,11 @@ function startLoader(options: { conversionError?: Error } = {}) {
   const converts: Convert[] = [];
   const writes: Write[] = [];
   const converted = new Map<string, Convert>();
+  const logs: string[] = [];
   let unsettled = 0;
 
-  const run = runFileLoader(config, {
+  const loaderConfig = { ...config, logFormat: options.logFormat ?? config.logFormat };
+  const run = runFileLoader(loaderConfig, {
     createDuckDbWriter: async () => ({
       async convertFile({ sourcePath, outputPath, columns = [] }) {
         const convert: Convert = {
@@ -116,12 +118,13 @@ function startLoader(options: { conversionError?: Error } = {}) {
       },
     }),
     stderr: new Writable({
-      write(_chunk, _encoding, callback) {
+      write(chunk: Buffer, _encoding, callback) {
+        logs.push(chunk.toString());
         callback();
       },
     }),
   });
-  return { input, send, run, events, converts, writes };
+  return { input, send, run, events, converts, writes, logs };
 }
 
 const files = (writes: Write[]) =>
@@ -344,6 +347,83 @@ describe('runFileLoader: writing a file while reading on', () => {
       'items/items-1.parquet',
     ]);
     await expect(fs.access(copied)).rejects.toThrow();
+  });
+});
+
+describe('runFileLoader: load time', () => {
+  let tempDir: string;
+  let now: number;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'file-loader-load-time-'));
+    now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  /** The `stream` and `loadMs` that `dogsled pipeline` reads from each log line. */
+  const loadTimes = (logs: string[]) =>
+    logs
+      .map((line) => JSON.parse(line) as { stream?: string; loadMs?: number })
+      .filter((line) => line.loadMs !== undefined)
+      .map(({ stream, loadMs }) => ({ stream, loadMs }));
+
+  it("reports the time each file is in flight as its stream's load time", async () => {
+    const { input, send, run, writes, logs } = startLoader({ logFormat: 'json' });
+    send(schema(), record(1), record(2));
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    now += 250;
+    writes[0]!.release();
+
+    send(record(3));
+    input.push(null);
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    now += 40;
+    writes[1]!.release();
+    await run;
+
+    expect(loadTimes(logs)).toEqual([
+      { stream: 'items', loadMs: 250 },
+      { stream: 'items', loadMs: 40 },
+    ]);
+  });
+
+  it('counts the time that a copy and the file written in the background overlap once', async () => {
+    const copyFolder = await fs.mkdtemp(path.join(tempDir, 'dogsled-copy-'));
+    const copied = path.join(copyFolder, 'drop.csv');
+    await fs.writeFile(copied, 'id\n7\n');
+    const { input, send, run, writes, logs } = startLoader({ logFormat: 'json' });
+    send(schema(), record(1), record(2));
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+
+    now += 30;
+    send({
+      _v: 1,
+      type: 'FILE',
+      stream: 'items',
+      uri: pathToFileURL(copied).href,
+      relative_key: 'drop.csv',
+      size: 5,
+    });
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    now += 50;
+    writes[1]!.release();
+    await vi.waitFor(() => expect(loadTimes(logs)).toHaveLength(1));
+
+    now += 20;
+    writes[0]!.release();
+    input.push(null);
+    await run;
+
+    // The stream had a write in flight for 100 ms; the copy took 50 ms and the file 100 ms.
+    expect(loadTimes(logs)).toEqual([
+      { stream: 'items', loadMs: 80 },
+      { stream: 'items', loadMs: 20 },
+    ]);
   });
 });
 
