@@ -118,6 +118,7 @@ export async function* paginate(
         pagination,
         resource,
         fetcher,
+        warn,
         options?.recordLimit,
         maxPageRequestsInFlight(integration)
       );

@@ -8,10 +8,12 @@ import type { HttpApiResourceSpec } from '../types/index.js';
 import {
   createEmptyPageCounter,
   createOffsetProgress,
+  createPageNumberProgress,
   failPagination,
   pageOf,
   PageWindow,
   type OffsetProgress,
+  type PageNumberProgress,
   type WarnFn,
 } from './page-progress.js';
 import type { FetchedPage, PageFetcher, PageResult } from './pagination.js';
@@ -218,111 +220,118 @@ async function* readOffsetPagesAhead(
   }
 }
 
+/**
+ * The records of a page that a record limit still wants, and whether they
+ * reach it. A page-number listing asks for the same page size on every page,
+ * because page numbers count pages of that size, so the limit cuts the page
+ * that reaches it instead of asking for fewer items.
+ */
+function takeWithinLimit(
+  records: unknown[],
+  remainingRecords: number | undefined
+): { emitted: unknown[]; limitReached: boolean } {
+  return remainingRecords === undefined
+    ? { emitted: records, limitReached: false }
+    : {
+        emitted: records.slice(0, remainingRecords),
+        limitReached: records.length >= remainingRecords,
+      };
+}
+
+function recordsLeft(remainingRecords: number | undefined, emitted: unknown[]): number | undefined {
+  return remainingRecords === undefined ? undefined : remainingRecords - emitted.length;
+}
+
 export async function* paginatePageNumber(
   pagination: Extract<HttpApiResourceSpec['extract']['pagination'], { type: 'page_number' }>,
   resource: HttpApiResourceSpec,
   fetcher: PageFetcher,
+  warn: WarnFn,
   recordLimit: number | undefined,
   maxInFlight: number
 ): AsyncGenerator<PageResult> {
   const pageParam = pagination.page_param ?? 'page';
   const perPageParam = pagination.per_page_param;
-  const defaultPerPage = perPageParam ? getDefaultPageSize(resource, perPageParam) : undefined;
-  let remainingRecords = recordLimit;
-  let perPage =
-    defaultPerPage === undefined ? undefined : boundedPageSize(defaultPerPage, remainingRecords);
-  let page = pagination.start_page ?? 1;
-
-  const response = await fetcher({
+  const perPage = perPageParam ? getDefaultPageSize(resource, perPageParam) : undefined;
+  const pageParams = (page: number) => ({
     [pageParam]: page,
     ...(perPageParam && perPage !== undefined ? { [perPageParam]: perPage } : {}),
   });
-  const firstRecords = extractRecords(response.data, resource);
-  yield pageOf(response, firstRecords);
+  let remainingRecords = recordLimit;
+  let page = pagination.start_page ?? 1;
 
+  const response = await fetcher(pageParams(page));
+  const firstRecords = extractRecords(response.data, resource);
+  const firstPageLength = countPageItems(response.data, resource);
   const totalPages = pagination.total_pages_path
     ? extractNumberValue(response.data, pagination.total_pages_path)
     : undefined;
-
-  if (recordLimit !== undefined) {
-    remainingRecords = Math.max(0, recordLimit - firstRecords.length);
-    if (
-      firstRecords.length === 0 ||
-      (perPage !== undefined && firstRecords.length < perPage) ||
-      remainingRecords === 0
-    ) {
-      return;
-    }
-  }
-
-  page += 1;
   // Reading ahead stops at a page shorter than the longest before it, which
   // needs the length of the whole page. A record path that selects part of a
   // page has only a match count, so it reads one page at a time.
-  const firstPageLength = countPageItems(response.data, resource);
-  if (maxInFlight > 1 && firstPageLength !== undefined) {
+  const readsAhead = maxInFlight > 1 && firstPageLength !== undefined;
+  const progress = createPageNumberProgress({
+    totalPages,
+    probeAfterFirstPage: recordLimit === undefined,
+    readsAhead,
+    warn,
+  });
+  const first = takeWithinLimit(firstRecords, remainingRecords);
+  let more = await progress.next({
+    page,
+    limitReached: first.limitReached,
+    served: firstPageLength,
+    records: firstRecords,
+    requested: perPage,
+  });
+  yield pageOf(response, first.emitted);
+  remainingRecords = recordsLeft(remainingRecords, first.emitted);
+
+  page += 1;
+  if (more && readsAhead) {
     yield* readPageNumbersAhead(
-      {
-        pageParam,
-        perPageParam,
-        defaultPerPage,
-        totalPages,
-        nextPage: page,
-        longestPage: firstPageLength,
-        remainingRecords,
-      },
+      { pageParams, perPage, totalPages, progress, nextPage: page, remainingRecords },
       resource,
       fetcher,
       maxInFlight
     );
     return;
   }
-  while (true) {
-    if (totalPages !== undefined && page > totalPages) {
-      break;
-    }
-
-    perPage =
-      defaultPerPage === undefined ? undefined : boundedPageSize(defaultPerPage, remainingRecords);
-    const nextResponse = await fetcher({
-      [pageParam]: page,
-      ...(perPageParam && perPage !== undefined ? { [perPageParam]: perPage } : {}),
-    });
+  while (more) {
+    const nextResponse = await fetcher(pageParams(page));
     const records = extractRecords(nextResponse.data, resource);
-    if (records.length === 0) {
-      break;
-    }
-    yield pageOf(nextResponse, records);
-    remainingRecords =
-      remainingRecords === undefined ? undefined : Math.max(0, remainingRecords - records.length);
+    const { emitted, limitReached } = takeWithinLimit(records, remainingRecords);
+    more = await progress.next({
+      page,
+      limitReached,
+      served: countPageItems(nextResponse.data, resource),
+      records,
+      requested: perPage,
+    });
+    if (records.length === 0) return;
+    yield pageOf(nextResponse, emitted);
+    remainingRecords = recordsLeft(remainingRecords, emitted);
     page += 1;
-
-    if ((perPage !== undefined && records.length < perPage) || remainingRecords === 0) {
-      break;
-    }
   }
 }
 
 interface PageNumberListing {
-  readonly pageParam: string;
-  readonly perPageParam: string | undefined;
-  readonly defaultPerPage: number | undefined;
+  readonly pageParams: (page: number) => Record<string, number>;
+  readonly perPage: number | undefined;
   readonly totalPages: number | undefined;
+  readonly progress: PageNumberProgress;
   nextPage: number;
-  /** The most items that a page has held so far. */
-  longestPage: number;
   remainingRecords: number | undefined;
 }
 
 /**
  * Keep up to `maxInFlight` page requests running, one page number apart, and
- * emit the pages in order. The listing ends after `total_pages_path`, at a
- * page without records, at the record limit, or at a page shorter than the
- * page size it asked for. Without `total_pages_path`, it also ends at a page
- * shorter than the longest page before it, counted in the page array that
- * `record_path` names. That rule also ends a listing on a server that answers
- * every page number past the end with its last page, as long as that page is
- * short.
+ * emit the pages in order. The listing ends where `createPageNumberProgress`
+ * ends it, and never requests a page after `total_pages_path`. Without
+ * `total_pages_path`, that includes a page shorter than the longest page
+ * before it, counted in the page array that `record_path` names, which also
+ * ends a listing on a server that answers every page number past the end with
+ * its last page, as long as that page is short.
  */
 async function* readPageNumbersAhead(
   listing: PageNumberListing,
@@ -330,19 +339,9 @@ async function* readPageNumbersAhead(
   fetcher: PageFetcher,
   maxInFlight: number
 ): AsyncGenerator<PageResult> {
-  const { pageParam, perPageParam, defaultPerPage, totalPages } = listing;
-  const window = new PageWindow<
-    { page: number; perPage: number | undefined; expectedRecords: number },
-    FetchedPage
-  >(({ page, perPage }, signal) =>
-    fetcher(
-      {
-        [pageParam]: page,
-        ...(perPageParam && perPage !== undefined ? { [perPageParam]: perPage } : {}),
-      },
-      undefined,
-      signal
-    )
+  const { pageParams, perPage, totalPages, progress } = listing;
+  const window = new PageWindow<{ page: number; expectedRecords: number }, FetchedPage>(
+    ({ page }, signal) => fetcher(pageParams(page), undefined, signal)
   );
   /** The records that the requests in the window are expected to return. */
   let expectedRecords = 0;
@@ -353,15 +352,14 @@ async function* readPageNumbersAhead(
         window.size < maxInFlight &&
         (totalPages === undefined || listing.nextPage <= totalPages)
       ) {
-        const wanted =
-          listing.remainingRecords === undefined
-            ? undefined
-            : listing.remainingRecords - expectedRecords;
-        if (wanted !== undefined && wanted <= 0) break;
-        const perPage =
-          defaultPerPage === undefined ? undefined : boundedPageSize(defaultPerPage, wanted);
-        const expected = perPage ?? listing.longestPage;
-        window.add({ page: listing.nextPage, perPage, expectedRecords: expected });
+        if (
+          listing.remainingRecords !== undefined &&
+          listing.remainingRecords - expectedRecords <= 0
+        ) {
+          break;
+        }
+        const expected = perPage ?? progress.longestPage;
+        window.add({ page: listing.nextPage, expectedRecords: expected });
         listing.nextPage += 1;
         expectedRecords += expected;
       }
@@ -370,26 +368,19 @@ async function* readPageNumbersAhead(
       const { request, response } = await window.next();
       expectedRecords -= request.expectedRecords;
       const records = extractRecords(response.data, resource);
+      const { emitted, limitReached } = takeWithinLimit(records, listing.remainingRecords);
+      const more = await progress.next({
+        page: request.page,
+        limitReached,
+        served: countPageItems(response.data, resource),
+        records,
+        requested: perPage,
+      });
       if (records.length === 0) return;
-      yield pageOf(response, records);
+      yield pageOf(response, emitted);
 
-      listing.remainingRecords =
-        listing.remainingRecords === undefined
-          ? undefined
-          : Math.max(0, listing.remainingRecords - records.length);
-      // The longest-page rule only stands in for a missing total: with
-      // `total_pages_path`, a short page in the middle doesn't end the listing.
-      // A page whose array can't be counted skips the rule; its page number,
-      // and those already requested, stay valid.
-      const served = countPageItems(response.data, resource);
-      if (
-        (request.perPage !== undefined && records.length < request.perPage) ||
-        (totalPages === undefined && served !== undefined && served < listing.longestPage) ||
-        listing.remainingRecords === 0
-      ) {
-        return;
-      }
-      listing.longestPage = Math.max(listing.longestPage, served ?? 0);
+      listing.remainingRecords = recordsLeft(listing.remainingRecords, emitted);
+      if (!more) return;
     }
   } finally {
     window.cancel();

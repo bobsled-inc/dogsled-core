@@ -251,7 +251,7 @@ describe('paginate', () => {
     expect(pages).toEqual([[{ id: 1 }, { id: 2 }], [{ id: 3 }]]);
   });
 
-  it('bounds page-number page size by the remaining record limit', async () => {
+  it('keeps the page-number page size under a record limit and cuts the last page', async () => {
     const fetcher = vi
       .fn()
       .mockResolvedValueOnce({
@@ -260,7 +260,7 @@ describe('paginate', () => {
         status: 200,
       })
       .mockResolvedValueOnce({
-        data: [{ id: 3 }],
+        data: [{ id: 3 }, { id: 4 }],
         headers: new Headers(),
         status: 200,
       });
@@ -286,8 +286,9 @@ describe('paginate', () => {
       pages.push(page.records);
     }
 
+    expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher).toHaveBeenNthCalledWith(1, { page: 1, per_page: 2 });
-    expect(fetcher).toHaveBeenNthCalledWith(2, { page: 2, per_page: 1 });
+    expect(fetcher).toHaveBeenNthCalledWith(2, { page: 2, per_page: 2 });
     expect(pages).toEqual([[{ id: 1 }, { id: 2 }], [{ id: 3 }]]);
   });
 
@@ -553,17 +554,18 @@ describe('paginate reads every page', () => {
   });
 
   it.each([offsetResource('1'), pageNumberResource('1')])(
-    'preserves records when two numbered pages have the same content',
+    'preserves records when numbered pages of the full size have the same content',
     async (resource) => {
       const warn = vi.fn(async () => undefined);
-      const responses = [[{ id: 1 }], [{ id: 1 }], [{ id: 2 }], []];
+      const repeated = Array.from({ length: 12 }, () => [{ id: 1 }]);
+      const responses = [...repeated, [{ id: 2 }], []];
       let calls = 0;
       const fetcher = async () => page(responses[calls++]);
 
       const records = await collectRecords(paginate(makeProvider(), resource, fetcher, warn));
 
-      expect(records).toEqual([{ id: 1 }, { id: 1 }, { id: 2 }]);
-      expect(calls).toBe(4);
+      expect(records).toEqual([...repeated.flat(), { id: 2 }]);
+      expect(calls).toBe(14);
       expect(warn).not.toHaveBeenCalled();
     }
   );
@@ -703,6 +705,243 @@ describe('offset pagination advances by the rows each page holds', () => {
       'Pagination continued after 10,000 consecutive empty pages.'
     );
   });
+});
+
+describe('page_number pagination against an API that caps its page size', () => {
+  const identicalPages =
+    'Pagination received 10 identical pages in a row, each with fewer records than the page ' +
+    'size that it asked for.';
+  const realPageSize =
+    "If the pages are real data, set the page size that the listing asks for to the API's " +
+    'maximum page size.';
+  const identicalPagesMessage =
+    `${identicalPages} The API may answer page numbers past the end with its last page: set ` +
+    `total_pages_path to the page count that the API reports. ${realPageSize}`;
+  const identicalPagesBeforeTotalMessage =
+    `${identicalPages} The API may answer page numbers past the end with its last page, and ` +
+    'total_pages_path may name another count, such as the number of items: point it at the ' +
+    `page count. ${realPageSize}`;
+
+  /** Read a listing, keeping the records it emits before it fails. */
+  async function readUntilFailure(
+    maxInFlight: number,
+    resource: ReturnType<typeof makeResource>,
+    api: ReturnType<typeof overlappingApi>,
+    pageWarn: typeof warn
+  ) {
+    const records: unknown[] = [];
+    const error = await (async () => {
+      for await (const result of paginate(
+        parallelProvider(maxInFlight),
+        resource,
+        api.fetcher,
+        pageWarn
+      )) {
+        records.push(...(result.records ?? []));
+      }
+    })().then(
+      () => undefined,
+      (failure: unknown) => failure
+    );
+    return { records, error };
+  }
+
+  it.each([
+    [1, false],
+    [1, true],
+    [4, false],
+    [4, true],
+  ])(
+    'reads every row at max_in_flight %i (total_pages_path: %s)',
+    async (maxInFlight, withTotal) => {
+      // per_page asks for 10 rows and the API serves 4, so the 14 rows are pages of 4, 4, 4 and 2.
+      const api = overlappingApi(cappedPages(14, 4, { wrapped: withTotal }));
+
+      const records = await collectRecords(
+        paginate(
+          parallelProvider(maxInFlight),
+          listingResource('page_number', { withTotal }),
+          api.fetcher,
+          warn
+        )
+      );
+
+      expect(records).toEqual(ids(0, 14));
+      // Reading ahead without a total sends pages 5 to 7 before page 4 ends the
+      // listing, and cancels them.
+      expect(api.requests.map((params) => params['page'])).toEqual(
+        maxInFlight === 1 || withTotal ? [1, 2, 3, 4] : [1, 2, 3, 4, 5, 6, 7]
+      );
+    }
+  );
+
+  it('reads past per_page only when record_path names the whole page', async () => {
+    const wholePage = overlappingApi(cappedPages(14, 4, { wrapped: true }));
+    const filtered = overlappingApi(cappedPages(14, 4, { wrapped: true }));
+
+    const wholePageRecords = await collectRecords(
+      paginate(
+        makeProvider(),
+        listingResource('page_number', { recordPath: '$.items' }),
+        wholePage.fetcher,
+        warn
+      )
+    );
+    const filteredRecords = await collectRecords(
+      paginate(
+        makeProvider(),
+        listingResource('page_number', { recordPath: '$.items[?(@.id >= 0)]' }),
+        filtered.fetcher,
+        warn
+      )
+    );
+
+    expect(wholePageRecords).toEqual(ids(0, 14));
+    // A filter has only a match count, so its listing still ends at the first
+    // page after the first with fewer records than per_page.
+    expect(filteredRecords).toEqual(ids(0, 8));
+    expect(filtered.requests.map((params) => params['page'])).toEqual([1, 2]);
+  });
+
+  it.each([1, 4])(
+    'reads a five-row preview of an API capped at three rows at max_in_flight %i',
+    async (maxInFlight) => {
+      const api = overlappingApi(cappedPages(20, 3));
+
+      const records = await collectRecords(
+        paginate(parallelProvider(maxInFlight), pageNumberResource('4'), api.fetcher, warn, {
+          recordLimit: 5,
+        })
+      );
+
+      expect(records).toEqual(ids(0, 5));
+      expect(api.requests).toEqual([
+        { page: 1, per_page: 4 },
+        { page: 2, per_page: 4 },
+      ]);
+    }
+  );
+
+  it.each([1, 4])(
+    'fails at max_in_flight %i on a server that repeats its full last page',
+    async (maxInFlight) => {
+      const pageWarn = vi.fn(async () => undefined);
+      // 12 rows in pages of 4, and every page number after 3 returns page 3 again.
+      const api = overlappingApi(cappedPages(12, 4, { clamp: true }));
+
+      const { records, error } = await readUntilFailure(
+        maxInFlight,
+        listingResource('page_number'),
+        api,
+        pageWarn
+      );
+
+      expect(error).toMatchObject({ message: identicalPagesMessage });
+      expect(pageWarn).toHaveBeenCalledWith(identicalPagesMessage);
+      // Pages 3 to 11 hold the same rows. Page 12, the tenth such page in a row, isn't emitted.
+      expect(records).toEqual([
+        ...ids(0, 8),
+        ...Array.from({ length: 9 }, () => ids(8, 12)).flat(),
+      ]);
+    }
+  );
+
+  it.each([1, 4])(
+    'fails at max_in_flight %i on a server that repeats its only page, shorter than per_page',
+    async (maxInFlight) => {
+      const pageWarn = vi.fn(async () => undefined);
+      // 3 rows on page 1, and every later page number returns page 1 again.
+      const api = overlappingApi(cappedPages(3, 4, { clamp: true }));
+
+      const { records, error } = await readUntilFailure(
+        maxInFlight,
+        listingResource('page_number'),
+        api,
+        pageWarn
+      );
+
+      expect(error).toMatchObject({ message: identicalPagesMessage });
+      expect(records).toEqual(Array.from({ length: 9 }, () => ids(0, 3)).flat());
+    }
+  );
+
+  it.each([1, 4])(
+    'fails at max_in_flight %i before a total_pages_path that counts items',
+    async (maxInFlight) => {
+      const pageWarn = vi.fn(async () => undefined);
+      // 20 rows in pages of 4, every page number after 5 returns page 5 again, and
+      // total_pages holds the item count, 20.
+      const api = overlappingApi(
+        cappedPages(20, 4, { clamp: true, wrapped: true, reportedPages: 20 })
+      );
+
+      const { records, error } = await readUntilFailure(
+        maxInFlight,
+        listingResource('page_number', { withTotal: true }),
+        api,
+        pageWarn
+      );
+
+      expect(error).toMatchObject({ message: identicalPagesBeforeTotalMessage });
+      expect(pageWarn).toHaveBeenCalledWith(identicalPagesBeforeTotalMessage);
+      // Pages 5 to 13 hold the same rows. Page 14, the tenth such page in a row, isn't emitted.
+      expect(records).toEqual([
+        ...ids(0, 16),
+        ...Array.from({ length: 9 }, () => ids(16, 20)).flat(),
+      ]);
+    }
+  );
+
+  it.each([1, 4])(
+    'reads a listing whose tenth identical short page is its declared last page at max_in_flight %i',
+    async (maxInFlight) => {
+      const pageWarn = vi.fn(async () => undefined);
+      const api = overlappingApi(() => ({
+        items: [{ status: 'open' }, { status: 'open' }],
+        total_pages: 10,
+      }));
+
+      const records = await collectRecords(
+        paginate(
+          parallelProvider(maxInFlight),
+          listingResource('page_number', { withTotal: true }),
+          api.fetcher,
+          pageWarn
+        )
+      );
+
+      expect(records).toHaveLength(20);
+      expect(api.requests.map((params) => params['page'])).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+      expect(pageWarn).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([1, 4])(
+    'preserves nine identical short pages in a row at max_in_flight %i',
+    async (maxInFlight) => {
+      const pageWarn = vi.fn(async () => undefined);
+      const pages: Record<number, unknown[]> = {
+        1: [{ status: 'new' }, { status: 'open' }],
+        11: [{ status: 'closed' }],
+      };
+      for (let page = 2; page <= 10; page += 1) {
+        pages[page] = [{ status: 'open' }, { status: 'open' }];
+      }
+      const api = overlappingApi((params) => pages[Number(params['page'])] ?? []);
+
+      const records = await collectRecords(
+        paginate(
+          parallelProvider(maxInFlight),
+          listingResource('page_number'),
+          api.fetcher,
+          pageWarn
+        )
+      );
+
+      expect(records).toEqual(Object.values(pages).flat());
+      expect(pageWarn).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe('paginate with max_in_flight', () => {
@@ -1015,6 +1254,29 @@ function offsetApi(
     return page(body(ids(offset, Math.max(offset, end))));
   };
   return { offsets, fetcher };
+}
+
+/**
+ * A page-number API over `rowCount` rows that serves at most `cap` rows a
+ * page, whatever per_page asks for. With `clamp`, it answers every page
+ * number past the end with its last page. With `wrapped`, it returns the page
+ * as `items`, next to `total_pages`: the page count, or `reportedPages`.
+ */
+function cappedPages(
+  rowCount: number,
+  cap: number,
+  options: { clamp?: boolean; wrapped?: boolean; reportedPages?: number } = {}
+) {
+  return (params: NonNullable<Params>): unknown => {
+    const size = Math.min(cap, Number(params['per_page']));
+    const lastPage = Math.ceil(rowCount / size);
+    const page = options.clamp
+      ? Math.min(lastPage, Number(params['page']))
+      : Number(params['page']);
+    const first = (page - 1) * size;
+    const items = ids(first, Math.max(first, Math.min(rowCount, first + size)));
+    return options.wrapped ? { items, total_pages: options.reportedPages ?? lastPage } : items;
+  };
 }
 
 function makeProvider(overrides: Record<string, unknown> = {}) {

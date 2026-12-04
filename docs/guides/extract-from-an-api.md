@@ -353,8 +353,37 @@ filter, the offset moves by the limit instead, and the listing ends at a page wi
 records than the limit. An offset listing fails after 10,000 consecutive pages without
 records.
 
-Model Context Protocol (MCP) resources use their own pagination types, and
-`mcp_offset` moves its offset the same way. For more information, see
+A `page_number` listing ends at a page without records or after the page count at
+`total_pages_path`. With `total_pages_path`, it reads every page up to that count,
+whatever their length. Without it, a listing that sets `per_page_param` also ends at a
+page that is shorter than both the page size that it asked for and an earlier page. The
+first page sets the length that later pages are measured against, so an API whose
+maximum page size is lower than the page size that the listing asks for is still read in
+full. A listing that reads one page at a time and has neither `per_page_param` nor
+`total_pages_path` reads until a page without records. When `record_path` can select only
+part of a page, a `page_number` listing ends at a page with fewer records than the page
+size that it asked for. Page numbers count pages of one size, so a `page_number` listing
+asks for the same page size on every page. With `--limit`, it leaves out the records of
+the last page that are past the limit.
+
+Some APIs answer every page number past the end with their last page. When that page
+is as long as the pages before it, nothing in it ends the listing, and neither does a
+`total_pages_path` that holds another count, such as the number of items. A
+`page_number` listing fails when it would read on after 10 identical pages in a row with
+fewer records than the page size that it asked for. A listing that ends at the tenth such
+page, at `total_pages_path` or at the `--limit` count, doesn't fail. Pages that hold the
+full page size never count toward this limit. For an API that repeats its last page, set `total_pages_path` to the page count
+that it reports. If the repeated pages are real data, set the page size that the listing
+asks for to the API's maximum page size.
+
+This limit doesn't catch an API that repeats its last page with different records each
+time, such as a timestamp in each record, when that page is as long as the longest page
+before it. Without a page count, such a listing doesn't end. Set `total_pages_path` to the
+page count that the API reports.
+
+Model Context Protocol (MCP) resources use their own pagination types. `mcp_offset`
+moves its offset the same way, and `mcp_page_number`, which asks for `per_page_value`
+items a page, ends a listing the same way as `page_number`. For more information, see
 [Extract from MCP servers](extract-from-mcp.md).
 
 ### Parallel page requests
@@ -397,9 +426,10 @@ same as when Dogsled reads one page at a time:
 Without `total_pages_path`, a `page_number` listing with more than one request in flight
 also ends at a page that is shorter than the longest page before it, even without
 `per_page_param`. This rule stops a listing on an API that answers every page number
-past the end with its last page. With `total_pages_path`, the listing reads every page up
-to that total instead. On an API that can return a short page before the end and has no
-page total, keep `max_in_flight` at 1.
+past the end with its last page, when that page is short. With `total_pages_path`, the
+listing reads every page up to that total instead. On an API that can return a short page
+before the end and has no page total, keep `max_in_flight` at 1 and leave out
+`per_page_param`.
 
 When a listing ends, or when `--limit` stops a run, up to `max_in_flight` minus 1 of
 the requests that the listing sent ahead go unused. `cursor`, `link_header`, and
