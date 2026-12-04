@@ -46,6 +46,7 @@ Condensed checklist:
 - **RECORD enrichment**: `_time_extracted` added in `run.ts` before buffering
 - **BATCH passthrough**: Points at extractor-created files; skips JS-level parsing
 - **STATE forwarding**: Forwarded to stdout after flushing buffered records
+- **File writes**: `runFileLoader` converts and publishes a buffer's file while it reads on, and waits for that file before it writes the next buffer, a BATCH, a STATE or the end of input: one file in flight, in order, so memory and temp disk stay as `--buffer-size` sets them. A failed write destroys the input and fails the run with that write's error. Keep the columns a file converts with read before its first await: a SCHEMA can change them while it is in flight. The extractor of a pipeline with one unstaged destination saves its cursor when it sends STATE, so when the last writes fail that cursor can be past up to two buffers per stream (`packages/dogsled/docs/library-api.md`); don't let more files go in flight
 - **Config validation**: Zod discriminated union on `dest` field. `loadStrategy` is optional (per-stream from protocol is the normal path)
 - **Error handling**: `handleRunError` uses `process.exitCode` instead of `process.exit()` for clean event loop drain
 - **RecordBuffer**: Sanitizes stream names (non-alphanumeric replaced) for safe temp file paths

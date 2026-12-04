@@ -1,5 +1,7 @@
+import { createWriteStream } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 import { sanitizeStreamName } from './utils.js';
 
@@ -18,6 +20,9 @@ const SAMPLE_SIZE = 100;
 
 /** Safety multiplier for memory estimates to account for JSON overhead and staging. */
 const MEMORY_SAFETY_MULTIPLIER = 1.3;
+
+/** Characters of JSON Lines that a flush gathers before each write to its file. */
+const WRITE_CHUNK_CHARS = 1024 * 1024;
 
 export class MemoryTracker {
   private readonly maxBytes: number;
@@ -145,7 +150,13 @@ export class RecordBuffer {
     return false;
   }
 
-  async addRecord(record: Record<string, unknown>): Promise<string | null> {
+  /** Records waiting for the next flush. */
+  get recordCount(): number {
+    return this.records.length;
+  }
+
+  /** Buffer a record without writing anything. Returns whether the buffer is due to flush. */
+  push(record: Record<string, unknown>): boolean {
     // Sample the first SAMPLE_SIZE records for byte-size estimation.
     if (this.sampleCount < SAMPLE_SIZE) {
       // +1 for the trailing newline written to JSONL
@@ -154,6 +165,11 @@ export class RecordBuffer {
     }
 
     this.records.push(record);
+    return this.shouldFlush();
+  }
+
+  async addRecord(record: Record<string, unknown>): Promise<string | null> {
+    this.push(record);
 
     // Memory pressure may force-flush a buffer (possibly this one).
     // Return the flushed path so the caller can schedule it for loading.
@@ -190,16 +206,20 @@ export class RecordBuffer {
     this._batchId++;
     const filePath = this.nextFilePath();
     await fsPromises.mkdir(path.dirname(filePath), { recursive: true });
-    // Stream records to disk one at a time to avoid materializing the entire
-    // buffer as a single string (O(n) memory spike with large bufferSize).
-    const handle = await fsPromises.open(filePath, 'w');
-    try {
-      for (const r of this.records) {
-        await handle.write(JSON.stringify(r) + '\n');
+    // Write the records in chunks of about 1 MiB: one string for the whole buffer would hold it
+    // in memory twice, and an awaited write per record makes a flush many times slower.
+    const records = this.records;
+    await pipeline(function* () {
+      let chunk = '';
+      for (const record of records) {
+        chunk += `${JSON.stringify(record)}\n`;
+        if (chunk.length >= WRITE_CHUNK_CHARS) {
+          yield chunk;
+          chunk = '';
+        }
       }
-    } finally {
-      await handle.close();
-    }
+      if (chunk.length > 0) yield chunk;
+    }, createWriteStream(filePath));
 
     this.records.length = 0;
     this.tempFiles.add(filePath);
