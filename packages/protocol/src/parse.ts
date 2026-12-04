@@ -578,6 +578,7 @@ function parseMetricMessage(value: RawEnvelope): MetricMessage {
     'records_emitted',
     'api_calls',
     'duration_ms',
+    'output_wait_ms',
     'batch_files',
     'batch_bytes',
     'files_listed',

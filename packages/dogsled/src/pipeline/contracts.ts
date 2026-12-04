@@ -20,9 +20,16 @@ export interface PipelineResourceMetrics {
   recordsExtracted: number;
   rowsLoaded: number;
   apiCalls: number;
+  /** Extraction and embedding time, less `outputWaitMs`. */
   extractMs: number;
   loadMs: number;
+  /** `extractMs`, `outputWaitMs` and `loadMs` together. */
   durationMs: number;
+  /**
+   * Set when the extractor waited for the next stage, such as a busy loader, to take its output.
+   * The summary's `output_wait_ms`.
+   */
+  outputWaitMs?: number;
   error?: string;
   cause?: SerializedErrorCause;
   skippedReason?: string;
@@ -221,6 +228,7 @@ export function pipelineRunMetricsFromSummary(
             extractMs: stream.extract_ms,
             loadMs: stream.load_ms,
             durationMs: stream.duration_ms,
+            ...(stream.output_wait_ms ? { outputWaitMs: stream.output_wait_ms } : {}),
             ...(stream.error ? { error: redact(stream.error) } : {}),
             ...(cause ? { cause: structuredClone(cause) } : {}),
             ...(stream.skipped_reason ? { skippedReason: redact(stream.skipped_reason) } : {}),

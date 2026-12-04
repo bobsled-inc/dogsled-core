@@ -32,6 +32,10 @@ export class Emitter {
   private readonly defaultSchemaBehavior: SchemaBehavior | undefined;
   private readonly fileHandles = new Map<string, Writable>();
   private readonly writeChains = new Map<string, Promise<void>>();
+  /** Per channel, the writes that began and ended a wait for 'drain', in order. */
+  private readonly drains = new Map<string, { begun: number; ended: number }>();
+  /** Per stream, how long its writes waited for the reader, not yet reported. */
+  private readonly outputWaitMs = new Map<string, number>();
   private outputDirCreated = false;
 
   constructor(mode: OutputMode = 'stdout', outputDir = 'output', options: EmitterOptions = {}) {
@@ -146,6 +150,19 @@ export class Emitter {
   }
 
   /**
+   * The `output_wait_ms` METRIC field: how long the stream's messages waited for the reader, such
+   * as a loader that is writing a file, to take earlier output. A message waited from when it was
+   * queued until it was written if its write, or one queued before it, had to wait for 'drain'.
+   * Each wait is reported once, and never as more than `durationMs`, the stream's `duration_ms`,
+   * which includes it.
+   */
+  takeOutputWait(stream: string, durationMs: number): { output_wait_ms?: number } {
+    const waitedMs = Math.min(Math.round(this.outputWaitMs.get(stream) ?? 0), durationMs);
+    this.outputWaitMs.delete(stream);
+    return waitedMs > 0 ? { output_wait_ms: waitedMs } : {};
+  }
+
+  /**
    * Emit a BATCH message referencing finalized batch files.
    */
   async emitBatch(stream: string, encoding: BatchEncoding, manifest: string[]): Promise<void> {
@@ -197,9 +214,9 @@ export class Emitter {
 
     if (this.mode === 'file') {
       const handle = this.getFileHandle(stream);
-      await this.enqueueWrite(stream, handle, line);
+      await this.enqueueWrite(stream, handle, line, stream);
     } else {
-      await this.enqueueWrite('__stdout__', this.stdoutStream, line);
+      await this.enqueueWrite('__stdout__', this.stdoutStream, line, stream);
     }
   }
 
@@ -221,7 +238,26 @@ export class Emitter {
     return handle;
   }
 
-  private async enqueueWrite(channel: string, stream: Writable, line: string): Promise<void> {
+  private drainsOf(channel: string): { begun: number; ended: number } {
+    let drains = this.drains.get(channel);
+    if (!drains) {
+      drains = { begun: 0, ended: 0 };
+      this.drains.set(channel, drains);
+    }
+    return drains;
+  }
+
+  private async enqueueWrite(
+    channel: string,
+    stream: Writable,
+    line: string,
+    messageStream?: string
+  ): Promise<void> {
+    const drains = this.drainsOf(channel);
+    // Writes run in the order they were queued, so this one waited if a wait for 'drain' was
+    // still going on when it was queued, or began before it was written.
+    const endedBefore = drains.ended;
+    const queuedAt = performance.now();
     const next = (this.writeChains.get(channel) ?? Promise.resolve())
       .catch(() => undefined)
       .then(async () => {
@@ -229,6 +265,7 @@ export class Emitter {
           return;
         }
 
+        drains.begun += 1;
         await new Promise<void>((resolve, reject) => {
           const onDrain = () => {
             stream.removeListener('error', onError);
@@ -240,10 +277,18 @@ export class Emitter {
           };
           stream.once('drain', onDrain);
           stream.once('error', onError);
+        }).finally(() => {
+          drains.ended += 1;
         });
       });
 
     this.writeChains.set(channel, next);
     await next;
+    if (messageStream !== undefined && drains.begun > endedBefore) {
+      this.outputWaitMs.set(
+        messageStream,
+        (this.outputWaitMs.get(messageStream) ?? 0) + performance.now() - queuedAt
+      );
+    }
   }
 }

@@ -63,14 +63,16 @@ following table describes the main fields:
 | `gapsMs`                    | Time between one response and the next request, summed over the listing. The median gap times the number of gaps is the steady work per page; the rest is `stallMs`, longer pauses.    |
 | `tailMs`                    | Time from the last response until `runProjectPipeline` returns: the loader's last flush, and process exit.                                                                             |
 | `overlappedMs`              | `max(serverMs, outsideHttpMs)`: the wall time if fetching fully overlapped all other work. `headroomMs` is `wallMs - overlappedMs`, the most that reading ahead could save.            |
-| `summary`                   | `extract_ms`, `load_ms`, and `api_calls` of the Resource from the run's `PIPELINE_SUMMARY` message. `metrics` is the matching `PipelineRunMetrics` entry.                              |
+| `summary`                   | `extract_ms`, `output_wait_ms`, `load_ms`, and `api_calls` of the Resource from the run's `PIPELINE_SUMMARY` message. `metrics` is the matching `PipelineRunMetrics` entry.            |
 | `loaderMs`                  | The loader's own `conversion_ms` and `publish_ms` metrics, summed over flushes.                                                                                                        |
 | `cpuMs`, `lifetimeMs`       | CPU time (user and system, all threads) and lifetime of each stage process. `spawnedAtMs` is when each started.                                                                        |
 | `pagesPerSec`, `rowsPerSec` | Requests and rows served per second of wall time. `mbPerSec` is the megabytes of JSON served per second of wall time.                                                                  |
 
-`load_ms` and the matching `loadMs` are 0 for file destinations, because the file loader
-reports `conversion_ms` and `publish_ms` instead. `extract_ms` includes the time that the
-extractor waits for the loader to read its output.
+`load_ms` is the time during which the loader was converting or publishing a Parquet file.
+`output_wait_ms` is the time that the extractor waited for the loader to read its output,
+and `extract_ms` leaves it out. In the results measured before December 4, 2026, `load_ms`
+is 0 and `extract_ms` includes that wait, because the file loader reported only its
+`conversion_ms` and `publish_ms` metrics and the extractor didn't measure the wait.
 
 ## Scenarios
 

@@ -233,17 +233,23 @@ its progress as `LOG` messages whose `event` starts with `progress.`, such as
 }
 ```
 
-The counters are `records_emitted`, `api_calls`, `duration_ms`, `batch_files`,
-`batch_bytes`, `files_listed`, `files_skipped`, `files_processed`, `bytes_downloaded`,
-`estimated_requests`, `estimated_credits`, `estimate_confidence`, `seed_rows_total`,
-`seed_rows_executed`, `documents_emitted`, `chunks_emitted`, `parse_errors_emitted`, and
-the embedding counters `embedding_api_calls`, `embedding_tokens_processed`,
-`embedding_tokens_truncated`, `embedding_duration_ms`, `embedding_records_processed`, and
-`embedding_inputs_rejected`. A copy resource adds `files_selected`, `files_deferred`,
-`files_already_copied`, `files_changed_at_source`, and `copy_report_omitted`, and names
-its per-file report in `copy_report`, a path relative to the extractor's folder. For
-what they mean, see [Copy files as they are](../guides/extract-from-files.md#copy-files-as-they-are).
+The counters are `records_emitted`, `api_calls`, `duration_ms`, `output_wait_ms`,
+`batch_files`, `batch_bytes`, `files_listed`, `files_skipped`, `files_processed`,
+`bytes_downloaded`, `estimated_requests`, `estimated_credits`, `estimate_confidence`,
+`seed_rows_total`, `seed_rows_executed`, `documents_emitted`, `chunks_emitted`,
+`parse_errors_emitted`, and the embedding counters `embedding_api_calls`,
+`embedding_tokens_processed`, `embedding_tokens_truncated`, `embedding_duration_ms`,
+`embedding_records_processed`, and `embedding_inputs_rejected`. A copy resource adds
+`files_selected`, `files_deferred`, `files_already_copied`, `files_changed_at_source`, and
+`copy_report_omitted`, and names its per-file report in `copy_report`, a path relative to
+the extractor's folder. For what they mean, see
+[Copy files as they are](../guides/extract-from-files.md#copy-files-as-they-are).
 A message carries only the counters that apply.
+
+`output_wait_ms` is the part of `duration_ms` that the stream's messages waited for the
+reader of standard output, such as a loader that is writing a file, to take earlier
+messages. `dogsled extract run` adds it to the message that carries a Resource's
+`duration_ms` when it's above 0.
 
 ### The `PIPELINE_SUMMARY` message
 
@@ -255,9 +261,22 @@ line on standard error. It has the following fields:
 - `total_records_extracted`, `total_rows_loaded`, and `total_api_calls`.
 - `streams`: each stream's `status` (`success`, `failure`, or `skipped`),
   `records_extracted`, `records_emitted`, `rows_loaded`, `api_calls`, `extract_ms`,
-  `load_ms`, and `duration_ms`. A stream can also have `error`, `error_code`, and, when
-  it's skipped, `skipped_reason` (`for_each_parent_empty`, `for_each_incomplete_bindings`,
-  `timeout`, or `circuit_breaker`).
+  `load_ms`, and `duration_ms`. A stream can also have `output_wait_ms`, `error`,
+  `error_code`, and, when it's skipped, `skipped_reason` (`for_each_parent_empty`,
+  `for_each_incomplete_bindings`, `timeout`, or `circuit_breaker`).
+
+A stream's times are in milliseconds:
+
+- `extract_ms`: the `duration_ms` of the stream's `METRIC` messages, less their
+  `output_wait_ms`, plus the embedder's time in a pipeline that embeds.
+- `output_wait_ms`: the time the extractor waited for the next stage to take its output.
+  The summary leaves it out when it's 0 or when the extractor didn't report it.
+- `load_ms`: the time the loader spent loading the stream into a table. For a `local`,
+  `s3`, or `gcs` destination, it's the time during which the loader was converting and
+  writing at least one of the stream's files, including files that a staged run writes
+  to its staging folder. A file destination reports no `rows_loaded`.
+- `duration_ms`: `extract_ms`, `output_wait_ms`, and `load_ms` together. Extraction and
+  loading overlap, so it can be longer than the run.
 
 ## Run summary file
 

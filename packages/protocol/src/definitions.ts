@@ -224,6 +224,11 @@ export interface MetricMessage {
     records_emitted?: number;
     api_calls?: number;
     duration_ms?: number;
+    /**
+     * The part of `duration_ms` that the stream's output waited for its reader, such as a loader
+     * that was writing a file, to take earlier output.
+     */
+    output_wait_ms?: number;
     batch_files?: number;
     batch_bytes?: number;
     files_listed?: number;
@@ -496,9 +501,16 @@ export interface PipelineStreamSummary {
   records_emitted: number;
   rows_loaded: number;
   api_calls: number;
+  /** Time spent extracting the stream, and embedding it in a pipeline that embeds. */
   extract_ms: number;
   load_ms: number;
+  /** `extract_ms`, `output_wait_ms` and `load_ms` together. */
   duration_ms: number;
+  /**
+   * Present when the extractor waited for the next stage, such as a busy loader, to take its
+   * output. `extract_ms` leaves that time out.
+   */
+  output_wait_ms?: number;
   error?: string;
   /** Stable `DogsledRuntimeError.code` reported by the extractor for this stream. */
   error_code?: string;

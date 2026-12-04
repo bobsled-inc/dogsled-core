@@ -503,6 +503,7 @@ export async function extractResourcesWithMatrices(
             records_emitted: totalForEachRecords,
             api_calls: totalForEachApiCalls,
             duration_ms: forEachDuration,
+            ...emitter.takeOutputWait(resource.name, forEachDuration),
           });
           await reportResourceFailure({
             logger,
@@ -528,6 +529,7 @@ export async function extractResourcesWithMatrices(
           records_emitted: totalForEachRecords,
           api_calls: totalForEachApiCalls,
           duration_ms: forEachDuration,
+          ...emitter.takeOutputWait(resource.name, forEachDuration),
         });
         await logger.info(
           `Completed: ${integrationName}/${resource.name} (${totalForEachRecords} records across ${iterationInputs.size} iterations)`
@@ -646,6 +648,7 @@ export async function extractResourcesWithMatrices(
           records_emitted: result.recordCount,
           api_calls: result.apiCalls,
           duration_ms: resourceDuration,
+          ...emitter.takeOutputWait(resource.name, resourceDuration),
           ...(result.batchFiles != null
             ? {
                 batch_files: result.batchFiles,

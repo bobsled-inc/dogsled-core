@@ -285,6 +285,45 @@ describe('staged file loads', () => {
     expect(columns).toEqual([['id', 'doc'], ['id']]);
   });
 
+  it('reports the time each staged file takes to write as its load time', async () => {
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const stderr = new BufferingWritable();
+    try {
+      await runFileLoader(
+        { ...localConfig(path.join(tempDir, 'output'), 'parquet'), logFormat: 'json' },
+        {
+          createDuckDbWriter: async () => ({
+            async convertFile(options) {
+              now += 30;
+              await fs.writeFile(options.outputPath, 'converted');
+            },
+            async close() {},
+          }),
+          input: Readable.from([schema('orders'), ...records('orders', 4)]),
+          stdout: new BufferingWritable(),
+          stderr,
+          staged: staged(),
+          freeDiskBytes: roomyDisk,
+        }
+      );
+    } finally {
+      clock.mockRestore();
+    }
+
+    const loadTimes = stderr.chunks
+      .join('')
+      .trim()
+      .split('\n')
+      .map((entry) => JSON.parse(entry) as { stream?: string; loadMs?: number })
+      .filter((entry) => entry.loadMs !== undefined)
+      .map(({ stream, loadMs }) => ({ stream, loadMs }));
+    expect(loadTimes).toEqual([
+      { stream: 'orders', loadMs: 30 },
+      { stream: 'orders', loadMs: 30 },
+    ]);
+  });
+
   it('preserves the completed files and manifest when a later load reuses the directory', async () => {
     const config = localConfig(path.join(tempDir, 'output'), 'jsonl');
     const run = (lines: string[]) =>
