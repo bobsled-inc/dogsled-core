@@ -359,18 +359,20 @@ whatever their length. Without it, a listing that sets `per_page_param` also end
 page that is shorter than both the page size that it asked for and an earlier page. The
 first page sets the length that later pages are measured against, so an API whose
 maximum page size is lower than the page size that the listing asks for is still read in
-full. A listing that reads
-one page at a time and has neither `per_page_param` nor `total_pages_path` reads until a
-page without records. When `record_path` can select only part of a page, a
-`page_number` listing ends at a page with fewer records than the page size that it asked
-for.
+full. A listing that reads one page at a time and has neither `per_page_param` nor
+`total_pages_path` reads until a page without records. When `record_path` can select only
+part of a page, a `page_number` listing ends at a page with fewer records than the page
+size that it asked for. Page numbers count pages of one size, so a `page_number` listing
+asks for the same page size on every page. With `--limit`, it leaves out the records of
+the last page that are past the limit.
 
 Some APIs answer every page number past the end with their last page. When that page
 is as long as the pages before it, nothing in it ends the listing, and neither does a
 `total_pages_path` that holds another count, such as the number of items. A
-`page_number` listing fails after 10 identical pages in a row with fewer records than the
-page size that it asked for. Pages that hold the full page size never count toward this
-limit. For an API that repeats its last page, set `total_pages_path` to the page count
+`page_number` listing fails when it would read on after 10 identical pages in a row with
+fewer records than the page size that it asked for. A listing that ends at the tenth such
+page, at `total_pages_path` or at the `--limit` count, doesn't fail. Pages that hold the
+full page size never count toward this limit. For an API that repeats its last page, set `total_pages_path` to the page count
 that it reports. If the repeated pages are real data, set the page size that the listing
 asks for to the API's maximum page size.
 

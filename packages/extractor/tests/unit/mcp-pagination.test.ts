@@ -290,7 +290,7 @@ describe('paginateMcpTool reads every page', () => {
     ],
     [
       'before a total_pages_path that counts items',
-      12,
+      20,
       'The API may answer page numbers past the end with its last page, and total_pages_path ' +
         'may name another count, such as the number of items: point it at the page count.',
     ],
@@ -302,8 +302,8 @@ describe('paginateMcpTool reads every page', () => {
         `page size that it asked for. ${cause} If the pages are real data, set the page size ` +
         "that the listing asks for to the API's maximum page size.";
       const warn = vi.fn(async () => undefined);
-      // 12 rows in pages of 4, and every page number after 3 returns page 3 again.
-      const tool = cappedPageTool(12, 4, { clamp: true, totalPages });
+      // 20 rows in pages of 4, and every page number after 5 returns page 5 again.
+      const tool = cappedPageTool(20, 4, { clamp: true, totalPages });
       const totalPagesPath = totalPages === undefined ? undefined : '$.total_pages';
 
       await expect(
@@ -316,9 +316,27 @@ describe('paginateMcpTool reads every page', () => {
         )
       ).rejects.toThrow(message);
       expect(warn).toHaveBeenCalledWith(message);
-      expect(tool.pages).toHaveLength(12);
+      // Page 14 is the tenth page in a row that repeats page 5.
+      expect(tool.pages).toHaveLength(14);
     }
   );
+
+  it('reads an MCP listing whose tenth identical short page is its declared last page', async () => {
+    const warn = vi.fn(async () => undefined);
+    const pages: number[] = [];
+    const fetcher = async (args: Arguments) => {
+      pages.push(Number(args?.['page']));
+      return { items: [{ status: 'open' }, { status: 'open' }], total_pages: 10 };
+    };
+
+    const records = await collectRecords(
+      paginateMcpTool(toolResource(pageNumberPagination(10, '$.total_pages')), fetcher, warn)
+    );
+
+    expect(records).toHaveLength(20);
+    expect(pages).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(warn).not.toHaveBeenCalled();
+  });
 
   it.each([offsetPagination(1), pageNumberPagination(1)])(
     'preserves identical records from distinct numbered MCP pages',

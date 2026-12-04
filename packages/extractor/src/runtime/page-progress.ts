@@ -159,6 +159,10 @@ function createIdenticalPageCounter(): (
 }
 
 export interface NumberedPage {
+  /** The page number that the request asked for. */
+  readonly page: number;
+  /** Whether the page holds every record that the caller's record limit still wants. */
+  readonly limitReached: boolean;
   /** Items in the page array, or `undefined` when the record path selects part of it. */
   readonly served: number | undefined;
   /** Records the page produced. */
@@ -183,20 +187,21 @@ export interface PageNumberProgress {
   /**
    * Record the next page and return whether the listing may have another.
    * Fails the listing, before the caller emits the page, when the page is the
-   * tenth identical short page in a row.
+   * tenth identical short page in a row and the listing would read on.
    */
   next(page: NumberedPage): Promise<boolean>;
 }
 
 /**
- * Where a page-number listing ends. The caller stops after `totalPages`, and
- * a page without records ends the listing, except a first page when
- * `probeAfterFirstPage` is set. With a page total, every other page continues
- * the listing. Without one, a short page ends it, by the rule that offset
- * listings use (`createShortPageRule`), so a server that caps its pages below
- * the size asked for is read in full. A listing that asks for no page size has
- * no short page, unless it reads ahead: then a page shorter than the longest
- * before it ends the listing whatever size it asked for.
+ * Where a page-number listing ends. The page at `totalPages` and the page that
+ * reaches the record limit end the listing, and so does a page without
+ * records, except a first page when `probeAfterFirstPage` is set. With a page
+ * total, every other page continues the listing. Without one, a short page
+ * ends it, by the rule that offset listings use (`createShortPageRule`), so a
+ * server that caps its pages below the size asked for is read in full. A
+ * listing that asks for no page size has no short page, unless it reads
+ * ahead: then a page shorter than the longest before it ends the listing
+ * whatever size it asked for.
  *
  * A record path that selects part of a page has only a match count. That
  * listing ends at a page with fewer records than the size it asked for,
@@ -206,10 +211,11 @@ export interface PageNumberProgress {
  * Reading past a page with fewer records than it asked for lets a server that
  * answers every page number past the end with its last page repeat that page
  * forever, or up to a page total that counts something else, such as items.
- * The tenth identical such page in a row fails the listing. A server that
- * changes the records of the repeated page every time, such as with a
- * timestamp, isn't caught: no rule based on length can tell its full last page
- * from the pages of a server that caps its page size.
+ * The tenth identical such page in a row fails the listing, unless the
+ * listing ends at that page anyway. A server that changes the records of the
+ * repeated page every time, such as with a timestamp, isn't caught: no rule
+ * based on length can tell its full last page from the pages of a server that
+ * caps its page size.
  */
 export function createPageNumberProgress({
   totalPages,
@@ -224,7 +230,7 @@ export function createPageNumberProgress({
     get longestPage() {
       return lengths.longestPage;
     },
-    async next({ served, records, requested }) {
+    async next({ page, limitReached, served, records, requested }) {
       const wasFirst = first;
       first = false;
       const identicalPageLimit = isIdenticalPageLimit(records, requested);
@@ -243,6 +249,7 @@ export function createPageNumberProgress({
         );
         more = !short || totalPages !== undefined;
       }
+      if (limitReached || (totalPages !== undefined && page >= totalPages)) more = false;
       if (identicalPageLimit && more) {
         await failPagination(
           warn,

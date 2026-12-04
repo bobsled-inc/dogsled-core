@@ -160,6 +160,8 @@ async function* paginateMcpPageNumber(
     warn,
   });
   let more = await progress.next({
+    page: currentPage,
+    limitReached: false,
     served: countPageItems(data, resource),
     records: firstRecords,
     requested: perPage,
@@ -167,10 +169,12 @@ async function* paginateMcpPageNumber(
   yield { data, headers: new Headers(), status: 200, records: firstRecords };
 
   currentPage += 1;
-  while (more && (totalPages === undefined || currentPage <= totalPages)) {
+  while (more) {
     const nextData = await fetcher({ [pageArg]: currentPage, [perPageArg]: perPage });
     const records = extractRecords(nextData, resource);
     more = await progress.next({
+      page: currentPage,
+      limitReached: false,
       served: countPageItems(nextData, resource),
       records,
       requested: perPage,
