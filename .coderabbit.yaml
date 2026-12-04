@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Review rules come from AGENTS.md, which CodeRabbit reads by default. Keep this file
+# to settings that AGENTS.md cannot express.
+language: en-US
+reviews:
+  profile: chill
+  in_progress_fortune: false
+  path_filters:
+    # Generated outputs; review their sources and generators instead.
+    - '!**/generated-data.ts'
+    - '!**/*.generated.ts'
+    - '!plugins/dogsled-core/skills/**'
+    - '!packages/dogsled/THIRD_PARTY_NOTICES.md'
+    - '!docs/reference/cli.md'
+  pre_merge_checks:
+    docstrings:
+      mode: 'off'
+    custom_checks:
+      - name: Public-safe content
+        mode: warning
+        instructions: |
+          This repository is public. Fail if the diff, pull request title, pull
+          request description, or commit messages contain any of the following:
+          names of real customers, users, or employees; internal hostnames or
+          URLs; links to private chat, documents, or ticket systems; private
+          repository names; or internal ticket ids. Fictional examples such as
+          example.com, Acme, and reserved test domains pass. Public links to
+          this repository, its issues, and public documentation pass.
+knowledge_base:
+  # Public repository: never pull private context into public review comments.
+  jira:
+    usage: disabled
+  linear:
+    usage: disabled
+  mcp:
+    usage: disabled
+chat:
+  art: false
