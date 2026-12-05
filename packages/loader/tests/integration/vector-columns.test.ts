@@ -108,6 +108,8 @@ interface Batch {
   strategy?: 'append' | 'full_refresh';
   /** Adds a column, so the table's shape changes. */
   extraColumn?: boolean;
+  /** The vector length in the SCHEMA; rows then carry null vectors. */
+  dimension?: number;
 }
 
 function lines(stream: string, model: string | undefined, batch: Batch = {}): string[] {
@@ -122,7 +124,7 @@ function lines(stream: string, model: string | undefined, batch: Batch = {}): st
           {
             name: 'body_embedding',
             type: 'vector',
-            dimension: 3,
+            dimension: batch.dimension ?? 3,
             ...(model ? { embedded_from: { column: 'body', provider: 'acme', model } } : {}),
           },
           ...(batch.extraColumn ? [{ name: 'title', type: 'string' }] : []),
@@ -135,7 +137,11 @@ function lines(stream: string, model: string | undefined, batch: Batch = {}): st
       line({
         type: 'RECORD',
         stream,
-        record: { id: index, body: `note ${index}`, body_embedding: [0.1, 0.2, index] },
+        record: {
+          id: index,
+          body: `note ${index}`,
+          body_embedding: batch.dimension ? null : [0.1, 0.2, index],
+        },
         time_extracted: at,
       })
     ),
@@ -234,6 +240,7 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
           label: 'written',
           foundLabel: null,
           requestedModel: null,
+          columnDimensions: null,
         },
       ]);
       expect((await columnsOf(table('notes'))).size).toBe(0);
@@ -287,6 +294,25 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       await load('legacy', 'acme/embed-1', adopted);
       expect(await labelOf(table('legacy'))).toBe(LABEL_1);
       expect((await plan('legacy')).columns[0]!.label).toBe('matched');
+    }, 300_000);
+
+    it('keeps the type of a column that takes no vectors, and loads its text', async () => {
+      const other = await plan('notes', { dimensions: 4 });
+      expect(other.columns[0]).toMatchObject({ label: 'mismatch', columnDimensions: 3 });
+      const before = await rowCount(table('notes'));
+      await load('notes', 'acme/embed-1', other, { dimension: 4 });
+      expect(await labelOf(table('notes'))).toBe(LABEL_1);
+      expect(await rowCount(table('notes'))).toBe(before + 2);
+
+      await load('legacy_long', 'acme/old');
+      const missing = await plan('legacy_long', { dimensions: 4 });
+      expect(missing.columns[0]).toMatchObject({
+        label: 'missing',
+        columnDimensions: config.dest === 'bigquery' ? null : 3,
+      });
+      await load('legacy_long', 'acme/embed-1', missing, { dimension: 4 });
+      expect(await labelOf(table('legacy_long'))).toBeNull();
+      expect(await rowCount(table('legacy_long'))).toBe(4);
     }, 300_000);
 
     it('refuses a SCHEMA whose model differs from the plan, before the table changes', async () => {

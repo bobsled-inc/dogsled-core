@@ -199,8 +199,10 @@ Dogsled reads at most 4 KiB of a 409 body and never logs it. When the host can't
 a column's model, or answers with another model, that column's rows get null vectors, and
 their text still loads. Dogsled never uses another model for the column, and its other
 columns embed as usual. If this happens after some rows have vectors, the remaining rows of
-that model get null vectors and count in `embedding_inputs_rejected` under the code
-`model_unavailable`. The run reports each column in an
+that model get null vectors. The texts in the refused request count in
+`embedding_inputs_rejected` under the code `model_unavailable`; rows after it aren't sent
+and don't count there. Every row of the column that got a null vector counts in the
+column's `rowsWithoutVector`. The run reports each column in an
 [`embedding.vector_column` event](vector-column-labels.md#reports).
 
 A run without vector column instructions sends no `model` key, and a 409 status fails the run as

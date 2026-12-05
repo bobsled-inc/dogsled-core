@@ -27,6 +27,29 @@ export interface ExistingColumn {
   table: string;
   name: string;
   comment: string | null;
+  /** The column's vector length, when the metadata query reports it (PostgreSQL). */
+  dimensions?: number | null;
+}
+
+/**
+ * The key that tells tables apart: the Snowflake loader upper-cases names, and PostgreSQL and
+ * BigQuery keep table names exact.
+ */
+export function tableKey(dialect: VectorColumnDialect, name: string): string {
+  return dialect === 'snowflake' ? name.toUpperCase() : name;
+}
+
+/**
+ * The key that tells columns apart: PostgreSQL keeps quoted names exact, and Snowflake and
+ * BigQuery column names ignore case.
+ */
+export function columnKey(dialect: VectorColumnDialect, name: string): string {
+  return dialect === 'postgres' ? name : name.toLowerCase();
+}
+
+function vectorLength(type: string | null): number | null {
+  const match = type ? /^vector\(\s*(?:float\s*,\s*)?(\d+)\s*\)$/i.exec(type.trim()) : null;
+  return match ? Number(match[1]) : null;
 }
 
 /** Statements that meet a concurrent table update on BigQuery try this many times. */
@@ -110,7 +133,8 @@ export class VectorLabelStore {
 
   /**
    * The columns of the given tables with their comments, in one metadata query, keyed by
-   * table and then by lower-case column name. A missing table has no entry. Reads only.
+   * the requested table name and then by `columnKey`. A missing table has no entry. Reads
+   * only.
    */
   async readColumns(
     schema: string,
@@ -118,12 +142,25 @@ export class VectorLabelStore {
   ): Promise<Map<string, Map<string, ExistingColumn>>> {
     const found = new Map<string, Map<string, ExistingColumn>>();
     if (tables.length === 0) return found;
-    const add = (table: string | null, name: string | null, comment: string | null): void => {
+    const dialect = this.dialect;
+    const add = (
+      table: string | null,
+      name: string | null,
+      comment: string | null,
+      type: string | null
+    ): void => {
       if (table === null || name === null) return;
-      const key =
-        tables.find((candidate) => candidate.toLowerCase() === table.toLowerCase()) ?? table;
+      const key = tables.find(
+        (candidate) => tableKey(dialect, candidate) === tableKey(dialect, table)
+      );
+      if (key === undefined) return;
       const columns = found.get(key) ?? new Map<string, ExistingColumn>();
-      columns.set(name.toLowerCase(), { table, name, comment });
+      columns.set(columnKey(dialect, name), {
+        table,
+        name,
+        comment,
+        ...(dialect === 'postgres' ? { dimensions: vectorLength(type) } : {}),
+      });
       found.set(key, columns);
     };
     let rows: Record<string, unknown>[];
@@ -131,7 +168,8 @@ export class VectorLabelStore {
       case 'postgres':
         rows = await this.sql.query(
           'SELECT c.relname AS table_name, a.attname AS column_name, ' +
-            'pg_catalog.col_description(a.attrelid, a.attnum) AS comment ' +
+            'pg_catalog.col_description(a.attrelid, a.attnum) AS comment, ' +
+            'pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type ' +
             'FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid = c.oid ' +
             'JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid ' +
             `WHERE n.nspname = $1 AND c.relname IN (${placeholders('postgres', tables.length, 1)}) ` +
@@ -162,9 +200,33 @@ export class VectorLabelStore {
     }
     for (const raw of rows) {
       const row = lowerKeys(raw);
-      add(text(row['table_name']), text(row['column_name']), text(row['comment']));
+      add(
+        text(row['table_name']),
+        text(row['column_name']),
+        text(row['comment']),
+        text(row['data_type'])
+      );
     }
     return found;
+  }
+
+  /**
+   * The vector lengths of a Snowflake table's columns, keyed by `columnKey`, from DESCRIBE
+   * TABLE: INFORMATION_SCHEMA reports a vector column without its length. `table` is the name
+   * the warehouse uses.
+   */
+  async readSnowflakeVectorLengths(schema: string, table: string): Promise<Map<string, number>> {
+    const rows = await this.sql.query(
+      `DESCRIBE TABLE ${quote('snowflake', schema.toUpperCase())}.${quote('snowflake', table)}`
+    );
+    const lengths = new Map<string, number>();
+    for (const raw of rows) {
+      const row = lowerKeys(raw);
+      const name = text(row['name']);
+      const length = vectorLength(text(row['type']));
+      if (name !== null && length !== null) lengths.set(columnKey('snowflake', name), length);
+    }
+    return lengths;
   }
 
   /**

@@ -14,6 +14,7 @@ import {
 
 import { spawnCommand, waitForProcess } from '../runtime/process.js';
 import { resolveCliInvocation } from '../runtime/workspace.js';
+import { setupPipelineSignalForwarding, throwIfPipelineAborted } from './pipeline-control.js';
 import { extractErrorMessage } from './pipeline-fanout.js';
 
 import type { RunCommandDependencies } from '../runtime/process.js';
@@ -112,6 +113,8 @@ export interface PlanVectorColumnsInput {
   metaUrl: string;
   cwd: string;
   dependencies: RunCommandDependencies;
+  /** Cancels the run; the lookup's child is stopped as the run's other children are. */
+  signal?: AbortSignal;
   /** Receives each line the loader writes to stderr. */
   onLog?: (line: string) => void;
 }
@@ -140,6 +143,7 @@ export async function planRunVectorColumns(
     input.dependencies
   );
   const done = waitForProcess(child, 'load vector-labels');
+  const removeSignalHandlers = setupPipelineSignalForwarding([child], input.signal);
   let stdout = '';
   let stderr = '';
   const errors: string[] = [];
@@ -157,7 +161,13 @@ export async function planRunVectorColumns(
     stderr = lines.pop() ?? '';
     for (const line of lines) if (line) noteLine(line);
   });
-  const { exitCode } = await done;
+  let exitCode: number;
+  try {
+    ({ exitCode } = await done);
+  } finally {
+    removeSignalHandlers();
+  }
+  throwIfPipelineAborted(input.signal);
   if (stderr) noteLine(stderr);
   if (exitCode !== 0) {
     throw new CommandError(

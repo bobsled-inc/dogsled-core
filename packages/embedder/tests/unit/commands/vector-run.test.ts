@@ -100,6 +100,7 @@ function entry(
     label: 'written',
     foundLabel: null,
     requestedModel: null,
+    columnDimensions: null,
     ...overrides,
   };
 }
@@ -333,6 +334,8 @@ describe('vector column instructions in the embed stage', () => {
       rowsWithoutVector: 2,
     });
     expect(metrics['embedding_inputs_rejected']).toBe(2);
+    // Four requests with vectors and the refused one.
+    expect(metrics['embedding_api_calls']).toBe(5);
     expect(logs.find((log) => log['event'] === 'embedding.inputs_rejected')).toMatchObject({
       attributes: { counts: { model_unavailable: 2 } },
     });

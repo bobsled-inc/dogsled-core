@@ -44,6 +44,7 @@ const PLAN = {
       label: 'written',
       foundLabel: null,
       requestedModel: 'acme/embed-2',
+      columnDimensions: null,
     },
   ],
 };
@@ -250,6 +251,48 @@ describe('a run with vector column instructions', () => {
     expect(result).toMatchObject({ status: 'failure' });
     expect(children.map((child) => child.stage)).toEqual(['vector-labels']);
     expect(JSON.stringify(result.errors)).toContain('Reading the vector column labels failed');
+  });
+
+  it('stops the label read when the run is cancelled, before any other stage', async () => {
+    const controller = new AbortController();
+    const kills: string[] = [];
+    const stages: string[] = [];
+    const spawn = vi.fn((command: string, args: readonly string[]): ChildProcess => {
+      stages.push(args[0] === 'vector-labels' ? 'vector-labels' : command);
+      const child = new EventEmitter() as ChildProcess;
+      Object.assign(child, {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        exitCode: null,
+        signalCode: null,
+        killed: false,
+        kill: (signal: NodeJS.Signals) => {
+          kills.push(signal);
+          Object.assign(child, { killed: true });
+          setImmediate(() => child.emit('close', null, signal));
+          return true;
+        },
+      });
+      return child;
+    });
+    const promise = runProjectPipeline(
+      {
+        projectRoot: makeProject('provider: host'),
+        pipelineName: 'documents',
+        quiet: true,
+        env: HOST_ENV,
+        vectorColumns: LABELS,
+        signal: controller.signal,
+      },
+      { spawn }
+    );
+    await vi.waitFor(() => expect(stages).toEqual(['vector-labels']));
+    controller.abort();
+    const result = await promise.catch((error: unknown) => error);
+    expect(kills[0]).toBe('SIGTERM');
+    expect(stages).toEqual(['vector-labels']);
+    expect(result).toMatchObject({ status: 'cancelled' });
   });
 
   it('fails when the label read prints no valid plan', async () => {

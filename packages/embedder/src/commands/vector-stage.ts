@@ -169,9 +169,14 @@ export async function prepareVectorStage(
     });
   }
 
-  const usableConnections = [...connections.values()].filter(
-    (connection): connection is HostEmbeddingConnection => connection !== undefined
-  );
+  // Only the models of columns that take vectors set the batch size and the text limit.
+  const usableConnections = [
+    ...new Set(
+      [...states.values()]
+        .filter((state) => state.usable)
+        .map((state) => connections.get(state.model))
+    ),
+  ].filter((connection): connection is HostEmbeddingConnection => connection !== undefined);
   const textsPerRecord = Math.max(...Object.values(config.streams).map((fields) => fields.length));
   const textsInFlight = Math.max(0, ...usableConnections.map((c) => c.textsInFlight));
   const maxCharacters = usableConnections.length
@@ -228,6 +233,8 @@ export async function prepareVectorStage(
           }
         } catch (error) {
           if (!isModelRefusal(error)) throw error;
+          // The refused request still counts.
+          apiCalls += 1;
           // The model changed or went away during the run: its rows keep null vectors.
           for (const state of states.values()) {
             if (state.model === model && state.usable) {

@@ -386,11 +386,12 @@ ${model ? `      model: ${model}\n` : ''}      streams:
     }, 120_000);
 
     afterAll(async () => {
-      for (const table of [`${prefix}_plain_docs__chunks`, `${prefix}_docs__chunks`]) {
-        await db?.query(`DROP TABLE IF EXISTS ${warehouse.ref(table)}`).catch(() => undefined);
-        await db
-          ?.query(`DROP TABLE IF EXISTS ${warehouse.ref(table.replace('__chunks', ''))}`)
-          .catch(() => undefined);
+      for (const tablePrefix of [`${prefix}_plain_`, `${prefix}_`]) {
+        for (const suffix of ['chunks', 'documents', 'parse_errors', 'acl']) {
+          await db
+            ?.query(`DROP TABLE IF EXISTS ${warehouse.ref(`${tablePrefix}docs__${suffix}`)}`)
+            .catch(() => undefined);
+        }
       }
       await db?.close();
       await host?.server.close();

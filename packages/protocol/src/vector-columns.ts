@@ -111,6 +111,11 @@ export const VectorColumnPlanEntrySchema = z
       .nullable(),
     /** The embed block's `model`, when it differs from the instructed one. */
     requestedModel: ModelIdSchema.nullable(),
+    /**
+     * For a column that takes no vectors, its vector length in the warehouse when known, which
+     * the load keeps. `null` otherwise.
+     */
+    columnDimensions: DimensionsSchema.nullable(),
   })
   .strict();
 

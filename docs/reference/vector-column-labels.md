@@ -31,7 +31,9 @@ const result = await runProjectPipeline({
 });
 ```
 
-`vectorColumns.columns` holds one instruction for each vector column that the run embeds.
+`vectorColumns.columns` holds one instruction for each vector column in the pipeline's
+embed block, also when the run loads only some of its resources. A column of a stream that
+the run doesn't load is reported with zero rows.
 An instruction takes the following fields:
 
 | Field        | Description                                                                                                                            |
@@ -44,7 +46,8 @@ An instruction takes the following fields:
 
 For any other field, a value that breaks these rules, or two instructions for the same
 column, `runProjectPipeline` throws an error with exit code 2 before it starts anything.
-A vector column of the run without an instruction fails the run before it embeds anything.
+A vector column of the embed block without an instruction fails the run before it embeds
+anything.
 
 Instructions apply to a pipeline whose embed block has `provider: host` and whose one
 destination has the type `snowflake`, `bigquery`, or `postgres`:
@@ -97,6 +100,9 @@ Each column gets one of the following label states:
 | `mismatch`  | Has a label with another model or length.            | None. Rows get null vectors, text loads. |
 | `missing`   | Has no Dogsled label.                                | None. Rows get null vectors, text loads. |
 | `adopted`   | Had no Dogsled label, and the instruction adopts it. | The instructed model. The run labels it. |
+
+A column in the `mismatch` or `missing` state keeps its type and length: the load writes
+null vectors into it and doesn't change the table for it.
 
 Dogsled doesn't move a column to another model, and the embed block's `model` doesn't
 change the model a column gets. To give a column another model, load it into a new column
@@ -182,3 +188,7 @@ the characters of every text that it sent.
 
 - Moving a column to another model.
 - Staged loads and runs with several destinations.
+- Concurrent runs into one table. Column comments can't be changed conditionally, so two
+  runs that label the same new column at the same moment with different models can both
+  proceed. The load stops only when it reads another model's label before it writes rows.
+  Run one pipeline at a time for each table.

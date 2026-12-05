@@ -380,6 +380,7 @@ async function runSingleDestPipeline(
         metaUrl,
         cwd: runtimeCwd,
         dependencies,
+        ...(dependencies.signal ? { signal: dependencies.signal } : {}),
       });
       const planPath = writeVectorPlan(preparedEmbed.tmpDir, plan);
       embedArgs.push('--vector-plan', planPath);

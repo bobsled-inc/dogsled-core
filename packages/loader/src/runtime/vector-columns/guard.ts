@@ -6,17 +6,20 @@ import {
   type VectorColumnPlan,
 } from '@bobsled-inc/protocol';
 
-import { setLoadDescription, type VectorLabelStore } from './labels.js';
+import { columnKey, setLoadDescription, type VectorLabelStore } from './labels.js';
 
 /**
  * Hold a run's vector columns to its plan. Before a table changes, each vector column in the
  * SCHEMA must be in the plan with the planned model and length. After the table has its
  * columns, each column that takes vectors gets its label: a new column, an adopted one, or
  * one whose label a full refresh removed. When another run labelled a column with another
- * model since the plan was made, the load stops before it writes a row.
+ * model since the plan was made, the load stops before it writes a row. A column that takes
+ * no vectors keeps its length, so its table doesn't change.
  */
 export class VectorColumnGuard {
-  private readonly labelled = new Set<string>();
+  /** Tables whose labels were checked, with the SCHEMA columns they were checked for. */
+  private readonly labelled = new Map<string, string>();
+  private readonly shapes = new Map<string, string>();
 
   constructor(
     private readonly plan: VectorColumnPlan,
@@ -27,8 +30,14 @@ export class VectorColumnGuard {
     return this.plan.columns.filter((entry) => entry.table === table);
   }
 
-  /** Check a SCHEMA against the plan. Sends nothing to the warehouse. */
+  /**
+   * Check a SCHEMA against the plan, and give each vector column that takes no vectors the
+   * length it has in the warehouse. Sends nothing to the warehouse.
+   */
   checkSchema(table: string, columns: readonly SchemaColumn[]): void {
+    // A SCHEMA with other columns can make the destination replace the table, which drops
+    // comments, so the labels of such a table are checked again.
+    this.shapes.set(table, JSON.stringify(columns.map(({ name, type }) => [name, type])));
     for (const column of columns) {
       if (column.type !== 'vector') continue;
       const entry = this.entries(table).find((candidate) => candidate.column === column.name);
@@ -48,20 +57,28 @@ export class VectorColumnGuard {
           2
         );
       }
-      if (this.store.dialect === 'bigquery' && labelStateEmbeds(entry.label)) {
-        setLoadDescription(column, entry);
+      if (!labelStateEmbeds(entry.label) && entry.columnDimensions !== null) {
+        column.dimension = entry.columnDimensions;
+      }
+      if (this.store.dialect === 'bigquery') {
+        if (labelStateEmbeds(entry.label)) setLoadDescription(column, entry);
+        else if (entry.foundLabel) setLoadDescription(column, entry.foundLabel);
       }
     }
   }
 
-  /** Label the table's columns that take vectors. One metadata query per table and run. */
+  /**
+   * Label the table's columns that take vectors. One metadata query per table, and again only
+   * after a SCHEMA with other columns.
+   */
   async labelColumns(schema: string, table: string): Promise<void> {
-    if (this.labelled.has(table)) return;
+    const shape = this.shapes.get(table) ?? '';
+    if (this.labelled.get(table) === shape) return;
     const embedding = this.entries(table).filter((entry) => labelStateEmbeds(entry.label));
     if (embedding.length > 0) {
       const columns = (await this.store.readColumns(schema, [table])).get(table);
       for (const entry of embedding) {
-        const found = columns?.get(entry.column.toLowerCase());
+        const found = columns?.get(columnKey(this.store.dialect, entry.column));
         if (!found) {
           throw new CommandError(
             `Vector column "${entry.column}" of table "${table}" is missing after its table ` +
@@ -82,6 +99,6 @@ export class VectorColumnGuard {
         await this.store.writeLabel(schema, found.table, found.name, entry);
       }
     }
-    this.labelled.add(table);
+    this.labelled.set(table, shape);
   }
 }

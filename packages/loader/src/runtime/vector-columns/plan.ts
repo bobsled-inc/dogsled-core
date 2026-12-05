@@ -1,14 +1,21 @@
 import {
   CommandError,
+  labelStateEmbeds,
   parseVectorColumnLabel,
   VECTOR_COLUMN_FORMAT,
   VectorColumnPlanSchema,
   type VectorColumnPlan,
+  type VectorColumnLabelState,
   type VectorColumnPlanEntry,
   type VectorColumnRequest,
 } from '@bobsled-inc/protocol';
 
-import type { ExistingColumn, VectorLabelStore } from './labels.js';
+import {
+  columnKey,
+  type ExistingColumn,
+  type VectorColumnDialect,
+  type VectorLabelStore,
+} from './labels.js';
 
 /**
  * Decide, for each vector column of a run, whether it takes vectors, from the host's
@@ -17,11 +24,15 @@ import type { ExistingColumn, VectorLabelStore } from './labels.js';
  * - a label with the instructed model and length: `matched`;
  * - a label with another model or length: `mismatch`, no vectors;
  * - no Dogsled label: `missing`, no vectors, unless the instruction adopts it: `adopted`.
+ *
+ * A column that takes no vectors keeps its length: the label's, or the one the warehouse
+ * reported.
  */
 export function decideVectorColumns(
   request: VectorColumnRequest,
   tableFor: (stream: string) => string,
-  existing: ReadonlyMap<string, ReadonlyMap<string, ExistingColumn>>
+  existing: ReadonlyMap<string, ReadonlyMap<string, ExistingColumn>>,
+  dialect: VectorColumnDialect = 'postgres'
 ): VectorColumnPlan {
   const columns = request.columns.map(({ stream, column, sourceColumn }): VectorColumnPlanEntry => {
     const table = tableFor(stream);
@@ -36,9 +47,18 @@ export function decideVectorColumns(
       );
     }
     const { model, dimensions } = instruction;
-    const found = existing.get(table)?.get(column.toLowerCase());
+    const found = existing.get(table)?.get(columnKey(dialect, column));
     const label = found ? parseVectorColumnLabel(found.comment) : null;
     const same = label !== null && label.model === model && label.dimensions === dimensions;
+    const state: VectorColumnLabelState = !found
+      ? 'written'
+      : same
+        ? 'matched'
+        : label
+          ? 'mismatch'
+          : instruction.adopt
+            ? 'adopted'
+            : 'missing';
     return {
       stream,
       table,
@@ -46,20 +66,15 @@ export function decideVectorColumns(
       sourceColumn,
       model,
       dimensions,
-      label: !found
-        ? 'written'
-        : same
-          ? 'matched'
-          : label
-            ? 'mismatch'
-            : instruction.adopt
-              ? 'adopted'
-              : 'missing',
+      label: state,
       foundLabel: label && !same ? label : null,
       requestedModel:
         request.requestedModel !== null && request.requestedModel !== model
           ? request.requestedModel
           : null,
+      columnDimensions: labelStateEmbeds(state)
+        ? null
+        : (found?.dimensions ?? (state === 'mismatch' ? label!.dimensions : null)),
     };
   });
   return VectorColumnPlanSchema.parse({ formatVersion: VECTOR_COLUMN_FORMAT, columns });
@@ -73,5 +88,20 @@ export async function planVectorColumns(
   tableFor: (stream: string) => string
 ): Promise<VectorColumnPlan> {
   const tables = [...new Set(request.columns.map(({ stream }) => tableFor(stream)))];
-  return decideVectorColumns(request, tableFor, await store.readColumns(schema, tables));
+  const existing = await store.readColumns(schema, tables);
+  const plan = decideVectorColumns(request, tableFor, existing, store.dialect);
+  if (store.dialect !== 'snowflake') return plan;
+  // Snowflake's INFORMATION_SCHEMA has no vector length, so read it for unlabelled columns.
+  const lengths = new Map<string, Map<string, number>>();
+  for (const entry of plan.columns) {
+    if (entry.label !== 'missing') continue;
+    const found = existing.get(entry.table)?.get(columnKey('snowflake', entry.column));
+    if (!found) continue;
+    if (!lengths.has(entry.table)) {
+      lengths.set(entry.table, await store.readSnowflakeVectorLengths(schema, found.table));
+    }
+    entry.columnDimensions =
+      lengths.get(entry.table)!.get(columnKey('snowflake', entry.column)) ?? null;
+  }
+  return plan;
 }

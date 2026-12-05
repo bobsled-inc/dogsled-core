@@ -23,7 +23,10 @@ import {
   type VectorColumnDialect,
   type VectorColumnSql,
 } from '../../../src/runtime/vector-columns/labels.js';
-import { decideVectorColumns } from '../../../src/runtime/vector-columns/plan.js';
+import {
+  decideVectorColumns,
+  planVectorColumns,
+} from '../../../src/runtime/vector-columns/plan.js';
 import { BufferingWritable } from '../../helpers/stream.js';
 
 type Reply = (sql: string, params: readonly string[]) => Record<string, unknown>[] | Error;
@@ -71,7 +74,7 @@ describe('VectorLabelStore', () => {
   it.each([
     [
       'postgres',
-      /col_description\(a\.attrelid, a\.attnum\) AS comment .* WHERE n\.nspname = \$1 AND c\.relname IN \(\$2, \$3\)/,
+      /col_description\(a\.attrelid, a\.attnum\) AS comment, pg_catalog\.format_type\(a\.atttypid, a\.atttypmod\) AS data_type .* WHERE n\.nspname = \$1 AND c\.relname IN \(\$2, \$3\)/,
       ['analytics', 'docs', 'notes'],
     ],
     [
@@ -87,9 +90,16 @@ describe('VectorLabelStore', () => {
   ] as const)(
     'reads every table of a run in one query on %s',
     async (dialect, statement, params) => {
+      const upper = dialect === 'snowflake';
+      const name = (value: string) => (upper ? value.toUpperCase() : value);
       const fake = fakeSql(dialect, () => [
-        { TABLE_NAME: 'DOCS', COLUMN_NAME: 'BODY_EMBEDDING', COMMENT: LABEL_1 },
-        { TABLE_NAME: 'DOCS', COLUMN_NAME: 'BODY', COMMENT: null },
+        {
+          TABLE_NAME: name('docs'),
+          COLUMN_NAME: name('body_embedding'),
+          COMMENT: LABEL_1,
+          DATA_TYPE: 'vector(3)',
+        },
+        { TABLE_NAME: name('docs'), COLUMN_NAME: name('body'), COMMENT: null, DATA_TYPE: 'text' },
       ]);
       const columns = await new VectorLabelStore(fake.sql).readColumns('analytics', [
         'docs',
@@ -98,19 +108,73 @@ describe('VectorLabelStore', () => {
       expect(fake.calls).toHaveLength(1);
       expect(fake.calls[0]!.sql).toMatch(statement);
       expect(fake.calls[0]!.params).toEqual(params);
+      const lengths = dialect === 'postgres';
       expect(columns).toEqual(
         new Map([
           [
             'docs',
             new Map<string, ExistingColumn>([
-              ['body_embedding', { table: 'DOCS', name: 'BODY_EMBEDDING', comment: LABEL_1 }],
-              ['body', { table: 'DOCS', name: 'BODY', comment: null }],
+              [
+                'body_embedding',
+                {
+                  table: name('docs'),
+                  name: name('body_embedding'),
+                  comment: LABEL_1,
+                  ...(lengths ? { dimensions: 3 } : {}),
+                },
+              ],
+              [
+                'body',
+                {
+                  table: name('docs'),
+                  name: name('body'),
+                  comment: null,
+                  ...(lengths ? { dimensions: null } : {}),
+                },
+              ],
             ]),
           ],
         ])
       );
     }
   );
+
+  it('keeps names apart as each warehouse does', async () => {
+    const rows = [
+      { table_name: 'Docs', column_name: 'Body_Embedding', comment: 'upper' },
+      { table_name: 'docs', column_name: 'body_embedding', comment: 'lower' },
+    ];
+    const pg = await new VectorLabelStore(fakeSql('postgres', () => rows).sql).readColumns('s', [
+      'docs',
+      'Docs',
+    ]);
+    expect(pg.get('docs')?.get('body_embedding')?.comment).toBe('lower');
+    expect(pg.get('Docs')?.get('Body_Embedding')?.comment).toBe('upper');
+    expect(pg.get('docs')?.has('Body_Embedding')).toBe(false);
+    const bq = await new VectorLabelStore(fakeSql('bigquery', () => rows).sql).readColumns('s', [
+      'docs',
+    ]);
+    expect([...bq.keys()]).toEqual(['docs']);
+    expect(bq.get('docs')?.get('body_embedding')?.comment).toBe('lower');
+    const sf = await new VectorLabelStore(fakeSql('snowflake', () => [rows[0]!]).sql).readColumns(
+      's',
+      ['docs']
+    );
+    expect(sf.get('docs')?.get('body_embedding')?.comment).toBe('upper');
+  });
+
+  it('reads Snowflake vector lengths from DESCRIBE TABLE', async () => {
+    const fake = fakeSql('snowflake', () => [
+      { name: 'BODY_EMBEDDING', type: 'VECTOR(FLOAT, 1536)' },
+      { name: 'BODY', type: 'VARCHAR(16777216)' },
+    ]);
+    const lengths = await new VectorLabelStore(fake.sql).readSnowflakeVectorLengths(
+      'analytics',
+      'DOCS'
+    );
+    expect(fake.calls).toEqual([{ sql: 'DESCRIBE TABLE "ANALYTICS"."DOCS"', params: [] }]);
+    expect(lengths).toEqual(new Map([['body_embedding', 1536]]));
+  });
 
   it('treats a missing BigQuery dataset as no columns', async () => {
     const fake = fakeSql('bigquery', () => new Error('Not found: Dataset demo:analytics'));
@@ -207,6 +271,7 @@ describe('decideVectorColumns', () => {
       label: 'written',
       foundLabel: null,
       requestedModel: null,
+      columnDimensions: null,
     });
   });
 
@@ -252,6 +317,54 @@ describe('decideVectorColumns', () => {
     );
   });
 
+  it('keeps the length of a column that takes no vectors', () => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-1', dimensions: 4 });
+    expect(decide(tableWith(other)).columnDimensions).toBe(4);
+    const legacy = new Map([
+      [
+        'docs',
+        new Map<string, ExistingColumn>([
+          [
+            'body_embedding',
+            { table: 'docs', name: 'body_embedding', comment: null, dimensions: 1536 },
+          ],
+        ]),
+      ],
+    ]);
+    expect(decide(legacy)).toMatchObject({ label: 'missing', columnDimensions: 1536 });
+    expect(decide(tableWith(null)).columnDimensions).toBeNull();
+    expect(decide(tableWith(LABEL_1)).columnDimensions).toBeNull();
+  });
+
+  it('reads the Snowflake length of an unlabelled column, and only then', async () => {
+    const calls: string[] = [];
+    const sql: VectorColumnSql = {
+      dialect: 'snowflake',
+      async query(statement) {
+        calls.push(statement.split(' ')[0]!);
+        return statement.startsWith('DESCRIBE')
+          ? [{ name: 'BODY_EMBEDDING', type: 'VECTOR(FLOAT, 1536)' }]
+          : [{ TABLE_NAME: 'DOCS', COLUMN_NAME: 'BODY_EMBEDDING', COMMENT: null }];
+      },
+    };
+    const plan = await planVectorColumns(
+      new VectorLabelStore(sql),
+      'analytics',
+      request(),
+      sameName
+    );
+    expect(plan.columns[0]).toMatchObject({ label: 'missing', columnDimensions: 1536 });
+    expect(calls).toEqual(['SELECT', 'DESCRIBE']);
+    calls.length = 0;
+    await planVectorColumns(
+      new VectorLabelStore({ ...sql, query: async (statement) => (calls.push(statement), []) }),
+      'analytics',
+      request(),
+      sameName
+    );
+    expect(calls).toHaveLength(1);
+  });
+
   it('names tables as the loader does', () => {
     const table = destinationTableNamer({
       tablePrefix: 'raw_',
@@ -280,6 +393,7 @@ const planEntry = (overrides: Partial<VectorColumnPlanEntry> = {}): VectorColumn
   label: 'written',
   foundLabel: null,
   requestedModel: null,
+  columnDimensions: null,
   ...overrides,
 });
 
@@ -386,6 +500,46 @@ describe('VectorColumnGuard', () => {
     });
     expect(buildBigQuerySchemaField(skipped)).not.toHaveProperty('description');
     expect(buildBigQuerySchemaField(vectorColumn())).not.toHaveProperty('description');
+  });
+
+  it('keeps the length and the BigQuery label of a column that takes no vectors', () => {
+    const { store } = storeWith(null, 'bigquery');
+    const mismatched = vectorColumn();
+    const unlabelled = { ...vectorColumn(), name: 'title_embedding' } as SchemaColumn;
+    const unknown = { ...vectorColumn(), name: 'summary_embedding' } as SchemaColumn;
+    new VectorColumnGuard(
+      planOf(
+        planEntry({
+          label: 'mismatch',
+          foundLabel: { model: 'acme/old', dimensions: 4 },
+          columnDimensions: 4,
+        }),
+        planEntry({ column: 'title_embedding', label: 'missing', columnDimensions: 1536 }),
+        planEntry({ column: 'summary_embedding', label: 'missing' })
+      ),
+      store
+    ).checkSchema('docs', [mismatched, unlabelled, unknown]);
+    expect(mismatched).toMatchObject({ dimension: 4 });
+    expect(unlabelled).toMatchObject({ dimension: 1536 });
+    expect(unknown).toMatchObject({ dimension: 3 });
+    expect(buildBigQuerySchemaField(mismatched)).toMatchObject({
+      description: 'dogsled-embed v1: model=acme/old, dims=4',
+    });
+    expect(buildBigQuerySchemaField(unlabelled)).not.toHaveProperty('description');
+  });
+
+  it('checks the labels again after a SCHEMA with other columns', async () => {
+    const { store, readColumns, writeLabel } = storeWith(null);
+    const guard = new VectorColumnGuard(planOf(planEntry()), store);
+    guard.checkSchema('docs', [vectorColumn()]);
+    await guard.labelColumns('analytics', 'docs');
+    guard.checkSchema('docs', [vectorColumn()]);
+    await guard.labelColumns('analytics', 'docs');
+    expect(readColumns).toHaveBeenCalledTimes(1);
+    guard.checkSchema('docs', [vectorColumn(), { name: 'title', type: 'string' } as SchemaColumn]);
+    await guard.labelColumns('analytics', 'docs');
+    expect(readColumns).toHaveBeenCalledTimes(2);
+    expect(writeLabel).toHaveBeenCalledTimes(2);
   });
 });
 
