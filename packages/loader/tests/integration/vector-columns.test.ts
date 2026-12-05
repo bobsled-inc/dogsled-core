@@ -296,6 +296,21 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       expect(await labelOf(table('notes'))).toBe(LABEL_1);
     }, 300_000);
 
+    it('keeps the label of a mismatched column through full refreshes that change the table', async () => {
+      await load('drift', 'acme/embed-1', await plan('drift'));
+      const other = await plan('drift', { model: 'acme/embed-2' });
+      expect(other.columns[0]).toMatchObject({ label: 'mismatch' });
+      await load('drift', 'acme/embed-2', other, { strategy: 'full_refresh', extraColumn: true });
+      expect(await labelOf(table('drift'))).toBe(LABEL_1);
+      await load('drift', 'acme/embed-2', other, { strategy: 'full_refresh' });
+      expect(await labelOf(table('drift'))).toBe(LABEL_1);
+      expect(await rowCount(table('drift'))).toBe(2);
+      expect((await plan('drift', { model: 'acme/embed-2' })).columns[0]).toMatchObject({
+        label: 'mismatch',
+        foundLabel: { model: 'acme/embed-1', dimensions: 3 },
+      });
+    }, 300_000);
+
     it('writes no label without a plan, reports it missing, and labels it when adopted', async () => {
       await load('legacy', 'acme/old');
       expect(await labelOf(table('legacy'))).toBeNull();

@@ -241,6 +241,12 @@ export function enrichSchema(message: SchemaMessage, options: EnrichSchemaOption
 
     existingColumns.add(outputName);
     const recorded = options.vectorColumns?.column(message.stream, outputName);
+    if (options.vectorColumns && !recorded) {
+      throw new CommandError(
+        `The vector column plan has no entry for column "${outputName}" of stream "${message.stream}": the run didn't plan to load this stream.`,
+        EXIT_VALIDATION
+      );
+    }
     const embeddedFrom: EmbeddedFromMetadata = {
       column: field.field,
       provider: recorded?.provider ?? options.provider,
@@ -448,14 +454,15 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
           message.record[field.field],
           options.hostText
         );
-        if (truncation) {
+        const column = vectorColumns?.column(message.stream, outputName);
+        // A column that takes no vectors this run sends nothing, so nothing of it is cut.
+        if (truncation && (!column || column.usable)) {
           noteTruncation(message.stream, field.field, truncation);
         }
         if (text === null) {
           additions[outputName] = null;
           continue;
         }
-        const column = vectorColumns?.column(message.stream, outputName);
         if (column && !column.usable) {
           // A column whose model is not used this run gets no vector of another model.
           additions[outputName] = null;

@@ -4,6 +4,7 @@ import {
   OllamaBaseUrlSchema,
   validateModelProviderConfig,
   ModelProviderConfigError,
+  VECTOR_MODEL_ID_PATTERN,
 } from '@bobsled-inc/protocol';
 import { z } from 'zod';
 
@@ -29,11 +30,14 @@ const SuppliedByHostSchema = z
 
 /**
  * The exact id of the host's embedding model, such as `acme/embed-2`: 1 to 200 printable ASCII
- * characters, as a host names its model.
+ * characters without quotes, backslashes or backticks, as a host names its model.
  */
 const HostModelIdSchema = z
   .string()
-  .regex(/^[\x20-\x7e]{1,200}$/, 'model must be 1 to 200 printable ASCII characters')
+  .regex(
+    VECTOR_MODEL_ID_PATTERN,
+    'model must be 1 to 200 printable ASCII characters without quotes, backslashes or backticks'
+  )
   .optional();
 
 /**

@@ -86,6 +86,7 @@ import { addDatabaseDestinationOptions } from './pipeline-destination-options.js
 import {
   assertVectorColumnsRunShape,
   planRunVectorColumns,
+  runVectorStreams,
   usesVectorColumns,
   writeVectorPlan,
   type VectorColumnsOptions,
@@ -367,13 +368,15 @@ async function runSingleDestPipeline(
   const embedArgs = preparedEmbed ? buildEmbedArgs(preparedEmbed.configPath, options) : [];
   const embedTmpDir = preparedEmbed?.tmpDir;
   const embedConfigPath = preparedEmbed?.configPath;
+  let vectorPlan: Awaited<ReturnType<typeof planRunVectorColumns>> | undefined;
   if (preparedEmbed && embedConfig && usesVectorColumns(options, embedConfig)) {
     // The embed stage never connects to the warehouse, so the plan comes first.
     try {
       throwIfPipelineAborted(dependencies.signal);
-      const plan = await planRunVectorColumns({
+      const plan = (vectorPlan = await planRunVectorColumns({
         embed: embedConfig,
         options: options.vectorColumns!,
+        streams: runVectorStreams(resourceNames),
         loadArgs,
         loadEnv,
         folder: preparedEmbed.tmpDir,
@@ -381,7 +384,7 @@ async function runSingleDestPipeline(
         cwd: runtimeCwd,
         dependencies,
         ...(dependencies.signal ? { signal: dependencies.signal } : {}),
-      });
+      }));
       const planPath = writeVectorPlan(preparedEmbed.tmpDir, plan);
       embedArgs.push('--vector-plan', planPath);
       loadArgs.push('--vector-plan', planPath);
@@ -462,6 +465,7 @@ async function runSingleDestPipeline(
   // Track pipeline metrics from stderr for summary — each child gets its own
   // chunk processor to avoid interleaving partial lines across streams.
   const summary = createPipelineSummary();
+  if (vectorPlan) summary.vectorPlan = vectorPlan;
   const tablePrefix = options.tablePrefix ?? '';
 
   let logStream: fs.WriteStream | undefined;
@@ -483,7 +487,8 @@ async function runSingleDestPipeline(
         summary,
         tablePrefix,
         (line) => writePipelineLogLine(line, options.logFormat, logStream, quietChild),
-        redact
+        redact,
+        stage
       );
       const flushChunk = () => processChunk.flush();
       child.stderr.on('data', (chunk: Buffer) => {

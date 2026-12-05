@@ -96,7 +96,8 @@ export function mapPostgresType(column: ColumnType | SchemaColumn): string {
     case 'object':
       return 'TEXT';
     case 'vector':
-      if (typeof column === 'string') {
+      // A vector column created without a length keeps that type: its length reads as 0.
+      if (typeof column === 'string' || (column as VectorSchemaColumn).dimension === 0) {
         return 'vector';
       }
       return `vector(${(column as VectorSchemaColumn).dimension})`;

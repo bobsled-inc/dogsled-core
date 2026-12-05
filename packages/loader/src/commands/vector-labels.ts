@@ -9,7 +9,11 @@ import {
   CommandError,
   VectorColumnPlanSchema,
   VectorColumnRequestSchema,
+  PROTOCOL_VERSION,
+  VECTOR_COLUMN_PREPARED_EVENT,
+  type LogMessage,
   type VectorColumnPlan,
+  type VectorColumnPlanEntry,
   type VectorColumnRequest,
 } from '@bobsled-inc/protocol';
 
@@ -160,4 +164,21 @@ export function registerVectorLabelsCommand(program: Command): void {
         handleRunError(error, options['logFormat'] === 'json' ? 'json' : 'text');
       }
     });
+}
+
+/**
+ * Tell the pipeline that a planned vector column's table is prepared and its label checked,
+ * so the run's report can say what the warehouse holds.
+ */
+export function writeVectorColumnPrepared(stderr: Writable, entry: VectorColumnPlanEntry): void {
+  const message: LogMessage = {
+    _v: PROTOCOL_VERSION,
+    type: 'LOG',
+    level: 'info',
+    message: `Vector column "${entry.column}" of table "${entry.table}" is ready (label ${entry.label})`,
+    time: new Date().toISOString(),
+    event: VECTOR_COLUMN_PREPARED_EVENT,
+    attributes: { table: entry.table, column: entry.column },
+  };
+  stderr.write(`${JSON.stringify(message)}\n`);
 }

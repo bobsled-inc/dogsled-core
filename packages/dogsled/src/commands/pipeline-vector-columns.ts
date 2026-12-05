@@ -9,6 +9,7 @@ import {
   VectorColumnPlanSchema,
   type VectorColumnInstruction,
   type VectorColumnPlan,
+  type VectorColumnReport,
   type VectorColumnRequest,
 } from '@bobsled-inc/protocol';
 
@@ -18,6 +19,9 @@ import { setupPipelineSignalForwarding, throwIfPipelineAborted } from './pipelin
 import { extractErrorMessage } from './pipeline-fanout.js';
 
 import type { RunCommandDependencies } from '../runtime/process.js';
+import type { PipelineOptions } from './pipeline.js';
+import { getDestinations, getEmbedConfig } from './pipeline-run-helpers.js';
+import type { PipelineSummary } from './pipeline-summary.js';
 import type { EmbedConfig } from '../runner/config/schema.js';
 
 /**
@@ -69,12 +73,23 @@ export function usesVectorColumns(
   return options.vectorColumns !== undefined && embed?.provider === 'host';
 }
 
-/** Refuse a run shape that labels do not support: several destinations or staged mode. */
+/**
+ * Refuse a run shape that labels do not support: an embed block with another provider, whose
+ * vectors would go into labelled columns unchecked, several destinations, or staged mode. A run
+ * without an embed block embeds nothing, so it ignores the instructions.
+ */
 export function assertVectorColumnsRunShape(
   options: { vectorColumns?: VectorColumnsOptions; staged?: unknown },
   embed: EmbedConfig | undefined,
   destinations: readonly unknown[] | undefined
 ): void {
+  if (options.vectorColumns !== undefined && embed !== undefined && embed.provider !== 'host') {
+    throw new CommandError(
+      `Vector column instructions need an embed block with provider "host", but this ` +
+        `pipeline embeds with provider "${embed.provider}". Nothing was run.`,
+      2
+    );
+  }
   if (usesVectorColumns(options, embed) && (options.staged || destinations?.length)) {
     throw new CommandError(
       'Vector column instructions support one destination and no staged mode.',
@@ -83,15 +98,40 @@ export function assertVectorColumnsRunShape(
   }
 }
 
-/** The vector columns of a run and the host's instructions, for the loader to look up. */
+/** `assertVectorColumnsRunShape` for the options of a project pipeline run. */
+export function assertVectorColumnsPipeline(
+  options: { vectorColumns?: VectorColumnsOptions; staged?: unknown },
+  pipelineOptions: PipelineOptions
+): void {
+  assertVectorColumnsRunShape(
+    { vectorColumns: options.vectorColumns, staged: options.staged },
+    getEmbedConfig(pipelineOptions),
+    getDestinations(pipelineOptions)
+  );
+}
+
+/**
+ * The streams a run loads, as its embed block names them: a Resource's own stream, or the
+ * chunk stream of a document Resource. A run that selects some Resources loads only theirs.
+ */
+export function runVectorStreams(resourceNames: readonly string[]): ReadonlySet<string> {
+  return new Set(resourceNames.flatMap((name) => [name, `${name}__chunks`]));
+}
+
+/**
+ * The vector columns of a run and the host's instructions, for the loader to look up. Only
+ * the columns of `streams`, the streams the run loads, are planned; the embed stage refuses
+ * any other embedded stream that arrives.
+ */
 export function buildVectorRequest(
   embed: EmbedConfig,
-  options: VectorColumnsOptions
+  options: VectorColumnsOptions,
+  streams?: ReadonlySet<string>
 ): VectorColumnRequest {
   return {
     formatVersion: VECTOR_COLUMN_FORMAT,
     columns: Object.entries(embed.streams).flatMap(([stream, fields]) =>
-      fields.map((field) => ({
+      (streams && !streams.has(stream) ? [] : fields).map((field) => ({
         stream,
         column: outputColumnName(field.field, field.as),
         sourceColumn: field.field,
@@ -105,6 +145,8 @@ export function buildVectorRequest(
 export interface PlanVectorColumnsInput {
   embed: EmbedConfig;
   options: VectorColumnsOptions;
+  /** The streams the run loads; see `runVectorStreams`. */
+  streams?: ReadonlySet<string>;
   /** The run's `load run` arguments; the lookup takes the same destination options. */
   loadArgs: readonly string[];
   loadEnv: NodeJS.ProcessEnv;
@@ -127,11 +169,15 @@ export async function planRunVectorColumns(
   input: PlanVectorColumnsInput
 ): Promise<VectorColumnPlan> {
   const requestPath = path.join(input.folder, 'vector-request.json');
-  fs.writeFileSync(requestPath, JSON.stringify(buildVectorRequest(input.embed, input.options)), {
-    encoding: 'utf8',
-    flag: 'wx',
-    mode: 0o600,
-  });
+  fs.writeFileSync(
+    requestPath,
+    JSON.stringify(buildVectorRequest(input.embed, input.options, input.streams)),
+    {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    }
+  );
   const child = spawnCommand(
     resolveCliInvocation('load', input.metaUrl, [
       'vector-labels',
@@ -192,4 +238,47 @@ export function writeVectorPlan(folder: string, plan: VectorColumnPlan): string 
   const planPath = path.join(folder, 'vector-plan.json');
   fs.writeFileSync(planPath, JSON.stringify(plan), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
   return planPath;
+}
+
+/**
+ * The run's vector column report, for a run that succeeded: the embed stage's reports, checked
+ * against the plan, for each column whose table the load prepared. A column whose table the
+ * run didn't prepare, because its stream sent no SCHEMA, isn't reported: nothing changed for
+ * it. Reports that can't be trusted give an error instead.
+ */
+export function finalizeVectorColumns(summary: PipelineSummary | undefined): {
+  reports?: VectorColumnReport[];
+  error?: string;
+} {
+  const plan = summary?.vectorPlan;
+  if (!summary || !plan) return {};
+  const fail = (why: string) => ({ error: `The vector column report can't be trusted: ${why}.` });
+  if (summary.vectorProblem) return fail(summary.vectorProblem);
+  const keyOf = (item: { table: string; column: string }) => `${item.table}\u0000${item.column}`;
+  const reports = new Map<string, VectorColumnReport>();
+  for (const report of summary.vectorColumns ?? []) {
+    if (reports.has(keyOf(report))) {
+      return fail(`column "${report.column}" of table "${report.table}" is reported twice`);
+    }
+    reports.set(keyOf(report), report);
+  }
+  const prepared = new Set(summary.vectorPrepared ?? []);
+  const result: VectorColumnReport[] = [];
+  for (const entry of plan.columns) {
+    const report = reports.get(keyOf(entry));
+    const where = `column "${entry.column}" of table "${entry.table}"`;
+    if (!report) return fail(`${where} has no report`);
+    if (
+      report.stream !== entry.stream ||
+      report.model !== entry.model ||
+      report.dimensions !== entry.dimensions ||
+      report.label !== entry.label
+    ) {
+      return fail(`the report of ${where} differs from its plan`);
+    }
+    reports.delete(keyOf(entry));
+    if (prepared.has(keyOf(entry))) result.push(report);
+  }
+  if (reports.size > 0) return fail('a report names a column that was not planned');
+  return { reports: result };
 }

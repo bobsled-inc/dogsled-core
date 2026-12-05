@@ -31,28 +31,32 @@ const result = await runProjectPipeline({
 });
 ```
 
-`vectorColumns.columns` holds one instruction for each vector column in the pipeline's
-embed block, also when the run loads only some of its resources. A column of a stream that
-the run doesn't load is reported with zero rows.
+`vectorColumns.columns` holds one instruction for each vector column that the run loads:
+each column of the embed block whose Resource the run selects. A run that selects only some
+Resources, with the `resources` option, needs no instruction for the columns of the others,
+ignores any instruction for them, and doesn't report them. If a stream that the run didn't
+plan for sends a vector column anyway, the embed stage fails the run before it loads a row.
 An instruction takes the following fields:
 
 | Field        | Description                                                                                                                      |
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
 | `table`      | The table, as the loader names it: the pipeline's `table_prefix` and the stream, or the stream's table override.                 |
 | `column`     | The vector column, such as `text_embedding`.                                                                                     |
-| `model`      | The exact model to embed with: 1 to 200 printable ASCII characters.                                                              |
+| `model`      | The exact model to embed with: 1 to 200 printable ASCII characters without quotes, backslashes, or backticks.                    |
 | `dimensions` | The vector length of that model: 1 to 16384.                                                                                     |
 | `adopt`      | Optional. `true` labels a column that has no comment with this model, and embeds into it. See [Adopt a column](#adopt-a-column). |
 
 For any other field, a value that breaks these rules, or two instructions for the same
 column, `runProjectPipeline` throws an error with exit code 2 before it starts anything.
-A vector column of the embed block without an instruction fails the run before it embeds
+A vector column that the run loads without an instruction fails the run before it embeds
 anything.
 
 Instructions apply to a pipeline whose embed block has `provider: host` and whose one
 destination has the type `snowflake`, `bigquery`, or `postgres`:
 
-- With another embed provider, or no embed block, the run ignores the option.
+- With an embed block of another provider, `runProjectPipeline` throws an error with exit
+  code 2 before it starts anything, so that provider's vectors never reach a labelled column.
+- Without an embed block, the run embeds nothing and ignores the option.
 - With several destinations or a staged load, `runProjectPipeline` throws an error with
   exit code 2 before it starts anything.
 - With another destination type, the run fails before it embeds anything.
@@ -159,8 +163,19 @@ event's level is `info` when the column took vectors, and `warn` otherwise:
 }
 ```
 
-`runProjectPipeline` returns the same attributes in `result.vectorColumns`, one entry for
-each column, when the run had the option. Every attribute is always present:
+`runProjectPipeline` returns the same attributes in `result.vectorColumns` when the run had
+the option and succeeded. The report says what the warehouse holds after the run:
+
+- A run that fails or is cancelled returns no `vectorColumns`. Keep your record as it was;
+  the column's label stays the truth for the next run.
+- The list has one entry for each planned column whose table the load prepared, after the
+  load checked or wrote its label. The plan holds only the columns of the Resources the run
+  selects. A column whose stream sent no SCHEMA, so that the run
+  didn't create or touch its table, isn't listed: nothing changed for it.
+- Dogsled takes the reports only from the embed stage and the confirmations only from the
+  load, checks each against the plan, and fails the run when they don't match.
+
+Every attribute is always present:
 
 | Attribute            | Value                                                                                           |
 | -------------------- | ----------------------------------------------------------------------------------------------- |
@@ -188,6 +203,13 @@ each column, when the run had the option. Every attribute is always present:
 
 A run with instructions also counts `embedding_characters_sent` in its `METRIC` messages:
 the characters of every text that it sent.
+
+### Null vectors in merge and incremental runs
+
+When the host refuses the model during a `merge` or incremental run, each row that the run
+loads gets a null vector, also a row that had a vector before. Later incremental runs don't
+load those rows again, so their vectors stay null. Run a full refresh, or load those rows
+again, to fill them back in.
 
 ## Not supported yet
 

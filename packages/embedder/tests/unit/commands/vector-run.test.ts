@@ -23,7 +23,10 @@ interface HostRequest {
 }
 
 /** A host that embeds with the requested model if it serves it, else answers 409. */
-function fakeHost(serves: (model: string, call: number) => boolean = () => true) {
+function fakeHost(
+  serves: (model: string, call: number) => boolean = () => true,
+  limits: Record<string, number> = { maxInputs: 1 }
+) {
   const requests: HostRequest[] = [];
   const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
     const request = JSON.parse(String(init?.body)) as HostRequest;
@@ -40,7 +43,7 @@ function fakeHost(serves: (model: string, call: number) => boolean = () => true)
         embedding: Array.from({ length: dimensions }, () => text.length),
       })),
       usage: { tokens: request.inputs.length },
-      limits: { maxInputs: 1 },
+      limits,
     });
   });
   return { fetch: fetchMock, requests };
@@ -429,11 +432,50 @@ describe('vector column instructions in the embed stage', () => {
     expect(metrics['embedding_characters_sent']).toBe(3);
   });
 
+  it('counts a cut text only for a column that takes vectors', async () => {
+    const plan = planOf(
+      entry('body_embedding'),
+      entry('title_embedding', {
+        label: 'mismatch',
+        foundLabel: { model: 'acme/old', dimensions: 2 },
+      })
+    );
+    const host = fakeHost(undefined, { maxInputs: 1, maxInputCharacters: 4 });
+    const kept = await run([schema, record(1, 'one', 'a long title')], plan, {
+      fields: BOTH,
+      host,
+    });
+    expect(kept.metrics['embedding_tokens_truncated']).toBe(0);
+    const cut = await run([schema, record(1, 'longer', 'a long title')], plan, {
+      fields: BOTH,
+      host,
+    });
+    expect(cut.metrics['embedding_tokens_truncated']).toBe(1);
+  });
+
   it('refuses a plan that does not match the embed config', async () => {
-    const missing = await run([schema], planOf(entry('title_embedding')));
-    expect(String(missing.error)).toContain('has no entry for column "body_embedding"');
     const extra = await run([schema], planOf(entry('body_embedding'), entry('title_embedding')));
     expect(String(extra.error)).toContain('names a column that the embed config does not embed');
+    const renamed = await run([schema], planOf(entry('body_embedding', { sourceColumn: 'title' })));
+    expect(String(renamed.error)).toContain('names a column that the embed config does not embed');
+  });
+
+  it('embeds only the planned streams and refuses an embedded stream the run did not plan', async () => {
+    const config = { streams: { docs: [{ field: 'body' }], notes: [{ field: 'text' }] } };
+    const planned = await run([schema, record(1, 'one')], planOf(entry('body_embedding')), {
+      config,
+    });
+    expect(planned.error).toBeUndefined();
+    expect(rows(planned.output)).toEqual([
+      { id: 1, body: 'one', title: null, body_embedding: [3, 3] },
+    ]);
+    expect(planned.reports.map((report) => report['stream'])).toEqual(['docs']);
+
+    const unplanned = await run([schema, record(1, 'one')], planOf(), { config });
+    expect(String(unplanned.error)).toContain(
+      'The vector column plan has no entry for column "body_embedding" of stream "docs": the run didn\'t plan to load this stream.'
+    );
+    expect(rows(unplanned.output)).toEqual([]);
   });
 
   it('refuses a plan for the stub provider', async () => {

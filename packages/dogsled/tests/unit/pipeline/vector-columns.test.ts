@@ -89,7 +89,18 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function makeProject(embed: string | undefined, destinations = ['one']): string {
+interface ProjectShape {
+  destinations?: string[];
+  /** Name a single destination in a `destinations:` list. */
+  asList?: boolean;
+  /** Document Resources of the pipeline, each embedded. */
+  resources?: string[];
+}
+
+function makeProject(
+  embed: string | undefined,
+  { destinations = ['one'], asList = false, resources = ['docs'] }: ProjectShape = {}
+): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dogsled-vector-columns-'));
   tempDirs.push(root);
   const write = (file: string, body: string): void => {
@@ -108,21 +119,23 @@ auth:
   type: none
 `
   );
-  write(
-    'resources/files/docs.yml',
-    `spec_version: '1'
+  for (const name of resources) {
+    write(
+      `resources/files/${name}.yml`,
+      `spec_version: '1'
 type: resource
-name: docs
+name: ${name}
 integration: files
 source:
-  path: docs/*.md
+  path: ${name}/*.md
   format: document
 replication:
   method: full_refresh
 output:
   document_id: { type: string }
 `
-  );
+    );
+  }
   write(
     'dogsled.yml',
     `destinations:
@@ -132,15 +145,46 @@ pipelines:
     schedule: manual
     source: files
     table_prefix: kb__
-    ${destinations.length > 1 ? `destinations: [${destinations.join(', ')}]` : `destination: ${destinations[0]}`}
-    resources: [docs]
-${embed ? `    embed:\n      ${embed}\n      streams:\n        docs: [{ field: text }]\n` : ''}`
+    ${destinations.length > 1 || asList ? `destinations: [${destinations.join(', ')}]` : `destination: ${destinations[0]}`}
+    resources: [${resources.join(', ')}]
+${embed ? `    embed:\n      ${embed}\n      streams:\n${resources.map((name) => `        ${name}: [{ field: text }]\n`).join('')}` : ''}`
   );
   return root;
 }
 
-/** Children that succeed. The plan child prints `planOutput`; the embed child logs a report. */
-function fakeSpawn(planOutput = JSON.stringify(PLAN), planExit = 0, planStderr = '') {
+const logLine = (event: string, attributes: unknown) =>
+  JSON.stringify({
+    _v: 1,
+    type: 'LOG',
+    level: 'info',
+    message: event,
+    time: '2026-12-01T00:00:00.000Z',
+    event,
+    attributes,
+  });
+const REPORT_LINE = logLine('embedding.vector_column', REPORT);
+const PREPARED_LINE = logLine('embedding.vector_column_prepared', {
+  table: 'kb__docs__chunks',
+  column: 'text_embedding',
+});
+
+interface ChildLines {
+  extract?: string[];
+  embed?: string[];
+  load?: string[];
+  loadExit?: number;
+}
+
+/**
+ * Children that succeed. The plan child prints `planOutput`; with a plan, the embed child logs
+ * a report and the load child confirms the column, unless `lines` says otherwise.
+ */
+function fakeSpawn(
+  planOutput = JSON.stringify(PLAN),
+  planExit = 0,
+  planStderr = '',
+  lines: ChildLines = {}
+) {
   const children: Child[] = [];
   const spawn = vi.fn(
     (command: string, args: readonly string[], options: SpawnOptions): ChildProcess => {
@@ -163,22 +207,21 @@ function fakeSpawn(planOutput = JSON.stringify(PLAN), planExit = 0, planStderr =
           stdout.write(`${planOutput}\n`);
           if (planStderr) stderr.write(`${planStderr}\n`);
         }
-        if (stage === 'embed' && args.includes('--vector-plan')) {
-          stderr.write(
-            `${JSON.stringify({
-              _v: 1,
-              type: 'LOG',
-              level: 'info',
-              message: 'Vector column "text_embedding" uses model "acme/embed-1"',
-              time: '2026-12-01T00:00:00.000Z',
-              event: 'embedding.vector_column',
-              attributes: REPORT,
-            })}\n`
-          );
-        }
+        const planned = args.includes('--vector-plan');
+        const written =
+          stage === 'embed'
+            ? (lines.embed ?? (planned ? [REPORT_LINE] : []))
+            : stage === 'load'
+              ? (lines.load ?? (planned ? [PREPARED_LINE] : []))
+              : stage === 'extract'
+                ? (lines.extract ?? [])
+                : [];
+        for (const line of written) stderr.write(`${line}\n`);
         stdout.end();
         stderr.end();
-        setImmediate(() => child.emit('close', stage === 'vector-labels' ? planExit : 0, null));
+        const exit =
+          stage === 'vector-labels' ? planExit : stage === 'load' ? (lines.loadExit ?? 0) : 0;
+        setImmediate(() => child.emit('close', exit, null));
       };
       stdin.resume();
       if (Array.isArray(options.stdio) && options.stdio[0] === 'ignore') setImmediate(finish);
@@ -305,6 +348,114 @@ describe('a run with vector column instructions', () => {
     expect(JSON.stringify(result.errors)).toContain('The vector column plan is not valid.');
   });
 
+  it('plans and reports only the columns of the Resources a run selects', async () => {
+    const project = makeProject('provider: host', { resources: ['docs', 'notes'] });
+    const instructions = {
+      columns: [INSTRUCTION, { ...INSTRUCTION, table: 'kb__notes__chunks' }],
+    };
+    const column = (stream: string) => ({ stream, column: 'text_embedding', sourceColumn: 'text' });
+    const all = await run(project, { vectorColumns: instructions });
+    expect((all.children[0]!.request as { columns: unknown[] }).columns).toEqual([
+      column('docs__chunks'),
+      column('notes__chunks'),
+    ]);
+    // Instructions for the columns of Resources the run doesn't load are ignored.
+    const subset = await run(project, { vectorColumns: instructions, resources: ['docs'] });
+    expect((subset.children[0]!.request as { columns: unknown[] }).columns).toEqual([
+      column('docs__chunks'),
+    ]);
+    expect(subset.result.vectorColumns).toEqual([REPORT]);
+  });
+
+  it('treats a destinations list of one like a destination', async () => {
+    const { result, children } = await run(makeProject('provider: host', { asList: true }), {
+      vectorColumns: LABELS,
+    });
+    expect(result).toMatchObject({ exitCode: 0, status: 'success' });
+    expect(children.map((child) => child.stage)).toEqual([
+      'vector-labels',
+      'extract',
+      'embed',
+      'load',
+    ]);
+    expect(result.vectorColumns).toEqual([REPORT]);
+  });
+
+  it('reports no columns when the load fails', async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(undefined, 0, '', { loadExit: 1 })
+    );
+    expect(result.status).toBe('failure');
+    expect(result).not.toHaveProperty('vectorColumns');
+  });
+
+  it('leaves out a planned column whose table the load did not prepare', async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(undefined, 0, '', { load: [] })
+    );
+    expect(result).toMatchObject({ exitCode: 0, status: 'success', vectorColumns: [] });
+  });
+
+  it.each([
+    ['only another stage reports', { extract: [REPORT_LINE], embed: [] }, 'has no report'],
+    [
+      'a report is not valid',
+      { embed: [logLine('embedding.vector_column', { ...REPORT, rowsEmbedded: -1 })] },
+      'a vector column report from the embed stage is not valid',
+    ],
+    ['a column is reported twice', { embed: [REPORT_LINE, REPORT_LINE] }, 'is reported twice'],
+    [
+      'a report differs from the plan',
+      { embed: [logLine('embedding.vector_column', { ...REPORT, model: 'acme/other' })] },
+      'differs from its plan',
+    ],
+    [
+      'only another stage confirms',
+      { embed: [REPORT_LINE], extract: [PREPARED_LINE], load: [] },
+      undefined,
+    ],
+  ])('fails or omits the column when %s', async (_case, lines, problem) => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(undefined, 0, '', lines)
+    );
+    if (problem === undefined) {
+      expect(result).toMatchObject({ status: 'success', vectorColumns: [] });
+      return;
+    }
+    expect(result).toMatchObject({ status: 'failure', exitCode: 1 });
+    expect(result).not.toHaveProperty('vectorColumns');
+    expect(JSON.stringify(result.errors)).toContain(`The vector column report can't be trusted: `);
+    expect(JSON.stringify(result.errors)).toContain(problem);
+  });
+
+  it('refuses an embed block with another provider before anything runs', async () => {
+    const spawned = fakeSpawn();
+    await expect(
+      run(
+        makeProject(
+          'provider: openai\n      model: text-embedding-3-small\n      api_key: $OPENAI_API_KEY'
+        ),
+        {
+          vectorColumns: LABELS,
+          env: { ...HOST_ENV, OPENAI_API_KEY: 'synthetic-key' },
+          declaredEnvNames: ['OPENAI_API_KEY'],
+        },
+        spawned
+      )
+    ).rejects.toMatchObject({
+      exitCode: 2,
+      message:
+        'Vector column instructions need an embed block with provider "host", but this pipeline embeds with provider "openai". Nothing was run.',
+    });
+    expect(spawned.children).toEqual([]);
+  });
+
   it('refuses several destinations and staged mode', async () => {
     const refused = {
       exitCode: 2,
@@ -312,7 +463,11 @@ describe('a run with vector column instructions', () => {
     };
     const several = fakeSpawn();
     await expect(
-      run(makeProject('provider: host', ['one', 'two']), { vectorColumns: LABELS }, several)
+      run(
+        makeProject('provider: host', { destinations: ['one', 'two'] }),
+        { vectorColumns: LABELS },
+        several
+      )
     ).rejects.toMatchObject(refused);
     const staged = fakeSpawn();
     await expect(
@@ -329,11 +484,6 @@ describe('a run with vector column instructions', () => {
 describe('a run without vector column instructions', () => {
   it.each([
     ['no option', 'provider: host', undefined],
-    [
-      'another provider',
-      'provider: openai\n      model: text-embedding-3-small\n      api_key: $OPENAI_API_KEY',
-      LABELS,
-    ],
     ['no embed block', undefined, LABELS],
   ])('plans nothing and passes no plan with %s', async (_case, embed, vectorColumns) => {
     const { result, children } = await run(makeProject(embed), {

@@ -38,7 +38,10 @@ function isModelRefusal(error: unknown): boolean {
   return error instanceof HostEmbeddingError && MODEL_REFUSALS.has(error.code);
 }
 
-/** Every configured vector column needs exactly one plan entry, and the plan nothing else. */
+/**
+ * Each plan entry names one configured vector column, once. A configured column without an
+ * entry belongs to a stream the run doesn't load; its SCHEMA is refused if it arrives.
+ */
 function planEntries(
   config: HostEmbedConfig,
   plan: VectorColumnPlan
@@ -54,25 +57,20 @@ function planEntries(
     }
     entries.set(entryKey, entry);
   }
-  let configured = 0;
-  for (const [stream, fields] of Object.entries(config.streams)) {
-    for (const field of fields) {
-      configured += 1;
-      const column = outputColumnName(field.field, field.as);
-      const entry = entries.get(key(stream, column));
-      if (!entry || entry.sourceColumn !== field.field) {
-        throw new CommandError(
-          `The vector column plan has no entry for column "${column}" of stream "${stream}".`,
-          EXIT_VALIDATION
-        );
-      }
-    }
-  }
-  if (configured !== entries.size) {
-    throw new CommandError(
-      'The vector column plan names a column that the embed config does not embed.',
-      EXIT_VALIDATION
+  for (const entry of entries.values()) {
+    const configured = (
+      Object.hasOwn(config.streams, entry.stream) ? config.streams[entry.stream]! : []
+    ).some(
+      (field) =>
+        field.field === entry.sourceColumn &&
+        outputColumnName(field.field, field.as) === entry.column
     );
+    if (!configured) {
+      throw new CommandError(
+        'The vector column plan names a column that the embed config does not embed.',
+        EXIT_VALIDATION
+      );
+    }
   }
   return entries;
 }

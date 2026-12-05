@@ -68,7 +68,11 @@ import type {
   VectorColumnPlan,
 } from '@bobsled-inc/protocol';
 import { VectorColumnGuard } from '../runtime/vector-columns/guard.js';
-import { readVectorPlanFile, vectorLabelStore } from './vector-labels.js';
+import {
+  readVectorPlanFile,
+  vectorLabelStore,
+  writeVectorColumnPrepared,
+} from './vector-labels.js';
 import {
   buildTempFileName,
   createLimiter,
@@ -196,7 +200,11 @@ export async function runDatabaseLoader(
     }));
 
   const vectorGuard = dependencies.vectorPlan
-    ? new VectorColumnGuard(dependencies.vectorPlan, vectorLabelStore(rawConfig, destination))
+    ? new VectorColumnGuard(
+        dependencies.vectorPlan,
+        vectorLabelStore(rawConfig, destination),
+        (entry) => writeVectorColumnPrepared(stderr, entry)
+      )
     : undefined;
 
   const bufferRootDir = path.join(ownedTempDir, 'buffer');

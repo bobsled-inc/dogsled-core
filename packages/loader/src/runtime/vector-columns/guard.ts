@@ -4,6 +4,7 @@ import {
   parseVectorColumnLabel,
   type SchemaColumn,
   type VectorColumnPlan,
+  type VectorColumnPlanEntry,
 } from '@bobsled-inc/protocol';
 
 import { columnKey, setLoadDescription, type VectorLabelStore } from './labels.js';
@@ -21,10 +22,16 @@ export class VectorColumnGuard {
   /** Tables whose labels were checked, with the SCHEMA columns they were checked for. */
   private readonly labelled = new Map<string, string>();
   private readonly shapes = new Map<string, string>();
+  private readonly confirmed = new Set<string>();
 
+  /**
+   * `onPrepared` hears of each planned column once, after its table is prepared and its label
+   * checked: the column exists and, when it takes vectors, carries its instructed label.
+   */
   constructor(
     private readonly plan: VectorColumnPlan,
-    private readonly store: VectorLabelStore
+    private readonly store: VectorLabelStore,
+    private readonly onPrepared?: (entry: VectorColumnPlanEntry) => void
   ) {}
 
   private entries(table: string) {
@@ -59,6 +66,7 @@ export class VectorColumnGuard {
         );
       }
       if (!labelStateEmbeds(entry.label) && entry.columnDimensions !== null) {
+        // 0 keeps a PostgreSQL vector column that has no declared length.
         column.dimension = entry.columnDimensions;
       }
       if (this.store.dialect === 'bigquery') {
@@ -69,17 +77,21 @@ export class VectorColumnGuard {
   }
 
   /**
-   * Label the table's columns that take vectors. One metadata query per table, and again only
-   * after a SCHEMA with other columns.
+   * Label the table's columns that take vectors, and put back the label of a mismatched column
+   * that a table replacement removed. One metadata query per table, and again only after a
+   * SCHEMA with other columns. Then confirm each of the table's planned columns once.
    */
   async labelColumns(schema: string, table: string): Promise<void> {
     const shape = this.shapes.get(table) ?? '';
     if (this.labelled.get(table) === shape) return;
-    const embedding = this.entries(table).filter((entry) => labelStateEmbeds(entry.label));
-    if (embedding.length > 0) {
+    const entries = this.entries(table);
+    const embedding = entries.filter((entry) => labelStateEmbeds(entry.label));
+    const mismatched = entries.filter((entry) => entry.label === 'mismatch' && entry.foundLabel);
+    if (embedding.length > 0 || mismatched.length > 0) {
       const columns = (await this.store.readColumns(schema, [table])).get(table);
+      const find = (column: string) => columns?.get(columnKey(this.store.dialect, column));
       for (const entry of embedding) {
-        const found = columns?.get(columnKey(this.store.dialect, entry.column));
+        const found = find(entry.column);
         if (!found) {
           throw new CommandError(
             `Vector column "${entry.column}" of table "${table}" is missing after its table ` +
@@ -107,7 +119,20 @@ export class VectorColumnGuard {
         }
         await this.store.writeLabel(schema, found.table, found.name, entry);
       }
+      for (const entry of mismatched) {
+        // A full refresh that replaced the table dropped the label of a column that keeps it.
+        const found = find(entry.column);
+        if (found && !hasText(found.comment)) {
+          await this.store.writeLabel(schema, found.table, found.name, entry.foundLabel!);
+        }
+      }
     }
     this.labelled.set(table, shape);
+    for (const entry of entries) {
+      const key = `${entry.table}\u0000${entry.column}`;
+      if (this.confirmed.has(key)) continue;
+      this.confirmed.add(key);
+      this.onPrepared?.(entry);
+    }
   }
 }

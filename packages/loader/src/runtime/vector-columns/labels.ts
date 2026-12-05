@@ -4,6 +4,8 @@ import {
   type VectorColumnLabel,
 } from '@bobsled-inc/protocol';
 
+import { quoteBqIdentifier } from '../destinations/bigquery-identifiers.js';
+
 /**
  * Vector column labels in the warehouse: a comment (PostgreSQL, Snowflake) or a description
  * (BigQuery) on each vector column that names the model and length of its vectors. Only runs
@@ -47,7 +49,9 @@ export function columnKey(dialect: VectorColumnDialect, name: string): string {
   return dialect === 'postgres' ? name : name.toLowerCase();
 }
 
+/** A vector type's length; `0` for a PostgreSQL `vector` without a declared length. */
 function vectorLength(type: string | null): number | null {
+  if (type !== null && /^vector$/i.test(type.trim())) return 0;
   const match = type ? /^vector\(\s*(?:float\s*,\s*)?(\d+)\s*\)$/i.exec(type.trim()) : null;
   return match ? Number(match[1]) : null;
 }
@@ -80,7 +84,7 @@ function placeholders(dialect: VectorColumnDialect, count: number, offset = 0): 
 }
 
 function quote(dialect: VectorColumnDialect, identifier: string): string {
-  if (dialect === 'bigquery') return `\`${identifier.replace(/[`\\]/g, '\\$&')}\``;
+  if (dialect === 'bigquery') return quoteBqIdentifier(identifier);
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 

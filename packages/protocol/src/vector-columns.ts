@@ -17,7 +17,13 @@ export const VECTOR_COLUMN_EVENT = 'embedding.vector_column';
 export const HOST_MODEL_UNAVAILABLE = 'model_unavailable';
 
 const LABEL_PREFIX = 'dogsled-embed v1: ';
-const LABEL_RE = /^dogsled-embed v1: model=([\x20-\x7e]{1,200}), dims=([1-9][0-9]{0,4})$/;
+/**
+ * A model id: 1 to 200 printable ASCII characters without quotes, backslashes or backticks, so
+ * a label is a plain string literal in every warehouse.
+ */
+export const VECTOR_MODEL_ID_PATTERN = /^[\x20\x21\x23-\x26\x28-\x5b\x5d-\x5f\x61-\x7e]{1,200}$/;
+const LABEL_RE =
+  /^dogsled-embed v1: model=([\x20\x21\x23-\x26\x28-\x5b\x5d-\x5f\x61-\x7e]{1,200}), dims=([1-9][0-9]{0,4})$/;
 export const MAX_VECTOR_DIMENSIONS = 16_384;
 
 /** A column's label: the model and length of its vectors. */
@@ -71,7 +77,7 @@ export const VECTOR_COLUMN_NULL_REASONS = [
 ] as const;
 export type VectorColumnNullReason = (typeof VECTOR_COLUMN_NULL_REASONS)[number];
 
-const ModelIdSchema = z.string().regex(/^[\x20-\x7e]{1,200}$/);
+const ModelIdSchema = z.string().regex(VECTOR_MODEL_ID_PATTERN);
 const NameSchema = z.string().min(1).max(1024);
 const DimensionsSchema = z.number().int().positive().max(MAX_VECTOR_DIMENSIONS);
 
@@ -119,9 +125,9 @@ export const VectorColumnPlanEntrySchema = z
     requestedModel: ModelIdSchema.nullable(),
     /**
      * For a column that takes no vectors, its vector length in the warehouse when known, which
-     * the load keeps. `null` otherwise.
+     * the load keeps: `0` for a PostgreSQL `vector` without a declared length. `null` otherwise.
      */
-    columnDimensions: DimensionsSchema.nullable(),
+    columnDimensions: z.number().int().min(0).max(MAX_VECTOR_DIMENSIONS).nullable(),
   })
   .strict();
 
@@ -180,3 +186,40 @@ export const VectorColumnRequestSchema = z
   .strict();
 
 export type VectorColumnRequest = z.infer<typeof VectorColumnRequestSchema>;
+
+const CountSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+
+/** The attributes of an `embedding.vector_column` event, checked before a host sees them. */
+export const VectorColumnReportSchema = z
+  .object({
+    stream: NameSchema,
+    table: NameSchema,
+    column: NameSchema,
+    sourceColumn: NameSchema,
+    model: ModelIdSchema,
+    dimensions: DimensionsSchema,
+    label: z.enum(VECTOR_COLUMN_LABEL_STATES),
+    foundLabel: z
+      .object({ model: ModelIdSchema, dimensions: DimensionsSchema })
+      .strict()
+      .nullable(),
+    requestedModel: ModelIdSchema.nullable(),
+    rowsEmbedded: CountSchema,
+    rowsRefused: CountSchema,
+    rowsWithoutVector: CountSchema,
+    nullReason: z.enum(VECTOR_COLUMN_NULL_REASONS).nullable(),
+    charactersEmbedded: CountSchema,
+  })
+  .strict();
+
+/**
+ * The `event` of the LOG message the loader writes once it has prepared a vector column's
+ * table and checked the column's label: the column exists and, when it takes vectors, carries
+ * its instructed label.
+ */
+export const VECTOR_COLUMN_PREPARED_EVENT = 'embedding.vector_column_prepared';
+
+/** The attributes of an `embedding.vector_column_prepared` event. */
+export const VectorColumnPreparedSchema = z
+  .object({ table: NameSchema, column: NameSchema })
+  .strict();
