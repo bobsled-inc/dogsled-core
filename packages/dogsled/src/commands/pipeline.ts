@@ -86,7 +86,6 @@ import { addDatabaseDestinationOptions } from './pipeline-destination-options.js
 import {
   assertVectorColumnsRunShape,
   planRunVectorColumns,
-  runVectorStreams,
   usesVectorColumns,
   writeVectorPlan,
   type VectorColumnsOptions,
@@ -146,6 +145,8 @@ export interface PipelineOptions {
   destinations?: NamedDestination[];
   destinationsJson?: string;
   embedConfigJson?: string;
+  /** The streams the run loads, so that only their vector columns are planned. */
+  vectorStreams?: string[];
   location?: string;
   /** Maximum records emitted per resource. Limited runs never advance durable state. */
   limit?: number;
@@ -376,7 +377,7 @@ async function runSingleDestPipeline(
       const plan = (vectorPlan = await planRunVectorColumns({
         embed: embedConfig,
         options: options.vectorColumns!,
-        streams: runVectorStreams(resourceNames),
+        ...(options.vectorStreams ? { streams: new Set(options.vectorStreams) } : {}),
         loadArgs,
         loadEnv,
         folder: preparedEmbed.tmpDir,

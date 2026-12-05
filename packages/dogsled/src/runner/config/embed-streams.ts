@@ -1,3 +1,4 @@
+import { documentStreamNames } from '@bobsled-inc/extractor';
 import { isObject } from '@bobsled-inc/protocol';
 
 import type { ResolvedPipeline, ValidationIssue } from './loader.js';
@@ -84,6 +85,21 @@ export function resolveEmbedStreams(
   }
 
   return { streams: Object.fromEntries(streams), documentKeys, errors };
+}
+
+/**
+ * The protocol streams that the selected Resources send, as the extractor names them: a
+ * document Resource sends its document streams, every other Resource one stream of its name.
+ */
+export function selectedResourceStreams(
+  pipeline: ResolvedPipeline,
+  project: DogsledProject,
+  resourceNames: readonly string[]
+): string[] {
+  const documents = new Set(documentResources(pipeline, project).map(({ keys }) => keys[0]));
+  return resourceNames.flatMap((name) =>
+    documents.has(name) ? Object.values(documentStreamNames(name)) : [name]
+  );
 }
 
 /** A Resource-level `embedding` block is accepted, but nothing reads it. */

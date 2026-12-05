@@ -36,7 +36,7 @@ import {
   type ResolvePipelineRunOptions,
   type ResolvedPipelineRunProject,
 } from './contracts.js';
-import { resolvePipelineEmbed } from './embed.js';
+import { prepareVectorColumns, resolvePipelineEmbed } from './embed.js';
 import { createPipelineRedactor } from './redaction.js';
 import { prepareInvocationState, readInvocationState } from './invocation-state.js';
 import { resolveDefaultPipelineRunProject } from './resolve-project.js';
@@ -44,7 +44,6 @@ import { publicStopCode } from './staged-codes.js';
 import { prepareStagedRun, validateStagedOptions, type StagedPipelineRun } from './staged-run.js';
 import { expandInputMatrix } from '../runner/config/input-matrix.js';
 import {
-  assertVectorColumnsPipeline,
   finalizeVectorColumns,
   validateVectorColumnsOptions,
 } from '../commands/pipeline-vector-columns.js';
@@ -207,7 +206,7 @@ export async function runProjectPipeline(
   // capture cleanup. Never retain source rows after failure/cancellation.
   pipelineOptions.preserveCaptureOnFailure = false;
   // Refuse before any state folder or staged setup exists.
-  assertVectorColumnsPipeline(options, pipelineOptions);
+  prepareVectorColumns(options, pipelineOptions, { pipeline, project, index, resourceNames });
 
   const invocationState = prepareInvocationState(project.projectRoot, options.state);
   if (invocationState.directory) {
@@ -330,14 +329,6 @@ export async function runProjectPipeline(
         : exitCode === 0 && errors.length === 0
           ? 'success'
           : 'failure';
-    // The report says what the warehouse holds, so only a run that succeeded has one.
-    const vector =
-      options.vectorColumns && status === 'success' ? finalizeVectorColumns(vectorSummary) : {};
-    if (vector.error) {
-      errors.push({ code: 'RUNTIME_ERROR', message: vector.error });
-      status = 'failure';
-      exitCode = 1;
-    }
     for (const [resource, resourceMetrics] of Object.entries(metrics.resources)) {
       if (resourceMetrics.error) {
         errors.push({
@@ -389,6 +380,14 @@ export async function runProjectPipeline(
     }
     if (status === 'success' && errors.length > 0) {
       status = 'failure';
+    }
+    // The report says what the warehouse holds, so only a run that succeeded has one.
+    const vector =
+      options.vectorColumns && status === 'success' ? finalizeVectorColumns(vectorSummary) : {};
+    if (vector.error) {
+      errors.push({ code: 'RUNTIME_ERROR', message: vector.error });
+      status = 'failure';
+      exitCode = 1;
     }
     if (status !== 'success') {
       metrics = {

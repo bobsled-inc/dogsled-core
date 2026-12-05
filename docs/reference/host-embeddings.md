@@ -28,13 +28,13 @@ pipelines:
 
 An embed block with `provider: host` takes the following fields:
 
-| Field           | Description                                                                                                                     |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `provider`      | `host`.                                                                                                                         |
-| `streams`       | The fields to embed, as for every provider. For a document resource, the key is the resource name and the only field is `text`. |
-| `dimension`     | Optional. If the host's model has a different length, the run fails before it writes anything. Dogsled never sends this value.  |
-| `model`         | Optional. The exact id of the host's model, 1 to 200 printable ASCII characters. See [Model](#model).                           |
-| `auth_env_vars` | Accepted and unused. Dogsled adds the names that a host declares to every embed block.                                          |
+| Field           | Description                                                                                                                               |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `provider`      | `host`.                                                                                                                                   |
+| `streams`       | The fields to embed, as for every provider. For a document resource, the key is the resource name and the only field is `text`.           |
+| `dimension`     | Optional. If the host's model has a different length, the run fails before it writes anything. Dogsled never sends this value.            |
+| `model`         | Optional. The exact id of the host's model: 1 to 200 printable ASCII characters without `"`, `'`, `\`, or backticks. See [Model](#model). |
+| `auth_env_vars` | Accepted and unused. Dogsled adds the names that a host declares to every embed block.                                                    |
 
 Dogsled refuses `api_key`, `region`, `base_url`, and `cost_budget_usd` in a
 `provider: host` block. `platform.models` has no `host` provider.

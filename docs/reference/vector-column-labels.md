@@ -35,7 +35,8 @@ const result = await runProjectPipeline({
 each column of the embed block whose Resource the run selects. A run that selects only some
 Resources, with the `resources` option, needs no instruction for the columns of the others,
 ignores any instruction for them, and doesn't report them. If a stream that the run didn't
-plan for sends a vector column anyway, the embed stage fails the run before it loads a row.
+plan for sends a vector column anyway, the embed stage fails the run before it loads a row of
+that stream.
 An instruction takes the following fields:
 
 | Field        | Description                                                                                                                      |
@@ -206,10 +207,12 @@ the characters of every text that it sent.
 
 ### Null vectors in merge and incremental runs
 
-When the host refuses the model during a `merge` or incremental run, each row that the run
-loads gets a null vector, also a row that had a vector before. Later incremental runs don't
-load those rows again, so their vectors stay null. Run a full refresh, or load those rows
-again, to fill them back in.
+A column that takes no vectors in a `merge` or incremental run gives each row that the run
+loads a null vector, also a row that had a vector before. That happens when the host refuses
+the model, and for a column in the `mismatch` or `missing` state, including one with the null
+reason `foreign_comment`. Later incremental runs don't load those rows again, so their vectors
+stay null. Run a full refresh, or load those rows again, once the column takes vectors, to
+fill them back in.
 
 ## Not supported yet
 

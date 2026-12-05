@@ -49,6 +49,21 @@ import type { StateStore, StreamBookmark } from './state.js';
  * streams flow through existing SCHEMA + RECORD + STATE.
  */
 
+/** The streams a document Resource sends; `acl` only when it captures permissions. */
+export function documentStreamNames(resourceName: string): {
+  documents: string;
+  chunks: string;
+  parseErrors: string;
+  acl: string;
+} {
+  return {
+    documents: `${resourceName}__documents`,
+    chunks: `${resourceName}__chunks`,
+    parseErrors: `${resourceName}__parse_errors`,
+    acl: `${resourceName}__acl`,
+  };
+}
+
 const DEFAULT_CHUNK_OPTS: ChunkOptions = {
   maxTokens: 800,
   overlapTokens: 120,
@@ -212,10 +227,12 @@ export async function extractDocumentResource(
   const maxFiles = resource.limits?.max_files_per_run ?? 10_000;
   const onError = source.parse?.on_error ?? 'record';
 
-  const documentsStream = `${resource.name}__documents`;
-  const chunksStream = `${resource.name}__chunks`;
-  const parseErrorsStream = `${resource.name}__parse_errors`;
-  const aclStream = `${resource.name}__acl`;
+  const {
+    documents: documentsStream,
+    chunks: chunksStream,
+    parseErrors: parseErrorsStream,
+    acl: aclStream,
+  } = documentStreamNames(resource.name);
   const capturePermissions = source.permissions?.capture ?? true;
 
   let filesProcessed = 0;

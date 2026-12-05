@@ -111,14 +111,6 @@ export function assertVectorColumnsPipeline(
 }
 
 /**
- * The streams a run loads, as its embed block names them: a Resource's own stream, or the
- * chunk stream of a document Resource. A run that selects some Resources loads only theirs.
- */
-export function runVectorStreams(resourceNames: readonly string[]): ReadonlySet<string> {
-  return new Set(resourceNames.flatMap((name) => [name, `${name}__chunks`]));
-}
-
-/**
  * The vector columns of a run and the host's instructions, for the loader to look up. Only
  * the columns of `streams`, the streams the run loads, are planned; the embed stage refuses
  * any other embedded stream that arrives.

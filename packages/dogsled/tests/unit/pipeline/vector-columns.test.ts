@@ -93,13 +93,20 @@ interface ProjectShape {
   destinations?: string[];
   /** Name a single destination in a `destinations:` list. */
   asList?: boolean;
-  /** Document Resources of the pipeline, each embedded. */
+  /** Document Resources of the pipeline, each embedded unless `streams` says otherwise. */
   resources?: string[];
+  /** The embed block's `streams` entries, one YAML line each. */
+  streams?: string[];
 }
 
 function makeProject(
   embed: string | undefined,
-  { destinations = ['one'], asList = false, resources = ['docs'] }: ProjectShape = {}
+  {
+    destinations = ['one'],
+    asList = false,
+    resources = ['docs'],
+    streams = resources.map((name) => `${name}: [{ field: text }]`),
+  }: ProjectShape = {}
 ): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dogsled-vector-columns-'));
   tempDirs.push(root);
@@ -147,7 +154,7 @@ pipelines:
     table_prefix: kb__
     ${destinations.length > 1 || asList ? `destinations: [${destinations.join(', ')}]` : `destination: ${destinations[0]}`}
     resources: [${resources.join(', ')}]
-${embed ? `    embed:\n      ${embed}\n      streams:\n${resources.map((name) => `        ${name}: [{ field: text }]\n`).join('')}` : ''}`
+${embed ? `    embed:\n      ${embed}\n      streams:\n${streams.map((line) => `        ${line}\n`).join('')}` : ''}`
   );
   return root;
 }
@@ -365,6 +372,24 @@ describe('a run with vector column instructions', () => {
       column('docs__chunks'),
     ]);
     expect(subset.result.vectorColumns).toEqual([REPORT]);
+  });
+
+  it('plans the columns of every stream a selected document Resource sends', async () => {
+    const project = makeProject('provider: host', {
+      resources: ['docs', 'notes'],
+      streams: ['docs: [{ field: text }]', 'docs__documents: [{ field: document_id }]'],
+    });
+    const { result, children } = await run(project, {
+      vectorColumns: {
+        columns: [INSTRUCTION, { ...INSTRUCTION, table: 'kb__docs__documents' }],
+      },
+      resources: ['docs'],
+    });
+    expect(result.errors).toEqual([]);
+    expect((children[0]!.request as { columns: unknown[] }).columns).toEqual([
+      { stream: 'docs__chunks', column: 'text_embedding', sourceColumn: 'text' },
+      { stream: 'docs__documents', column: 'document_id_embedding', sourceColumn: 'document_id' },
+    ]);
   });
 
   it('treats a destinations list of one like a destination', async () => {

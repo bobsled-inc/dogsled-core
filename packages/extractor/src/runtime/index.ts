@@ -20,6 +20,7 @@ export {
   FileStateStore,
 } from './state.js';
 export { BatchWriter } from './batch-writer.js';
+export { documentStreamNames } from './document-extraction.js';
 export type { BatchWriterOptions, FinalizedBatch } from './batch-writer.js';
 export { Emitter } from './emitter.js';
 export { ControlLogger } from './control.js';
