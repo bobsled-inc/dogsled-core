@@ -312,6 +312,20 @@ the override against the selected resources and forwards it to the Snowflake loa
 exposes read-only tools, so an agent that has no shell must reach this API through an
 external task adapter that your host runs.
 
+Each entry of `metrics.resources` reports the times of a Resource in milliseconds, the
+same times as its stream in the
+[`PIPELINE_SUMMARY` message](../../../docs/reference/protocol.md#the-pipeline_summary-message):
+
+- `extractMs`: the time the extractor spent on the Resource, and the embedder's time in a
+  pipeline that embeds.
+- `outputWaitMs`: present when the extractor waited for the next stage, such as a loader
+  that is writing a file, to take its output. `extractMs` leaves this time out.
+- `loadMs`: the time the loader spent loading the Resource into a table, or, for a
+  `local`, `s3`, or `gcs` destination, converting and writing its files. Files written at
+  the same time count once.
+- `durationMs`: `extractMs`, `outputWaitMs`, and `loadMs` together. Extraction and loading
+  overlap, so it can be longer than the run.
+
 When you supply `state`, Dogsled validates it and uses an isolated backend that stays
 inside the project for that invocation. It returns the resulting state and removes the
 temporary files after every outcome. A run with `maxRecords` is a preview and doesn't

@@ -1,16 +1,21 @@
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { Writable } from 'node:stream';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Emitter } from '../../src/runtime/emitter.js';
 import { buildSchemaMessage } from '../../src/runtime/schema-message.js';
 import { FakeWritable } from '../helpers/fixtures.js';
 
 describe('Emitter', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('emits SCHEMA, RECORD, and STATE messages to stdout', async () => {
     const stdoutStream = new FakeWritable();
     const emitter = new Emitter('stdout', 'output', {
@@ -348,6 +353,58 @@ describe('Emitter', () => {
 
     expect(stdoutStream.chunks).toHaveLength(2);
     expect(stdoutStream.chunks.map((chunk) => JSON.parse(chunk).record.id)).toEqual([1, 2]);
+  });
+
+  it('charges each stream once for the time its messages waited behind a full pipe', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const lines: string[] = [];
+    const reader = Object.assign(new EventEmitter(), {
+      write(line: string): boolean {
+        lines.push(line);
+        return lines.length > 1;
+      },
+    });
+    const emitter = new Emitter('stdout', 'output', {
+      stdoutStream: reader as unknown as Writable,
+    });
+
+    const first = emitter.emitRecord('issues', { id: 1 });
+    const queuedBehind = emitter.emitRecord('pulls', { id: 2 });
+    await vi.waitFor(() => expect(lines).toHaveLength(1));
+    now += 200;
+    reader.emit('drain');
+    await Promise.all([first, queuedBehind]);
+    await emitter.emitRecord('issues', { id: 3 });
+
+    expect(emitter.takeOutputWait('issues', 1_000)).toEqual({ output_wait_ms: 200 });
+    expect(emitter.takeOutputWait('issues', 1_000)).toEqual({});
+    // A wait is never reported as more than the duration that includes it.
+    expect(emitter.takeOutputWait('pulls', 150)).toEqual({ output_wait_ms: 150 });
+  });
+
+  it('counts the time that messages of one stream wait together once', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const lines: string[] = [];
+    const reader = Object.assign(new EventEmitter(), {
+      write(line: string): boolean {
+        lines.push(line);
+        return lines.length > 1;
+      },
+    });
+    const emitter = new Emitter('stdout', 'output', {
+      stdoutStream: reader as unknown as Writable,
+    });
+
+    // Eight for_each iterations each write a record while the reader is full.
+    const writes = Array.from({ length: 8 }, (_, id) => emitter.emitRecord('items', { id }));
+    await vi.waitFor(() => expect(lines).toHaveLength(1));
+    now += 200;
+    reader.emit('drain');
+    await Promise.all(writes);
+
+    expect(emitter.takeOutputWait('items', 10_000)).toEqual({ output_wait_ms: 200 });
   });
 
   it('emitBatch writes valid BATCH message with _v, stream, encoding, manifest', async () => {

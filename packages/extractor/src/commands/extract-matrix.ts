@@ -136,7 +136,7 @@ export async function extractResourcesWithMatrices(
       });
       return matrixSchemaPromise;
     };
-    await runWithConcurrency(matrixInputs, matrixConcurrency, async (matrixInput) => {
+    const extractCell = async (matrixInput: (typeof matrixInputs)[number]): Promise<void> => {
       const matrixLabel =
         Object.keys(matrixInput).length > 0 ? ` (${JSON.stringify(matrixInput)})` : '';
       const matrixMetadata: JsonObject =
@@ -392,6 +392,7 @@ export async function extractResourcesWithMatrices(
         await emitMatrixSchema();
 
         const startedAt = Date.now();
+        emitter.startOutputWait(resource.name);
         let totalForEachRecords = 0;
         let totalForEachApiCalls = 0;
         const primaryKeyTracker = new FanOutPrimaryKeyTracker(resource as ApiResourceSpec);
@@ -503,6 +504,7 @@ export async function extractResourcesWithMatrices(
             records_emitted: totalForEachRecords,
             api_calls: totalForEachApiCalls,
             duration_ms: forEachDuration,
+            ...emitter.takeOutputWait(resource.name, forEachDuration),
           });
           await reportResourceFailure({
             logger,
@@ -528,6 +530,7 @@ export async function extractResourcesWithMatrices(
           records_emitted: totalForEachRecords,
           api_calls: totalForEachApiCalls,
           duration_ms: forEachDuration,
+          ...emitter.takeOutputWait(resource.name, forEachDuration),
         });
         await logger.info(
           `Completed: ${integrationName}/${resource.name} (${totalForEachRecords} records across ${iterationInputs.size} iterations)`
@@ -563,6 +566,7 @@ export async function extractResourcesWithMatrices(
         ...matrixMetadata,
       });
       const startedAt = Date.now();
+      emitter.startOutputWait(resource.name);
 
       // Single dispatch over source_kind, per the SourceKind Dispatch
       // Contract. Case bodies live in runtime/dispatch.ts.
@@ -646,6 +650,7 @@ export async function extractResourcesWithMatrices(
           records_emitted: result.recordCount,
           api_calls: result.apiCalls,
           duration_ms: resourceDuration,
+          ...emitter.takeOutputWait(resource.name, resourceDuration),
           ...(result.batchFiles != null
             ? {
                 batch_files: result.batchFiles,
@@ -708,7 +713,11 @@ export async function extractResourcesWithMatrices(
           apiCalls: 0,
         });
       }
-    });
+    };
+    // The cells run at once and each sends a METRIC, so each reports what its own messages waited.
+    await runWithConcurrency(matrixInputs, matrixConcurrency, (matrixInput) =>
+      emitter.withOwnOutputWait(() => extractCell(matrixInput))
+    );
   }
   return { totalRecords, failedResources };
 }

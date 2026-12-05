@@ -8,6 +8,7 @@ import {
   mergeSummary,
   shouldDisplayPipelineLogLine,
 } from '../../../src/commands/pipeline-summary.js';
+import { pipelineRunMetricsFromSummary } from '../../../src/pipeline/contracts.js';
 
 describe('buildPipelineSummaryMessage', () => {
   afterEach(() => {
@@ -337,6 +338,64 @@ describe('buildPipelineSummaryMessage', () => {
       load_ms: 11,
     });
     expect(summary.streams.has('raw_issues')).toBe(false);
+  });
+
+  it('counts the time a file destination wrote a stream as load time, with no rows', () => {
+    const summary = createPipelineSummary();
+    const processor = createChunkProcessor(summary, '');
+    for (const loadMs of [250, 40]) {
+      processor.handle(
+        Buffer.from(
+          `${JSON.stringify({
+            stream: 'issues',
+            loadMs,
+            level: 'info',
+            event: 'issues: wrote file:///srv/out/issues/issues-0.parquet',
+            ts: '2026-12-04T00:00:00.000Z',
+          })}\n`
+        )
+      );
+    }
+    processor.flush();
+
+    expect(summary.streams.get('issues')).toMatchObject({ rows_loaded: 0, load_ms: 290 });
+  });
+
+  it('leaves the time the extractor waited for its reader out of extract_ms', () => {
+    const summary = createPipelineSummary();
+    const processor = createChunkProcessor(summary, '');
+    processor.handle(
+      Buffer.from(
+        `${JSON.stringify({
+          _v: 1,
+          type: 'METRIC',
+          stream: 'issues',
+          metrics: { records_emitted: 3, api_calls: 1, duration_ms: 1_000, output_wait_ms: 600 },
+          time: '2026-12-04T00:00:00.000Z',
+        })}\n${JSON.stringify({
+          level: 'info',
+          event: 'issues: loaded 3 rows',
+          stream: 'issues',
+          batchId: 0,
+          rowsAffected: 3,
+          loadMs: 550,
+        })}\n`
+      )
+    );
+    processor.flush();
+
+    expect(buildPipelineSummaryMessage(summary, 'github').streams['issues']).toMatchObject({
+      extract_ms: 400,
+      load_ms: 550,
+      output_wait_ms: 600,
+      duration_ms: 1_550,
+    });
+    expect(pipelineRunMetricsFromSummary(summary, 'github').resources['issues']).toMatchObject({
+      extractMs: 400,
+      loadMs: 550,
+      outputWaitMs: 600,
+      durationMs: 1_550,
+    });
   });
 
   it('preserves the complete generic loader error on its stream', () => {

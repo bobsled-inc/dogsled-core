@@ -248,7 +248,8 @@ export function emitLoadCountWarnings(
     const rowsLoaded = loadedStream?.rows_loaded ?? 0;
     let message: string | undefined;
 
-    if (!loadedStream && FILE_DESTINATIONS.has(destination.type)) {
+    // A file destination reports no rows, only the time it spent writing a stream's files.
+    if (rowsLoaded === 0 && FILE_DESTINATIONS.has(destination.type)) {
       continue;
     } else if (!loadedStream) {
       message = `Destination "${destinationName}" did not report any loaded rows for stream "${streamName}" after extracting ${extractStream.records_emitted} records.`;
