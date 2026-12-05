@@ -138,7 +138,7 @@ export interface PlanVectorColumnsInput {
   embed: EmbedConfig;
   options: VectorColumnsOptions;
   /**
-   * The streams the run loads, from `selectedResourceStreams` through `prepareVectorColumns`.
+   * The streams the run loads, which `prepareVectorColumns` takes from the selected Resources.
    * Without them the plan is refused rather than made for every embedded stream.
    */
   streams: ReadonlySet<string> | undefined;

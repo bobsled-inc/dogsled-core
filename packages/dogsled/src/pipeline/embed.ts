@@ -1,3 +1,4 @@
+import { documentStreamNames } from '@bobsled-inc/extractor';
 import type { ProjectIndex } from '@bobsled-inc/project-index';
 import { CommandError, EXIT_VALIDATION, withDeclaredAuthEnvVars } from '@bobsled-inc/protocol';
 
@@ -7,7 +8,7 @@ import {
   assertVectorColumnsPipeline,
   type VectorColumnsOptions,
 } from '../commands/pipeline-vector-columns.js';
-import { resolveEmbedStreams, selectedResourceStreams } from '../runner/config/embed-streams.js';
+import { documentResourceNames, resolveEmbedStreams } from '../runner/config/embed-streams.js';
 import type { ResolvedPipeline } from '../runner/config/loader.js';
 import { openProjectForLookup } from '../runner/config/project-files.js';
 import type { EmbedConfig } from '../runner/config/schema.js';
@@ -66,5 +67,10 @@ export function prepareVectorColumns(
   assertVectorColumnsPipeline(options, pipelineOptions);
   if (!options.vectorColumns) return;
   const project = openProjectForLookup(run.project.projectRoot, run.index);
-  pipelineOptions.vectorStreams = selectedResourceStreams(run.pipeline, project, run.resourceNames);
+  const documents = documentResourceNames(run.pipeline, project);
+  // As the extractor names them: a document Resource sends its document streams, every other
+  // Resource one stream of its name.
+  pipelineOptions.vectorStreams = run.resourceNames.flatMap((name) =>
+    documents.has(name) ? Object.values(documentStreamNames(name)) : [name]
+  );
 }
