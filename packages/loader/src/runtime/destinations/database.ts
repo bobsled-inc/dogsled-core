@@ -6,6 +6,7 @@ import {
   type ColumnType,
   type SchemaBehavior,
 } from '@bobsled-inc/protocol';
+import type { VectorColumnSql } from '../vector-columns/labels.js';
 import {
   RESERVED_TABLE_PREFIX,
   SQL_IDENTIFIER_PATTERN,
@@ -113,6 +114,11 @@ export interface DatabaseDestination {
    * must provide this; ordinary loader CLI calls may omit it.
    */
   cancel?(): Promise<void>;
+  /**
+   * Statements on the destination's own connection for vector column labels. Only Snowflake,
+   * BigQuery and Postgres have it; a run with vector column instructions refuses the others.
+   */
+  vectorColumnSql?(): VectorColumnSql;
   close(): Promise<void>;
   /** Return the set of tables that have been truncated during this run (for full_refresh checkpoint). */
   getTruncatedTables(): Set<string>;

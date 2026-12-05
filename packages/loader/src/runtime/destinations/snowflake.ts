@@ -39,6 +39,7 @@ import { CommandError } from '@bobsled-inc/protocol';
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
 import type { DatabaseDestination, EnsureTableOptions, LoadResult } from './database.js';
 import type { LoaderLogger } from '../logger.js';
+import type { VectorColumnSql } from '../vector-columns/labels.js';
 import {
   assertSnowflakeWorkloadIdentityUsable,
   createSnowflakeSdkConnection,
@@ -1142,6 +1143,22 @@ export class SnowflakeDestination implements DatabaseDestination {
       columns,
       options
     );
+  }
+
+  vectorColumnSql(): VectorColumnSql {
+    return {
+      dialect: 'snowflake',
+      query: async (sqlText, params = []) => {
+        await this.refreshConnectionIfNeeded();
+        const conn = this.getConn();
+        const result = await withRetry(
+          () => conn.execute({ sqlText, ...(params.length ? { binds: [...params] } : {}) }),
+          this.retryOpts('vector_labels')
+        );
+        this.throwIfCancelled();
+        return result.getRows();
+      },
+    };
   }
 
   async close(): Promise<void> {

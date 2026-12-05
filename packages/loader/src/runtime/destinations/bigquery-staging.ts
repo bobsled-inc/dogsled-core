@@ -35,6 +35,7 @@ import { publishJobWaitMs } from '../staged/limits.js';
 import { StagedPublishOutcomeUnknownError } from '../staged/publish.js';
 
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
+import type { VectorColumnSql } from '../vector-columns/labels.js';
 import type {
   BigQueryClientLike,
   BigQueryDestinationOptions,
@@ -222,6 +223,26 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
   constructor(options: BigQueryDestinationOptions) {
     super(options);
     this.publishDeadlineAt = options.publishDeadlineAt;
+  }
+
+  /** Runs vector column label statements, with `@p0`, `@p1`, ... bound as strings. */
+  vectorColumnSql(): VectorColumnSql {
+    return {
+      dialect: 'bigquery',
+      query: async (query, params = []) => {
+        const client = await this.getClient();
+        const [job] = await this.bqRetry(() =>
+          client.createQueryJob({
+            query,
+            location: this.location,
+            ...(params.length
+              ? { params: Object.fromEntries(params.map((value, index) => [`p${index}`, value])) }
+              : {}),
+          })
+        );
+        return this.waitForJob(job);
+      },
+    };
   }
 
   async prepareStagingTable(ref: StagingTableRef, columns: SchemaColumn[]): Promise<void> {

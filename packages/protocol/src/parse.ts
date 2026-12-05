@@ -599,6 +599,7 @@ function parseMetricMessage(value: RawEnvelope): MetricMessage {
     'embedding_duration_ms',
     'embedding_records_processed',
     'embedding_inputs_rejected',
+    'embedding_characters_sent',
     // Document-extraction metrics. Without these in the whitelist
     // `parseStderrMessage` would silently drop them off the parsed METRIC envelope.
     'documents_emitted',

@@ -177,7 +177,9 @@ describe('embed streams of a document Resource', () => {
 `;
     expect((await validate({ embed })).issues).toEqual([]);
     const withModel = embed.replace('dimension: 1024', 'model: acme-embed-1');
-    expect((await validate({ embed: withModel })).issues).toEqual([
+    expect((await validate({ embed: withModel })).issues).toEqual([]);
+    const withBudget = embed.replace('dimension: 1024', 'cost_budget_usd: 5');
+    expect((await validate({ embed: withBudget })).issues).toEqual([
       expect.stringContaining('the host application supplies the model'),
     ]);
   });

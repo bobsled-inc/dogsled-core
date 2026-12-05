@@ -36,6 +36,7 @@ import type {
   StagingTableRef,
 } from './database.js';
 import type { LoaderLogger } from '../logger.js';
+import type { VectorColumnSql } from '../vector-columns/labels.js';
 
 const require = createRequire(import.meta.url);
 
@@ -921,6 +922,21 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
     for (const client of [...this.activeClients]) {
       this.releaseClient(client, true);
     }
+  }
+
+  vectorColumnSql(): VectorColumnSql {
+    return {
+      dialect: 'postgres',
+      query: async (sql, params = []) => {
+        const client = await this.connectClient();
+        try {
+          const result = await withRetry(() => client.query(sql, [...params]));
+          return result.rows;
+        } finally {
+          this.releaseClient(client);
+        }
+      },
+    };
   }
 
   async close(): Promise<void> {

@@ -83,6 +83,13 @@ import {
   type StagedLoadInvocation,
 } from './pipeline-staged.js';
 import { addDatabaseDestinationOptions } from './pipeline-destination-options.js';
+import {
+  assertVectorColumnsRunShape,
+  planRunVectorColumns,
+  usesVectorColumns,
+  writeVectorPlan,
+  type VectorColumnsOptions,
+} from './pipeline-vector-columns.js';
 
 import type { ProcessResult, RunCommandDependencies } from '../runtime/process.js';
 import type { NamedDestination } from '../runner/config/schema.js';
@@ -231,6 +238,11 @@ export interface PipelineOptions {
   queryTag?: string;
   /** Write only to staging; the host publishes or discards it after the run. */
   staged?: PipelineStagedOptions;
+  /**
+   * Vector column instructions, from a trusted host only. Applies to a `provider: host` embed block
+   * with one Snowflake, BigQuery or Postgres destination.
+   */
+  vectorColumns?: VectorColumnsOptions;
 }
 
 export interface PipelineDependencies extends RunCommandDependencies, PipelineExecutionControl {
@@ -305,6 +317,7 @@ export async function runPipeline(
     if (options.staged) {
       assertStagedPipelineDestinations(options.dest ?? 'local', configuredDestinations);
     }
+    assertVectorColumnsRunShape(options, getEmbedConfig(options), configuredDestinations);
     if (configuredDestinations?.length) {
       return await runMultiDestPipeline(
         resourceNames,
@@ -350,14 +363,37 @@ async function runSingleDestPipeline(
     buildPipelineExtractArgs(resourceNames, options, preparedEmbed, false, childEnv)
   );
   const loadArgs = buildLoadArgs(options);
-  const loadInvocation = resolveCliInvocation('load', metaUrl, loadArgs);
   const loadEnv = buildLoadEnv(childEnv, options, runtimeEnv);
-  const extractEnv = await buildExtractEnv(childEnv);
-  const embedInvocation = preparedEmbed
-    ? resolveCliInvocation('embed', metaUrl, buildEmbedArgs(preparedEmbed.configPath, options))
-    : undefined;
+  const embedArgs = preparedEmbed ? buildEmbedArgs(preparedEmbed.configPath, options) : [];
   const embedTmpDir = preparedEmbed?.tmpDir;
   const embedConfigPath = preparedEmbed?.configPath;
+  if (preparedEmbed && embedConfig && usesVectorColumns(options, embedConfig)) {
+    // The embed stage never connects to the warehouse, so the plan comes first.
+    try {
+      throwIfPipelineAborted(dependencies.signal);
+      const plan = await planRunVectorColumns({
+        embed: embedConfig,
+        options: options.vectorColumns!,
+        loadArgs,
+        loadEnv,
+        folder: preparedEmbed.tmpDir,
+        metaUrl,
+        cwd: runtimeCwd,
+        dependencies,
+      });
+      const planPath = writeVectorPlan(preparedEmbed.tmpDir, plan);
+      embedArgs.push('--vector-plan', planPath);
+      loadArgs.push('--vector-plan', planPath);
+    } catch (error) {
+      maybeRemoveDir(embedTmpDir);
+      throw error;
+    }
+  }
+  const loadInvocation = resolveCliInvocation('load', metaUrl, loadArgs);
+  const extractEnv = await buildExtractEnv(childEnv);
+  const embedInvocation = preparedEmbed
+    ? resolveCliInvocation('embed', metaUrl, embedArgs)
+    : undefined;
 
   // Register close/error settlement immediately after every spawn. If a later
   // spawn or pipe precondition fails, earlier children are terminated and

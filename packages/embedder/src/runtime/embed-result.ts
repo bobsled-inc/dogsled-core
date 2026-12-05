@@ -8,12 +8,15 @@ export interface EmbedBatchResult {
   apiCalls?: number;
   /** Refused inputs, counted by the provider's error code. */
   rejections?: ReadonlyMap<string, number>;
+  /** Characters of the texts sent. Set only with vector column instructions. */
+  charactersSent?: number;
 }
 
 export interface EmbedTarget {
   stream: string;
   model: string;
-  dimensions: number;
+  /** One length for every vector, or the length of each vector in input order. */
+  dimensions: number | readonly number[];
 }
 
 /** Refuse a result that does not fit the declared vector column. Messages hold no text. */
@@ -34,14 +37,16 @@ export function assertEmbedResult(
 
   let missing = 0;
   // `for...of` also visits a vector that was never set.
-  for (const vector of result.vectors) {
+  for (const [index, vector] of result.vectors.entries()) {
     if (vector === null) {
       missing += 1;
       continue;
     }
     const length = Array.isArray(vector) ? vector.length : 0;
-    if (length !== target.dimensions) {
-      refuse(`returned a vector of ${length} numbers ${where}, expected ${target.dimensions}.`);
+    const expected =
+      typeof target.dimensions === 'number' ? target.dimensions : target.dimensions[index];
+    if (length !== expected) {
+      refuse(`returned a vector of ${length} numbers ${where}, expected ${expected}.`);
     }
     if (!vector.every((number) => Number.isFinite(number))) {
       refuse(`returned a vector with a value that is not a finite number ${where}.`);

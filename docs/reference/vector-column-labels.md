@@ -1,0 +1,184 @@
+# Vector column labels
+
+A host application that supplies the embedding model, as described in
+[Host-supplied embeddings](host-embeddings.md), can tell a pipeline run the exact model and
+vector length for each vector column. Dogsled labels each column it fills with that model
+and length, and never writes the vectors of another model into a labelled column. The host
+keeps its own record of each column; Dogsled keeps no state of its own.
+
+## Give the instructions
+
+Vector column instructions are an option of `runProjectPipeline` in
+`@bobsled-inc/dogsled/pipeline`. Project files and the CLI can't set them.
+
+```ts
+import { runProjectPipeline } from '@bobsled-inc/dogsled/pipeline';
+
+const result = await runProjectPipeline({
+  projectRoot,
+  pipelineName: 'handbook',
+  env,
+  vectorColumns: {
+    columns: [
+      {
+        table: 'handbook__chunks',
+        column: 'text_embedding',
+        model: 'acme-embed-1',
+        dimensions: 1024,
+      },
+    ],
+  },
+});
+```
+
+`vectorColumns.columns` holds one instruction for each vector column that the run embeds.
+An instruction takes the following fields:
+
+| Field        | Description                                                                                                                            |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `table`      | The table, as the loader names it: the pipeline's `table_prefix` and the stream, or the stream's table override.                       |
+| `column`     | The vector column, such as `text_embedding`.                                                                                           |
+| `model`      | The exact model to embed with: 1 to 200 printable ASCII characters.                                                                    |
+| `dimensions` | The vector length of that model: 1 to 16384.                                                                                           |
+| `adopt`      | Optional. `true` labels a column that has no Dogsled label with this model, and embeds into it. See [Adopt a column](#adopt-a-column). |
+
+For any other field, a value that breaks these rules, or two instructions for the same
+column, `runProjectPipeline` throws an error with exit code 2 before it starts anything.
+A vector column of the run without an instruction fails the run before it embeds anything.
+
+Instructions apply to a pipeline whose embed block has `provider: host` and whose one
+destination has the type `snowflake`, `bigquery`, or `postgres`:
+
+- With another embed provider, or no embed block, the run ignores the option.
+- With several destinations or a staged load, `runProjectPipeline` throws an error with
+  exit code 2 before it starts anything.
+- With another destination type, the run fails before it embeds anything.
+
+Without the option, a run reads and writes no label, sends no `model` in its embedding
+requests, and writes the same output as before.
+
+## The label
+
+The label is the column's comment on PostgreSQL and Snowflake, and its description on
+BigQuery. It has the following form:
+
+```text
+dogsled-embed v1: model=<model>, dims=<dimensions>
+```
+
+For example, `dogsled-embed v1: model=acme-embed-1, dims=1024`. Any other comment is no
+Dogsled label.
+
+## How a run treats each column
+
+A run with instructions goes through the following steps:
+
+1. Before the embed stage starts, the pipeline runs `dogsled load vector-labels` with the
+   destination options of the run. It reads the comments of the run's tables in one
+   metadata query for each run, and compares each vector column's label with its
+   instruction. It writes nothing. Like a load, it can create the destination's schema or
+   dataset when it's missing.
+1. The embed stage asks the host for each instructed model, as described in
+   [Requested models](host-embeddings.md#requested-models). It never connects to the
+   warehouse.
+1. The load stage checks that each vector column in a stream's schema carries its
+   instructed model and length. After it creates or changes the table, it writes the label
+   of a column that takes vectors and has none: a new column, an adopted column, or a
+   column whose label a full refresh removed. If another run labelled the column with
+   another model in the meantime, the load stops before it writes a row, and you can run
+   the pipeline again.
+
+Each column gets one of the following label states:
+
+| Label state | Column                                               | Vectors                                  |
+| ----------- | ---------------------------------------------------- | ---------------------------------------- |
+| `written`   | Doesn't exist yet. The run creates it and labels it. | The instructed model.                    |
+| `matched`   | Has a label with the instructed model and length.    | The instructed model.                    |
+| `mismatch`  | Has a label with another model or length.            | None. Rows get null vectors, text loads. |
+| `missing`   | Has no Dogsled label.                                | None. Rows get null vectors, text loads. |
+| `adopted`   | Had no Dogsled label, and the instruction adopts it. | The instructed model. The run labels it. |
+
+Dogsled doesn't move a column to another model, and the embed block's `model` doesn't
+change the model a column gets. To give a column another model, load it into a new column
+or table.
+
+### Adopt a column
+
+A vector column that a run without instructions loaded has no label, and the vectors in it
+can be of any model. Set `adopt: true` only when the instruction's model made every vector
+in the column: Dogsled can't check it. Adopting replaces any comment the column had, and
+never replaces another Dogsled label.
+
+### Full refresh
+
+PostgreSQL and Snowflake keep a column's comment through a full refresh that truncates the
+table. When a full refresh recreates the table, the load writes the label again. On
+BigQuery, the load job that replaces a table keeps the label in its schema. On BigQuery,
+Dogsled changes a table's labels only when it creates or adopts a column, or when a load
+finds a label missing, to stay within BigQuery's limits on table changes.
+
+## Reports
+
+For each vector column, the embed stage logs one `embedding.vector_column` event. The
+event's level is `info` when the column took vectors, and `warn` otherwise:
+
+```json
+{
+  "_v": 1,
+  "type": "LOG",
+  "level": "info",
+  "message": "Vector column \"text_embedding\" of table \"handbook__chunks\" uses model \"acme-embed-1\" (label written): 12 rows embedded",
+  "time": "2026-01-01T00:00:00.000Z",
+  "event": "embedding.vector_column",
+  "attributes": {
+    "stream": "handbook__chunks",
+    "table": "handbook__chunks",
+    "column": "text_embedding",
+    "sourceColumn": "text",
+    "model": "acme-embed-1",
+    "dimensions": 1024,
+    "label": "written",
+    "foundLabel": null,
+    "requestedModel": null,
+    "rowsEmbedded": 12,
+    "rowsRefused": 0,
+    "rowsWithoutVector": 0,
+    "nullReason": null,
+    "charactersEmbedded": 5400
+  }
+}
+```
+
+`runProjectPipeline` returns the same attributes in `result.vectorColumns`, one entry for
+each column, when the run had the option. Every attribute is always present:
+
+| Attribute            | Value                                                                                           |
+| -------------------- | ----------------------------------------------------------------------------------------------- |
+| `stream`, `table`    | The stream and the table that the column belongs to.                                            |
+| `column`             | The vector column.                                                                              |
+| `sourceColumn`       | The column that the vectors are made from.                                                      |
+| `model`              | The instructed model.                                                                           |
+| `dimensions`         | The instructed length.                                                                          |
+| `label`              | The label state.                                                                                |
+| `foundLabel`         | For `mismatch`, the `model` and `dimensions` of the column's label. Otherwise `null`.           |
+| `requestedModel`     | The embed block's `model` when it differs from the instructed model. Otherwise `null`.          |
+| `rowsEmbedded`       | Rows that got a vector.                                                                         |
+| `rowsRefused`        | Rows whose text the host refused one by one, as `rejected` results. Their vectors are null.     |
+| `rowsWithoutVector`  | Rows with text that got a null vector because the column took no vectors.                       |
+| `nullReason`         | Why those rows got null vectors, from the following table. `null` when the column took vectors. |
+| `charactersEmbedded` | Characters of the texts sent for the column, in JavaScript string units (UTF-16).               |
+
+| Null reason           | Meaning                                                                                                   |
+| --------------------- | --------------------------------------------------------------------------------------------------------- |
+| `model_mismatch`      | The column's label names another model or length.                                                         |
+| `label_missing`       | The column has no Dogsled label, and the instruction doesn't adopt it.                                    |
+| `model_unavailable`   | The host couldn't embed with the instructed model, before or during the run. The run used no other model. |
+| `dimensions_mismatch` | The host's vectors for the instructed model have another length than the instruction.                     |
+
+A run with instructions also counts `embedding_characters_sent` in its `METRIC` messages:
+the characters of every text that it sent.
+
+## Not supported yet
+
+- Moving a column to another model.
+- Staged loads and runs with several destinations.

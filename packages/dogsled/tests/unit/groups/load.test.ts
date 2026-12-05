@@ -14,6 +14,7 @@ describe('createLoadGroup', () => {
       'assert',
       'check',
       'query',
+      'vector-labels',
     ]);
   });
 

@@ -10,6 +10,7 @@ import { registerCheckCommand } from './commands/check.js';
 import { registerQueryCommand } from './commands/query.js';
 import { handleRunError, registerRunCommand } from './commands/run.js';
 import { registerStagedCommands } from './commands/staged-commands.js';
+import { registerVectorLabelsCommand } from './commands/vector-labels.js';
 
 export function buildProgram(): Command {
   const program = new Command();
@@ -25,6 +26,7 @@ export function buildProgram(): Command {
   registerAssertCommand(program);
   registerCheckCommand(program);
   registerQueryCommand(program);
+  registerVectorLabelsCommand(program);
 
   return program;
 }
@@ -37,6 +39,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.a
     'assert',
     'check',
     'query',
+    'vector-labels',
     'help',
   ]);
 

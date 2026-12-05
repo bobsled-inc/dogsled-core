@@ -1,0 +1,311 @@
+/**
+ * Vector column labels against real warehouses. Each warehouse runs only when its variables are
+ * set; without them the suite skips. Tables carry a random prefix and are dropped afterwards.
+ *
+ * - Postgres (with pgvector): DOGSLED_LOADER_POSTGRES_URL, for example
+ *   postgresql://postgres@127.0.0.1:5432/loader_test. Each run uses its own schema.
+ * - Snowflake (key pair): DOGSLED_LOADER_SNOWFLAKE_ACCOUNT, _USER, _ROLE, _WAREHOUSE, _DATABASE,
+ *   _SCHEMA and _PRIVATE_KEY_PATH
+ * - BigQuery (application default credentials): DOGSLED_LOADER_BIGQUERY_PROJECT, _DATASET and
+ *   _LOCATION
+ */
+
+import { randomBytes } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { Readable } from 'node:stream';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  formatVectorColumnLabel,
+  type VectorColumnInstruction,
+  type VectorColumnPlan,
+  type VectorColumnRequest,
+} from '@bobsled-inc/protocol';
+
+import { runDatabaseLoader } from '../../src/commands/run.js';
+import {
+  createDefaultDatabaseDestination,
+  type DatabaseDestConfig,
+} from '../../src/commands/run-database-destination.js';
+import {
+  databaseTargetSchema,
+  destinationTableNamer,
+  runVectorLabels,
+  vectorLabelStore,
+} from '../../src/commands/vector-labels.js';
+import type { DatabaseDestination } from '../../src/runtime/destinations/database.js';
+import { createLogger } from '../../src/runtime/logger.js';
+import type { VectorLabelStore } from '../../src/runtime/vector-columns/labels.js';
+import { BufferingWritable } from '../helpers/stream.js';
+
+const env = process.env;
+const prefix = `vlab_${randomBytes(3).toString('hex')}_`;
+
+function postgresConfig(): DatabaseDestConfig | undefined {
+  const raw = env['DOGSLED_LOADER_POSTGRES_URL'];
+  if (!raw) return undefined;
+  const url = new URL(raw);
+  return {
+    dest: 'postgres',
+    host: url.hostname,
+    port: Number(url.port || 5432),
+    database: url.pathname.slice(1),
+    schema: `vlab_${randomBytes(3).toString('hex')}`,
+    username: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    ssl: false,
+    bufferSize: 1_000,
+    logFormat: 'text',
+    tablePrefix: prefix,
+  } as DatabaseDestConfig;
+}
+
+function snowflakeConfig(): DatabaseDestConfig | undefined {
+  const get = (name: string) => env[`DOGSLED_LOADER_SNOWFLAKE_${name}`];
+  if (!get('ACCOUNT')) return undefined;
+  return {
+    dest: 'snowflake',
+    account: get('ACCOUNT'),
+    username: get('USER'),
+    privateKeyPath: get('PRIVATE_KEY_PATH'),
+    authenticator: 'SNOWFLAKE_JWT',
+    warehouse: get('WAREHOUSE'),
+    database: get('DATABASE'),
+    targetSchema: get('SCHEMA'),
+    role: get('ROLE'),
+    bufferSize: 1_000,
+    logFormat: 'text',
+    tablePrefix: prefix,
+  } as unknown as DatabaseDestConfig;
+}
+
+function bigqueryConfig(): DatabaseDestConfig | undefined {
+  const get = (name: string) => env[`DOGSLED_LOADER_BIGQUERY_${name}`];
+  if (!get('PROJECT')) return undefined;
+  return {
+    dest: 'bigquery',
+    projectId: get('PROJECT'),
+    datasetId: get('DATASET'),
+    location: get('LOCATION'),
+    bufferSize: 1_000,
+    targetFileSizeMb: 256,
+    logFormat: 'text',
+    tablePrefix: prefix,
+  } as unknown as DatabaseDestConfig;
+}
+
+const configs = [postgresConfig(), snowflakeConfig(), bigqueryConfig()].filter(
+  (config): config is DatabaseDestConfig => config !== undefined
+);
+
+const at = '2026-12-01T00:00:00.000Z';
+const line = (message: Record<string, unknown>) => `${JSON.stringify({ _v: 1, ...message })}\n`;
+
+interface Batch {
+  strategy?: 'append' | 'full_refresh';
+  /** Adds a column, so the table's shape changes. */
+  extraColumn?: boolean;
+}
+
+function lines(stream: string, model: string | undefined, batch: Batch = {}): string[] {
+  return [
+    line({
+      type: 'SCHEMA',
+      stream,
+      schema: {
+        columns: [
+          { name: 'id', type: 'integer' },
+          { name: 'body', type: 'string' },
+          {
+            name: 'body_embedding',
+            type: 'vector',
+            dimension: 3,
+            ...(model ? { embedded_from: { column: 'body', provider: 'acme', model } } : {}),
+          },
+          ...(batch.extraColumn ? [{ name: 'title', type: 'string' }] : []),
+        ],
+      },
+      key_properties: [],
+      load_strategy: batch.strategy ?? 'append',
+    }),
+    ...Array.from({ length: 2 }, (_, index) =>
+      line({
+        type: 'RECORD',
+        stream,
+        record: { id: index, body: `note ${index}`, body_embedding: [0.1, 0.2, index] },
+        time_extracted: at,
+      })
+    ),
+  ];
+}
+
+const LABEL_1 = formatVectorColumnLabel({ model: 'acme/embed-1', dimensions: 3 });
+const LABEL_2 = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+
+describe.skipIf(configs.length === 0)('vector column labels on warehouses', () => {
+  describe.each(configs)('$dest', (config) => {
+    let destination: DatabaseDestination;
+    let store: VectorLabelStore;
+    const schema = databaseTargetSchema(config);
+    const table = destinationTableNamer(config);
+    const created = new Set<string>();
+    const sql = (statement: string, params?: string[]) =>
+      destination.vectorColumnSql!().query(statement, params);
+    const quoteTable = (name: string) =>
+      config.dest === 'bigquery'
+        ? `\`${schema}\`.\`${name}\``
+        : config.dest === 'snowflake'
+          ? `"${schema.toUpperCase()}"."${name.toUpperCase()}"`
+          : `"${schema}"."${name}"`;
+
+    const plan = async (stream: string, instruction: Partial<VectorColumnInstruction> = {}) => {
+      const request: VectorColumnRequest = {
+        formatVersion: 1,
+        columns: [{ stream, column: 'body_embedding', sourceColumn: 'body' }],
+        instructions: [
+          {
+            table: table(stream),
+            column: 'body_embedding',
+            model: 'acme/embed-1',
+            dimensions: 3,
+            ...instruction,
+          },
+        ],
+        requestedModel: null,
+      };
+      return runVectorLabels(config, request, {
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+      });
+    };
+    const load = async (
+      stream: string,
+      model: string | undefined,
+      vectorPlan?: VectorColumnPlan,
+      batch: Batch = {}
+    ) => {
+      created.add(table(stream));
+      await runDatabaseLoader(config, {
+        input: Readable.from(lines(stream, model, batch)),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        ...(vectorPlan ? { vectorPlan } : {}),
+      });
+    };
+    const columnsOf = async (name: string) =>
+      (await store.readColumns(schema, [name])).get(name) ?? new Map();
+    const labelOf = async (name: string) =>
+      (await columnsOf(name)).get('body_embedding')?.comment ?? null;
+    const rowCount = async (name: string) => {
+      const rows = await sql(`SELECT COUNT(*) AS n FROM ${quoteTable(name)}`);
+      return Number(Object.values(rows[0] ?? {})[0]);
+    };
+
+    beforeAll(async () => {
+      const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loader-vector-labels-'));
+      destination = await createDefaultDatabaseDestination(config, {
+        tempDir,
+        logger: createLogger(new BufferingWritable(), 'text'),
+      });
+      await destination.initialize();
+      store = vectorLabelStore(config, destination);
+    }, 300_000);
+
+    afterAll(async () => {
+      if (!destination) return;
+      for (const name of created) await sql(`DROP TABLE IF EXISTS ${quoteTable(name)}`);
+      if (config.dest === 'postgres') await sql(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      await destination.close();
+    }, 300_000);
+
+    it('plans a new column without writing anything', async () => {
+      const result = await plan('notes');
+      expect(result.columns).toEqual([
+        {
+          stream: 'notes',
+          table: table('notes'),
+          column: 'body_embedding',
+          sourceColumn: 'body',
+          model: 'acme/embed-1',
+          dimensions: 3,
+          label: 'written',
+          foundLabel: null,
+          requestedModel: null,
+        },
+      ]);
+      expect((await columnsOf(table('notes'))).size).toBe(0);
+    }, 300_000);
+
+    it('labels a new column on its first load, and matches it on the next', async () => {
+      await load('notes', 'acme/embed-1', await plan('notes'));
+      expect(await labelOf(table('notes'))).toBe(LABEL_1);
+      const second = await plan('notes');
+      expect(second.columns[0]).toMatchObject({ label: 'matched', foundLabel: null });
+      await load('notes', 'acme/embed-1', second);
+      expect(await labelOf(table('notes'))).toBe(LABEL_1);
+      expect(await rowCount(table('notes'))).toBe(4);
+    }, 300_000);
+
+    it('keeps the label through a full refresh, and one that changes the table', async () => {
+      await load('notes', 'acme/embed-1', await plan('notes'), { strategy: 'full_refresh' });
+      expect(await labelOf(table('notes'))).toBe(LABEL_1);
+      expect(await rowCount(table('notes'))).toBe(2);
+      await load('notes', 'acme/embed-1', await plan('notes'), {
+        strategy: 'full_refresh',
+        extraColumn: true,
+      });
+      expect(await labelOf(table('notes'))).toBe(LABEL_1);
+      expect(await rowCount(table('notes'))).toBe(2);
+    }, 300_000);
+
+    it('reports another model or length as a mismatch and leaves the label alone', async () => {
+      const other = await plan('notes', { model: 'acme/embed-2' });
+      expect(other.columns[0]).toMatchObject({
+        label: 'mismatch',
+        foundLabel: { model: 'acme/embed-1', dimensions: 3 },
+      });
+      expect((await plan('notes', { dimensions: 4 })).columns[0]!.label).toBe('mismatch');
+      expect((await plan('notes', { model: 'acme/embed-2', adopt: true })).columns[0]!.label).toBe(
+        'mismatch'
+      );
+      await load('notes', 'acme/embed-2', other);
+      expect(await labelOf(table('notes'))).toBe(LABEL_1);
+    }, 300_000);
+
+    it('writes no label without a plan, reports it missing, and labels it when adopted', async () => {
+      await load('legacy', 'acme/old');
+      expect(await labelOf(table('legacy'))).toBeNull();
+      const missing = await plan('legacy');
+      expect(missing.columns[0]).toMatchObject({ label: 'missing', foundLabel: null });
+      await load('legacy', 'acme/embed-1', missing);
+      expect(await labelOf(table('legacy'))).toBeNull();
+      const adopted = await plan('legacy', { adopt: true });
+      expect(adopted.columns[0]!.label).toBe('adopted');
+      await load('legacy', 'acme/embed-1', adopted);
+      expect(await labelOf(table('legacy'))).toBe(LABEL_1);
+      expect((await plan('legacy')).columns[0]!.label).toBe('matched');
+    }, 300_000);
+
+    it('refuses a SCHEMA whose model differs from the plan, before the table changes', async () => {
+      const planned = await plan('other_model');
+      await expect(load('other_model', 'acme/embed-2', planned)).rejects.toThrow(
+        /carries model "acme\/embed-2" with 3 dimensions, but its instruction names "acme\/embed-1"/
+      );
+      expect((await columnsOf(table('other_model'))).size).toBe(0);
+    }, 300_000);
+
+    it('stops before any row when another run labelled the column with another model first', async () => {
+      const planned = await plan('raced');
+      await load('raced', 'acme/embed-2', await plan('raced', { model: 'acme/embed-2' }));
+      expect(await labelOf(table('raced'))).toBe(LABEL_2);
+      await expect(load('raced', 'acme/embed-1', planned)).rejects.toThrow(
+        /another run changed it/
+      );
+      expect(await labelOf(table('raced'))).toBe(LABEL_2);
+      expect(await rowCount(table('raced'))).toBe(2);
+    }, 300_000);
+  });
+});

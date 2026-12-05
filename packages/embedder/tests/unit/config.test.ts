@@ -9,12 +9,16 @@ describe('provider: host config', () => {
     { provider: 'host', streams },
     { provider: 'host', streams, dimension: 1024 },
     { provider: 'host', streams, auth_env_vars: ['HOST_SOURCE_TOKEN'] },
+    { provider: 'host', streams, model: 'acme/embed-2' },
   ])('accepts %j', (config) => {
     expect(EmbedderConfigSchema.parse(config)).toEqual(config);
   });
 
   it.each([
-    ['model', 'acme-embed-1'],
+    ['model', ''],
+    ['model', 'x'.repeat(201)],
+    ['model', 'acme\nembed'],
+    ['model', 1],
     ['api_key', '$OPENAI_API_KEY'],
     ['region', 'us-east-1'],
     ['base_url', 'https://host.example'],
@@ -32,10 +36,14 @@ describe('provider: host config', () => {
   });
 
   it('says where a host model comes from', () => {
-    const result = EmbedderConfigSchema.safeParse({ provider: 'host', streams, model: 'x' });
+    const result = EmbedderConfigSchema.safeParse({
+      provider: 'host',
+      streams,
+      cost_budget_usd: 1,
+    });
     expect(result.error?.issues).toEqual([
       expect.objectContaining({
-        path: ['model'],
+        path: ['cost_budget_usd'],
         message: expect.stringContaining('the host application supplies the model'),
       }),
     ]);

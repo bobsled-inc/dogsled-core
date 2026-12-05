@@ -18,6 +18,7 @@ import { assertEmbedResult, type EmbedBatchResult } from './embed-result.js';
 import { prepareEmbeddingText, type HostTextRules, type TextTruncation } from './embedding-text.js';
 import { readMessages } from './read-messages.js';
 import { addRejections, describeRejections } from './rejections.js';
+import type { VectorColumns } from './vector-columns.js';
 
 import type { BatchMessage, JsonObject } from '@bobsled-inc/protocol';
 
@@ -33,6 +34,8 @@ export interface EnrichSchemaOptions {
   dimensions: number;
   provider: string;
   model: string;
+  /** With vector column instructions, each column's own model and length. */
+  vectorColumns?: Pick<VectorColumns, 'column'>;
 }
 
 export interface RunEmbedderOptions {
@@ -49,6 +52,8 @@ export interface RunEmbedderOptions {
   /** Set when a host supplies the model. */
   hostText?: HostTextRules;
   embedFn: (texts: string[]) => Promise<EmbedBatchResult>;
+  /** Set when the host gives vector column instructions: each column embeds with its own model. */
+  vectorColumns?: VectorColumns;
   tmpDir?: string;
   logOptions?: EmbedderLogOptions;
 }
@@ -78,6 +83,8 @@ interface StreamMetrics {
   embedding_records_processed: number;
   /** Set only when the provider can refuse single inputs. */
   embedding_inputs_rejected?: number;
+  /** Set only with vector column instructions. */
+  embedding_characters_sent?: number;
 }
 
 function createStreamMetrics(): StreamMetrics {
@@ -233,15 +240,16 @@ export function enrichSchema(message: SchemaMessage, options: EnrichSchemaOption
     }
 
     existingColumns.add(outputName);
+    const recorded = options.vectorColumns?.column(message.stream, outputName);
     const embeddedFrom: EmbeddedFromMetadata = {
       column: field.field,
-      provider: options.provider,
-      model: options.model,
+      provider: recorded?.provider ?? options.provider,
+      model: recorded?.model ?? options.model,
     };
     vectorColumns.push({
       name: outputName,
       type: 'vector',
-      dimension: options.dimensions,
+      dimension: recorded?.dimensions ?? options.dimensions,
       embedded_from: embeddedFrom,
     });
   }
@@ -261,6 +269,7 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
   const errorOutput = options.errorOutput ?? process.stderr;
   const logOptions = options.logOptions ?? {};
   const { model } = options.config;
+  const { vectorColumns } = options;
   const truncationLogKeys = new Set<string>();
   const rejectionsByStream = new Map<string, Map<string, number>>();
   const metricsByStream = new Map<string, StreamMetrics>();
@@ -285,12 +294,22 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
         ),
         logOptions
       );
-      const result = await options.embedFn(pendingTexts.map((entry) => entry.text));
-      noteEmbedding(activeStream, result, Date.now() - startedAt);
+      const texts = pendingTexts.map((entry) => entry.text);
+      const stream = activeStream;
+      const result = vectorColumns
+        ? await vectorColumns.embed(
+            stream,
+            texts,
+            pendingTexts.map((entry) => entry.outputName)
+          )
+        : await options.embedFn(texts);
+      noteEmbedding(stream, result, Date.now() - startedAt);
       assertEmbedResult(result, pendingTexts.length, {
-        stream: activeStream,
+        stream,
         model,
-        dimensions: options.dimensions,
+        dimensions: vectorColumns
+          ? pendingTexts.map((entry) => vectorColumns.column(stream, entry.outputName)!.dimensions)
+          : options.dimensions,
       });
 
       for (const [index, pendingText] of pendingTexts.entries()) {
@@ -321,6 +340,10 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
     metrics.embedding_api_calls += result.apiCalls ?? 1;
     metrics.embedding_tokens_processed += result.tokensUsed;
     metrics.embedding_duration_ms += durationMs;
+    if (result.charactersSent !== undefined) {
+      metrics.embedding_characters_sent =
+        (metrics.embedding_characters_sent ?? 0) + result.charactersSent;
+    }
     if (!result.rejections) return;
 
     let counts = rejectionsByStream.get(stream);
@@ -361,6 +384,7 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
           dimensions: options.dimensions,
           provider: options.config.provider,
           model: options.config.model,
+          ...(vectorColumns ? { vectorColumns } : {}),
         })
       );
       continue;
@@ -390,6 +414,7 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
         dimensions: options.dimensions,
         hostText: options.hostText,
         embedFn: options.embedFn,
+        ...(vectorColumns ? { vectorColumns } : {}),
         tmpDir: options.tmpDir,
         onTruncation: noteTruncation,
         onApiCall: (result, durationMs) => {
@@ -428,6 +453,13 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
         }
         if (text === null) {
           additions[outputName] = null;
+          continue;
+        }
+        const column = vectorColumns?.column(message.stream, outputName);
+        if (column && !column.usable) {
+          // A column whose model is not used this run gets no vector of another model.
+          additions[outputName] = null;
+          column.rowsWithoutVector += 1;
           continue;
         }
 
@@ -476,6 +508,9 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
       const { message, ...details } = describeRejections(stream, counts);
       writeStructuredLog(errorOutput, { ...buildWarnLogMessage(message), ...details }, logOptions);
     }
+  }
+  for (const report of vectorColumns?.reports() ?? []) {
+    writeStructuredLog(errorOutput, report, logOptions);
   }
   for (const [stream, metrics] of metricsByStream.entries()) {
     writeStructuredLog(

@@ -65,7 +65,10 @@ import type {
   SchemaMessage,
   LoadStrategy,
   SchemaBehavior,
+  VectorColumnPlan,
 } from '@bobsled-inc/protocol';
+import { VectorColumnGuard } from '../runtime/vector-columns/guard.js';
+import { readVectorPlanFile, vectorLabelStore } from './vector-labels.js';
 import {
   buildTempFileName,
   createLimiter,
@@ -96,6 +99,11 @@ export interface RunLoaderDependencies {
   staged?: StagedRunOptions;
   /** Free disk in a folder; tests replace it. */
   freeDiskBytes?: FreeDiskBytes;
+  /**
+   * The run's vector column plan (`--vector-plan`). Each vector column must then carry its
+   * planned model, and each column that takes vectors gets its label before any row loads.
+   */
+  vectorPlan?: VectorColumnPlan;
 }
 
 export interface PublishedFile {
@@ -155,6 +163,9 @@ export async function runDatabaseLoader(
   const stdout = dependencies.stdout ?? process.stdout;
   const stderr = dependencies.stderr ?? process.stderr;
   const logger = createLogger(stderr, rawConfig.logFormat);
+  if (dependencies.vectorPlan && dependencies.staged) {
+    throw new CommandError('Vector column labels do not support staged mode.', 2);
+  }
   let staged = dependencies.staged;
   if (staged) {
     assertStagedDestination(rawConfig.dest);
@@ -166,7 +177,6 @@ export async function runDatabaseLoader(
     }
     staged = { ...staged, dir: await openStagedFolder(staged.dir) };
   }
-
   const providedTempRoot = dependencies.tempRootDir ? path.resolve(dependencies.tempRootDir) : null;
 
   if (providedTempRoot) {
@@ -184,6 +194,10 @@ export async function runDatabaseLoader(
       logger,
       queryTag: dependencies.queryTag,
     }));
+
+  const vectorGuard = dependencies.vectorPlan
+    ? new VectorColumnGuard(dependencies.vectorPlan, vectorLabelStore(rawConfig, destination))
+    : undefined;
 
   const bufferRootDir = path.join(ownedTempDir, 'buffer');
   const normalizedBatchRootDir = path.join(ownedTempDir, 'normalized-batch');
@@ -695,6 +709,7 @@ export async function runDatabaseLoader(
           streamStrategies.set(safeStream, message.load_strategy);
           sourceStreams.set(safeStream, message.stream);
           try {
+            vectorGuard?.checkSchema(safeStream, message.schema.columns);
             await destination.ensureTable(targetSchema, safeStream, message.schema.columns, {
               ...buildEnsureTableOptions(
                 message,
@@ -706,6 +721,7 @@ export async function runDatabaseLoader(
               ),
               ...(isStagedStream(safeStream) ? { staged: true } : {}),
             });
+            await vectorGuard?.labelColumns(targetSchema, safeStream);
             await stagedTables?.prepare(
               targetSchema,
               safeStream,
@@ -890,6 +906,10 @@ export function registerRunCommand(program: Command, runHandler: RunHandler = ru
     )
   )
     .option('--dry-run', 'Read protocol and print strategy table without loading')
+    .option(
+      '--vector-plan <path>',
+      'Vector column plan from `load vector-labels`: check each vector column against it and label the columns that take vectors (snowflake, bigquery, postgres)'
+    )
     .action(async (options, command: Command) => {
       try {
         const namedTarget = options.loadFile || options.loadIntegration;
@@ -907,7 +927,15 @@ export function registerRunCommand(program: Command, runHandler: RunHandler = ru
 
         const config = targetConfig ?? (await resolveRunConfig(runOptions));
         const staged = resolveStagedRunOptions(options);
-        await runHandler(config, { queryTag: options.queryTag, ...(staged ? { staged } : {}) });
+        const vectorPlan =
+          options.vectorPlan === undefined
+            ? undefined
+            : await readVectorPlanFile(String(options.vectorPlan));
+        await runHandler(config, {
+          queryTag: options.queryTag,
+          ...(staged ? { staged } : {}),
+          ...(vectorPlan ? { vectorPlan } : {}),
+        });
       } catch (error) {
         handleRunError(error, options.logFormat === 'json' ? 'json' : 'text');
       }

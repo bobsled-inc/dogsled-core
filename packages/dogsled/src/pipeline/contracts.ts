@@ -1,10 +1,11 @@
 import { z } from 'zod';
 
 import { ExtractorStateSchema } from '@bobsled-inc/extractor';
-import type { SerializedErrorCause } from '@bobsled-inc/protocol';
+import type { SerializedErrorCause, VectorColumnReport } from '@bobsled-inc/protocol';
 import { buildPipelineSummaryMessage, type PipelineSummary } from '../commands/pipeline-summary.js';
 
 import type { PipelineExecutionStage } from '../commands/pipeline.js';
+import type { VectorColumnsOptions } from '../commands/pipeline-vector-columns.js';
 import type { ResolvedPipeline } from '../runner/config/loader.js';
 import type { DogsledConfig } from '../runner/config/schema.js';
 import type { SpawnFunction } from '../runtime/process.js';
@@ -141,6 +142,14 @@ export interface RunProjectPipelineOptions {
    * before returning. Supported destinations: `STAGED_DESTINATION_TYPES`.
    */
   staged?: RunProjectPipelineStagedOptions;
+  /**
+   * The exact model and vector length of each vector column, from the host. Never read from
+   * project files. Each vector column of a `provider: host` embed block then embeds with its
+   * instructed model, carries a label that names it, and gets null vectors rather than vectors
+   * of another model. Needs one Snowflake, BigQuery or Postgres destination and no staged mode.
+   * Without it, a run behaves as before. See docs/reference/vector-column-labels.md.
+   */
+  vectorColumns?: VectorColumnsOptions;
 }
 
 export interface RunProjectPipelineDependencies {
@@ -186,6 +195,8 @@ export interface RunProjectPipelineResult {
   state?: PipelineExecutionState;
   /** What a staged run that succeeded left in staging. Publish or discard it exactly once. */
   staged?: StagedPipelineRun;
+  /** One report per vector column, set only for a run with `vectorColumns`. */
+  vectorColumns?: VectorColumnReport[];
 }
 
 export function emptyPipelineRunMetrics(): PipelineRunMetrics {

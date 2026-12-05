@@ -253,6 +253,8 @@ export interface MetricMessage {
     embedding_duration_ms?: number;
     embedding_records_processed?: number;
     embedding_inputs_rejected?: number;
+    /** Characters of the texts sent to the embedding model. Set only with vector column instructions. */
+    embedding_characters_sent?: number;
     // Document-extraction metrics. Emitted by
     // `extractDocumentResource` for `<resource>__documents`/`__chunks`/
     // `__parse_errors` accounting, per the Document Stream Schema Contract.

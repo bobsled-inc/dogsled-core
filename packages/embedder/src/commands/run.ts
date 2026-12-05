@@ -19,6 +19,8 @@ import {
   EXIT_VALIDATION,
   parseEnvPlaceholder,
   validateModelProviderConfig,
+  VectorColumnPlanSchema,
+  type VectorColumnPlan,
 } from '@bobsled-inc/protocol';
 
 import { EmbedderConfigSchema } from '../config.js';
@@ -29,6 +31,8 @@ import {
   type EmbedderLogOptions,
 } from '../runtime/processor.js';
 import { prepareHostStage, stubStage, type EmbedStage } from './host-stage.js';
+import { prepareVectorStage } from './vector-stage.js';
+import type { VectorColumns } from '../runtime/vector-columns.js';
 import type { EmbedderConfig, ProviderEmbedConfig } from '../config.js';
 
 export interface BuildConfigInputOptions {
@@ -44,6 +48,11 @@ export interface RunEmbedCommandDependencies {
   logOptions?: EmbedderLogOptions;
   /** Client settings for a `provider: host` stage. */
   hostEmbedding?: Omit<HostEmbeddingOptions, 'url' | 'token'>;
+  /**
+   * Each vector column's model, from the host's vector column instructions. Only a `provider: host`
+   * stage takes it; without it, every column takes the host's model, as before.
+   */
+  vectorPlan?: VectorColumnPlan;
 }
 
 interface CliOutputFlags {
@@ -263,9 +272,18 @@ export async function runEmbedCommand(
   dependencies: RunEmbedCommandDependencies = {}
 ): Promise<void> {
   const env = dependencies.env ?? process.env;
-  const { provider, model, ...stage } =
+  const { vectorPlan } = dependencies;
+  if (vectorPlan && (config.provider !== 'host' || env['DOGSLED_EMBED_STUB'] === '1')) {
+    throw new CommandError(
+      'Vector column instructions need embedding provider "host" and a host endpoint.',
+      EXIT_VALIDATION
+    );
+  }
+  const { provider, model, ...stage }: EmbedStage & { vectorColumns?: VectorColumns } =
     config.provider === 'host'
-      ? await prepareHostStage(config, env, dependencies.hostEmbedding)
+      ? vectorPlan
+        ? await prepareVectorStage(config, vectorPlan, env, dependencies.hostEmbedding)
+        : await prepareHostStage(config, env, dependencies.hostEmbedding)
       : await prepareProviderStage(config, env);
 
   await runEmbedder({
@@ -294,6 +312,22 @@ export function takeRunEnv(
   return env;
 }
 
+/** Read the vector column plan a pipeline run wrote for this stage. */
+export function readVectorPlan(planPath: string): VectorColumnPlan {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(planPath, 'utf8'));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new CommandError(`Unable to read the vector column plan: ${message}`, EXIT_VALIDATION);
+  }
+  const result = VectorColumnPlanSchema.safeParse(parsed);
+  if (!result.success) {
+    throw new CommandError('The vector column plan is not valid.', EXIT_VALIDATION);
+  }
+  return result.data;
+}
+
 export function registerRunCommand(program: Command, run = runEmbedCommand): void {
   program
     .command('run')
@@ -304,6 +338,10 @@ export function registerRunCommand(program: Command, run = runEmbedCommand): voi
     .option('-v, --verbose', 'Verbose output')
     .option('-q, --quiet', 'Suppress non-error output')
     .option('--log-format <format>', 'Control log format: json or pretty')
+    .option(
+      '--vector-plan <path>',
+      'Vector column plan from a pipeline run with vector column instructions (provider host only)'
+    )
     .action(
       async (opts: {
         config?: string;
@@ -312,6 +350,7 @@ export function registerRunCommand(program: Command, run = runEmbedCommand): voi
         verbose?: boolean;
         quiet?: boolean;
         logFormat?: string;
+        vectorPlan?: string;
       }) => {
         const config = buildEmbedderConfigInput({
           configPath: opts.config,
@@ -320,6 +359,7 @@ export function registerRunCommand(program: Command, run = runEmbedCommand): voi
         await run(config, {
           env: takeRunEnv(config),
           logOptions: resolveEmbedderLogOptions(opts),
+          ...(opts.vectorPlan === undefined ? {} : { vectorPlan: readVectorPlan(opts.vectorPlan) }),
         });
       }
     );

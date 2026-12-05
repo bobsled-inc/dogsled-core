@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { STAGING_DEADLINE, STAGING_DISK_FULL } from '@bobsled-inc/loader';
 import {
   PIPELINE_SUMMARY_VERSION,
+  VECTOR_COLUMN_EVENT,
   isObject,
   isSkippedReason,
   parseStderrMessage,
@@ -14,6 +15,7 @@ import type {
   PipelineSummaryMessage,
   SerializedErrorCause,
   SkippedReason,
+  VectorColumnReport,
 } from '@bobsled-inc/protocol';
 
 export interface StreamSummary {
@@ -48,6 +50,8 @@ export interface PipelineSummary {
   startTime: number;
   /** Set when a staged load stopped for disk or time before it published anything. */
   stop?: PipelineStop;
+  /** One report per vector column, from a run with vector column instructions. */
+  vectorColumns?: VectorColumnReport[];
 }
 
 function mergeStreamError(existingError?: string, nextError?: string): string | undefined {
@@ -133,6 +137,12 @@ function parseStderrLine(summary: PipelineSummary, line: string, loaderRowRegex:
         const errorCode = message.attributes?.['error_code'];
         if (typeof errorCode === 'string') stream.error_code ??= errorCode;
       }
+    }
+
+    if (message?.type === 'LOG' && message.event === VECTOR_COLUMN_EVENT && message.attributes) {
+      (summary.vectorColumns ??= []).push(
+        structuredClone(message.attributes) as unknown as VectorColumnReport
+      );
     }
 
     if (message?.type === 'LOG' && message.event === 'progress.resource_error') {

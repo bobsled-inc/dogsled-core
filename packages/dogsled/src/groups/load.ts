@@ -10,6 +10,10 @@ const LOAD_COMMANDS = [
   ['assert', 'Run SQL assertions against a DuckDB or BigQuery destination'],
   ['check', 'Validate destination connectivity and permissions'],
   ['query', 'Run a SQL query against a DuckDB or BigQuery database and print results'],
+  [
+    'vector-labels',
+    'Read the labels of the vector columns a run embeds and print which take vectors (snowflake, bigquery, postgres)',
+  ],
 ] as const;
 
 export const LOAD_SUBCOMMANDS = LOAD_COMMANDS.map(([name]) => name);
