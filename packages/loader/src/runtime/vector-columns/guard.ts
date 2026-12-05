@@ -7,6 +7,7 @@ import {
 } from '@bobsled-inc/protocol';
 
 import { columnKey, setLoadDescription, type VectorLabelStore } from './labels.js';
+import { hasText } from './plan.js';
 
 /**
  * Hold a run's vector columns to its plan. Before a table changes, each vector column in the
@@ -93,6 +94,14 @@ export class VectorColumnGuard {
             `Vector column "${entry.column}" of table "${table}" is now labelled with model ` +
               `"${label.model}", not "${entry.model}": another run changed it. Nothing was ` +
               'loaded; run the pipeline again.',
+            1
+          );
+        }
+        if (hasText(found.comment)) {
+          throw new CommandError(
+            `Vector column "${entry.column}" of table "${table}" now has a comment that Dogsled ` +
+              "didn't write, which a label would overwrite. Nothing was loaded; run the " +
+              'pipeline again.',
             1
           );
         }

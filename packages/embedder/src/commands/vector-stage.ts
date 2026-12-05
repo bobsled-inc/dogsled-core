@@ -79,7 +79,7 @@ function planEntries(
 
 function nullReasonOf(entry: VectorColumnPlanEntry): VectorColumnNullReason | null {
   if (entry.label === 'mismatch') return 'model_mismatch';
-  if (entry.label === 'missing') return 'label_missing';
+  if (entry.label === 'missing') return entry.foreignComment ? 'foreign_comment' : 'label_missing';
   return null;
 }
 
@@ -101,6 +101,11 @@ function describe(report: VectorColumnReport): string {
       return (
         `${where} has no Dogsled label, so ${report.rowsWithoutVector} rows have null vectors. ` +
         'Adopt it to label it with the instructed model'
+      );
+    case 'foreign_comment':
+      return (
+        `${where} has a comment that Dogsled didn't write, so ${report.rowsWithoutVector} rows ` +
+        'have null vectors. Dogsled never overwrites that comment with a label'
       );
     case 'model_unavailable':
       return (

@@ -205,6 +205,19 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       (await store.readColumns(schema, [name])).get(name) ?? new Map();
     const labelOf = async (name: string) =>
       (await columnsOf(name)).get('body_embedding')?.comment ?? null;
+    const commentOn = async (name: string, text: string) => {
+      const column =
+        config.dest === 'bigquery'
+          ? '`body_embedding`'
+          : config.dest === 'snowflake'
+            ? '"BODY_EMBEDDING"'
+            : '"body_embedding"';
+      await sql(
+        config.dest === 'bigquery'
+          ? `ALTER TABLE ${quoteTable(name)} ALTER COLUMN ${column} SET OPTIONS (description = "${text}")`
+          : `COMMENT ON COLUMN ${quoteTable(name)}.${column} IS '${text}'`
+      );
+    };
     const rowCount = async (name: string) => {
       const rows = await sql(`SELECT COUNT(*) AS n FROM ${quoteTable(name)}`);
       return Number(Object.values(rows[0] ?? {})[0]);
@@ -240,6 +253,7 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
           label: 'written',
           foundLabel: null,
           requestedModel: null,
+          foreignComment: false,
           columnDimensions: null,
         },
       ]);
@@ -313,6 +327,16 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       await load('legacy_long', 'acme/embed-1', missing, { dimension: 4 });
       expect(await labelOf(table('legacy_long'))).toBeNull();
       expect(await rowCount(table('legacy_long'))).toBe(4);
+    }, 300_000);
+
+    it('never adopts a column whose comment it did not write, and loads its text', async () => {
+      await load('commented', 'acme/old');
+      await commentOn(table('commented'), 'Vectors from the old search index');
+      const planned = await plan('commented', { adopt: true });
+      expect(planned.columns[0]).toMatchObject({ label: 'missing', foreignComment: true });
+      await load('commented', 'acme/embed-1', planned);
+      expect(await labelOf(table('commented'))).toBe('Vectors from the old search index');
+      expect(await rowCount(table('commented'))).toBe(4);
     }, 300_000);
 
     it('refuses a SCHEMA whose model differs from the plan, before the table changes', async () => {

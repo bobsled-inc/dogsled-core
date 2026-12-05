@@ -23,7 +23,8 @@ import {
  * - no such column: `written`, the run creates and labels it;
  * - a label with the instructed model and length: `matched`;
  * - a label with another model or length: `mismatch`, no vectors;
- * - no Dogsled label: `missing`, no vectors, unless the instruction adopts it: `adopted`.
+ * - no Dogsled label: `missing`, no vectors, unless the instruction adopts it: `adopted`. A
+ *   column whose comment is other text stays `missing`, since a label would overwrite it.
  *
  * A column that takes no vectors keeps its length: the label's, or the one the warehouse
  * reported.
@@ -50,13 +51,14 @@ export function decideVectorColumns(
     const found = existing.get(table)?.get(columnKey(dialect, column));
     const label = found ? parseVectorColumnLabel(found.comment) : null;
     const same = label !== null && label.model === model && label.dimensions === dimensions;
+    const foreignComment = found !== undefined && label === null && hasText(found.comment);
     const state: VectorColumnLabelState = !found
       ? 'written'
       : same
         ? 'matched'
         : label
           ? 'mismatch'
-          : instruction.adopt
+          : instruction.adopt && !foreignComment
             ? 'adopted'
             : 'missing';
     return {
@@ -68,6 +70,7 @@ export function decideVectorColumns(
       dimensions,
       label: state,
       foundLabel: label && !same ? label : null,
+      foreignComment,
       requestedModel:
         request.requestedModel !== null && request.requestedModel !== model
           ? request.requestedModel
@@ -78,6 +81,11 @@ export function decideVectorColumns(
     };
   });
   return VectorColumnPlanSchema.parse({ formatVersion: VECTOR_COLUMN_FORMAT, columns });
+}
+
+/** Whether a comment holds text: an empty or blank comment holds nothing to keep. */
+export function hasText(comment: string | null): boolean {
+  return comment !== null && comment.trim() !== '';
 }
 
 /** Read the labels of the run's tables in one query, then decide. Reads only. */

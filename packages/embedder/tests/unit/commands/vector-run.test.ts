@@ -100,6 +100,7 @@ function entry(
     label: 'written',
     foundLabel: null,
     requestedModel: null,
+    foreignComment: false,
     columnDimensions: null,
     ...overrides,
   };
@@ -268,6 +269,26 @@ describe('vector column instructions in the embed stage', () => {
         rowsWithoutVector: 2,
       }),
     ]);
+  });
+
+  it('reports a column whose comment Dogsled did not write, and sends nothing for it', async () => {
+    const { output, host, reports, logs } = await run(
+      [schema, record(1, 'hello')],
+      planOf(entry('body_embedding', { label: 'missing', foreignComment: true }))
+    );
+    expect(host.requests.filter((r) => r.inputs.length > 0)).toEqual([]);
+    expect(rows(output).map((row) => row['body_embedding'])).toEqual([null]);
+    expect(reports).toEqual([
+      expect.objectContaining({
+        level: 'warn',
+        label: 'missing',
+        nullReason: 'foreign_comment',
+        rowsWithoutVector: 1,
+      }),
+    ]);
+    expect(logs.find((log) => log['event'] === 'embedding.vector_column')?.['message']).toContain(
+      "has a comment that Dogsled didn't write"
+    );
   });
 
   it('writes nulls for a column whose model the host refuses, and embeds the others', async () => {

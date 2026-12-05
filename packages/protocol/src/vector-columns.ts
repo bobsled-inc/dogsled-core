@@ -46,8 +46,11 @@ export function parseVectorColumnLabel(
  * - `written`: no such column; the run creates it and labels it.
  * - `matched`: the column's label names the instructed model and length.
  * - `mismatch`: the label names another model or length; the run writes no vectors into it.
- * - `missing`: the column has no Dogsled label; the run writes no vectors into it.
- * - `adopted`: the column had no Dogsled label, and the instruction said to adopt it.
+ * - `missing`: the column has no Dogsled label; the run writes no vectors into it. A column
+ *   whose comment is text Dogsled didn't write stays `missing` even when the instruction
+ *   adopts it: Dogsled never overwrites that text.
+ * - `adopted`: the column had no Dogsled label and no other comment, and the instruction said
+ *   to adopt it.
  */
 export const VECTOR_COLUMN_LABEL_STATES = [
   'written',
@@ -64,6 +67,7 @@ export const VECTOR_COLUMN_NULL_REASONS = [
   'label_missing',
   'model_unavailable',
   'dimensions_mismatch',
+  'foreign_comment',
 ] as const;
 export type VectorColumnNullReason = (typeof VECTOR_COLUMN_NULL_REASONS)[number];
 
@@ -109,6 +113,8 @@ export const VectorColumnPlanEntrySchema = z
       .object({ model: ModelIdSchema, dimensions: DimensionsSchema })
       .strict()
       .nullable(),
+    /** The column has a comment that is no Dogsled label, which Dogsled never overwrites. */
+    foreignComment: z.boolean(),
     /** The embed block's `model`, when it differs from the instructed one. */
     requestedModel: ModelIdSchema.nullable(),
     /**

@@ -271,6 +271,7 @@ describe('decideVectorColumns', () => {
       label: 'written',
       foundLabel: null,
       requestedModel: null,
+      foreignComment: false,
       columnDimensions: null,
     });
   });
@@ -302,6 +303,35 @@ describe('decideVectorColumns', () => {
     // Adopting never overrides another model's label.
     const other = formatVectorColumnLabel({ model: 'acme/old', dimensions: 3 });
     expect(decide(tableWith(other), adopt).label).toBe('mismatch');
+  });
+
+  it('never adopts a column whose comment is text Dogsled did not write', () => {
+    const adopt = {
+      instructions: [
+        {
+          table: 'docs',
+          column: 'body_embedding',
+          model: 'acme/embed-1',
+          dimensions: 3,
+          adopt: true,
+        },
+      ],
+    };
+    expect(decide(tableWith('notes written by people'), adopt)).toMatchObject({
+      label: 'missing',
+      foreignComment: true,
+    });
+    expect(decide(tableWith('notes written by people'))).toMatchObject({
+      label: 'missing',
+      foreignComment: true,
+    });
+    expect(decide(tableWith('  '), adopt)).toMatchObject({
+      label: 'adopted',
+      foreignComment: false,
+    });
+    expect(decide(tableWith(null))).toMatchObject({ label: 'missing', foreignComment: false });
+    expect(decide(tableWith(LABEL_1)).foreignComment).toBe(false);
+    expect(decide(new Map()).foreignComment).toBe(false);
   });
 
   it('reports the embed block model when it differs from the instruction', () => {
@@ -393,6 +423,7 @@ const planEntry = (overrides: Partial<VectorColumnPlanEntry> = {}): VectorColumn
   label: 'written',
   foundLabel: null,
   requestedModel: null,
+  foreignComment: false,
   columnDimensions: null,
   ...overrides,
 });
@@ -471,6 +502,20 @@ describe('VectorColumnGuard', () => {
     });
     expect(writeLabel).not.toHaveBeenCalled();
   });
+
+  it.each(['written', 'adopted', 'matched'] as const)(
+    'never overwrites a comment that appeared on a %s column, and stops before any row',
+    async (label) => {
+      const { store, writeLabel } = storeWith('notes written by people');
+      await expect(
+        new VectorColumnGuard(planOf(planEntry({ label })), store).labelColumns('analytics', 'docs')
+      ).rejects.toMatchObject({
+        exitCode: 1,
+        message: expect.stringContaining("comment that Dogsled didn't write"),
+      });
+      expect(writeLabel).not.toHaveBeenCalled();
+    }
+  );
 
   it('refuses a SCHEMA that differs from the plan, or a vector column without an instruction', () => {
     const { store } = storeWith(null);

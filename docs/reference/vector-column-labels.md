@@ -36,13 +36,13 @@ embed block, also when the run loads only some of its resources. A column of a s
 the run doesn't load is reported with zero rows.
 An instruction takes the following fields:
 
-| Field        | Description                                                                                                                            |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `table`      | The table, as the loader names it: the pipeline's `table_prefix` and the stream, or the stream's table override.                       |
-| `column`     | The vector column, such as `text_embedding`.                                                                                           |
-| `model`      | The exact model to embed with: 1 to 200 printable ASCII characters.                                                                    |
-| `dimensions` | The vector length of that model: 1 to 16384.                                                                                           |
-| `adopt`      | Optional. `true` labels a column that has no Dogsled label with this model, and embeds into it. See [Adopt a column](#adopt-a-column). |
+| Field        | Description                                                                                                                      |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `table`      | The table, as the loader names it: the pipeline's `table_prefix` and the stream, or the stream's table override.                 |
+| `column`     | The vector column, such as `text_embedding`.                                                                                     |
+| `model`      | The exact model to embed with: 1 to 200 printable ASCII characters.                                                              |
+| `dimensions` | The vector length of that model: 1 to 16384.                                                                                     |
+| `adopt`      | Optional. `true` labels a column that has no comment with this model, and embeds into it. See [Adopt a column](#adopt-a-column). |
 
 For any other field, a value that breaks these rules, or two instructions for the same
 column, `runProjectPipeline` throws an error with exit code 2 before it starts anything.
@@ -99,7 +99,7 @@ Each column gets one of the following label states:
 | `matched`   | Has a label with the instructed model and length.    | The instructed model.                    |
 | `mismatch`  | Has a label with another model or length.            | None. Rows get null vectors, text loads. |
 | `missing`   | Has no Dogsled label.                                | None. Rows get null vectors, text loads. |
-| `adopted`   | Had no Dogsled label, and the instruction adopts it. | The instructed model. The run labels it. |
+| `adopted`   | Had no comment, and the instruction adopts it.       | The instructed model. The run labels it. |
 
 A column in the `mismatch` or `missing` state keeps its type and length: the load writes
 null vectors into it and doesn't change the table for it.
@@ -112,8 +112,12 @@ or table.
 
 A vector column that a run without instructions loaded has no label, and the vectors in it
 can be of any model. Set `adopt: true` only when the instruction's model made every vector
-in the column: Dogsled can't check it. Adopting replaces any comment the column had, and
-never replaces another Dogsled label.
+in the column: Dogsled can't check it.
+
+Dogsled never overwrites a comment it didn't write. A column whose comment or description is
+other text stays `missing`, also with `adopt: true`, and the run reports the null reason
+`foreign_comment`. Its rows get null vectors, and their text loads. To adopt such a column,
+clear its comment first. A blank comment counts as no comment.
 
 ### Full refresh
 
@@ -177,9 +181,10 @@ each column, when the run had the option. Every attribute is always present:
 | Null reason           | Meaning                                                                                                   |
 | --------------------- | --------------------------------------------------------------------------------------------------------- |
 | `model_mismatch`      | The column's label names another model or length.                                                         |
-| `label_missing`       | The column has no Dogsled label, and the instruction doesn't adopt it.                                    |
+| `label_missing`       | The column has no comment, and the instruction doesn't adopt it.                                          |
 | `model_unavailable`   | The host couldn't embed with the instructed model, before or during the run. The run used no other model. |
 | `dimensions_mismatch` | The host's vectors for the instructed model have another length than the instruction.                     |
+| `foreign_comment`     | The column has a comment that Dogsled didn't write, so it takes no vectors, with or without `adopt`.      |
 
 A run with instructions also counts `embedding_characters_sent` in its `METRIC` messages:
 the characters of every text that it sent.

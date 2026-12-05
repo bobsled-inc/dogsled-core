@@ -44,6 +44,7 @@ const PLAN = {
       label: 'written',
       foundLabel: null,
       requestedModel: 'acme/embed-2',
+      foreignComment: false,
       columnDimensions: null,
     },
   ],

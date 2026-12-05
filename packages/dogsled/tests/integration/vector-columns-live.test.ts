@@ -56,6 +56,8 @@ interface Warehouse {
   hasVector(column: string): string;
   /** SQL that selects a column's comment or description as `label`. */
   labelOf(table: string, column: string): string;
+  /** SQL that sets a column's comment or description to `text`. */
+  commentOn(table: string, column: string, text: string): string;
   connect(): Promise<{ query: Query; close(): Promise<void> }>;
 }
 
@@ -83,6 +85,8 @@ function postgres(): Warehouse | undefined {
     labelOf: (table, column) =>
       `SELECT col_description(a.attrelid, a.attnum) AS label FROM pg_attribute a ` +
       `WHERE a.attrelid = '"${schema}"."${table}"'::regclass AND a.attname = '${column}'`,
+    commentOn: (table, column, text) =>
+      `COMMENT ON COLUMN "${schema}"."${table}"."${column}" IS '${text}'`,
     async connect() {
       const { Client } = loaderRequire('pg') as {
         Client: new (url: string) => {
@@ -130,6 +134,8 @@ function snowflake(): Warehouse | undefined {
     labelOf: (table, column) =>
       `SELECT COMMENT AS "label" FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '${schema.toUpperCase()}' ` +
       `AND TABLE_NAME = '${table.toUpperCase()}' AND COLUMN_NAME = '${column.toUpperCase()}'`,
+    commentOn: (table, column, text) =>
+      `COMMENT ON COLUMN "${schema.toUpperCase()}"."${table.toUpperCase()}"."${column.toUpperCase()}" IS '${text}'`,
     async connect() {
       const sdk = loaderRequire('snowflake-sdk') as {
         configure(options: Record<string, unknown>): void;
@@ -199,6 +205,8 @@ function bigquery(): Warehouse | undefined {
     labelOf: (table, column) =>
       `SELECT description AS label FROM \`${get('PROJECT')}\`.\`${dataset}\`.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS ` +
       `WHERE table_name = '${table}' AND field_path = '${column}'`,
+    commentOn: (table, column, text) =>
+      `ALTER TABLE \`${get('PROJECT')}\`.\`${dataset}\`.\`${table}\` ALTER COLUMN \`${column}\` SET OPTIONS (description = "${text}")`,
     async connect() {
       const { BigQuery } = loaderRequire('@google-cloud/bigquery') as {
         BigQuery: new (options: Record<string, unknown>) => {
@@ -386,7 +394,7 @@ ${model ? `      model: ${model}\n` : ''}      streams:
     }, 120_000);
 
     afterAll(async () => {
-      for (const tablePrefix of [`${prefix}_plain_`, `${prefix}_`]) {
+      for (const tablePrefix of [`${prefix}_plain_`, `${prefix}_`, `${prefix}_noted_`]) {
         for (const suffix of ['chunks', 'documents', 'parse_errors', 'acl']) {
           await db
             ?.query(`DROP TABLE IF EXISTS ${warehouse.ref(`${tablePrefix}docs__${suffix}`)}`)
@@ -534,6 +542,27 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       expect(loaded.embedded).toBe(loaded.texts);
       const again = await run(plain, instruct(plainTable));
       expect(again.vectorColumns).toEqual([expect.objectContaining({ label: 'matched' })]);
+    }, 300_000);
+
+    it('adopting never overwrites a comment people wrote; the column is reported', async () => {
+      const noted = `${prefix}_noted_`;
+      const notedTable = `${noted}docs__chunks`;
+      await run(noted);
+      await db.query(warehouse.commentOn(notedTable, 'text_embedding', 'Written by the data team'));
+      const result = await run(noted, instruct(notedTable, 'acme/embed-1', { adopt: true }));
+      expect(result.vectorColumns).toEqual([
+        expect.objectContaining({
+          table: notedTable,
+          label: 'missing',
+          nullReason: 'foreign_comment',
+          rowsEmbedded: 0,
+        }),
+      ]);
+      expect(host.requests).toEqual([]);
+      expect(await labelOf(notedTable)).toBe('Written by the data team');
+      const loaded = await counts(notedTable);
+      expect(loaded.texts).toBeGreaterThan(0);
+      expect(loaded.embedded).toBe(0);
     }, 300_000);
   });
 });
