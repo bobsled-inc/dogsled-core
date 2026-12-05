@@ -16,6 +16,7 @@ vi.mock('../../../src/runtime/workspace.js', () => ({
 
 import {
   buildVectorRequest,
+  planRunVectorColumns,
   validateVectorColumnsOptions,
   type VectorColumnsOptions,
 } from '../../../src/commands/pipeline-vector-columns.js';
@@ -390,6 +391,27 @@ describe('a run with vector column instructions', () => {
       { stream: 'docs__chunks', column: 'text_embedding', sourceColumn: 'text' },
       { stream: 'docs__documents', column: 'document_id_embedding', sourceColumn: 'document_id' },
     ]);
+  });
+
+  it('refuses to plan without the streams that the run loads', async () => {
+    const spawn = vi.fn();
+    await expect(
+      planRunVectorColumns({
+        embed: { provider: 'host', streams: { docs__chunks: [{ field: 'text' }] } } as never,
+        options: LABELS,
+        streams: undefined,
+        loadArgs: ['run'],
+        loadEnv: {},
+        folder: os.tmpdir(),
+        metaUrl: import.meta.url,
+        cwd: os.tmpdir(),
+        dependencies: { spawn } as never,
+      })
+    ).rejects.toMatchObject({
+      exitCode: 2,
+      message: 'Vector column instructions need the streams that the run loads. Nothing was run.',
+    });
+    expect(spawn).not.toHaveBeenCalled();
   });
 
   it('treats a destinations list of one like a destination', async () => {

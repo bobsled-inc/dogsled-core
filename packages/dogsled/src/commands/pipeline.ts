@@ -377,7 +377,7 @@ async function runSingleDestPipeline(
       const plan = (vectorPlan = await planRunVectorColumns({
         embed: embedConfig,
         options: options.vectorColumns!,
-        ...(options.vectorStreams ? { streams: new Set(options.vectorStreams) } : {}),
+        streams: options.vectorStreams && new Set(options.vectorStreams),
         loadArgs,
         loadEnv,
         folder: preparedEmbed.tmpDir,

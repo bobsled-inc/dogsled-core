@@ -137,8 +137,11 @@ export function buildVectorRequest(
 export interface PlanVectorColumnsInput {
   embed: EmbedConfig;
   options: VectorColumnsOptions;
-  /** The streams the run loads; see `runVectorStreams`. */
-  streams?: ReadonlySet<string>;
+  /**
+   * The streams the run loads, from `selectedResourceStreams` through `prepareVectorColumns`.
+   * Without them the plan is refused rather than made for every embedded stream.
+   */
+  streams: ReadonlySet<string> | undefined;
   /** The run's `load run` arguments; the lookup takes the same destination options. */
   loadArgs: readonly string[];
   loadEnv: NodeJS.ProcessEnv;
@@ -160,6 +163,12 @@ export interface PlanVectorColumnsInput {
 export async function planRunVectorColumns(
   input: PlanVectorColumnsInput
 ): Promise<VectorColumnPlan> {
+  if (!input.streams) {
+    throw new CommandError(
+      'Vector column instructions need the streams that the run loads. Nothing was run.',
+      2
+    );
+  }
   const requestPath = path.join(input.folder, 'vector-request.json');
   fs.writeFileSync(
     requestPath,
