@@ -99,7 +99,7 @@ function describe(report: VectorColumnReport): string {
     case 'label_missing':
       return (
         `${where} has no Dogsled label, so ${report.rowsWithoutVector} rows have null vectors. ` +
-        'Adopt it to label it with the instructed model'
+        'Adopt it to label it with the instructed model, only if that model made every vector in it'
       );
     case 'foreign_comment':
       return (

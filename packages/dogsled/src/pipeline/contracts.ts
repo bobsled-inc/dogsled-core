@@ -146,8 +146,10 @@ export interface RunProjectPipelineOptions {
    * The exact model and vector length of each vector column, from the host. Never read from
    * project files. Each vector column of a `provider: host` embed block then embeds with its
    * instructed model, carries a label that names it, and gets null vectors rather than vectors
-   * of another model. Needs one Snowflake, BigQuery or Postgres destination and no staged mode.
-   * Without it, a run behaves as before. See docs/reference/vector-column-labels.md.
+   * of another model. The label holds only when every writer to the table is a run with this
+   * option, one at a time; see "What a label can't guarantee" in
+   * docs/reference/vector-column-labels.md. Needs one Snowflake, BigQuery or Postgres
+   * destination and no staged mode. Without it, a run behaves as before.
    */
   vectorColumns?: VectorColumnsOptions;
 }

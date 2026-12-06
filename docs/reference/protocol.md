@@ -211,7 +211,10 @@ same information in a form for people.
 `LOG` carries a `level` (`debug`, `info`, `warn`, or `error`), a `message`, and a `time`.
 It can also carry an `event` name with `attributes` for programs. The extractor reports
 its progress as `LOG` messages whose `event` starts with `progress.`, such as
-`progress.resource_start` and `progress.run_complete`.
+`progress.resource_start` and `progress.run_complete`. In a run with vector column
+instructions, the embed stage logs one `embedding.vector_column` event for each column, and
+the loader logs `embedding.vector_column_prepared` once it has prepared a column's table and
+checked its label. See [Vector column labels](vector-column-labels.md#reports).
 
 ### The `METRIC` message
 

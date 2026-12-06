@@ -143,7 +143,7 @@ export function registerVectorLabelsCommand(program: Command): void {
     program
       .command('vector-labels')
       .description(
-        'Read the labels of the vector columns a run embeds and print which take vectors (snowflake, bigquery, postgres)'
+        'Internal step of a pipeline run with vector column instructions: read the labels of its vector columns and print which take vectors (snowflake, bigquery, postgres)'
       )
   )
     .requiredOption(

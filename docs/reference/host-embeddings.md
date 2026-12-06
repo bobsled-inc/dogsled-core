@@ -28,13 +28,13 @@ pipelines:
 
 An embed block with `provider: host` takes the following fields:
 
-| Field           | Description                                                                                                                               |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `provider`      | `host`.                                                                                                                                   |
-| `streams`       | The fields to embed, as for every provider. For a document resource, the key is the resource name and the only field is `text`.           |
-| `dimension`     | Optional. If the host's model has a different length, the run fails before it writes anything. Dogsled never sends this value.            |
-| `model`         | Optional. The exact id of the host's model: 1 to 200 printable ASCII characters without `"`, `'`, `\`, or backticks. See [Model](#model). |
-| `auth_env_vars` | Accepted and unused. Dogsled adds the names that a host declares to every embed block.                                                    |
+| Field           | Description                                                                                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `provider`      | `host`.                                                                                                                                                            |
+| `streams`       | The fields to embed, as for every provider. For a document resource, the key is the resource name and the only field is `text`.                                    |
+| `dimension`     | Optional. Without vector column instructions, if the host's model has a different length, the run fails before it writes anything. Dogsled never sends this value. |
+| `model`         | Optional. The exact id of the host's model: 1 to 200 printable ASCII characters without `"`, `'`, `\`, or backticks. See [Model](#model).                          |
+| `auth_env_vars` | Accepted and unused. Dogsled adds the names that a host declares to every embed block.                                                                             |
 
 Dogsled refuses `api_key`, `region`, `base_url`, and `cost_budget_usd` in a
 `provider: host` block. `platform.models` has no `host` provider.
@@ -47,7 +47,8 @@ the run fails before it writes anything. Dogsled doesn't send the value.
 
 With vector column instructions, which only a host application can give, every request
 names the instructed model of the vector column that it fills, and `model` doesn't choose
-a column's model; a run reports it as `requestedModel` when it differs. See
+a column's model; a run reports it as `requestedModel` when it differs. Dogsled doesn't
+check `dimension` in such a run either: each column's instruction sets its length. See
 [Requested models](#requested-models).
 
 ## Environment
@@ -100,7 +101,8 @@ Treat `id` as opaque and return it unchanged. Ignore keys that you don't recogni
 with vector column instructions also sends a `model` key; see [Requested models](#requested-models).
 
 The first request has `"inputs": []`. Dogsled sends it before any text and before it
-writes a table's schema, to learn the model and its limits. Each later request holds at
+writes a table's schema, to learn the model and its limits. A run with vector column
+instructions sends one first request for each instructed model. Each later request holds at
 most `limits.maxInputs` inputs, and fewer when the body would exceed 4 MiB of UTF-8. At
 most four requests run at the same time.
 
@@ -176,9 +178,11 @@ with the counts by code, and never with a text or an `id`:
 
 ## Requested models
 
-A run with [vector column instructions](vector-column-labels.md) never mixes the vectors of two
-models in one column, so it tells the host which model to use. Every request of such a run,
-the first one too, has a `model` key with the exact model id:
+A run with [vector column instructions](vector-column-labels.md) doesn't write the vectors of
+two models into one column, so it tells the host which model to use. A label can't guard
+against every writer; see
+[What a label can't guarantee](vector-column-labels.md#what-a-label-cant-guarantee). Every
+request of such a run, the first one too, has a `model` key with the exact model id:
 
 ```json
 {
@@ -237,7 +241,9 @@ A failed run doesn't save which files it read, so the next run
 
 ## Text
 
-Dogsled cuts each text to `limits.maxInputCharacters` without splitting a surrogate pair.
+Dogsled cuts each text to `limits.maxInputCharacters` without splitting a surrogate pair. In a
+run with vector column instructions, each column's texts are cut to the limit of that
+column's own model.
 That's the only limit: the 8,191-token limit of the other providers doesn't apply, and
 Dogsled doesn't count tokens, because it doesn't know your model's tokenizer. To refuse
 an input that is too long for your model, return a code such as `too_long`. Dogsled warns
@@ -251,13 +257,13 @@ only to the `host` provider.
 
 Dogsled reports the following counters in its `METRIC` messages:
 
-| Metric                       | Counts                                                                                                                                                                 |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `embedding_api_calls`        | Batches sent to the endpoint, including one refused with `model_unavailable`. A retried batch counts once. The requests that ask for the model and limits don't count. |
-| `embedding_inputs_rejected`  | Inputs that the host refused.                                                                                                                                          |
-| `embedding_tokens_processed` | The sum of `usage.tokens`.                                                                                                                                             |
-| `embedding_tokens_truncated` | Texts cut to `limits.maxInputCharacters`.                                                                                                                              |
-| `embedding_characters_sent`  | Characters of the texts sent, in JavaScript string units. Only runs with vector column instructions.                                                                   |
+| Metric                       | Counts                                                                                                                                                                                          |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `embedding_api_calls`        | Batches sent to the endpoint, including one refused with `model_unavailable`. A retried batch counts once. The first request of each model, which asks for the model and limits, doesn't count. |
+| `embedding_inputs_rejected`  | Inputs that the host refused.                                                                                                                                                                   |
+| `embedding_tokens_processed` | The sum of `usage.tokens`.                                                                                                                                                                      |
+| `embedding_tokens_truncated` | Texts cut to `limits.maxInputCharacters`.                                                                                                                                                       |
+| `embedding_characters_sent`  | Characters of the texts sent, in JavaScript string units. Only runs with vector column instructions.                                                                                            |
 
 ## Security
 

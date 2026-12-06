@@ -340,7 +340,7 @@ export function registerRunCommand(program: Command, run = runEmbedCommand): voi
     .option('--log-format <format>', 'Control log format: json or pretty')
     .option(
       '--vector-plan <path>',
-      'Vector column plan from a pipeline run with vector column instructions (provider host only)'
+      'Internal step of a pipeline run with vector column instructions: the plan to embed each vector column by (provider host only)'
     )
     .action(
       async (opts: {

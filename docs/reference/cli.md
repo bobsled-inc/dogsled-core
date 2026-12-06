@@ -945,7 +945,7 @@ Options:
   --staged-deadline <time>                            ISO 8601 time used to estimate whether publish fits before the deadline
   --staged-disk-reserve <size>                        Free disk that staged files, warehouse buffers and a pipeline capture must leave, for example 8GB (8e9 bytes). Default 8GiB. 0 turns the buffer and capture checks off
   --dry-run                                           Read protocol and print strategy table without loading
-  --vector-plan <path>                                Vector column plan from `load vector-labels`: check each vector column against it and label the columns that take vectors (snowflake, bigquery, postgres)
+  --vector-plan <path>                                Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (snowflake, bigquery, postgres)
   -h, --help                                          display help for command
 ```
 
@@ -1334,8 +1334,9 @@ Options:
 ```text
 Usage: dogsled load vector-labels [options]
 
-Read the labels of the vector columns a run embeds and print which take vectors
-(snowflake, bigquery, postgres)
+Internal step of a pipeline run with vector column instructions: read the labels
+of its vector columns and print which take vectors (snowflake, bigquery,
+postgres)
 
 Options:
   --format <format>                                   Output format: jsonl, csv, parquet, or arrow
@@ -4506,8 +4507,9 @@ Options:
   -v, --verbose          Verbose output
   -q, --quiet            Suppress non-error output
   --log-format <format>  Control log format: json or pretty
-  --vector-plan <path>   Vector column plan from a pipeline run with vector
-                         column instructions (provider host only)
+  --vector-plan <path>   Internal step of a pipeline run with vector column
+                         instructions: the plan to embed each vector column by
+                         (provider host only)
   -h, --help             display help for command
 ```
 
