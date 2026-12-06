@@ -324,6 +324,25 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       });
     }, 300_000);
 
+    it('keeps the label when a full refresh replaces the table under a SCHEMA it already checked', async () => {
+      await load('replaced', 'acme/embed-1', await plan('replaced'), { extraColumn: true });
+      const replacing = await plan('replaced');
+      created.add(table('replaced'));
+      // The table has a column the SCHEMA doesn't. The same SCHEMA comes first for an append,
+      // then for a full refresh, which can replace the table.
+      await runDatabaseLoader(config, {
+        input: Readable.from([
+          lines('replaced', 'acme/embed-1')[0]!,
+          ...lines('replaced', 'acme/embed-1', { strategy: 'full_refresh' }),
+        ]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        vectorPlan: replacing,
+      });
+      expect(await labelOf(table('replaced'))).toBe(LABEL_1);
+      expect(await rowCount(table('replaced'))).toBe(2);
+    }, 300_000);
+
     it('writes no label without a plan, reports it missing, and labels it when adopted', async () => {
       await load('legacy', 'acme/old');
       expect(await labelOf(table('legacy'))).toBeNull();

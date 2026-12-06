@@ -358,6 +358,21 @@ describe('a run with vector column instructions', () => {
     expect(JSON.stringify(result.errors)).toContain('printed more than a plan');
   });
 
+  it('stops a label read that writes a log line that is too long, even a finished one', async () => {
+    const root = makeProject('provider: host');
+    const logFile = path.join(root, 'run.log');
+    const { result, children } = await run(
+      root,
+      { vectorColumns: LABELS, logFile, quiet: false },
+      // One chunk that ends the long line.
+      fakeSpawn(undefined, 0, 'x'.repeat(100 * 1024))
+    );
+    expect(result).toMatchObject({ status: 'failure' });
+    expect(children.map((child) => child.stage)).toEqual(['vector-labels']);
+    expect(JSON.stringify(result.errors)).toContain('wrote a log line that is too long');
+    expect(fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '').not.toContain('xxxx');
+  });
+
   it('writes the log lines of the label read to the log file, redacted', async () => {
     const root = makeProject('provider: host');
     const logFile = path.join(root, 'run.log');

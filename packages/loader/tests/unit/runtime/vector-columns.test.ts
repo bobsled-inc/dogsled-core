@@ -17,7 +17,10 @@ import { runDatabaseLoader } from '../../../src/commands/run.js';
 import type { DatabaseDestConfig } from '../../../src/commands/run-database-destination.js';
 import { destinationTableNamer, runVectorLabels } from '../../../src/commands/vector-labels.js';
 import { buildBigQuerySchemaField } from '../../../src/runtime/destinations/bigquery-type-mapping.js';
-import type { DatabaseDestination } from '../../../src/runtime/destinations/database.js';
+import type {
+  DatabaseDestination,
+  EnsureTableOptions,
+} from '../../../src/runtime/destinations/database.js';
 import { mapPostgresType } from '../../../src/runtime/destinations/postgres.js';
 import { VectorColumnGuard } from '../../../src/runtime/vector-columns/guard.js';
 import {
@@ -29,6 +32,7 @@ import {
 } from '../../../src/runtime/vector-columns/labels.js';
 import {
   decideVectorColumns,
+  hasText,
   planVectorColumns,
 } from '../../../src/runtime/vector-columns/plan.js';
 import { BufferingWritable } from '../../helpers/stream.js';
@@ -191,6 +195,20 @@ describe('VectorLabelStore', () => {
     expect(columns.get('t1000')?.get('c')?.comment).toHaveLength(513);
   });
 
+  it('keeps that a long comment holds text when it starts with blanks', async () => {
+    const label = formatVectorColumnLabel({ model: 'acme/embed-1', dimensions: 3 });
+    const fake = fakeSql('postgres', () => [
+      { table_name: 'docs', column_name: 'note', comment: `${' '.repeat(513)}people wrote this` },
+      { table_name: 'docs', column_name: 'blank', comment: ' '.repeat(10_000) },
+      { table_name: 'docs', column_name: 'label', comment: `${' '.repeat(600)}${label}` },
+    ]);
+    const columns = (await new VectorLabelStore(fake.sql).readColumns('s', ['docs'])).get('docs');
+    expect(hasText(columns?.get('note')?.comment ?? null)).toBe(true);
+    expect(hasText(columns?.get('blank')?.comment ?? null)).toBe(false);
+    expect(columns?.get('label')?.comment).toHaveLength(label.length + 1);
+    expect(parseVectorColumnLabel(columns?.get('label')?.comment)).toBeNull();
+  });
+
   it('writes a PostgreSQL label only over an empty comment or the same label', async () => {
     const fake = fakeSql('postgres', () => new Error('dogsled vector column label conflict'));
     await expect(
@@ -201,15 +219,17 @@ describe('VectorLabelStore', () => {
     ).rejects.toBeInstanceOf(VectorLabelConflictError);
   });
 
-  it('refuses a PostgreSQL label write whose names would end its block', async () => {
+  it('ends a PostgreSQL label block with a quote that no name or label in it contains', async () => {
     const fake = fakeSql('postgres');
-    await expect(
-      new VectorLabelStore(fake.sql).writeLabel('s', 'docs', 'a$dogsled_vector_label$b', {
-        model: 'acme/embed-1',
-        dimensions: 3,
-      })
-    ).rejects.toThrow('label block quote');
-    expect(fake.calls).toEqual([]);
+    await new VectorLabelStore(fake.sql).writeLabel('s', 'docs', 'a$dogsled_vector_label$b', {
+      model: 'acme/$dogsled_vector_label_1$',
+      dimensions: 3,
+    });
+    expect(fake.calls).toHaveLength(1);
+    const statement = fake.calls[0]!.sql;
+    expect(statement.startsWith('DO $dogsled_vector_label_2$ DECLARE')).toBe(true);
+    expect(statement.endsWith('END $dogsled_vector_label_2$')).toBe(true);
+    expect(statement.split('$dogsled_vector_label_2$')).toHaveLength(3);
   });
 
   it('reads a Postgres vector column without a declared length as length 0', async () => {
@@ -748,6 +768,23 @@ describe('VectorColumnGuard', () => {
     expect(readColumns).toHaveBeenCalledTimes(2);
   });
 
+  it('reads a Snowflake table again under the same SCHEMA only when a full refresh can replace it', async () => {
+    const { store, readColumns } = storeWith(null, 'snowflake');
+    const guard = new VectorColumnGuard(planOf(planEntry()), store);
+    const prepare = async (options: EnsureTableOptions) => {
+      guard.checkSchema('docs', [vectorColumn()]);
+      await guard.checkBeforeTableChange('analytics', 'docs', options);
+      await guard.labelColumns('analytics', 'docs');
+    };
+    // Read before the change, read to label, read back after the write.
+    await prepare({ loadStrategy: 'append' });
+    expect(readColumns).toHaveBeenCalledTimes(3);
+    await prepare({ loadStrategy: 'full_refresh', schemaBehavior: 'strict' });
+    expect(readColumns).toHaveBeenCalledTimes(3);
+    await prepare({ loadStrategy: 'full_refresh' });
+    expect(readColumns).toHaveBeenCalledTimes(5);
+  });
+
   it('stops when a PostgreSQL label write meets a label another run wrote', async () => {
     const { store } = storeWith(null);
     vi.mocked(store.writeLabel).mockRejectedValueOnce(new VectorLabelConflictError());
@@ -850,14 +887,14 @@ function destination(reply?: Reply, dialect: VectorColumnDialect = 'postgres') {
   return { dest, fake, order, vectorColumnSql };
 }
 
-const schemaLine = (model: string) =>
+const schemaLine = (model: string, loadStrategy = 'append') =>
   `${JSON.stringify({
     _v: 1,
     type: 'SCHEMA',
     stream: 'docs',
     schema: { columns: [{ name: 'body', type: 'string' }, vectorColumn(model)] },
     key_properties: [],
-    load_strategy: 'append',
+    load_strategy: loadStrategy,
   })}\n`;
 
 describe('load run with and without a vector plan', () => {
@@ -939,6 +976,35 @@ describe('load run with and without a vector plan', () => {
       }
     );
     expect(order).toEqual(['SELECT', 'ensureTable', 'SELECT', 'COMMENT', 'SELECT', 'SELECT']);
+  });
+
+  it('labels a Snowflake column again when a full refresh replaced its table under the same SCHEMA', async () => {
+    let comment: string | null = null;
+    const { dest, fake } = destination((sql) => {
+      if (sql.startsWith('COMMENT')) comment = LABEL_1;
+      return sql.startsWith('SELECT')
+        ? [{ TABLE_NAME: 'DOCS', COLUMN_NAME: 'BODY_EMBEDDING', COMMENT: comment }]
+        : [];
+    }, 'snowflake');
+    dest.ensureTable = async (_schema, _table, _columns, options) => {
+      // The table has a column the SCHEMA doesn't, so a full refresh replaces it.
+      if (options?.loadStrategy === 'full_refresh') comment = null;
+    };
+    await runDatabaseLoader(
+      { ...config, dest: 'snowflake', targetSchema: 'analytics' } as DatabaseDestConfig,
+      {
+        createDatabaseDestination: () => dest,
+        input: Readable.from([
+          schemaLine('acme/embed-1'),
+          schemaLine('acme/embed-1', 'full_refresh'),
+        ]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        vectorPlan: planOf(planEntry()),
+      }
+    );
+    expect(fake.calls.filter((call) => call.sql.startsWith('COMMENT'))).toHaveLength(2);
+    expect(comment).toBe(LABEL_1);
   });
 
   it('refuses a plan together with staged mode', async () => {

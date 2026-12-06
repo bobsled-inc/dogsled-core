@@ -19,6 +19,7 @@ import {
   applySnowflakeClustering,
   parseSnowflakeClusteringKey,
   replaceSnowflakeTable,
+  snowflakeReplacesOnDrift,
   type SnowflakeTableMaintenanceContext,
 } from './snowflake-table-maintenance.js';
 import {
@@ -703,11 +704,7 @@ export class SnowflakeDestination implements DatabaseDestination {
     // table when its schema has drifted, so it must inspect destination
     // metadata on every schema message. Other behaviors retain the existing
     // idempotent cache semantics.
-    const effectiveSchemaBehavior = options?.schemaBehavior ?? 'evolve';
-    const replaceOnDrift =
-      options?.loadStrategy === 'full_refresh' &&
-      effectiveSchemaBehavior === 'evolve' &&
-      options?.reconcileSchema !== true;
+    const replaceOnDrift = snowflakeReplacesOnDrift(options);
     const cached = replaceOnDrift ? undefined : this.columnCache.get(cacheKey);
     if (cached) {
       if (ownershipMarker !== undefined) {

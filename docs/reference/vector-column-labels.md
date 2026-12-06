@@ -103,9 +103,13 @@ A run with instructions goes through the following steps:
    instructed model and length. After it creates or changes the table, it writes the label
    of a column that takes vectors and has none: a new column, an adopted column, or a
    column whose label a full refresh removed. If another run labelled the column with
-   another model in the meantime, the load stops before it writes a row into that table,
-   and you can run the pipeline again. On Snowflake, it also reads the labels before a
-   change that can replace the table, because a replaced table loses its comments.
+   another model before this check, the load stops before it writes a row into that table,
+   and you can run the pipeline again. On Snowflake and BigQuery, another run's label can
+   also appear after rows were loaded. The load then fails before it saves the table's
+   state, and you need a full refresh; see
+   [What a label can't guarantee](#what-a-label-cant-guarantee). On Snowflake, the load also
+   reads the labels before each change that can replace the table, because a replaced table
+   loses its comments.
 
 Each column gets one of the following label states:
 
@@ -218,8 +222,10 @@ Every attribute is always present:
 | `foreign_comment`     | The column has a comment that Dogsled didn't write, so it takes no vectors, with or without `adopt`.      |
 
 Rows whose text is null, empty, or blank get a null vector and count in neither
-`rowsRefused` nor `rowsWithoutVector`. When the host returns a vector of another length later
-in the run, the run fails.
+`rowsRefused` nor `rowsWithoutVector`. When a later response for the model declares another
+model or length, the model takes no more texts in the run: the later rows of its columns get
+null vectors, with the null reason `model_unavailable`. The run fails only when a vector's
+length differs from the length that its own response declares.
 
 A run with instructions also counts `embedding_characters_sent` in its `METRIC` messages:
 the characters of every text that it sent.
@@ -247,8 +253,10 @@ A label says which model a run with instructions used. It holds only when every 
 the table is such a run, one at a time:
 
 - A run without `vectorColumns`, such as the same pipeline started from the CLI, reads no
-  label. It writes its own model's vectors into a labelled column and leaves the label as
-  it is.
+  label. It writes its own model's vectors into a labelled column. It doesn't write labels,
+  but its full refresh can remove them: on BigQuery the load job that replaces the table
+  does, and on Snowflake a full refresh that replaces the table does. A later run with
+  instructions then finds the column `missing`.
 - Concurrent runs into one table. On PostgreSQL, label writes of one table take a lock, and
   a label is written only over an empty comment or the same label, so the second of two
   runs with different models stops before it loads a row. Snowflake and BigQuery can't

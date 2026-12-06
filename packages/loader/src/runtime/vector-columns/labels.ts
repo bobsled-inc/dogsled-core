@@ -65,8 +65,8 @@ const TABLES_PER_QUERY = 1_000;
  */
 const MAX_COMMENT_CHARACTERS = 512;
 
-/** The dollar quote of the PostgreSQL block that writes a label. */
-const POSTGRES_BLOCK_TAG = '$dogsled_vector_label$';
+/** The name of the dollar quote of the PostgreSQL block that writes a label. */
+const POSTGRES_BLOCK_TAG = 'dogsled_vector_label';
 
 /** A PostgreSQL label write found a comment other than an empty one or the same label. */
 export class VectorLabelConflictError extends Error {
@@ -162,11 +162,25 @@ function postgresLabelBlock(schema: string, table: string, column: string, value
     `IF pg_catalog.btrim(coalesce(existing, '')) <> '' AND existing <> ${value} THEN ` +
     `RAISE EXCEPTION '${POSTGRES_CONFLICT}'; END IF; ` +
     `COMMENT ON COLUMN ${qualified}.${quote('postgres', column)} IS ${value}; END`;
-  // The names and the label are quoted inside the block, which must not end it early.
-  if (block.includes(POSTGRES_BLOCK_TAG)) {
-    throw new Error('A vector column name or label contains the label block quote.');
-  }
-  return `DO ${POSTGRES_BLOCK_TAG} ${block} ${POSTGRES_BLOCK_TAG}`;
+  // The names and the label are quoted inside the block, so the quote that ends the block is
+  // one that none of them contains.
+  let tag = `$${POSTGRES_BLOCK_TAG}$`;
+  for (let suffix = 1; block.includes(tag); suffix += 1) tag = `$${POSTGRES_BLOCK_TAG}_${suffix}$`;
+  return `DO ${tag} ${block} ${tag}`;
+}
+
+/**
+ * At most `MAX_COMMENT_CHARACTERS + 1` characters of a comment, which keep what matters: the
+ * whole of a comment short enough to be a label, and whether a longer one holds text. A long
+ * comment that starts with blanks keeps one blank and then the text after them, so its start
+ * is no label either.
+ */
+function boundComment(comment: string): string {
+  if (comment.length <= MAX_COMMENT_CHARACTERS + 1) return comment;
+  const start = comment.search(/\S/);
+  return start <= 0
+    ? comment.slice(0, MAX_COMMENT_CHARACTERS + 1)
+    : ` ${comment.slice(start, start + MAX_COMMENT_CHARACTERS)}`;
 }
 
 export class VectorLabelStore {
@@ -219,7 +233,7 @@ export class VectorLabelStore {
       columns.set(columnKey(dialect, name), {
         table,
         name,
-        comment: comment === null ? null : comment.slice(0, MAX_COMMENT_CHARACTERS + 1),
+        comment: comment === null ? null : boundComment(comment),
         ...(dialect === 'postgres' ? { dimensions: vectorLength(type) } : {}),
       });
       found.set(key, columns);

@@ -223,8 +223,12 @@ export async function planRunVectorColumns(
     stderr += chunk.toString();
     const lines = stderr.split('\n');
     stderr = lines.pop() ?? '';
+    // A finished line and the unfinished rest are both held to the same length.
+    if ([...lines, stderr].some((line) => line.length > MAX_LOG_LINE)) {
+      stop('wrote a log line that is too long');
+      return;
+    }
     for (const line of lines) if (line) noteLine(line);
-    if (stderr.length > MAX_LOG_LINE) stop('wrote a log line that is too long');
   });
   let exitCode: number;
   try {

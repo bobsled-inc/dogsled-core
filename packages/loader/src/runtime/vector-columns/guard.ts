@@ -15,6 +15,8 @@ import {
   type ExistingColumn,
   type VectorLabelStore,
 } from './labels.js';
+import type { EnsureTableOptions } from '../destinations/database.js';
+import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
 import { hasText } from './plan.js';
 
 /** A guard refusal. The loader reports it without connection advice. */
@@ -149,12 +151,20 @@ export class VectorColumnGuard {
   }
 
   /**
-   * Before a Snowflake table changes: a SCHEMA with other columns can make a full refresh
-   * replace the table, which removes every comment, so read the labels first. Stops the load
-   * when a column that takes vectors names another model. Call it after `checkSchema`.
+   * Before a Snowflake table changes: a full refresh can replace a table that differs from its
+   * SCHEMA, which removes every comment, so read the labels first. Stops the load when a column
+   * that takes vectors names another model. Call it after `checkSchema`, with the options the
+   * table is prepared with.
    */
-  async checkBeforeTableChange(schema: string, table: string): Promise<void> {
+  async checkBeforeTableChange(
+    schema: string,
+    table: string,
+    options?: EnsureTableOptions
+  ): Promise<void> {
     if (this.store.dialect !== 'snowflake') return;
+    // A table that differs from the SCHEMA in a way the SCHEMA doesn't show, such as a column
+    // the SCHEMA no longer has, is replaced even when the SCHEMA is the one already checked.
+    if (snowflakeReplacesOnDrift(options)) this.labelled.delete(table);
     if (this.labelled.get(table) === (this.shapes.get(table) ?? '')) return;
     const embedding = this.embedding(table);
     if (embedding.length === 0) return;

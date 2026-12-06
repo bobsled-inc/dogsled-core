@@ -721,9 +721,7 @@ export async function runDatabaseLoader(
           streamStrategies.set(safeStream, message.load_strategy);
           sourceStreams.set(safeStream, message.stream);
           try {
-            vectorGuard?.checkSchema(safeStream, message.schema.columns);
-            await vectorGuard?.checkBeforeTableChange(targetSchema, safeStream);
-            await destination.ensureTable(targetSchema, safeStream, message.schema.columns, {
+            const ensureOptions = {
               ...buildEnsureTableOptions(
                 message,
                 cliSchemaBehavior,
@@ -733,7 +731,15 @@ export async function runDatabaseLoader(
                 streamTableOwnershipMarkerOverrides.get(safeStream)
               ),
               ...(isStagedStream(safeStream) ? { staged: true } : {}),
-            });
+            };
+            vectorGuard?.checkSchema(safeStream, message.schema.columns);
+            await vectorGuard?.checkBeforeTableChange(targetSchema, safeStream, ensureOptions);
+            await destination.ensureTable(
+              targetSchema,
+              safeStream,
+              message.schema.columns,
+              ensureOptions
+            );
             await vectorGuard?.labelColumns(targetSchema, safeStream);
             await stagedTables?.prepare(
               targetSchema,

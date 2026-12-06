@@ -23,6 +23,19 @@ export interface SnowflakeTableMaintenanceContext {
   readonly beforeMutation?: () => Promise<void>;
 }
 
+/**
+ * Whether a Snowflake `ensureTable` reads the table on every SCHEMA and replaces it when it has
+ * drifted, which removes every column comment: a full refresh under the default evolve contract
+ * that doesn't reconcile.
+ */
+export function snowflakeReplacesOnDrift(options: EnsureTableOptions | undefined): boolean {
+  return (
+    options?.loadStrategy === 'full_refresh' &&
+    (options.schemaBehavior ?? 'evolve') === 'evolve' &&
+    options.reconcileSchema !== true
+  );
+}
+
 export function normalizeSnowflakeClusterColumns(columns: string[]): string[] {
   return columns.map((column) => column.toUpperCase());
 }
