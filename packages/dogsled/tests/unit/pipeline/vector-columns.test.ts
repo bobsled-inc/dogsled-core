@@ -388,9 +388,9 @@ describe('a run with vector column instructions', () => {
       { vectorColumns: LABELS, logFile, quiet: false },
       fakeSpawn(undefined, 0, line)
     );
-    const written = fs.readFileSync(logFile, 'utf8');
-    expect(written).toContain('label read with');
-    expect(written).not.toContain('synthetic-host-token');
+    // The run ends the log file without waiting for it.
+    await vi.waitFor(() => expect(fs.readFileSync(logFile, 'utf8')).toContain('label read with'));
+    expect(fs.readFileSync(logFile, 'utf8')).not.toContain('synthetic-host-token');
   });
 
   it('redacts secrets in the error of a report that cannot be trusted', async () => {

@@ -256,7 +256,8 @@ the table is such a run, one at a time:
   label. It writes its own model's vectors into a labelled column. It doesn't write labels,
   but its full refresh can remove them: on BigQuery the load job that replaces the table
   does, and on Snowflake a full refresh that replaces the table does. A later run with
-  instructions then finds the column `missing`.
+  instructions then finds no label: the column is `missing`, or `adopted` when the
+  instruction adopts it, which is right only when that model made every vector in it.
 - Concurrent runs into one table. On PostgreSQL, label writes of one table take a lock, and
   a label is written only over an empty comment or the same label, so the second of two
   runs with different models stops before it loads a row. Snowflake and BigQuery can't
