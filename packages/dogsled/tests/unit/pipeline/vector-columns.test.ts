@@ -435,6 +435,44 @@ describe('a run with vector column instructions', () => {
     ]);
   });
 
+  it('plans a document resource named by its path under the streams its own name gives', async () => {
+    const project = makeProject('provider: host');
+    fs.mkdirSync(path.join(project, 'resources/files/kb'));
+    fs.renameSync(
+      path.join(project, 'resources/files/docs.yml'),
+      path.join(project, 'resources/files/kb/docs.yml')
+    );
+    const config = path.join(project, 'dogsled.yml');
+    fs.writeFileSync(
+      config,
+      fs.readFileSync(config, 'utf8').replace('resources: [docs]', 'resources: [kb/docs]')
+    );
+    const { result, children } = await run(project, { vectorColumns: LABELS });
+    expect(result.errors).toEqual([]);
+    expect((children[0]!.request as { columns: unknown[] }).columns).toEqual([
+      { stream: 'docs__chunks', column: 'text_embedding', sourceColumn: 'text' },
+    ]);
+    expect(result.vectorColumns).toEqual([REPORT]);
+  });
+
+  it('plans no ACL stream for a document resource that captures no permissions', async () => {
+    const project = makeProject('provider: host', {
+      streams: ['docs: [{ field: text }]', 'docs__acl: [{ field: principal }]'],
+    });
+    const resource = path.join(project, 'resources/files/docs.yml');
+    fs.writeFileSync(
+      resource,
+      fs
+        .readFileSync(resource, 'utf8')
+        .replace('  format: document\n', '  format: document\n  permissions: { capture: false }\n')
+    );
+    const { result, children } = await run(project, { vectorColumns: LABELS });
+    expect(result.errors).toEqual([]);
+    expect((children[0]!.request as { columns: unknown[] }).columns).toEqual([
+      { stream: 'docs__chunks', column: 'text_embedding', sourceColumn: 'text' },
+    ]);
+  });
+
   it('refuses to plan without the streams that the run loads', async () => {
     const spawn = vi.fn();
     await expect(

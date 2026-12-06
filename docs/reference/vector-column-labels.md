@@ -230,8 +230,9 @@ A column that takes no vectors in a `merge` or incremental run gives each row th
 loads a null vector, also a row that had a vector before. That happens when the host refuses
 the model, and for a column in the `mismatch` or `missing` state, including one with the null
 reason `foreign_comment`. Later incremental runs don't load those rows again, so their vectors
-stay null. Run a full refresh, or load those rows again, once the column takes vectors, to
-fill them back in.
+stay null. Once the column takes vectors, run a full refresh to fill them back in. In a
+`merge` load, loading those rows again also replaces them. In an `append` load, it adds
+duplicate rows and leaves the null vectors, so use a full refresh.
 
 ## Not supported yet
 

@@ -8,7 +8,7 @@ import {
   assertVectorColumnsPipeline,
   type VectorColumnsOptions,
 } from '../commands/pipeline-vector-columns.js';
-import { documentResourceNames, resolveEmbedStreams } from '../runner/config/embed-streams.js';
+import { documentResourceRuns, resolveEmbedStreams } from '../runner/config/embed-streams.js';
 import type { ResolvedPipeline } from '../runner/config/loader.js';
 import { openProjectForLookup } from '../runner/config/project-files.js';
 import type { EmbedConfig } from '../runner/config/schema.js';
@@ -67,10 +67,14 @@ export function prepareVectorColumns(
   assertVectorColumnsPipeline(options, pipelineOptions);
   if (!options.vectorColumns) return;
   const project = openProjectForLookup(run.project.projectRoot, run.index);
-  const documents = documentResourceNames(run.pipeline, project);
-  // As the extractor names them: a document Resource sends its document streams, every other
-  // Resource one stream of its name.
-  pipelineOptions.vectorStreams = run.resourceNames.flatMap((name) =>
-    documents.has(name) ? Object.values(documentStreamNames(name)) : [name]
-  );
+  const documents = documentResourceRuns(run.pipeline, project);
+  // As the extractor names them: a document resource sends its document streams, named after
+  // its own name and with an ACL stream only when it captures permissions; every other
+  // resource sends one stream of its name.
+  pipelineOptions.vectorStreams = run.resourceNames.flatMap((name) => {
+    const document = documents.get(name);
+    if (!document) return [name];
+    const { acl, ...streams } = documentStreamNames(document.name);
+    return [...Object.values(streams), ...(document.capturesPermissions ? [acl] : [])];
+  });
 }

@@ -28,13 +28,13 @@ pipelines:
 
 An embed block with `provider: host` takes the following fields:
 
-| Field           | Description                                                                                                                                                        |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `provider`      | `host`.                                                                                                                                                            |
-| `streams`       | The fields to embed, as for every provider. For a document resource, the key is the resource name and the only field is `text`.                                    |
-| `dimension`     | Optional. Without vector column instructions, if the host's model has a different length, the run fails before it writes anything. Dogsled never sends this value. |
-| `model`         | Optional. The exact id of the host's model: 1 to 200 printable ASCII characters without `"`, `'`, `\`, or backticks. See [Model](#model).                          |
-| `auth_env_vars` | Accepted and unused. Dogsled adds the names that a host declares to every embed block.                                                                             |
+| Field           | Description                                                                                                                                                                                                                                                                                                                      |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `provider`      | `host`.                                                                                                                                                                                                                                                                                                                          |
+| `streams`       | The fields to embed, as for every provider. For a document resource, the key is the resource name and the only field is `text`.                                                                                                                                                                                                  |
+| `dimension`     | Optional. Without vector column instructions, if the host's model has a different length, the run fails before it writes anything. With instructions, each instruction's `dimensions` applies instead: a column whose host model has another length gets null vectors, and its text still loads. Dogsled never sends this value. |
+| `model`         | Optional. The exact id of the host's model: 1 to 200 printable ASCII characters without `"`, `'`, `\`, or backticks. See [Model](#model).                                                                                                                                                                                        |
+| `auth_env_vars` | Accepted and unused. Dogsled adds the names that a host declares to every embed block.                                                                                                                                                                                                                                           |
 
 Dogsled refuses `api_key`, `region`, `base_url`, and `cost_budget_usd` in a
 `provider: host` block. `platform.models` has no `host` provider.
@@ -146,7 +146,9 @@ A response follows these rules:
 | `results[].error`           | A code for an input that you refuse: a lowercase letter, then up to 63 lowercase letters, digits, or underscores. |
 | `usage.tokens`              | Optional. A non-negative integer.                                                                                 |
 
-The model must stay the same in every response of a run. If the model changes between
+The model must stay the same in every response of a run. In a run with vector column
+instructions, which asks for a model in each request, every response must name the model
+that its request asked for. If the model changes between
 runs, rows that Dogsled loaded earlier keep the vectors of the earlier model, so run the
 pipeline once with `--full-refresh`. The first response can be up to 64 KiB and any other
 response up to 16 MiB, counted after decompression. Dogsled ignores keys that aren't listed
