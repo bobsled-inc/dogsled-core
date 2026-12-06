@@ -56,6 +56,26 @@ function vectorLength(type: string | null): number | null {
   return match ? Number(match[1]) : null;
 }
 
+/** The most tables one metadata query names, well below every warehouse's parameter limit. */
+const TABLES_PER_QUERY = 1_000;
+
+/**
+ * The most characters of a comment kept in memory. A label is far shorter, so a longer
+ * comment is someone else's text either way.
+ */
+const MAX_COMMENT_CHARACTERS = 512;
+
+/** The dollar quote of the PostgreSQL block that writes a label. */
+const POSTGRES_BLOCK_TAG = '$dogsled_vector_label$';
+
+/** A PostgreSQL label write found a comment other than an empty one or the same label. */
+export class VectorLabelConflictError extends Error {
+  constructor() {
+    super('The vector column got another comment while the run was labelling it.');
+    this.name = 'VectorLabelConflictError';
+  }
+}
+
 /** Statements that meet a concurrent table update on BigQuery try this many times. */
 const BIGQUERY_ATTEMPTS = 4;
 const BIGQUERY_RETRY_MS = 2_000;
@@ -124,6 +144,31 @@ function isBigQueryContention(error: unknown): boolean {
   );
 }
 
+const POSTGRES_CONFLICT = 'dogsled vector column label conflict';
+
+/**
+ * One PostgreSQL statement, so one transaction: take a lock for the table, then comment only
+ * when the column has no comment or already this label. Every Dogsled label write of the
+ * table takes the same lock, so two runs can't both see an empty comment and both write.
+ */
+function postgresLabelBlock(schema: string, table: string, column: string, value: string): string {
+  const qualified = `${quote('postgres', schema)}.${quote('postgres', table)}`;
+  const block =
+    'DECLARE existing text; BEGIN ' +
+    `PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(${literal('postgres', `dogsled-vector-label:${qualified}`)})); ` +
+    'SELECT pg_catalog.col_description(a.attrelid, a.attnum) INTO existing ' +
+    `FROM pg_catalog.pg_attribute a WHERE a.attrelid = ${literal('postgres', qualified)}::regclass ` +
+    `AND a.attname = ${literal('postgres', column)} AND NOT a.attisdropped; ` +
+    `IF pg_catalog.btrim(coalesce(existing, '')) <> '' AND existing <> ${value} THEN ` +
+    `RAISE EXCEPTION '${POSTGRES_CONFLICT}'; END IF; ` +
+    `COMMENT ON COLUMN ${qualified}.${quote('postgres', column)} IS ${value}; END`;
+  // The names and the label are quoted inside the block, which must not end it early.
+  if (block.includes(POSTGRES_BLOCK_TAG)) {
+    throw new Error('A vector column name or label contains the label block quote.');
+  }
+  return `DO ${POSTGRES_BLOCK_TAG} ${block} ${POSTGRES_BLOCK_TAG}`;
+}
+
 export class VectorLabelStore {
   constructor(
     private readonly sql: VectorColumnSql,
@@ -145,8 +190,22 @@ export class VectorLabelStore {
     tables: readonly string[]
   ): Promise<Map<string, Map<string, ExistingColumn>>> {
     const found = new Map<string, Map<string, ExistingColumn>>();
-    if (tables.length === 0) return found;
+    for (let start = 0; start < tables.length; start += TABLES_PER_QUERY) {
+      await this.readSomeColumns(schema, tables.slice(start, start + TABLES_PER_QUERY), found);
+    }
+    return found;
+  }
+
+  private async readSomeColumns(
+    schema: string,
+    tables: readonly string[],
+    found: Map<string, Map<string, ExistingColumn>>
+  ): Promise<void> {
     const dialect = this.dialect;
+    const requested = new Map<string, string>();
+    for (const table of tables) {
+      if (!requested.has(tableKey(dialect, table))) requested.set(tableKey(dialect, table), table);
+    }
     const add = (
       table: string | null,
       name: string | null,
@@ -154,15 +213,13 @@ export class VectorLabelStore {
       type: string | null
     ): void => {
       if (table === null || name === null) return;
-      const key = tables.find(
-        (candidate) => tableKey(dialect, candidate) === tableKey(dialect, table)
-      );
+      const key = requested.get(tableKey(dialect, table));
       if (key === undefined) return;
       const columns = found.get(key) ?? new Map<string, ExistingColumn>();
       columns.set(columnKey(dialect, name), {
         table,
         name,
-        comment,
+        comment: comment === null ? null : comment.slice(0, MAX_COMMENT_CHARACTERS + 1),
         ...(dialect === 'postgres' ? { dimensions: vectorLength(type) } : {}),
       });
       found.set(key, columns);
@@ -197,7 +254,7 @@ export class VectorLabelStore {
             tables
           );
         } catch (error) {
-          if (/not found: dataset/i.test(errorText(error))) return found;
+          if (/not found: dataset/i.test(errorText(error))) return;
           throw error;
         }
         break;
@@ -211,7 +268,6 @@ export class VectorLabelStore {
         text(row['data_type'])
       );
     }
-    return found;
   }
 
   /**
@@ -236,7 +292,9 @@ export class VectorLabelStore {
   /**
    * Write a column's label. `table` and `column` are the names the warehouse uses, as
    * `readColumns` returns them. On BigQuery this is a DDL statement; call it only when a
-   * column is created, adopted, or lost its label.
+   * column is created, adopted, or lost its label. On PostgreSQL the write holds a lock for
+   * the table and happens only over an empty comment or the same label; otherwise it throws
+   * `VectorLabelConflictError`.
    */
   async writeLabel(
     schema: string,
@@ -249,13 +307,18 @@ export class VectorLabelStore {
       this.dialect === 'bigquery'
         ? `ALTER TABLE ${quote('bigquery', schema)}.${quote('bigquery', table)} ` +
           `ALTER COLUMN ${quote('bigquery', column)} SET OPTIONS (description = ${value})`
-        : `COMMENT ON COLUMN ${quote(this.dialect, this.dialect === 'snowflake' ? schema.toUpperCase() : schema)}.` +
-          `${quote(this.dialect, table)}.${quote(this.dialect, column)} IS ${value}`;
+        : this.dialect === 'postgres'
+          ? postgresLabelBlock(schema, table, column, value)
+          : `COMMENT ON COLUMN ${quote('snowflake', schema.toUpperCase())}.` +
+            `${quote('snowflake', table)}.${quote('snowflake', column)} IS ${value}`;
     for (let attempt = 1; ; attempt += 1) {
       try {
         await this.sql.query(statement);
         return;
       } catch (error) {
+        if (this.dialect === 'postgres' && errorText(error).includes(POSTGRES_CONFLICT)) {
+          throw new VectorLabelConflictError();
+        }
         if (
           this.dialect !== 'bigquery' ||
           !isBigQueryContention(error) ||

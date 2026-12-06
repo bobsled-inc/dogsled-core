@@ -64,7 +64,13 @@ interface Warehouse {
 function postgres(): Warehouse | undefined {
   const raw = env['DOGSLED_VECTOR_E2E_POSTGRES_URL'];
   if (!raw) return undefined;
-  const url = new URL(raw);
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    // The message never repeats the value, which holds a password.
+    throw new Error('The PostgreSQL URL for the live test is not a valid URL.');
+  }
   const schema = `vec_e2e_${randomBytes(3).toString('hex')}`;
   return {
     name: 'postgres',

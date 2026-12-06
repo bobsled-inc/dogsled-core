@@ -7,6 +7,7 @@ import {
   parseVectorColumnLabel,
   VectorColumnInstructionSchema,
   type SchemaColumn,
+  type VectorColumnLabel,
   type VectorColumnPlan,
   type VectorColumnPlanEntry,
   type VectorColumnRequest,
@@ -20,6 +21,7 @@ import type { DatabaseDestination } from '../../../src/runtime/destinations/data
 import { mapPostgresType } from '../../../src/runtime/destinations/postgres.js';
 import { VectorColumnGuard } from '../../../src/runtime/vector-columns/guard.js';
 import {
+  VectorLabelConflictError,
   VectorLabelStore,
   type ExistingColumn,
   type VectorColumnDialect,
@@ -177,6 +179,39 @@ describe('VectorLabelStore', () => {
     expect(sf.get('docs')?.get('body_embedding')?.comment).toBe('upper');
   });
 
+  it('reads many tables in queries of at most 1,000, and keeps only the start of a long comment', async () => {
+    const tables = Array.from({ length: 1_001 }, (_, index) => `t${index}`);
+    const fake = fakeSql('postgres', (_sql, params) =>
+      params.includes('t1000')
+        ? [{ table_name: 't1000', column_name: 'c', comment: 'x'.repeat(10_000) }]
+        : []
+    );
+    const columns = await new VectorLabelStore(fake.sql).readColumns('s', tables);
+    expect(fake.calls.map((call) => call.params.length)).toEqual([1_001, 2]);
+    expect(columns.get('t1000')?.get('c')?.comment).toHaveLength(513);
+  });
+
+  it('writes a PostgreSQL label only over an empty comment or the same label', async () => {
+    const fake = fakeSql('postgres', () => new Error('dogsled vector column label conflict'));
+    await expect(
+      new VectorLabelStore(fake.sql).writeLabel('s', 'docs', 'body_embedding', {
+        model: 'acme/embed-1',
+        dimensions: 3,
+      })
+    ).rejects.toBeInstanceOf(VectorLabelConflictError);
+  });
+
+  it('refuses a PostgreSQL label write whose names would end its block', async () => {
+    const fake = fakeSql('postgres');
+    await expect(
+      new VectorLabelStore(fake.sql).writeLabel('s', 'docs', 'a$dogsled_vector_label$b', {
+        model: 'acme/embed-1',
+        dimensions: 3,
+      })
+    ).rejects.toThrow('label block quote');
+    expect(fake.calls).toEqual([]);
+  });
+
   it('reads a Postgres vector column without a declared length as length 0', async () => {
     const fake = fakeSql('postgres', () => [
       { TABLE_NAME: 'docs', COLUMN_NAME: 'body_embedding', COMMENT: null, DATA_TYPE: 'vector' },
@@ -208,7 +243,13 @@ describe('VectorLabelStore', () => {
   it.each([
     [
       'postgres',
-      `COMMENT ON COLUMN "analytics"."docs"."body_embedding" IS 'dogsled-embed v1: model=it''s, dims=3'`,
+      'DO $dogsled_vector_label$ DECLARE existing text; BEGIN ' +
+        `PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('dogsled-vector-label:"analytics"."docs"')); ` +
+        'SELECT pg_catalog.col_description(a.attrelid, a.attnum) INTO existing FROM pg_catalog.pg_attribute a ' +
+        `WHERE a.attrelid = '"analytics"."docs"'::regclass AND a.attname = 'body_embedding' AND NOT a.attisdropped; ` +
+        `IF pg_catalog.btrim(coalesce(existing, '')) <> '' AND existing <> 'dogsled-embed v1: model=it''s, dims=3' THEN ` +
+        "RAISE EXCEPTION 'dogsled vector column label conflict'; END IF; " +
+        `COMMENT ON COLUMN "analytics"."docs"."body_embedding" IS 'dogsled-embed v1: model=it''s, dims=3'; END $dogsled_vector_label$`,
     ],
     [
       'snowflake',
@@ -469,12 +510,27 @@ const planOf = (...columns: VectorColumnPlanEntry[]): VectorColumnPlan => ({
 
 /** A label store whose column holds `comment`. */
 function storeWith(comment: string | null, dialect: VectorColumnDialect = 'postgres') {
-  const writeLabel = vi.fn(async () => {});
-  const readColumns = vi.fn(async () => tableWith(comment));
+  let current = comment;
+  /** A table replacement that removes the column's comment. */
+  const replaceTable = () => {
+    current = null;
+  };
+  /** Another writer sets the column's comment. */
+  const setComment = (value: string | null) => {
+    current = value;
+  };
+  const writeLabel = vi.fn(
+    async (_schema: string, _table: string, _column: string, label: VectorColumnLabel) => {
+      current = formatVectorColumnLabel(label);
+    }
+  );
+  const readColumns = vi.fn(async () => tableWith(current));
   return {
     store: { dialect, readColumns, writeLabel } as unknown as VectorLabelStore,
     readColumns,
     writeLabel,
+    replaceTable,
+    setComment,
   };
 }
 
@@ -665,8 +721,84 @@ describe('VectorColumnGuard', () => {
     expect(buildBigQuerySchemaField(unlabelled)).not.toHaveProperty('description');
   });
 
+  it('reads Snowflake labels before a table change and stops on another model', async () => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    const snowflake = storeWith(other, 'snowflake');
+    const guard = new VectorColumnGuard(planOf(planEntry()), snowflake.store);
+    guard.checkSchema('docs', [vectorColumn()]);
+    await expect(guard.checkBeforeTableChange('analytics', 'docs')).rejects.toMatchObject({
+      exitCode: 1,
+      message: expect.stringContaining('another run changed it'),
+    });
+    const postgres = storeWith(other);
+    const pgGuard = new VectorColumnGuard(planOf(planEntry()), postgres.store);
+    pgGuard.checkSchema('docs', [vectorColumn()]);
+    await pgGuard.checkBeforeTableChange('analytics', 'docs');
+    expect(postgres.readColumns).not.toHaveBeenCalled();
+  });
+
+  it('reads a Snowflake label table once before a change to a table it already checked', async () => {
+    const { store, readColumns } = storeWith(LABEL_1, 'snowflake');
+    const guard = new VectorColumnGuard(planOf(planEntry()), store);
+    guard.checkSchema('docs', [vectorColumn()]);
+    await guard.checkBeforeTableChange('analytics', 'docs');
+    await guard.labelColumns('analytics', 'docs');
+    guard.checkSchema('docs', [vectorColumn()]);
+    await guard.checkBeforeTableChange('analytics', 'docs');
+    expect(readColumns).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops when a PostgreSQL label write meets a label another run wrote', async () => {
+    const { store } = storeWith(null);
+    vi.mocked(store.writeLabel).mockRejectedValueOnce(new VectorLabelConflictError());
+    await expect(
+      new VectorColumnGuard(planOf(planEntry()), store).labelColumns('analytics', 'docs')
+    ).rejects.toMatchObject({
+      exitCode: 1,
+      message: expect.stringContaining('another run changed it'),
+    });
+  });
+
+  it.each(['snowflake', 'bigquery'] as const)(
+    'reads a %s label back after writing it and before the state save',
+    async (dialect) => {
+      const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+      const raced = storeWith(null, dialect);
+      // Another run writes its label right after this one.
+      raced.writeLabel.mockImplementationOnce(async () => raced.setComment(other));
+      await expect(
+        new VectorColumnGuard(planOf(planEntry()), raced.store).labelColumns('analytics', 'docs')
+      ).rejects.toThrow('Nothing was loaded into this table');
+
+      const later = storeWith(null, dialect);
+      const guard = new VectorColumnGuard(planOf(planEntry()), later.store);
+      await guard.labelColumns('analytics', 'docs');
+      expect(later.readColumns).toHaveBeenCalledTimes(2);
+      await guard.checkBeforeState('analytics', 'docs');
+      later.setComment(other);
+      await guard.checkBeforeState('analytics', 'docs');
+      expect(later.readColumns).toHaveBeenCalledTimes(3);
+
+      const lost = storeWith(null, dialect);
+      const lostGuard = new VectorColumnGuard(planOf(planEntry()), lost.store);
+      await lostGuard.labelColumns('analytics', 'docs');
+      lost.setComment(other);
+      await expect(lostGuard.checkBeforeState('analytics', 'docs')).rejects.toThrow(
+        'saved no state'
+      );
+    }
+  );
+
+  it('reads nothing more on PostgreSQL after a label write or before a state save', async () => {
+    const { store, readColumns } = storeWith(null);
+    const guard = new VectorColumnGuard(planOf(planEntry()), store);
+    await guard.labelColumns('analytics', 'docs');
+    await guard.checkBeforeState('analytics', 'docs');
+    expect(readColumns).toHaveBeenCalledTimes(1);
+  });
+
   it('checks the labels again after a SCHEMA with other columns', async () => {
-    const { store, readColumns, writeLabel } = storeWith(null);
+    const { store, readColumns, writeLabel, replaceTable } = storeWith(null);
     const guard = new VectorColumnGuard(planOf(planEntry()), store);
     guard.checkSchema('docs', [vectorColumn()]);
     await guard.labelColumns('analytics', 'docs');
@@ -674,6 +806,7 @@ describe('VectorColumnGuard', () => {
     await guard.labelColumns('analytics', 'docs');
     expect(readColumns).toHaveBeenCalledTimes(1);
     guard.checkSchema('docs', [vectorColumn(), { name: 'title', type: 'string' } as SchemaColumn]);
+    replaceTable();
     await guard.labelColumns('analytics', 'docs');
     expect(readColumns).toHaveBeenCalledTimes(2);
     expect(writeLabel).toHaveBeenCalledTimes(2);
@@ -693,8 +826,8 @@ const config = {
   logFormat: 'text',
 } as DatabaseDestConfig;
 
-function destination(reply?: Reply) {
-  const fake = fakeSql('postgres', reply);
+function destination(reply?: Reply, dialect: VectorColumnDialect = 'postgres') {
+  const fake = fakeSql(dialect, reply);
   const order: string[] = [];
   const vectorColumnSql = vi.fn(() => fake.sql);
   const dest = {
@@ -754,10 +887,58 @@ describe('load run with and without a vector plan', () => {
       stderr: new BufferingWritable(),
       vectorPlan: planOf(planEntry()),
     });
-    expect(order).toEqual(['initialize', 'ensureTable', 'SELECT', 'COMMENT']);
-    expect(fake.calls[1]!.sql).toBe(
+    expect(order).toEqual(['initialize', 'ensureTable', 'SELECT', 'DO']);
+    expect(fake.calls[1]!.sql).toContain(
       `COMMENT ON COLUMN "analytics"."docs"."body_embedding" IS '${LABEL_1}'`
     );
+  });
+
+  it('reports a guard refusal as a stream failure without connection advice', async () => {
+    const { dest } = destination();
+    const error: unknown = await runDatabaseLoader(config, {
+      createDatabaseDestination: () => dest,
+      input: Readable.from([schemaLine('acme/embed-2')]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      vectorPlan: planOf(planEntry()),
+    }).catch((thrown: unknown) => thrown);
+    expect(error).toMatchObject({ exitCode: 2 });
+    expect((error as Error).message).toMatch(
+      /^Failed to load stream "docs" to postgres: Vector column "body_embedding" .* so nothing was loaded into this table\.$/
+    );
+  });
+
+  it('reads Snowflake labels before the table changes, and again before the state save', async () => {
+    const order: string[] = [];
+    const { dest } = destination((sql) => {
+      order.push(sql.split(' ')[0]!);
+      return sql.startsWith('SELECT')
+        ? [
+            {
+              TABLE_NAME: 'DOCS',
+              COLUMN_NAME: 'BODY_EMBEDDING',
+              COMMENT: order.includes('COMMENT') ? LABEL_1 : null,
+            },
+          ]
+        : [];
+    }, 'snowflake');
+    const ensureTable = dest.ensureTable.bind(dest);
+    dest.ensureTable = async (...args) => {
+      order.push('ensureTable');
+      return ensureTable(...args);
+    };
+    const state = `${JSON.stringify({ _v: 1, type: 'STATE', stream: 'docs', value: { record_count: 0 } })}\n`;
+    await runDatabaseLoader(
+      { ...config, dest: 'snowflake', targetSchema: 'analytics' } as DatabaseDestConfig,
+      {
+        createDatabaseDestination: () => dest,
+        input: Readable.from([schemaLine('acme/embed-1'), state]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        vectorPlan: planOf(planEntry()),
+      }
+    );
+    expect(order).toEqual(['SELECT', 'ensureTable', 'SELECT', 'COMMENT', 'SELECT', 'SELECT']);
   });
 
   it('refuses a plan together with staged mode', async () => {

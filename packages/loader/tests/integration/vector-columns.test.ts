@@ -38,7 +38,10 @@ import {
 } from '../../src/commands/vector-labels.js';
 import type { DatabaseDestination } from '../../src/runtime/destinations/database.js';
 import { createLogger } from '../../src/runtime/logger.js';
-import type { VectorLabelStore } from '../../src/runtime/vector-columns/labels.js';
+import {
+  VectorLabelConflictError,
+  type VectorLabelStore,
+} from '../../src/runtime/vector-columns/labels.js';
 import { BufferingWritable } from '../helpers/stream.js';
 
 const env = process.env;
@@ -47,7 +50,13 @@ const prefix = `vlab_${randomBytes(3).toString('hex')}_`;
 function postgresConfig(): DatabaseDestConfig | undefined {
   const raw = env['DOGSLED_LOADER_POSTGRES_URL'];
   if (!raw) return undefined;
-  const url = new URL(raw);
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    // The message never repeats the value, which holds a password.
+    throw new Error('The PostgreSQL URL for the live test is not a valid URL.');
+  }
   return {
     dest: 'postgres',
     host: url.hostname,
@@ -110,6 +119,7 @@ interface Batch {
   extraColumn?: boolean;
   /** The vector length in the SCHEMA; rows then carry null vectors. */
   dimension?: number;
+  schemaBehavior?: 'evolve' | 'strict';
 }
 
 function lines(stream: string, model: string | undefined, batch: Batch = {}): string[] {
@@ -194,7 +204,10 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       batch: Batch = {}
     ) => {
       created.add(table(stream));
-      await runDatabaseLoader(config, {
+      const loadConfig = batch.schemaBehavior
+        ? ({ ...config, schemaBehavior: batch.schemaBehavior } as DatabaseDestConfig)
+        : config;
+      await runDatabaseLoader(loadConfig, {
         input: Readable.from(lines(stream, model, batch)),
         stdout: new BufferingWritable(),
         stderr: new BufferingWritable(),
@@ -343,6 +356,62 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       expect(await labelOf(table('legacy_long'))).toBeNull();
       expect(await rowCount(table('legacy_long'))).toBe(4);
     }, 300_000);
+
+    it.each(['evolve', 'strict'] as const)(
+      'keeps a labelled column of length 3 as it is for another length or model under %s',
+      async (schemaBehavior) => {
+        const stream = `long_${schemaBehavior}`;
+        await load(stream, 'acme/embed-1', await plan(stream));
+        for (const instruction of [{ dimensions: 4 }, { model: 'acme/embed-2', dimensions: 4 }]) {
+          const planned = await plan(stream, instruction);
+          expect(planned.columns[0]).toMatchObject({ label: 'mismatch', columnDimensions: 3 });
+          const before = await rowCount(table(stream));
+          await load(stream, instruction.model ?? 'acme/embed-1', planned, {
+            dimension: 4,
+            schemaBehavior,
+          });
+          expect(await labelOf(table(stream))).toBe(LABEL_1);
+          expect(await rowCount(table(stream))).toBe(before + 2);
+          if (config.dest === 'postgres') {
+            expect((await columnsOf(table(stream))).get('body_embedding')?.dimensions).toBe(3);
+          }
+          if (config.dest === 'snowflake') {
+            const lengths = await store.readSnowflakeVectorLengths(
+              schema,
+              table(stream).toUpperCase()
+            );
+            expect(lengths.get('body_embedding')).toBe(3);
+          }
+        }
+      },
+      300_000
+    );
+
+    it('stops before a table change when another run labelled the column with another model', async () => {
+      const planned = await plan('swapped');
+      await load('swapped', 'acme/embed-2', await plan('swapped', { model: 'acme/embed-2' }));
+      await expect(
+        load('swapped', 'acme/embed-1', planned, { strategy: 'full_refresh', extraColumn: true })
+      ).rejects.toThrow(/another run changed it/);
+      expect(await labelOf(table('swapped'))).toBe(LABEL_2);
+      expect(await rowCount(table('swapped'))).toBe(2);
+    }, 300_000);
+
+    it.skipIf(config.dest !== 'postgres')(
+      'lets only one of two label writes with different models through on PostgreSQL',
+      async () => {
+        await load('pair', 'acme/old');
+        const write = (model: string) =>
+          store.writeLabel(schema, table('pair'), 'body_embedding', { model, dimensions: 3 });
+        const results = await Promise.allSettled([write('acme/embed-1'), write('acme/embed-2')]);
+        const won = results.findIndex((result) => result.status === 'fulfilled');
+        expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+        expect(results[1 - won]).toMatchObject({ reason: expect.any(VectorLabelConflictError) });
+        expect(await labelOf(table('pair'))).toBe(won === 0 ? LABEL_1 : LABEL_2);
+        await write(won === 0 ? 'acme/embed-1' : 'acme/embed-2');
+      },
+      300_000
+    );
 
     it('never adopts a column whose comment it did not write, and loads its text', async () => {
       await load('commented', 'acme/old');

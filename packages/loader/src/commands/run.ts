@@ -67,7 +67,11 @@ import type {
   SchemaBehavior,
   VectorColumnPlan,
 } from '@bobsled-inc/protocol';
-import { VectorColumnGuard } from '../runtime/vector-columns/guard.js';
+import {
+  guardFailure,
+  VectorColumnGuard,
+  VectorColumnGuardError,
+} from '../runtime/vector-columns/guard.js';
 import {
   readVectorPlanFile,
   vectorLabelStore,
@@ -718,6 +722,7 @@ export async function runDatabaseLoader(
           sourceStreams.set(safeStream, message.stream);
           try {
             vectorGuard?.checkSchema(safeStream, message.schema.columns);
+            await vectorGuard?.checkBeforeTableChange(targetSchema, safeStream);
             await destination.ensureTable(targetSchema, safeStream, message.schema.columns, {
               ...buildEnsureTableOptions(
                 message,
@@ -739,6 +744,9 @@ export async function runDatabaseLoader(
               streamTableOwnershipMarkerOverrides.get(safeStream)
             );
           } catch (error) {
+            if (error instanceof VectorColumnGuardError) {
+              throw guardFailure(error, safeStream, rawConfig.dest);
+            }
             throw formatDatabaseError(error, rawConfig.dest, safeStream, message.schema.columns);
           }
           logger.info(
@@ -820,6 +828,11 @@ export async function runDatabaseLoader(
 
           // Wait for all pending loads for this stream before forwarding STATE
           await drainStreamLoads(safeStream);
+          try {
+            await vectorGuard?.checkBeforeState(targetSchema, safeStream);
+          } catch (error) {
+            throw guardFailure(error, safeStream, rawConfig.dest);
+          }
 
           // Save checkpoint if configured
           if (checkpointManager) {
@@ -916,7 +929,7 @@ export function registerRunCommand(program: Command, runHandler: RunHandler = ru
     .option('--dry-run', 'Read protocol and print strategy table without loading')
     .option(
       '--vector-plan <path>',
-      'Vector column plan from `load vector-labels`: check each vector column against it and label the columns that take vectors (snowflake, bigquery, postgres)'
+      'Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (snowflake, bigquery, postgres)'
     )
     .action(async (options, command: Command) => {
       try {
