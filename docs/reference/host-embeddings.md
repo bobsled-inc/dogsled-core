@@ -140,6 +140,7 @@ A response follows these rules:
 | `limits`                    | Optional. Dogsled reads it from the first response only.                                                          |
 | `limits.maxInputs`          | 1 to 100. The default is 32.                                                                                      |
 | `limits.maxInputCharacters` | 1 to 200,000 JavaScript string units (UTF-16). The default is 32,000.                                             |
+| `limits.retryBudgetSeconds` | Optional. 1 to 900: how long Dogsled keeps retrying a request. See [Failures](#failures).                         |
 | `results`                   | One entry for each input, in any order. Empty for the first request.                                              |
 | `results[].id`              | The `id` of an input. Each `id` appears once.                                                                     |
 | `results[].embedding`       | `model.dimensions` finite numbers. An entry has either `embedding` or `error`, not both.                          |
@@ -227,7 +228,7 @@ The following table shows how Dogsled handles each kind of failure:
 
 | What happens                                                 | What Dogsled does                                                               |
 | ------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| Status 408, 429, or 5xx, a timeout, or a network error       | Tries up to four times, and then fails the run.                                 |
+| Status 408, 429, or 5xx, a timeout, or a network error       | Tries four times, or for `limits.retryBudgetSeconds`, then fails the run.       |
 | Status 401 or 403                                            | Fails the run immediately, without retrying the token.                          |
 | Any other status, a redirect, or a response that isn't valid | Fails the run immediately.                                                      |
 | A different model in a later response                        | Fails the run immediately. With a requested model, writes null vectors instead. |
@@ -237,7 +238,18 @@ The following table shows how Dogsled handles each kind of failure:
 Each attempt has 60 seconds, including the time to read the body. Between attempts,
 Dogsled waits with exponential backoff and jitter. It also waits at least as long as a
 `Retry-After` header in whole seconds, up to 30 seconds. When one request fails, Dogsled
-cancels the others. There is no fallback to another provider and no price list, so
+cancels the others.
+
+When the first response sets `limits.retryBudgetSeconds`, Dogsled retries each later request
+until that many seconds have passed since its first attempt, instead of four times. The wait
+between attempts doubles up to 30 seconds, and Dogsled gives up when the next wait would end
+after the budget, for example when `Retry-After` asks for longer than the time left. When one
+request fails, the requests already on the way finish instead of being cancelled, and Dogsled
+starts no further request or attempt. A host that queues requests over its rate limit can set
+the budget to cover a burst instead of failing the run. The first request, which asks for the
+limits, is tried four times.
+
+There is no fallback to another provider and no price list, so
 `cost_budget_usd` and `platform.budget` don't apply.
 
 A failed run doesn't save which files it read, so the next run

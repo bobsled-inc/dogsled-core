@@ -178,6 +178,25 @@ describe('first call', () => {
     expect((await connect(host.fetch)).limits).toEqual(limits);
   });
 
+  it.each([1, 900])('accepts a retry budget of %i seconds', async (retryBudgetSeconds) => {
+    const host = fakeHost((request) =>
+      Response.json(answer(request, { limits: { retryBudgetSeconds } }))
+    );
+    expect((await connect(host.fetch)).limits).toStrictEqual({
+      maxInputs: 32,
+      maxInputCharacters: 32_000,
+      retryBudgetSeconds,
+    });
+  });
+
+  it('has no retry budget unless the host sets one', async () => {
+    const host = fakeHost((request) => Response.json(answer(request, { limits: {} })));
+    expect((await connect(host.fetch)).limits).toStrictEqual({
+      maxInputs: 32,
+      maxInputCharacters: 32_000,
+    });
+  });
+
   it.each([
     [],
     'many',
@@ -189,6 +208,11 @@ describe('first call', () => {
     { maxInputs: null },
     { maxInputCharacters: 0 },
     { maxInputCharacters: 200_001 },
+    { retryBudgetSeconds: 0 },
+    { retryBudgetSeconds: 901 },
+    { retryBudgetSeconds: 1.5 },
+    { retryBudgetSeconds: '60' },
+    { retryBudgetSeconds: null },
   ])('refuses the limits %j', async (limits) => {
     const host = fakeHost((request) => Response.json(answer(request, { limits })));
     expect((await failure(connect(host.fetch))).code).toBe('invalid_response');
@@ -845,6 +869,143 @@ describe('attempts', () => {
       },
     });
     expect(delays).toEqual([expected]);
+  });
+
+  describe('with a retry budget', () => {
+    /** A clock that moves only when the client waits. */
+    function waitingClock() {
+      const waits: number[] = [];
+      let now = 0;
+      return {
+        waits,
+        now: () => now,
+        delay: async (milliseconds: number) => {
+          waits.push(milliseconds);
+          now += milliseconds;
+        },
+      };
+    }
+
+    const budgetOf =
+      (retryBudgetSeconds: number, maxInputs = 32) =>
+      (request: SentRequest) =>
+        Response.json(answer(request, { limits: { retryBudgetSeconds, maxInputs } }));
+
+    it('keeps retrying a batch past four attempts until it succeeds', async () => {
+      const clock = waitingClock();
+      const host = fakeHost((request, call) =>
+        call === 1
+          ? budgetOf(120)(request)
+          : call < 12
+            ? new Response(null, { status: 429 })
+            : Response.json(answer(request))
+      );
+      const connection = await connect(host.fetch, clock);
+      const result = await connection.embed([TEXT]);
+
+      expect(result.vectors).toEqual([[TEXT.length, 1]]);
+      expect(result.requests).toBe(1);
+      expect(host.requests).toHaveLength(12);
+      // Ten waits, 75.75 seconds in all.
+      expect(clock.waits).toHaveLength(10);
+    });
+
+    it('fails when the next wait would pass the budget', async () => {
+      const clock = waitingClock();
+      const host = fakeHost((request, call) =>
+        call === 1 ? budgetOf(5)(request) : new Response(null, { status: 503 })
+      );
+      const connection = await connect(host.fetch, clock);
+      const error = await failure(connection.embed([TEXT]));
+
+      // 250 + 500 + 1000 + 2000 ms waited; 4000 more would pass 5 seconds.
+      expect(clock.waits).toEqual([250, 500, 1000, 2000]);
+      expect(error).toMatchObject({ code: 'http_status', exitCode: 1 });
+      expect(error.message).toBe(
+        'The host embedding request failed with HTTP status 503 after 5 attempts, when its ' +
+          '5-second retry budget ran out.'
+      );
+      expect(host.requests).toHaveLength(6);
+    });
+
+    it('waits longer each time, up to 30 seconds', async () => {
+      const clock = waitingClock();
+      const host = fakeHost((request, call) =>
+        call === 1 ? budgetOf(300)(request) : new Response(null, { status: 500 })
+      );
+      const connection = await connect(host.fetch, { ...clock, random: () => 1 });
+      await failure(connection.embed([TEXT]));
+
+      expect(clock.waits.slice(0, 8)).toEqual([
+        500, 1000, 2000, 4000, 8000, 16_000, 30_000, 30_000,
+      ]);
+      expect(clock.waits.reduce((sum, wait) => sum + wait, 0)).toBeLessThanOrEqual(300_000);
+    });
+
+    it('fails at once when Retry-After asks for more than the budget left', async () => {
+      const clock = waitingClock();
+      const host = fakeHost((request, call) =>
+        call === 1
+          ? budgetOf(20)(request)
+          : new Response(null, { status: 429, headers: { 'retry-after': '30' } })
+      );
+      const connection = await connect(host.fetch, clock);
+      const error = await failure(connection.embed([TEXT]));
+
+      expect(clock.waits).toEqual([]);
+      expect(error.message).toContain('after 1 attempt, when its 20-second retry budget ran out');
+    });
+
+    it('lets the other requests finish when one fails, and starts no more', async () => {
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      const aborted: number[] = [];
+      const pending: Array<() => void> = [];
+      const host = fakeHost((request, call) => {
+        if (call === 1) return budgetOf(60, 1)(request);
+        request.init.signal!.addEventListener('abort', () => aborted.push(call));
+        if (call === 2) return new Response('no', { status: 400 });
+        return new Promise<Response>((resolve) => {
+          pending.push(() => resolve(Response.json(answer(request))));
+        });
+      });
+      const connection = await connect(host.fetch);
+      const embedding = failure(connection.embed(Array.from({ length: 20 }, () => TEXT)));
+      await vi.waitFor(() => expect(pending).toHaveLength(3));
+      for (const finish of pending) finish();
+      const error = await embedding;
+      await new Promise((resolve) => setImmediate(resolve));
+      process.off('unhandledRejection', unhandled);
+
+      expect(error).toMatchObject({ code: 'http_status' });
+      expect(aborted).toEqual([]);
+      expect(host.requests).toHaveLength(5);
+      expect(unhandled).not.toHaveBeenCalled();
+    });
+
+    it('makes no further attempt at a batch waiting to retry once another fails', async () => {
+      let failOther = (): void => {};
+      const waits: AbortSignal[] = [];
+      const host = fakeHost((request, call) => {
+        if (call === 1) return budgetOf(60, 1)(request);
+        if (call === 2) return new Response(null, { status: 503 });
+        return new Promise<Response>((resolve) => {
+          failOther = () => resolve(new Response(null, { status: 404 }));
+        });
+      });
+      const connection = await connect(host.fetch, {
+        delay: (_milliseconds, signal) =>
+          new Promise((resolve) => {
+            waits.push(signal);
+            signal.addEventListener('abort', () => resolve());
+            failOther();
+          }),
+      });
+      expect(await failure(connection.embed(['a', 'b']))).toMatchObject({ code: 'http_status' });
+      expect(waits).toHaveLength(1);
+      expect(waits[0]!.aborted).toBe(true);
+      expect(host.requests).toHaveLength(3);
+    });
   });
 
   it.each([400, 402, 404, 409, 413, 422])('does not retry HTTP status %i', async (status) => {

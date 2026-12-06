@@ -24,6 +24,11 @@ export interface HostEmbeddingLimits {
   maxInputs: number;
   /** JavaScript string length of one input's text. */
   maxInputCharacters: number;
+  /**
+   * Seconds that a batch keeps being retried after its first attempt, when the host sets it.
+   * Without it, a batch has a fixed number of attempts.
+   */
+  retryBudgetSeconds?: number;
 }
 
 export type HostEmbeddingErrorCode =
@@ -116,7 +121,7 @@ function readModel(value: unknown): HostEmbeddingModel {
 
 export function readLimits(value: unknown): HostEmbeddingLimits {
   if (value !== undefined && !isObject(value)) throw invalidResponse('limits must be an object');
-  return {
+  const limits: HostEmbeddingLimits = {
     maxInputs: readLimit('limits.maxInputs', value?.['maxInputs'], 32, 100),
     maxInputCharacters: readLimit(
       'limits.maxInputCharacters',
@@ -125,6 +130,11 @@ export function readLimits(value: unknown): HostEmbeddingLimits {
       200_000
     ),
   };
+  const retryBudget = value?.['retryBudgetSeconds'];
+  if (retryBudget !== undefined) {
+    limits.retryBudgetSeconds = readInteger('limits.retryBudgetSeconds', retryBudget, 900);
+  }
+  return limits;
 }
 
 function readLimit(label: string, value: unknown, fallback: number, max: number): number {
