@@ -1075,6 +1075,53 @@ describe('load run with and without a vector plan', () => {
     expect(comment).toBe(LABEL_1);
   });
 
+  it('reads a BigQuery label back before it deletes the old rows of a replaced slice', async () => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    let comment: string | null = null;
+    const { dest, order } = destination((sql) => {
+      if (sql.startsWith('ALTER')) comment = LABEL_1;
+      if (!sql.startsWith('SELECT')) return [];
+      const read = comment;
+      // Another run labels the column right after this run read its own label back.
+      if (comment === LABEL_1) comment = other;
+      return [{ table_name: 'docs', column_name: 'body_embedding', comment: read }];
+    }, 'bigquery');
+    dest.deleteRows = async () => {
+      order.push('deleteRows');
+    };
+    const message = (value: Record<string, unknown>) => `${JSON.stringify({ _v: 1, ...value })}\n`;
+    const error: unknown = await runDatabaseLoader(
+      {
+        dest: 'bigquery',
+        projectId: 'demo',
+        datasetId: 'analytics',
+        location: 'US',
+        bufferSize: 1_000,
+        logFormat: 'text',
+      } as unknown as DatabaseDestConfig,
+      {
+        createDatabaseDestination: () => dest,
+        input: Readable.from([
+          schemaLine('acme/embed-1'),
+          message({ type: 'REPLACE', stream: 'docs', key: 'body', values: ['a'] }),
+          message({
+            type: 'RECORD',
+            stream: 'docs',
+            record: { body: 'a', body_embedding: [0.1, 0.2, 0.3] },
+            time_extracted: '2026-12-01T00:00:00.000Z',
+          }),
+          message({ type: 'STATE', stream: 'docs', value: { record_count: 1 } }),
+        ]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        vectorPlan: planOf(planEntry()),
+      }
+    ).catch((thrown: unknown) => thrown);
+    expect((error as Error).message).toContain('Nothing was loaded into this table');
+    expect(order).not.toContain('deleteRows');
+    expect(order).not.toContain('load');
+  });
+
   it('refuses a plan together with staged mode', async () => {
     const { dest } = destination();
     await expect(

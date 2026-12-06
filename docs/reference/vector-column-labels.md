@@ -106,10 +106,10 @@ A run with instructions goes through the following steps:
    column whose label a full refresh removed. If another run labelled the column with
    another model before this check, the load stops before it writes a row into that table,
    and you can run the pipeline again. Dogsled reads a label it wrote on Snowflake or
-   BigQuery back once more: on BigQuery before the first load job into the table, because
-   that job writes the label again, and the run then stops before it loads a row; on
-   Snowflake at the run's next state save, or at the end of its input when no state comes
-   first. On Snowflake another run's label can appear after rows were loaded; the load then
+   BigQuery back once more: on BigQuery before the run first deletes or loads rows of the
+   table, because its load job writes the label again, and the run then stops before it
+   changes any row; on Snowflake at the run's next state save, or at the end of its input
+   when no state comes first. On Snowflake another run's label can appear after rows were loaded; the load then
    fails before it saves any state, and you need a full refresh; see
    [What a label can't guarantee](#what-a-label-cant-guarantee). On Snowflake, the load also
    reads the labels before each change that can replace the table, because a replaced table
@@ -269,11 +269,11 @@ the table is such a run, one at a time:
   a label is written only over an empty comment or the same label, so the second of two
   runs with different models stops before it loads a row. Dogsled doesn't write labels
   conditionally on Snowflake and BigQuery: it reads a label back after writing it, and
-  again before the first BigQuery load job into the table, or on Snowflake at the run's next
-  state save or at the end of its input, and fails the run when another model's label
-  appears. Rows that a Snowflake run loaded before that check stay in the table. Run a full
-  refresh to replace them. A BigQuery load job writes its run's label, so of two BigQuery
-  runs that load one table at once, the last load decides the label.
+  again on BigQuery before the run first deletes or loads rows of the table, or on Snowflake
+  at the run's next state save or at the end of its input, and fails the run when another
+  model's label appears. Rows that a Snowflake run loaded before that check stay in the
+  table. Run a full refresh to replace them. A BigQuery load job writes its run's label, so
+  of two BigQuery runs that load one table at once, the last load decides the label.
 - On Snowflake and BigQuery, a comment that someone writes between Dogsled's check and its
   label write is overwritten by the label.
 - `adopt` is trusted: Dogsled can't check which model made the vectors already in a column.

@@ -422,11 +422,6 @@ export async function runDatabaseLoader(
       cleanupNormalizedPath = normalizedPath;
     }
 
-    try {
-      await vectorGuard?.checkBeforeLoad(targetSchema, stream);
-    } catch (error) {
-      throw guardFailure(error, stream, rawConfig.dest);
-    }
     const loadStart = performance.now();
     const stagedLoad = stagedTables !== undefined && isStagedStream(stream);
     let result: LoadResult;
@@ -569,6 +564,12 @@ export async function runDatabaseLoader(
       isStagedStream(stream);
     const replacement = replacements.take(stream);
     const run = async (): Promise<void> => {
+      // Before the first row of the table changes, deletes included.
+      try {
+        await vectorGuard?.checkBeforeLoad(targetSchema, stream);
+      } catch (error) {
+        throw guardFailure(error, stream, rawConfig.dest);
+      }
       if (replacement) {
         await destination.deleteRows(targetSchema, stream, replacement.key, replacement.values);
       }
@@ -610,11 +611,6 @@ export async function runDatabaseLoader(
     streamPending.push(promise);
   };
 
-  /**
-   * Await and clear all pending loads for a given stream.
-   * Uses Promise.allSettled to ensure all promises are consumed, then
-   * throws the first error if any failed.
-   */
   /** Read back the labels this run wrote into every table that still waits for it. */
   const checkLabelsBeforeState = async (): Promise<void> => {
     if (!vectorGuard) return;
@@ -626,6 +622,12 @@ export async function runDatabaseLoader(
       }
     }
   };
+
+  /**
+   * Await and clear all pending loads for a given stream.
+   * Uses Promise.allSettled to ensure all promises are consumed, then
+   * throws the first error if any failed.
+   */
   const drainStreamLoads = async (stream: string): Promise<void> => {
     const pending = pendingLoads.get(stream);
     if (pending && pending.length > 0) {

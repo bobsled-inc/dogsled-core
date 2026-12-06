@@ -239,8 +239,8 @@ export class VectorColumnGuard {
   /**
    * Before a BigQuery load job: the job's schema writes this run's label again, which would
    * hide a label that another run wrote since, so read the labels back before the table's
-   * first load, while nothing is loaded yet. Snowflake loads leave comments alone, so there
-   * the read-back waits for the state save or the end of the input.
+   * first load or delete, while no row has changed yet. Snowflake loads leave comments alone,
+   * so there the read-back waits for the state save or the end of the input.
    */
   async checkBeforeLoad(schema: string, table: string): Promise<void> {
     if (this.store.dialect !== 'bigquery' || !this.unverified.has(table)) return;
