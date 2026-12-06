@@ -24,6 +24,7 @@ import type {
 import { mapPostgresType } from '../../../src/runtime/destinations/postgres.js';
 import { VectorColumnGuard } from '../../../src/runtime/vector-columns/guard.js';
 import {
+  hasText,
   VectorLabelConflictError,
   VectorLabelStore,
   type ExistingColumn,
@@ -32,7 +33,6 @@ import {
 } from '../../../src/runtime/vector-columns/labels.js';
 import {
   decideVectorColumns,
-  hasText,
   planVectorColumns,
 } from '../../../src/runtime/vector-columns/plan.js';
 import { BufferingWritable } from '../../helpers/stream.js';
@@ -207,6 +207,9 @@ describe('VectorLabelStore', () => {
     expect(hasText(columns?.get('blank')?.comment ?? null)).toBe(false);
     expect(columns?.get('label')?.comment).toHaveLength(label.length + 1);
     expect(parseVectorColumnLabel(columns?.get('label')?.comment)).toBeNull();
+    // Blank means ASCII whitespace only, as in the PostgreSQL label write.
+    expect(hasText('\t\n\r\f\v ')).toBe(false);
+    expect(hasText('\u00a0')).toBe(true);
   });
 
   it('writes a PostgreSQL label only over an empty comment or the same label', async () => {
@@ -227,7 +230,7 @@ describe('VectorLabelStore', () => {
     });
     expect(fake.calls).toHaveLength(1);
     const statement = fake.calls[0]!.sql;
-    expect(statement.startsWith('DO $dogsled_vector_label_2$ DECLARE')).toBe(true);
+    expect(statement).toMatch(/^SET TRANSACTION [^;]*; DO \$dogsled_vector_label_2\$ DECLARE/);
     expect(statement.endsWith('END $dogsled_vector_label_2$')).toBe(true);
     expect(statement.split('$dogsled_vector_label_2$')).toHaveLength(3);
   });
@@ -263,13 +266,14 @@ describe('VectorLabelStore', () => {
   it.each([
     [
       'postgres',
-      'DO $dogsled_vector_label$ DECLARE existing text; BEGIN ' +
-        `PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('dogsled-vector-label:"analytics"."docs"')); ` +
+      'SET TRANSACTION ISOLATION LEVEL READ COMMITTED; ' +
+        'DO $dogsled_vector_label$ DECLARE existing text; BEGIN ' +
+        `PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(E'dogsled-vector-label:"analytics"."docs"')); ` +
         'SELECT pg_catalog.col_description(a.attrelid, a.attnum) INTO existing FROM pg_catalog.pg_attribute a ' +
-        `WHERE a.attrelid = '"analytics"."docs"'::regclass AND a.attname = 'body_embedding' AND NOT a.attisdropped; ` +
-        `IF pg_catalog.btrim(coalesce(existing, '')) <> '' AND existing <> 'dogsled-embed v1: model=it''s, dims=3' THEN ` +
+        `WHERE a.attrelid = E'"analytics"."docs"'::regclass AND a.attname = E'body_embedding' AND NOT a.attisdropped; ` +
+        `IF coalesce(existing, '') !~ E'^[ \\\\t\\\\n\\\\r\\\\f\\\\v]*$' AND existing <> E'dogsled-embed v1: model=it''s, dims=3' THEN ` +
         "RAISE EXCEPTION 'dogsled vector column label conflict'; END IF; " +
-        `COMMENT ON COLUMN "analytics"."docs"."body_embedding" IS 'dogsled-embed v1: model=it''s, dims=3'; END $dogsled_vector_label$`,
+        `COMMENT ON COLUMN "analytics"."docs"."body_embedding" IS E'dogsled-embed v1: model=it''s, dims=3'; END $dogsled_vector_label$`,
     ],
     [
       'snowflake',
@@ -303,6 +307,13 @@ describe('VectorLabelStore', () => {
     const sf = fakeSql('snowflake');
     await new VectorLabelStore(sf.sql).writeLabel('d', 'T', 'C', { model: 'a\\b', dimensions: 3 });
     expect(sf.calls[0]!.sql).toContain(`IS 'dogsled-embed v1: model=a\\\\b, dims=3'`);
+    const pg = fakeSql('postgres');
+    await new VectorLabelStore(pg.sql).writeLabel('d', 't', "c\\'x", {
+      model: 'a\\b',
+      dimensions: 3,
+    });
+    expect(pg.calls[0]!.sql).toContain(`a.attname = E'c\\\\''x'`);
+    expect(pg.calls[0]!.sql).toContain(`IS E'dogsled-embed v1: model=a\\\\b, dims=3'`);
   });
 
   it('retries a BigQuery label write that met a concurrent table update', async () => {
@@ -826,6 +837,23 @@ describe('VectorColumnGuard', () => {
     }
   );
 
+  it('reads a BigQuery label back before the first load into its table, and only there', async () => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    const bigquery = storeWith(null, 'bigquery');
+    const guard = new VectorColumnGuard(planOf(planEntry()), bigquery.store);
+    await guard.labelColumns('analytics', 'docs');
+    bigquery.setComment(other);
+    await expect(guard.checkBeforeLoad('analytics', 'docs')).rejects.toThrow(
+      'Nothing was loaded into this table'
+    );
+    const snowflake = storeWith(null, 'snowflake');
+    const sfGuard = new VectorColumnGuard(planOf(planEntry()), snowflake.store);
+    await sfGuard.labelColumns('analytics', 'docs');
+    await sfGuard.checkBeforeLoad('analytics', 'docs');
+    expect(snowflake.readColumns).toHaveBeenCalledTimes(2);
+    expect(sfGuard.tablesToCheck()).toEqual(['docs']);
+  });
+
   it('reads nothing more on PostgreSQL after a label write or before a state save', async () => {
     const { store, readColumns } = storeWith(null);
     const guard = new VectorColumnGuard(planOf(planEntry()), store);
@@ -924,9 +952,9 @@ describe('load run with and without a vector plan', () => {
       stderr: new BufferingWritable(),
       vectorPlan: planOf(planEntry()),
     });
-    expect(order).toEqual(['initialize', 'ensureTable', 'SELECT', 'DO']);
+    expect(order).toEqual(['initialize', 'ensureTable', 'SELECT', 'SET']);
     expect(fake.calls[1]!.sql).toContain(
-      `COMMENT ON COLUMN "analytics"."docs"."body_embedding" IS '${LABEL_1}'`
+      `COMMENT ON COLUMN "analytics"."docs"."body_embedding" IS E'${LABEL_1}'`
     );
   });
 
@@ -976,6 +1004,46 @@ describe('load run with and without a vector plan', () => {
       }
     );
     expect(order).toEqual(['SELECT', 'ensureTable', 'SELECT', 'COMMENT', 'SELECT', 'SELECT']);
+  });
+
+  it.each([
+    ['at the STATE of a document resource, whose chunks have their own table', true],
+    ['at the end of input, for a stream without a STATE', false],
+  ])('reads Snowflake labels back %s', async (_case, withState) => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    let comment: string | null = null;
+    const { dest } = destination((sql) => {
+      if (sql.startsWith('COMMENT')) comment = LABEL_1;
+      if (!sql.startsWith('SELECT')) return [];
+      const read = comment;
+      // Another run labels the column right after this run read its own label back.
+      if (comment === LABEL_1) comment = other;
+      return [{ TABLE_NAME: 'DOCS__CHUNKS', COLUMN_NAME: 'BODY_EMBEDDING', COMMENT: read }];
+    }, 'snowflake');
+    const chunks = `${JSON.stringify({
+      _v: 1,
+      type: 'SCHEMA',
+      stream: 'docs__chunks',
+      schema: { columns: [{ name: 'body', type: 'string' }, vectorColumn()] },
+      key_properties: [],
+      load_strategy: 'append',
+    })}\n`;
+    const state = `${JSON.stringify({ _v: 1, type: 'STATE', stream: 'docs', value: { record_count: 0 } })}\n`;
+    const stdout = new BufferingWritable();
+    const error: unknown = await runDatabaseLoader(
+      { ...config, dest: 'snowflake', targetSchema: 'analytics' } as DatabaseDestConfig,
+      {
+        createDatabaseDestination: () => dest,
+        input: Readable.from(withState ? [chunks, state] : [chunks]),
+        stdout,
+        stderr: new BufferingWritable(),
+        vectorPlan: planOf(planEntry({ stream: 'docs__chunks', table: 'docs__chunks' })),
+      }
+    ).catch((thrown: unknown) => thrown);
+    expect((error as Error).message).toMatch(
+      /^Failed to load stream "docs__chunks" to snowflake: .*acme\/embed-2.*saved no state/
+    );
+    expect(stdout.toString()).not.toContain('STATE');
   });
 
   it('labels a Snowflake column again when a full refresh replaced its table under the same SCHEMA', async () => {

@@ -816,7 +816,8 @@ Commands:
   check [args...]          Validate destination connectivity and permissions
   query [args...]          Run a SQL query against a DuckDB or BigQuery database
                            and print results
-  vector-labels [args...]  Read the labels of the vector columns a run embeds
+  vector-labels [args...]  Internal step of a pipeline run with vector column
+                           instructions: read the labels of its vector columns
                            and print which take vectors (snowflake, bigquery,
                            postgres)
   help [command]           display help for command

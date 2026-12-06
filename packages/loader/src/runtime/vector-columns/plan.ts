@@ -12,6 +12,7 @@ import {
 
 import {
   columnKey,
+  hasText,
   type ExistingColumn,
   type VectorColumnDialect,
   type VectorLabelStore,
@@ -81,11 +82,6 @@ export function decideVectorColumns(
     };
   });
   return VectorColumnPlanSchema.parse({ formatVersion: VECTOR_COLUMN_FORMAT, columns });
-}
-
-/** Whether a comment holds text: an empty or blank comment holds nothing to keep. */
-export function hasText(comment: string | null): boolean {
-  return comment !== null && comment.trim() !== '';
 }
 
 /** Read the labels of the run's tables in one query, then decide. Reads only. */

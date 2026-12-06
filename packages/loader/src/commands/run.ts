@@ -422,6 +422,11 @@ export async function runDatabaseLoader(
       cleanupNormalizedPath = normalizedPath;
     }
 
+    try {
+      await vectorGuard?.checkBeforeLoad(targetSchema, stream);
+    } catch (error) {
+      throw guardFailure(error, stream, rawConfig.dest);
+    }
     const loadStart = performance.now();
     const stagedLoad = stagedTables !== undefined && isStagedStream(stream);
     let result: LoadResult;
@@ -610,6 +615,17 @@ export async function runDatabaseLoader(
    * Uses Promise.allSettled to ensure all promises are consumed, then
    * throws the first error if any failed.
    */
+  /** Read back the labels this run wrote into every table that still waits for it. */
+  const checkLabelsBeforeState = async (): Promise<void> => {
+    if (!vectorGuard) return;
+    for (const table of vectorGuard.tablesToCheck()) {
+      try {
+        await vectorGuard.checkBeforeState(targetSchema, table);
+      } catch (error) {
+        throw guardFailure(error, table, rawConfig.dest);
+      }
+    }
+  };
   const drainStreamLoads = async (stream: string): Promise<void> => {
     const pending = pendingLoads.get(stream);
     if (pending && pending.length > 0) {
@@ -834,11 +850,7 @@ export async function runDatabaseLoader(
 
           // Wait for all pending loads for this stream before forwarding STATE
           await drainStreamLoads(safeStream);
-          try {
-            await vectorGuard?.checkBeforeState(targetSchema, safeStream);
-          } catch (error) {
-            throw guardFailure(error, safeStream, rawConfig.dest);
-          }
+          await checkLabelsBeforeState();
 
           // Save checkpoint if configured
           if (checkpointManager) {
@@ -874,6 +886,8 @@ export async function runDatabaseLoader(
     for (const stream of pendingLoads.keys()) {
       await drainStreamLoads(stream);
     }
+    // Streams without a STATE of their own still get their labels read back.
+    await checkLabelsBeforeState();
 
     assertReconcileSchemaStreamsFound(reconcileSchemaStreams, seenReconcileSchemaStreams);
     await stagedTables?.finish();

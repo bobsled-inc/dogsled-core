@@ -40,7 +40,7 @@ import type { DatabaseDestination } from '../../src/runtime/destinations/databas
 import { createLogger } from '../../src/runtime/logger.js';
 import {
   VectorLabelConflictError,
-  type VectorLabelStore,
+  VectorLabelStore,
 } from '../../src/runtime/vector-columns/labels.js';
 import { BufferingWritable } from '../helpers/stream.js';
 
@@ -428,6 +428,126 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
         expect(results[1 - won]).toMatchObject({ reason: expect.any(VectorLabelConflictError) });
         expect(await labelOf(table('pair'))).toBe(won === 0 ? LABEL_1 : LABEL_2);
         await write(won === 0 ? 'acme/embed-1' : 'acme/embed-2');
+      },
+      300_000
+    );
+
+    it.skipIf(config.dest !== 'postgres')(
+      'writes PostgreSQL labels safely whatever the session settings',
+      async () => {
+        const { default: pg } = await import('pg');
+        const connect = async (settings: string) => {
+          const client = new pg.Client(env['DOGSLED_LOADER_POSTGRES_URL']);
+          await client.connect();
+          await client.query(settings);
+          return client;
+        };
+        // Backslashes are escapes in plain literals, and each statement of a transaction
+        // reads one snapshot taken before it waited for the lock.
+        const session = await connect(
+          "SET standard_conforming_strings = off; SET default_transaction_isolation = 'repeatable read'"
+        );
+        const holder = await connect('SELECT 1');
+        try {
+          const sessionStore = new VectorLabelStore({
+            dialect: 'postgres',
+            query: async (statement, params = []) => {
+              const result = (await session.query(statement, [...params])) as unknown;
+              const last = Array.isArray(result) ? result.at(-1) : result;
+              return (last as { rows: Record<string, unknown>[] }).rows;
+            },
+          });
+          const name = table('settings');
+          created.add(name);
+          const odd = "odd\\'name";
+          await sql(
+            `CREATE TABLE ${quoteTable(name)} ("body_embedding" vector(3), "${odd}" vector(3), "tabbed" vector(3))`
+          );
+          const commentsOf = async () => await columnsOf(name);
+          // A name with a backslash and a quote stays inside its literal.
+          await sessionStore.writeLabel(schema, name, odd, {
+            model: 'acme/embed-1',
+            dimensions: 3,
+          });
+          expect((await commentsOf()).get(odd)?.comment).toBe(LABEL_1);
+          // A comment of blanks other than spaces is blank on both sides.
+          await sql(`COMMENT ON COLUMN ${quoteTable(name)}."tabbed" IS E'\\t\\n'`);
+          await sessionStore.writeLabel(schema, name, 'tabbed', {
+            model: 'acme/embed-1',
+            dimensions: 3,
+          });
+          expect((await commentsOf()).get('tabbed')?.comment).toBe(LABEL_1);
+          // Another run holds the lock and labels the column while this write waits.
+          await holder.query('BEGIN');
+          await holder.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+            `dogsled-vector-label:${quoteTable(name)}`,
+          ]);
+          const waiting = sessionStore.writeLabel(schema, name, 'body_embedding', {
+            model: 'acme/embed-1',
+            dimensions: 3,
+          });
+          const outcome = waiting.then(
+            () => 'written',
+            (error: unknown) => error
+          );
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+          await holder.query(
+            `COMMENT ON COLUMN ${quoteTable(name)}."body_embedding" IS '${LABEL_2}'`
+          );
+          await holder.query('COMMIT');
+          expect(await outcome).toBeInstanceOf(VectorLabelConflictError);
+          expect(await labelOf(name)).toBe(LABEL_2);
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await holder.end();
+          await session.end();
+        }
+      },
+      300_000
+    );
+
+    it.skipIf(config.dest === 'postgres')(
+      'fails the run when another model labels a column after its rows load, at a STATE of another stream or at the end',
+      async () => {
+        for (const [stream, withState] of [
+          ['late_state', true],
+          ['late_end', false],
+        ] as const) {
+          const planned = await plan(stream);
+          created.add(table(stream));
+          // Rows load into this stream's table, but the STATE names the resource, as for the
+          // chunks of a document resource; or there is no STATE at all.
+          async function* input(): AsyncGenerator<string> {
+            yield* lines(stream, 'acme/embed-1');
+            for (let tries = 0; (await labelOf(table(stream))) !== LABEL_1; tries += 1) {
+              if (tries > 60) throw new Error('The load never labelled the column.');
+              await new Promise((resolve) => setTimeout(resolve, 500));
+            }
+            await commentOn(table(stream), LABEL_2);
+            if (withState) {
+              yield line({ type: 'STATE', stream: 'resource', value: { record_count: 2 } });
+            }
+          }
+          const stdout = new BufferingWritable();
+          await expect(
+            runDatabaseLoader(config, {
+              input: Readable.from(input()),
+              stdout,
+              stderr: new BufferingWritable(),
+              vectorPlan: planned,
+            })
+          ).rejects.toThrow(
+            // A BigQuery load job writes the run's label again, so BigQuery reads it back
+            // before the first load instead.
+            config.dest === 'bigquery' && !withState
+              ? /acme\/embed-2.*Nothing was loaded/
+              : /acme\/embed-2.*saved no state/
+          );
+          expect(stdout.toString()).not.toContain('"STATE"');
+          if (config.dest === 'bigquery' && !withState) {
+            expect(await rowCount(table(stream))).toBe(0);
+          }
+        }
       },
       300_000
     );

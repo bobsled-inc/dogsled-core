@@ -10,6 +10,7 @@ import {
 
 import {
   columnKey,
+  hasText,
   setLoadDescription,
   VectorLabelConflictError,
   type ExistingColumn,
@@ -17,7 +18,6 @@ import {
 } from './labels.js';
 import type { EnsureTableOptions } from '../destinations/database.js';
 import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
-import { hasText } from './plan.js';
 
 /** A guard refusal. The loader reports it without connection advice. */
 export class VectorColumnGuardError extends CommandError {}
@@ -36,8 +36,8 @@ export function guardFailure(error: unknown, stream: string, destination: string
 
 const AGAIN = 'Nothing was loaded into this table; run the pipeline again.';
 const LOADED =
-  'Rows were loaded into this table, but the run saved no state for it. Run the pipeline ' +
-  'again with a full refresh to replace their vectors, one run per table at a time.';
+  'Rows may have been loaded into this table, but the run saved no state for it. Run the ' +
+  'pipeline again with a full refresh to replace their vectors, one run per table at a time.';
 
 /**
  * Hold a run's vector columns to its plan. Before a table changes, each vector column in the
@@ -48,9 +48,10 @@ const LOADED =
  * column that takes no vectors keeps its length, so its table doesn't change.
  *
  * Two runs that label the same column at once: on PostgreSQL the label write holds a lock
- * and writes only over an empty comment or the same label. Snowflake and BigQuery can't do
- * that, so the guard reads a label back after writing it, and again before the run saves the
- * table's state; another model's label there fails the run.
+ * and writes only over an empty comment or the same label. Dogsled doesn't write labels
+ * conditionally on Snowflake and BigQuery, so the guard reads a label back after writing it,
+ * and again before its first BigQuery load job into the table, or on Snowflake at the run's
+ * next state save or at the end of its input; another model's label there fails the run.
  */
 export class VectorColumnGuard {
   /** Tables whose labels were checked, with the SCHEMA columns they were checked for. */
@@ -226,8 +227,30 @@ export class VectorColumnGuard {
   }
 
   /**
-   * Before the run saves a table's state: on Snowflake and BigQuery, read back once more the
-   * labels this run wrote, and stop when another run labelled a column with another model.
+   * The tables whose labels this run wrote on Snowflake or BigQuery and hasn't read back
+   * since. A STATE can name another table than the one that holds the vectors, such as a
+   * document resource whose chunks have their own table, and some streams send no STATE, so
+   * the run checks all of them at every state save and at the end of its input.
+   */
+  tablesToCheck(): string[] {
+    return [...this.unverified];
+  }
+
+  /**
+   * Before a BigQuery load job: the job's schema writes this run's label again, which would
+   * hide a label that another run wrote since, so read the labels back before the table's
+   * first load, while nothing is loaded yet. Snowflake loads leave comments alone, so there
+   * the read-back waits for the state save or the end of the input.
+   */
+  async checkBeforeLoad(schema: string, table: string): Promise<void> {
+    if (this.store.dialect !== 'bigquery' || !this.unverified.has(table)) return;
+    await this.verify(schema, table, AGAIN);
+    this.unverified.delete(table);
+  }
+
+  /**
+   * Read back once more the labels this run wrote into a table, and stop when another run
+   * labelled a column with another model.
    */
   async checkBeforeState(schema: string, table: string): Promise<void> {
     if (!this.unverified.has(table)) return;

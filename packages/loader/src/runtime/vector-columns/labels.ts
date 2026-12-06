@@ -65,6 +65,19 @@ const TABLES_PER_QUERY = 1_000;
  */
 const MAX_COMMENT_CHARACTERS = 512;
 
+/**
+ * The characters of a blank comment, which holds nothing to keep. The same in the label
+ * write's SQL and in TypeScript: ASCII whitespace only.
+ */
+const BLANK_CHARACTERS = ' \\t\\n\\r\\f\\v';
+const BLANK = new RegExp(`^[${BLANK_CHARACTERS}]*$`);
+const NOT_BLANK = new RegExp(`[^${BLANK_CHARACTERS}]`);
+
+/** Whether a comment holds text: an empty or blank comment holds nothing to keep. */
+export function hasText(comment: string | null): boolean {
+  return comment !== null && !BLANK.test(comment);
+}
+
 /** The name of the dollar quote of the PostgreSQL block that writes a label. */
 const POSTGRES_BLOCK_TAG = 'dogsled_vector_label';
 
@@ -108,11 +121,14 @@ function quote(dialect: VectorColumnDialect, identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
-/** A string literal for a label; a label holds printable ASCII only. */
+/**
+ * A string literal. PostgreSQL gets an escape string, which reads the same whatever
+ * `standard_conforming_strings` is set to, so a backslash in a name can't end it.
+ */
 function literal(dialect: VectorColumnDialect, value: string): string {
   switch (dialect) {
     case 'postgres':
-      return `'${value.replace(/'/g, "''")}'`;
+      return `E'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
     case 'snowflake':
       return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
     case 'bigquery':
@@ -147,9 +163,12 @@ function isBigQueryContention(error: unknown): boolean {
 const POSTGRES_CONFLICT = 'dogsled vector column label conflict';
 
 /**
- * One PostgreSQL statement, so one transaction: take a lock for the table, then comment only
- * when the column has no comment or already this label. Every Dogsled label write of the
- * table takes the same lock, so two runs can't both see an empty comment and both write.
+ * One PostgreSQL transaction: take a lock for the table, then comment only when the column
+ * has no comment or already this label. Every Dogsled label write of the table takes the same
+ * lock, so two runs can't both see an empty comment and both write. The transaction reads
+ * committed data whatever the session's default isolation is, so the read after the lock sees
+ * a label that another run committed while this one waited. Sent as one query string, the
+ * two statements run as one transaction, and an error leaves the session as it was.
  */
 function postgresLabelBlock(schema: string, table: string, column: string, value: string): string {
   const qualified = `${quote('postgres', schema)}.${quote('postgres', table)}`;
@@ -159,14 +178,15 @@ function postgresLabelBlock(schema: string, table: string, column: string, value
     'SELECT pg_catalog.col_description(a.attrelid, a.attnum) INTO existing ' +
     `FROM pg_catalog.pg_attribute a WHERE a.attrelid = ${literal('postgres', qualified)}::regclass ` +
     `AND a.attname = ${literal('postgres', column)} AND NOT a.attisdropped; ` +
-    `IF pg_catalog.btrim(coalesce(existing, '')) <> '' AND existing <> ${value} THEN ` +
+    `IF coalesce(existing, '') !~ ${literal('postgres', `^[${BLANK_CHARACTERS}]*$`)} ` +
+    `AND existing <> ${value} THEN ` +
     `RAISE EXCEPTION '${POSTGRES_CONFLICT}'; END IF; ` +
     `COMMENT ON COLUMN ${qualified}.${quote('postgres', column)} IS ${value}; END`;
   // The names and the label are quoted inside the block, so the quote that ends the block is
   // one that none of them contains.
   let tag = `$${POSTGRES_BLOCK_TAG}$`;
   for (let suffix = 1; block.includes(tag); suffix += 1) tag = `$${POSTGRES_BLOCK_TAG}_${suffix}$`;
-  return `DO ${tag} ${block} ${tag}`;
+  return `SET TRANSACTION ISOLATION LEVEL READ COMMITTED; DO ${tag} ${block} ${tag}`;
 }
 
 /**
@@ -177,7 +197,7 @@ function postgresLabelBlock(schema: string, table: string, column: string, value
  */
 function boundComment(comment: string): string {
   if (comment.length <= MAX_COMMENT_CHARACTERS + 1) return comment;
-  const start = comment.search(/\S/);
+  const start = comment.search(NOT_BLANK);
   return start <= 0
     ? comment.slice(0, MAX_COMMENT_CHARACTERS + 1)
     : ` ${comment.slice(start, start + MAX_COMMENT_CHARACTERS)}`;
