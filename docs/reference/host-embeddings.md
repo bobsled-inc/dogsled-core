@@ -201,8 +201,10 @@ their text still loads. Dogsled never uses another model for the column, and its
 columns embed as usual. If this happens after some rows have vectors, the remaining rows of
 that model get null vectors. The texts in the refused request count in
 `embedding_inputs_rejected` under the code `model_unavailable`; rows after it aren't sent
-and don't count there. Every row of the column that got a null vector counts in the
-column's `rowsWithoutVector`. The run reports each column in an
+and don't count there. Every row of the column that got a null vector because the column
+isn't usable this run, or because its request was refused, counts in the column's
+`rowsWithoutVector`. A row the host returns without a vector counts in `rowsRefused`
+instead. The run reports each column in an
 [`embedding.vector_column` event](vector-column-labels.md#reports).
 
 A run without vector column instructions sends no `model` key, and a 409 status fails the run as
@@ -249,13 +251,13 @@ only to the `host` provider.
 
 Dogsled reports the following counters in its `METRIC` messages:
 
-| Metric                       | Counts                                                                                               |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `embedding_api_calls`        | Batches sent to the endpoint. A retried batch counts once, and the first request doesn't count.      |
-| `embedding_inputs_rejected`  | Inputs that the host refused.                                                                        |
-| `embedding_tokens_processed` | The sum of `usage.tokens`.                                                                           |
-| `embedding_tokens_truncated` | Texts cut to `limits.maxInputCharacters`.                                                            |
-| `embedding_characters_sent`  | Characters of the texts sent, in JavaScript string units. Only runs with vector column instructions. |
+| Metric                       | Counts                                                                                                                                                                 |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `embedding_api_calls`        | Batches sent to the endpoint, including one refused with `model_unavailable`. A retried batch counts once. The requests that ask for the model and limits don't count. |
+| `embedding_inputs_rejected`  | Inputs that the host refused.                                                                                                                                          |
+| `embedding_tokens_processed` | The sum of `usage.tokens`.                                                                                                                                             |
+| `embedding_tokens_truncated` | Texts cut to `limits.maxInputCharacters`.                                                                                                                              |
+| `embedding_characters_sent`  | Characters of the texts sent, in JavaScript string units. Only runs with vector column instructions.                                                                   |
 
 ## Security
 

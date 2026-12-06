@@ -187,7 +187,11 @@ async function sendBatches(
   await Promise.all(
     Array.from({ length: Math.min(MAX_REQUESTS_IN_FLIGHT, batches.length) }, worker)
   );
-  if (failure !== undefined) throw failure.error;
+  if (failure !== undefined) {
+    // Every batch a worker started was sent, the failed one and any it cancelled included.
+    if (failure.error instanceof HostEmbeddingError) failure.error.requests = next;
+    throw failure.error;
+  }
   return responses;
 }
 

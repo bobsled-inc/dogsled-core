@@ -20,6 +20,7 @@ import {
 } from '@bobsled-inc/protocol';
 
 import type { HostEmbedConfig } from '../config.js';
+import type { HostTextRules } from '../runtime/embedding-text.js';
 import { outputColumnName } from '../output-column.js';
 import type { VectorColumns, VectorColumnState } from '../runtime/vector-columns.js';
 import type { EmbedStage } from './host-stage.js';
@@ -152,17 +153,22 @@ export async function prepareVectorStage(
   for (const [entryKey, entry] of entries) {
     let nullReason = nullReasonOf(entry);
     let provider = 'host';
+    let hostText: HostTextRules = {};
     if (labelStateEmbeds(entry.label)) {
       const connection = await connect(entry.model);
       if (!connection) nullReason = 'model_unavailable';
       else if (connection.model.dimensions !== entry.dimensions) nullReason = 'dimensions_mismatch';
-      else provider = connection.model.provider;
+      else {
+        provider = connection.model.provider;
+        hostText = { maxCharacters: connection.limits.maxInputCharacters };
+      }
     }
     states.set(entryKey, {
       entry,
       provider,
       model: entry.model,
       dimensions: entry.dimensions,
+      hostText,
       usable: nullReason === null,
       nullReason,
       rowsEmbedded: 0,
@@ -172,7 +178,8 @@ export async function prepareVectorStage(
     });
   }
 
-  // Only the models of columns that take vectors set the batch size and the text limit.
+  // Only the models of columns that take vectors set the batch size. Each column cuts its own
+  // texts to its own model's limit.
   const usableConnections = [
     ...new Set(
       [...states.values()]
@@ -182,9 +189,6 @@ export async function prepareVectorStage(
   ].filter((connection): connection is HostEmbeddingConnection => connection !== undefined);
   const textsPerRecord = Math.max(...Object.values(config.streams).map((fields) => fields.length));
   const textsInFlight = Math.max(0, ...usableConnections.map((c) => c.textsInFlight));
-  const maxCharacters = usableConnections.length
-    ? Math.min(...usableConnections.map((c) => c.limits.maxInputCharacters))
-    : undefined;
 
   const vectorColumns: VectorColumns = {
     column: (stream, outputName) => states.get(key(stream, outputName)),
@@ -236,8 +240,8 @@ export async function prepareVectorStage(
           }
         } catch (error) {
           if (!isModelRefusal(error)) throw error;
-          // The refused request still counts.
-          apiCalls += 1;
+          // Every request sent counts, the refused one included.
+          apiCalls += error instanceof HostEmbeddingError ? (error.requests ?? 1) : 1;
           // The model changed or went away during the run: its rows keep null vectors.
           for (const state of states.values()) {
             if (state.model === model && state.usable) {
@@ -288,7 +292,7 @@ export async function prepareVectorStage(
     model: first?.model ?? 'host',
     dimensions: first?.dimensions ?? 1,
     batchSize: Math.max(textsInFlight, textsPerRecord),
-    hostText: maxCharacters === undefined ? {} : { maxCharacters },
+    hostText: {},
     embedFn: async () => {
       throw new Error('A run with vector column instructions embeds through its columns.');
     },

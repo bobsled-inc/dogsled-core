@@ -41,6 +41,8 @@ export type HostEmbeddingErrorCode =
 
 export class HostEmbeddingError extends CommandError {
   readonly code: HostEmbeddingErrorCode;
+  /** The data requests `embed` had sent when it failed. A retried request counts once. */
+  requests: number | undefined;
 
   constructor(code: HostEmbeddingErrorCode, message: string) {
     super(message, code === 'invalid_config' ? EXIT_VALIDATION : EXIT_ERROR);

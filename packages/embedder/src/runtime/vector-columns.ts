@@ -5,6 +5,7 @@ import type {
 } from '@bobsled-inc/protocol';
 
 import type { EmbedBatchResult } from './embed-result.js';
+import type { HostTextRules, TextTruncation } from './embedding-text.js';
 
 /** What the processor needs to know about one vector column with a host instruction. */
 export interface VectorColumnState {
@@ -12,6 +13,8 @@ export interface VectorColumnState {
   readonly provider: string;
   readonly model: string;
   readonly dimensions: number;
+  /** How the column's own model cuts its texts. Another model's limit never applies. */
+  readonly hostText: HostTextRules;
   /** False when the column gets no new vectors this run. */
   usable: boolean;
   /** Why the column gets no vectors, once it doesn't. */
@@ -32,4 +35,21 @@ export interface VectorColumns {
   embed(stream: string, texts: string[], outputNames: string[]): Promise<EmbedBatchResult>;
   /** One LOG message per column, for the end of the run. */
   reports(): LogMessage[];
+}
+
+/** A cut that counts once its text is sent: a flush before that can still stop its column. */
+export interface PendingTruncation {
+  field: string;
+  truncation: TextTruncation;
+}
+
+/**
+ * Whether a text's cut counts now. Without instructions it always does. A column that takes no
+ * vectors sends nothing, so nothing of it is cut; a text that a column sends counts at its flush.
+ */
+export function countsTruncationNow(
+  column: VectorColumnState | undefined,
+  text: string | null
+): boolean {
+  return !column || (column.usable && text === null);
 }

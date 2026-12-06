@@ -25,7 +25,7 @@ interface HostRequest {
 /** A host that embeds with the requested model if it serves it, else answers 409. */
 function fakeHost(
   serves: (model: string, call: number) => boolean = () => true,
-  limits: Record<string, number> = { maxInputs: 1 }
+  limits: Record<string, number> | ((model: string) => Record<string, number>) = { maxInputs: 1 }
 ) {
   const requests: HostRequest[] = [];
   const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
@@ -43,7 +43,7 @@ function fakeHost(
         embedding: Array.from({ length: dimensions }, () => text.length),
       })),
       usage: { tokens: request.inputs.length },
-      limits,
+      limits: typeof limits === 'function' ? limits(model) : limits,
     });
   });
   return { fetch: fetchMock, requests };
@@ -358,8 +358,9 @@ describe('vector column instructions in the embed stage', () => {
       rowsWithoutVector: 2,
     });
     expect(metrics['embedding_inputs_rejected']).toBe(2);
-    // Four requests with vectors and the refused one.
-    expect(metrics['embedding_api_calls']).toBe(5);
+    // Four requests with vectors and the two refused ones of the last flush.
+    expect(metrics['embedding_api_calls']).toBe(6);
+    expect(host.requests.filter((request) => request.inputs.length > 0)).toHaveLength(6);
     expect(logs.find((log) => log['event'] === 'embedding.inputs_rejected')).toMatchObject({
       attributes: { counts: { model_unavailable: 2 } },
     });
@@ -451,6 +452,83 @@ describe('vector column instructions in the embed stage', () => {
       host,
     });
     expect(cut.metrics['embedding_tokens_truncated']).toBe(1);
+  });
+
+  it('cuts each column to its own model limit, in records and BATCH files', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'vector-embed-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'docs-0.jsonl');
+    writeFileSync(file, `${JSON.stringify({ id: 2, body: 'batch body', title: 'batch title' })}\n`);
+    // The second model allows 3 characters, which never applies to the first model's column.
+    const host = fakeHost(undefined, (model) => ({
+      maxInputs: 1,
+      maxInputCharacters: model === 'acme/embed-2' ? 3 : 100,
+    }));
+    const { error } = await run(
+      [
+        schema,
+        record(1, 'record body', 'record title'),
+        {
+          _v: 1,
+          type: 'BATCH',
+          stream: 'docs',
+          encoding: { format: 'jsonl' },
+          manifest: [pathToFileURL(file).href],
+        },
+      ],
+      planOf(
+        entry('body_embedding'),
+        entry('title_embedding', { model: 'acme/embed-2', dimensions: 3 })
+      ),
+      { fields: BOTH, host, env: { ...ENV, DOGSLED_EMBEDDER_TMP_DIR: dir } }
+    );
+    expect(error).toBeUndefined();
+    expect(
+      host.requests.filter((r) => r.inputs.length > 0).map((r) => [r.model, r.inputs[0]!.text])
+    ).toEqual([
+      ['acme/embed-1', 'record body'],
+      ['acme/embed-2', 'rec'],
+      ['acme/embed-1', 'batch body'],
+      ['acme/embed-2', 'bat'],
+    ]);
+  });
+
+  it('counts a cut only when its text is sent, in records and BATCH files', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'vector-embed-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'docs-0.jsonl');
+    const batchRows = [1, 2, 3, 4].map((id) => ({ id, body: 'one' }));
+    batchRows.push({ id: 5, body: 'a long body' });
+    writeFileSync(file, batchRows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+    const batch = {
+      _v: 1,
+      type: 'BATCH',
+      stream: 'docs',
+      encoding: { format: 'jsonl' },
+      manifest: [pathToFileURL(file).href],
+    };
+    const records = [1, 2, 3, 4].map((id) => record(id, 'one'));
+    // Four short texts fill the batch, so the long fifth one waits for their flush.
+    const longLast = [...records, record(5, 'a long body')];
+    const limits = { maxInputs: 1, maxInputCharacters: 4 };
+    const env = { ...ENV, DOGSLED_EMBEDDER_TMP_DIR: dir };
+    for (const input of [longLast, [batch]]) {
+      // The model goes away at the first flush, so the long text is never sent.
+      const refused = await run([schema, ...input], planOf(entry('body_embedding')), {
+        host: fakeHost((_model, call) => call === 1, limits),
+        env,
+      });
+      expect(refused.reports[0]).toMatchObject({ nullReason: 'model_unavailable' });
+      expect(refused.metrics['embedding_tokens_truncated']).toBe(0);
+      expect(refused.logs.some((log) => String(log['message']).startsWith('Truncating'))).toBe(
+        false
+      );
+      const served = await run([schema, ...input], planOf(entry('body_embedding')), {
+        host: fakeHost(undefined, limits),
+        env,
+      });
+      expect(served.metrics['embedding_tokens_truncated']).toBe(1);
+    }
   });
 
   it('refuses a plan that does not match the embed config', async () => {

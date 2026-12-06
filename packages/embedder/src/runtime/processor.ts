@@ -18,7 +18,11 @@ import { assertEmbedResult, type EmbedBatchResult } from './embed-result.js';
 import { prepareEmbeddingText, type HostTextRules, type TextTruncation } from './embedding-text.js';
 import { readMessages } from './read-messages.js';
 import { addRejections, describeRejections } from './rejections.js';
-import type { VectorColumns } from './vector-columns.js';
+import {
+  countsTruncationNow,
+  type PendingTruncation,
+  type VectorColumns,
+} from './vector-columns.js';
 
 import type { BatchMessage, JsonObject } from '@bobsled-inc/protocol';
 
@@ -73,6 +77,7 @@ interface PendingText {
   recordIndex: number;
   outputName: string;
   text: string;
+  truncation?: PendingTruncation;
 }
 
 interface StreamMetrics {
@@ -302,6 +307,11 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
       );
       const texts = pendingTexts.map((entry) => entry.text);
       const stream = activeStream;
+      for (const { outputName, truncation } of pendingTexts) {
+        if (truncation && vectorColumns?.column(stream, outputName)?.usable) {
+          noteTruncation(stream, truncation.field, truncation.truncation);
+        }
+      }
       const result = vectorColumns
         ? await vectorColumns.embed(
             stream,
@@ -447,16 +457,15 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
       }
 
       const additions: JsonObject = {};
-      const requests: Array<{ outputName: string; text: string }> = [];
+      const requests: Array<Omit<PendingText, 'recordIndex'>> = [];
       for (const field of fields) {
         const outputName = outputColumnName(field.field, field.as);
+        const column = vectorColumns?.column(message.stream, outputName);
         const { text, truncation } = prepareEmbeddingText(
           message.record[field.field],
-          options.hostText
+          column ? column.hostText : options.hostText
         );
-        const column = vectorColumns?.column(message.stream, outputName);
-        // A column that takes no vectors this run sends nothing, so nothing of it is cut.
-        if (truncation && (!column || column.usable)) {
+        if (truncation && countsTruncationNow(column, text)) {
           noteTruncation(message.stream, field.field, truncation);
         }
         if (text === null) {
@@ -473,6 +482,7 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
         requests.push({
           outputName,
           text,
+          ...(column && truncation ? { truncation: { field: field.field, truncation } } : {}),
         });
       }
 
@@ -490,11 +500,7 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
         }) - 1;
 
       for (const request of requests) {
-        pendingTexts.push({
-          recordIndex,
-          outputName: request.outputName,
-          text: request.text,
-        });
+        pendingTexts.push({ recordIndex, ...request });
       }
 
       if (requests.length === 0) {

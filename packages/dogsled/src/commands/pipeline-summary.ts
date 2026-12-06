@@ -92,12 +92,37 @@ function extractLoaderErrorStream(message: string): string | undefined {
   return match?.[1];
 }
 
-function parseStderrLine(
-  summary: PipelineSummary,
-  line: string,
-  loaderRowRegex: RegExp,
-  stage?: string
-): void {
+/**
+ * Reads a vector column report (embed stage) or confirmation (load stage) from the raw line.
+ * Display redaction can rewrite any text that matches a secret, a model id included, so the
+ * structured events are parsed before it; what is shown and logged stays redacted.
+ */
+function parseVectorColumnLine(summary: PipelineSummary, line: string, stage?: string): void {
+  const event =
+    stage === 'embed' ? VECTOR_COLUMN_EVENT : stage === 'load' ? VECTOR_COLUMN_PREPARED_EVENT : '';
+  if (!event || !line.startsWith('{') || !line.includes(event)) return;
+  let message: ReturnType<typeof parseStderrMessage> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (!isObject(parsed)) return;
+    message = parseStderrMessage(parsed);
+  } catch {
+    return;
+  }
+  if (message?.type !== 'LOG' || message.event !== event) return;
+  if (stage === 'embed') {
+    const report = VectorColumnReportSchema.safeParse(message.attributes);
+    if (report.success) (summary.vectorColumns ??= []).push(report.data);
+    else summary.vectorProblem ??= 'a vector column report from the embed stage is not valid';
+    return;
+  }
+  const prepared = VectorColumnPreparedSchema.safeParse(message.attributes);
+  if (prepared.success) {
+    (summary.vectorPrepared ??= []).push(`${prepared.data.table}\u0000${prepared.data.column}`);
+  } else summary.vectorProblem ??= 'a vector column confirmation from the load is not valid';
+}
+
+function parseStderrLine(summary: PipelineSummary, line: string, loaderRowRegex: RegExp): void {
   if (!line.startsWith('{')) return;
   try {
     const rawParsed: unknown = JSON.parse(line);
@@ -152,23 +177,6 @@ function parseStderrLine(
         const errorCode = message.attributes?.['error_code'];
         if (typeof errorCode === 'string') stream.error_code ??= errorCode;
       }
-    }
-
-    // Vector column reports count only from the embed stage, and confirmations only from the load.
-    if (message?.type === 'LOG' && message.event === VECTOR_COLUMN_EVENT && stage === 'embed') {
-      const report = VectorColumnReportSchema.safeParse(message.attributes);
-      if (report.success) (summary.vectorColumns ??= []).push(report.data);
-      else summary.vectorProblem ??= 'a vector column report from the embed stage is not valid';
-    }
-    if (
-      message?.type === 'LOG' &&
-      message.event === VECTOR_COLUMN_PREPARED_EVENT &&
-      stage === 'load'
-    ) {
-      const prepared = VectorColumnPreparedSchema.safeParse(message.attributes);
-      if (prepared.success) {
-        (summary.vectorPrepared ??= []).push(`${prepared.data.table}\u0000${prepared.data.column}`);
-      } else summary.vectorProblem ??= 'a vector column confirmation from the load is not valid';
     }
 
     if (message?.type === 'LOG' && message.event === 'progress.resource_error') {
@@ -375,9 +383,10 @@ export function createChunkProcessor(
     if (!line) {
       return;
     }
+    parseVectorColumnLine(summary, line, stage);
     const processedLine = lineTransform ? lineTransform(line) : line;
     lineHandler?.(processedLine);
-    parseStderrLine(summary, processedLine, loaderRowRegex, stage);
+    parseStderrLine(summary, processedLine, loaderRowRegex);
   };
 
   return {
