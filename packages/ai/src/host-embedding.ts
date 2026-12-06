@@ -25,6 +25,11 @@ const ATTEMPT_TIMEOUT_MS = 60_000;
 const BASE_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 8_000;
 const MAX_RETRY_AFTER_MS = 30_000;
+/**
+ * A backstop for a request with a retry budget, which normally gives up on time first: waits
+ * of up to 30 seconds fit about 65 attempts into the longest budget.
+ */
+const MAX_BUDGET_ATTEMPTS = 100;
 /** One text always fits: it has up to 200,000 characters, of up to 6 bytes each in JSON. */
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -83,7 +88,7 @@ interface FailedAttempt {
 
 /** How a batch is retried. */
 interface RetryPolicy {
-  /** Retry until this long after the first attempt, instead of a fixed number of attempts. */
+  /** Retry until this long after the first attempt, and at least `MAX_ATTEMPTS` times. */
   budgetMs?: number;
   /** Once aborted, a batch makes no further attempt, but an attempt under way finishes. */
   stop?: AbortSignal;
@@ -343,24 +348,28 @@ function createSender(options: HostEmbeddingOptions): Send {
     for (let attempts = 1; ; attempts += 1) {
       const outcome = await attempt(init, texts.length, signal);
       if ('results' in outcome) return outcome;
-      if (budgetMs === undefined && attempts === MAX_ATTEMPTS) {
+      if (
+        (budgetMs === undefined && attempts === MAX_ATTEMPTS) ||
+        attempts === MAX_BUDGET_ATTEMPTS
+      ) {
         throw new HostEmbeddingError(
           outcome.code,
-          `The host embedding request ${outcome.problem} after ${MAX_ATTEMPTS} attempts.`
+          `The host embedding request ${outcome.problem} after ${attempts} attempts.`
         );
       }
       // With a retry budget, waits grow up to the longest Retry-After that Dogsled honours.
       const maxBackoff = budgetMs === undefined ? MAX_BACKOFF_MS : MAX_RETRY_AFTER_MS;
-      const backoff = Math.min(maxBackoff, BASE_BACKOFF_MS * 2 ** Math.min(attempts - 1, 16));
-      const wait = Math.max(outcome.retryAfterMs, backoff * (0.5 + random() / 2));
-      if (budgetMs !== undefined && now() - started + wait > budgetMs) {
+      const backoff = Math.min(maxBackoff, BASE_BACKOFF_MS * 2 ** (attempts - 1));
+      const wait = Math.max(outcome.retryAfterMs, backoff * (0.5 + jitter(random) / 2));
+      // A budget only adds attempts: a request is tried at least as often as without one.
+      if (budgetMs !== undefined && attempts >= MAX_ATTEMPTS && now() - started + wait > budgetMs) {
         throw new HostEmbeddingError(
           outcome.code,
-          `The host embedding request ${outcome.problem} after ${attempts} ` +
-            `${attempts === 1 ? 'attempt' : 'attempts'}, when its ` +
-            `${budgetMs / 1000}-second retry budget ran out.`
+          `The host embedding request ${outcome.problem} after ${attempts} attempts; the ` +
+            `next wait would pass its ${budgetMs / 1000}-second retry budget.`
         );
       }
+      // An attempt that ended after another request failed is not tried again.
       if (stop?.aborted) throw cancelled();
       await delay(wait, waitSignal);
       if (signal.aborted || stop?.aborted) throw cancelled();
@@ -409,6 +418,12 @@ function refusedStatus(response: Response): HostEmbeddingError | FailedAttempt |
 
 function isRedirect(status: number): boolean {
   return status >= 300 && status < 400;
+}
+
+/** A jitter from 0 to 1, whatever `random` returns; a value that is no number counts as 1. */
+function jitter(random: () => number): number {
+  const value = random();
+  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
 }
 
 function readRetryAfter(header: string | null): number {
