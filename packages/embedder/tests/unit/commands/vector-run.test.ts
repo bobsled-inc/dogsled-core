@@ -520,6 +520,8 @@ describe('vector column instructions in the embed stage', () => {
       });
       expect(refused.reports[0]).toMatchObject({ nullReason: 'model_unavailable' });
       expect(refused.metrics['embedding_tokens_truncated']).toBe(0);
+      // The four texts of the refused batch, and the one already waiting for the next.
+      expect(refused.metrics['embedding_inputs_rejected']).toBe(5);
       expect(refused.logs.some((log) => String(log['message']).startsWith('Truncating'))).toBe(
         false
       );
