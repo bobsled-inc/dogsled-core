@@ -240,22 +240,25 @@ Dogsled waits with exponential backoff and jitter. It also waits at least as lon
 `Retry-After` header in whole seconds, up to 30 seconds. When one request fails, Dogsled
 cancels the others.
 
-When the first response sets `limits.retryBudgetSeconds`, Dogsled retries each later request
-until that many seconds have passed since its first attempt, and at least four times. The
-wait between attempts doubles up to 30 seconds, with jitter. Dogsled gives up when the next
-wait would end after the budget, for example when `Retry-After`, which Dogsled honours up to
-30 seconds, asks for longer than the time left. An attempt that starts within the budget can
-still take its full 60 seconds, so a request can fail up to a minute after its budget.
+When the first response sets `limits.retryBudgetSeconds`, Dogsled gives each later request at
+least four attempts, and after that keeps retrying until that many seconds have passed since
+its first attempt. The wait between attempts doubles up to 30 seconds, with jitter. After the
+fourth attempt, Dogsled gives up when the next wait would end after the budget, for example
+when `Retry-After`, which Dogsled honours up to 30 seconds, asks for longer than the time
+left. An attempt that starts within the budget can still take its full 60 seconds. So a
+request can fail up to a minute after its budget, or later if its first four attempts take
+longer: four attempts can take up to five and a half minutes, as without a budget.
 
-With a budget, when one request fails, the requests already on the way finish instead of
-being cancelled. Dogsled waits up to 60 seconds for them, but doesn't use their vectors,
-because the run fails. It starts no further request for those texts. A host that answers 429
-when a shared rate limit is reached can set the budget to cover a burst instead of failing
-the run.
+With a budget, when one request fails, the attempts already on the way finish instead of
+being cancelled, but no request makes a further attempt. Dogsled waits up to 60 seconds for
+them, but doesn't use their vectors, because the run fails, or because a refused model's rows
+get null vectors. It starts no further request for those texts. A host that answers 429 when
+a shared rate limit is reached can set the budget to cover a burst instead of failing the run.
 
 The budget doesn't cover the first request, which asks for the limits and is tried four
 times, so don't rate-limit it: it has no inputs. Every attempt at a batch sends the same
-`Idempotency-Key`, so keep each key for at least the budget plus 60 seconds.
+`Idempotency-Key`, so keep each key for at least the budget plus 60 seconds, and never less
+than six minutes.
 
 There is no fallback to another provider and no price list, so
 `cost_budget_usd` and `platform.budget` don't apply.

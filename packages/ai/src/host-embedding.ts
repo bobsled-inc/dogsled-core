@@ -27,7 +27,7 @@ const MAX_BACKOFF_MS = 8_000;
 const MAX_RETRY_AFTER_MS = 30_000;
 /**
  * A backstop for a request with a retry budget, which normally gives up on time first: waits
- * of up to 30 seconds fit about 65 attempts into the longest budget.
+ * of at least 15 seconds, once capped, fit at most about 65 attempts into the longest budget.
  */
 const MAX_BUDGET_ATTEMPTS = 100;
 /** One text always fits: it has up to 200,000 characters, of up to 6 bytes each in JSON. */
