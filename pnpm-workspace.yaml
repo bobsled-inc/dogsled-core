@@ -168,5 +168,4 @@ minimumReleaseAge: 10080
 # Owner-approved security-fix exemptions: exact versions only, each listed with
 # its removal date in docs/dependency-security.md. Remove an entry once that
 # version meets the release age above.
-minimumReleaseAgeExclude:
-  - cross-spawn@7.1.2
+minimumReleaseAgeExclude: []
