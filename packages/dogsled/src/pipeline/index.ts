@@ -18,7 +18,7 @@ import {
 import { stagedLoadEnvs } from '../commands/pipeline-staged-env.js';
 import { type ResolvedPipeline, type ResolvedResource } from '../runner/config/loader.js';
 import { getWorkloadIdentitySourceEnvNames } from '../commands/pipeline-load-args.js';
-import type { PipelineStop } from '../commands/pipeline-summary.js';
+import type { PipelineStop, PipelineSummary } from '../commands/pipeline-summary.js';
 import { resolveEnvPlaceholder } from '../runner/commands/env-placeholders.js';
 import {
   MANAGED_DESTINATION_CORE_ERROR,
@@ -36,13 +36,17 @@ import {
   type ResolvePipelineRunOptions,
   type ResolvedPipelineRunProject,
 } from './contracts.js';
-import { resolvePipelineEmbed } from './embed.js';
+import { prepareVectorColumns, resolvePipelineEmbed } from './embed.js';
 import { createPipelineRedactor } from './redaction.js';
 import { prepareInvocationState, readInvocationState } from './invocation-state.js';
 import { resolveDefaultPipelineRunProject } from './resolve-project.js';
 import { publicStopCode } from './staged-codes.js';
 import { prepareStagedRun, validateStagedOptions, type StagedPipelineRun } from './staged-run.js';
 import { expandInputMatrix } from '../runner/config/input-matrix.js';
+import {
+  finalizeVectorColumns,
+  validateVectorColumnsOptions,
+} from '../commands/pipeline-vector-columns.js';
 
 import type { ProjectIndex } from '@bobsled-inc/project-index';
 
@@ -55,6 +59,17 @@ import type {
 export { HOST_EMBEDDING_TOKEN_ENV, HOST_EMBEDDING_URL_ENV } from '@bobsled-inc/protocol';
 export { STAGED_DESTINATIONS as STAGED_DESTINATION_TYPES } from '@bobsled-inc/loader';
 export { STAGING_DEADLINE, STAGING_DISK_FULL } from './staged-codes.js';
+export type { VectorColumnsOptions } from '../commands/pipeline-vector-columns.js';
+export {
+  formatVectorColumnLabel,
+  parseVectorColumnLabel,
+  VECTOR_COLUMN_EVENT,
+  type VectorColumnInstruction,
+  type VectorColumnLabel,
+  type VectorColumnLabelState,
+  type VectorColumnNullReason,
+  type VectorColumnReport,
+} from '@bobsled-inc/protocol';
 export type {
   RunProjectPipelineStagedOptions,
   StagedDestinationSummary,
@@ -116,6 +131,7 @@ export async function runProjectPipeline(
 ): Promise<RunProjectPipelineResult> {
   validateMaxRecords(options.maxRecords);
   validateStagedOptions(options.staged);
+  validateVectorColumnsOptions(options.vectorColumns);
   const declaredEnvNames = declaredHostEnvironmentNames(options.declaredEnvNames, options.env);
   const resolveDefault = (input: ResolvePipelineRunOptions) =>
     resolveDefaultPipelineRunProject(
@@ -189,6 +205,8 @@ export async function runProjectPipeline(
   // Programmatic callers do not have the CLI's stderr breadcrumb for raw
   // capture cleanup. Never retain source rows after failure/cancellation.
   pipelineOptions.preserveCaptureOnFailure = false;
+  // Refuse before any state folder or staged setup exists.
+  prepareVectorColumns(options, pipelineOptions, { pipeline, project, index, resourceNames });
 
   const invocationState = prepareInvocationState(project.projectRoot, options.state);
   if (invocationState.directory) {
@@ -196,9 +214,11 @@ export async function runProjectPipeline(
   }
   const stagedSetup = prepareStagedRun(options.staged);
   if (stagedSetup) pipelineOptions.staged = stagedSetup.staged;
+  if (options.vectorColumns) pipelineOptions.vectorColumns = { ...options.vectorColumns };
 
   let sequence = 0;
   let metrics = emptyPipelineRunMetrics();
+  let vectorSummary: PipelineSummary | undefined;
   const errors: PipelineRunError[] = [];
   const redact = createPipelineRedactor([
     ...Object.values(options.env ?? {}),
@@ -282,6 +302,7 @@ export async function runProjectPipeline(
         },
         onSummary(stage, summary) {
           if (summary.stop && !stagedStop) stagedStop = { ...summary.stop, stage };
+          vectorSummary = summary;
           metrics = pipelineRunMetricsFromSummary(summary, pipeline.source, redact);
           emit({ type: 'progress', stage, metrics: structuredClone(metrics) });
         },
@@ -360,6 +381,14 @@ export async function runProjectPipeline(
     if (status === 'success' && errors.length > 0) {
       status = 'failure';
     }
+    // The report says what the warehouse holds, so only a run that succeeded has one.
+    const vector =
+      options.vectorColumns && status === 'success' ? finalizeVectorColumns(vectorSummary) : {};
+    if (vector.error) {
+      errors.push({ code: 'RUNTIME_ERROR', message: redact(vector.error) });
+      status = 'failure';
+      exitCode = 1;
+    }
     if (status !== 'success') {
       metrics = {
         ...metrics,
@@ -391,6 +420,7 @@ export async function runProjectPipeline(
       warnings,
       // A staged run's state moves only when it publishes; its handle returns that state.
       ...(stagedRun ? { staged: stagedRun } : resultingState ? { state: resultingState } : {}),
+      ...(vector.reports ? { vectorColumns: structuredClone(vector.reports) } : {}),
     };
   } finally {
     cleanupInvocationState();

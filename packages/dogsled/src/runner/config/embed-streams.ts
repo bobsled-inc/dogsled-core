@@ -86,6 +86,28 @@ export function resolveEmbedStreams(
   return { streams: Object.fromEntries(streams), documentKeys, errors };
 }
 
+/** A document resource as the extractor runs it. */
+export interface DocumentResourceRun {
+  /** The name its streams are named after. */
+  name: string;
+  /** Whether it sends an ACL stream; the extractor captures permissions unless told not to. */
+  capturesPermissions: boolean;
+}
+
+/** The pipeline's document resources, by every name the pipeline has for each. */
+export function documentResourceRuns(
+  pipeline: ResolvedPipeline,
+  project: DogsledProject
+): Map<string, DocumentResourceRun> {
+  const runs = new Map<string, DocumentResourceRun>();
+  for (const { keys, name, source } of documentResources(pipeline, project)) {
+    const permissions = source['permissions'];
+    const capturesPermissions = !isObject(permissions) || permissions['capture'] !== false;
+    for (const key of keys) runs.set(key, { name, capturesPermissions });
+  }
+  return runs;
+}
+
 /** A Resource-level `embedding` block is accepted, but nothing reads it. */
 export function ignoredEmbeddingWarnings(
   pipeline: ResolvedPipeline,

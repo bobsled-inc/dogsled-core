@@ -8,6 +8,8 @@ import { CommandError, EXIT_ERROR, EXIT_VALIDATION, isObject } from '@bobsled-in
 
 const MAX_DIMENSIONS = 16_384;
 const MODEL_NAME_RE = /^[\x20-\x7e]{1,200}$/;
+/** The `error` of a 409 answer to a request for a model that the host cannot embed with. */
+export const MODEL_UNAVAILABLE = 'model_unavailable';
 const ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const UNKNOWN_ERROR_CODE = 'unknown';
 
@@ -33,10 +35,14 @@ export type HostEmbeddingErrorCode =
   | 'network'
   | 'invalid_response'
   | 'model_changed'
+  | 'model_mismatch'
+  | 'model_unavailable'
   | 'cancelled';
 
 export class HostEmbeddingError extends CommandError {
   readonly code: HostEmbeddingErrorCode;
+  /** The data requests `embed` had sent when it failed. A retried request counts once. */
+  requests: number | undefined;
 
   constructor(code: HostEmbeddingErrorCode, message: string) {
     super(message, code === 'invalid_config' ? EXIT_VALIDATION : EXIT_ERROR);
@@ -51,6 +57,21 @@ export interface HostEmbeddingResponse {
   /** A vector, or the host's error code for the input. */
   results: Map<string, number[] | string>;
   tokensUsed: number;
+}
+
+/** Whether `id` can name a model: 1 to 200 printable ASCII characters. */
+export function isModelName(id: string): boolean {
+  return MODEL_NAME_RE.test(id);
+}
+
+/** Whether a 409 body says the requested model is unavailable. Never echoes the body. */
+export function saysModelUnavailable(body: Uint8Array): boolean {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+    return isObject(parsed) && parsed['error'] === MODEL_UNAVAILABLE;
+  } catch {
+    return false;
+  }
 }
 
 export function invalidResponse(problem: string): HostEmbeddingError {

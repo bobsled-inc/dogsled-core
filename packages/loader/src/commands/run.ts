@@ -65,7 +65,18 @@ import type {
   SchemaMessage,
   LoadStrategy,
   SchemaBehavior,
+  VectorColumnPlan,
 } from '@bobsled-inc/protocol';
+import {
+  guardFailure,
+  VectorColumnGuard,
+  VectorColumnGuardError,
+} from '../runtime/vector-columns/guard.js';
+import {
+  readVectorPlanFile,
+  vectorLabelStore,
+  writeVectorColumnPrepared,
+} from './vector-labels.js';
 import {
   buildTempFileName,
   createLimiter,
@@ -96,6 +107,11 @@ export interface RunLoaderDependencies {
   staged?: StagedRunOptions;
   /** Free disk in a folder; tests replace it. */
   freeDiskBytes?: FreeDiskBytes;
+  /**
+   * The run's vector column plan (`--vector-plan`). Each vector column must then carry its
+   * planned model, and each column that takes vectors gets its label before any row loads.
+   */
+  vectorPlan?: VectorColumnPlan;
 }
 
 export interface PublishedFile {
@@ -155,6 +171,9 @@ export async function runDatabaseLoader(
   const stdout = dependencies.stdout ?? process.stdout;
   const stderr = dependencies.stderr ?? process.stderr;
   const logger = createLogger(stderr, rawConfig.logFormat);
+  if (dependencies.vectorPlan && dependencies.staged) {
+    throw new CommandError('Vector column labels do not support staged mode.', 2);
+  }
   let staged = dependencies.staged;
   if (staged) {
     assertStagedDestination(rawConfig.dest);
@@ -166,7 +185,6 @@ export async function runDatabaseLoader(
     }
     staged = { ...staged, dir: await openStagedFolder(staged.dir) };
   }
-
   const providedTempRoot = dependencies.tempRootDir ? path.resolve(dependencies.tempRootDir) : null;
 
   if (providedTempRoot) {
@@ -184,6 +202,14 @@ export async function runDatabaseLoader(
       logger,
       queryTag: dependencies.queryTag,
     }));
+
+  const vectorGuard = dependencies.vectorPlan
+    ? new VectorColumnGuard(
+        dependencies.vectorPlan,
+        vectorLabelStore(rawConfig, destination),
+        (entry) => writeVectorColumnPrepared(stderr, entry)
+      )
+    : undefined;
 
   const bufferRootDir = path.join(ownedTempDir, 'buffer');
   const normalizedBatchRootDir = path.join(ownedTempDir, 'normalized-batch');
@@ -502,6 +528,8 @@ export async function runDatabaseLoader(
 
   // Track the first load error so we can fail fast
   let firstLoadError: Error | null = null;
+  /** Set when the run fails: loads that haven't started yet don't start. */
+  let stopping = false;
 
   // Per-stream serial chain for full_refresh and merge loads. Full refresh
   // truncates once before appending, while merge destinations snapshot and
@@ -538,6 +566,16 @@ export async function runDatabaseLoader(
       isStagedStream(stream);
     const replacement = replacements.take(stream);
     const run = async (): Promise<void> => {
+      // A failed run starts no more loads. One already running finishes, so a delete and its
+      // load stay together.
+      if (firstLoadError) throw firstLoadError;
+      if (stopping) return;
+      // Before the first row of the table changes, deletes included.
+      try {
+        await vectorGuard?.checkBeforeLoad(targetSchema, stream);
+      } catch (error) {
+        throw guardFailure(error, stream, rawConfig.dest);
+      }
       if (replacement) {
         await destination.deleteRows(targetSchema, stream, replacement.key, replacement.values);
       }
@@ -577,6 +615,18 @@ export async function runDatabaseLoader(
       pendingLoads.set(stream, streamPending);
     }
     streamPending.push(promise);
+  };
+
+  /** Read back the labels this run wrote into every table that still waits for it. */
+  const checkLabelsBeforeState = async (): Promise<void> => {
+    if (!vectorGuard) return;
+    for (const table of vectorGuard.tablesToCheck()) {
+      try {
+        await vectorGuard.checkBeforeState(targetSchema, table);
+      } catch (error) {
+        throw guardFailure(error, table, rawConfig.dest);
+      }
+    }
   };
 
   /**
@@ -695,7 +745,7 @@ export async function runDatabaseLoader(
           streamStrategies.set(safeStream, message.load_strategy);
           sourceStreams.set(safeStream, message.stream);
           try {
-            await destination.ensureTable(targetSchema, safeStream, message.schema.columns, {
+            const ensureOptions = {
               ...buildEnsureTableOptions(
                 message,
                 cliSchemaBehavior,
@@ -705,7 +755,16 @@ export async function runDatabaseLoader(
                 streamTableOwnershipMarkerOverrides.get(safeStream)
               ),
               ...(isStagedStream(safeStream) ? { staged: true } : {}),
-            });
+            };
+            vectorGuard?.checkSchema(safeStream, message.schema.columns);
+            await vectorGuard?.checkBeforeTableChange(targetSchema, safeStream, ensureOptions);
+            await destination.ensureTable(
+              targetSchema,
+              safeStream,
+              message.schema.columns,
+              ensureOptions
+            );
+            await vectorGuard?.labelColumns(targetSchema, safeStream);
             await stagedTables?.prepare(
               targetSchema,
               safeStream,
@@ -715,6 +774,9 @@ export async function runDatabaseLoader(
               streamTableOwnershipMarkerOverrides.get(safeStream)
             );
           } catch (error) {
+            if (error instanceof VectorColumnGuardError) {
+              throw guardFailure(error, safeStream, rawConfig.dest);
+            }
             throw formatDatabaseError(error, rawConfig.dest, safeStream, message.schema.columns);
           }
           logger.info(
@@ -796,6 +858,7 @@ export async function runDatabaseLoader(
 
           // Wait for all pending loads for this stream before forwarding STATE
           await drainStreamLoads(safeStream);
+          await checkLabelsBeforeState();
 
           // Save checkpoint if configured
           if (checkpointManager) {
@@ -831,6 +894,8 @@ export async function runDatabaseLoader(
     for (const stream of pendingLoads.keys()) {
       await drainStreamLoads(stream);
     }
+    // Streams without a STATE of their own still get their labels read back.
+    await checkLabelsBeforeState();
 
     assertReconcileSchemaStreamsFound(reconcileSchemaStreams, seenReconcileSchemaStreams);
     await stagedTables?.finish();
@@ -846,6 +911,11 @@ export async function runDatabaseLoader(
       statesForwarded,
     };
   } catch (error) {
+    // Loads of other streams can still be running, for example when a label check fails at
+    // a STATE; let them settle before the destination closes, and start no queued one. The
+    // run keeps its own error.
+    stopping = true;
+    await Promise.allSettled([...pendingLoads.values()].flat());
     // A failed staged load publishes nothing, so its staging tables go now.
     await stagedTables?.dropAll();
     throw error;
@@ -890,6 +960,10 @@ export function registerRunCommand(program: Command, runHandler: RunHandler = ru
     )
   )
     .option('--dry-run', 'Read protocol and print strategy table without loading')
+    .option(
+      '--vector-plan <path>',
+      'Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (snowflake, bigquery, postgres)'
+    )
     .action(async (options, command: Command) => {
       try {
         const namedTarget = options.loadFile || options.loadIntegration;
@@ -907,7 +981,15 @@ export function registerRunCommand(program: Command, runHandler: RunHandler = ru
 
         const config = targetConfig ?? (await resolveRunConfig(runOptions));
         const staged = resolveStagedRunOptions(options);
-        await runHandler(config, { queryTag: options.queryTag, ...(staged ? { staged } : {}) });
+        const vectorPlan =
+          options.vectorPlan === undefined
+            ? undefined
+            : await readVectorPlanFile(String(options.vectorPlan));
+        await runHandler(config, {
+          queryTag: options.queryTag,
+          ...(staged ? { staged } : {}),
+          ...(vectorPlan ? { vectorPlan } : {}),
+        });
       } catch (error) {
         handleRunError(error, options.logFormat === 'json' ? 'json' : 'text');
       }

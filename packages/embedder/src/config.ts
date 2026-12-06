@@ -4,6 +4,7 @@ import {
   OllamaBaseUrlSchema,
   validateModelProviderConfig,
   ModelProviderConfigError,
+  VECTOR_MODEL_ID_PATTERN,
 } from '@bobsled-inc/protocol';
 import { z } from 'zod';
 
@@ -23,9 +24,20 @@ export const EmbedStreamsSchema = z
 /** Declared so the property stays readable on the whole union; a value is refused. */
 const SuppliedByHostSchema = z
   .undefined({
-    error:
-      'provider "host" takes no model or cost_budget_usd: the host application supplies the model',
+    error: 'provider "host" takes no cost_budget_usd: the host application supplies the model',
   })
+  .optional();
+
+/**
+ * The exact id of the host's embedding model, such as `acme/embed-2`: 1 to 200 printable ASCII
+ * characters without quotes, backslashes or backticks, as a host names its model.
+ */
+const HostModelIdSchema = z
+  .string()
+  .regex(
+    VECTOR_MODEL_ID_PATTERN,
+    'model must be 1 to 200 printable ASCII characters without quotes, backslashes or backticks'
+  )
   .optional();
 
 /**
@@ -40,7 +52,11 @@ const HostEmbedConfigSchema = z
     /** Checked against the host's model. Never sent. */
     dimension: z.number().int().positive().optional(),
     streams: EmbedStreamsSchema,
-    model: SuppliedByHostSchema,
+    /**
+     * Checked against the host's model unless the host gives vector column instructions, which
+     * name each column's model. Never chooses a provider.
+     */
+    model: HostModelIdSchema,
     cost_budget_usd: SuppliedByHostSchema,
   })
   .strict();
@@ -101,3 +117,4 @@ export type EmbedFieldConfig = z.infer<typeof EmbedFieldConfigSchema>;
 export type EmbedderConfig = z.infer<typeof EmbedderConfigSchema>;
 export type HostEmbedConfig = Extract<EmbedderConfig, { provider: 'host' }>;
 export type ProviderEmbedConfig = Exclude<EmbedderConfig, { provider: 'host' }>;
+export { outputColumnName } from './output-column.js';

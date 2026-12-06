@@ -19,6 +19,7 @@ import {
   applySnowflakeClustering,
   parseSnowflakeClusteringKey,
   replaceSnowflakeTable,
+  snowflakeReplacesOnDrift,
   type SnowflakeTableMaintenanceContext,
 } from './snowflake-table-maintenance.js';
 import {
@@ -39,6 +40,7 @@ import { CommandError } from '@bobsled-inc/protocol';
 import type { BatchEncoding, SchemaColumn } from '@bobsled-inc/protocol';
 import type { DatabaseDestination, EnsureTableOptions, LoadResult } from './database.js';
 import type { LoaderLogger } from '../logger.js';
+import type { VectorColumnSql } from '../vector-columns/labels.js';
 import {
   assertSnowflakeWorkloadIdentityUsable,
   createSnowflakeSdkConnection,
@@ -702,11 +704,7 @@ export class SnowflakeDestination implements DatabaseDestination {
     // table when its schema has drifted, so it must inspect destination
     // metadata on every schema message. Other behaviors retain the existing
     // idempotent cache semantics.
-    const effectiveSchemaBehavior = options?.schemaBehavior ?? 'evolve';
-    const replaceOnDrift =
-      options?.loadStrategy === 'full_refresh' &&
-      effectiveSchemaBehavior === 'evolve' &&
-      options?.reconcileSchema !== true;
+    const replaceOnDrift = snowflakeReplacesOnDrift(options);
     const cached = replaceOnDrift ? undefined : this.columnCache.get(cacheKey);
     if (cached) {
       if (ownershipMarker !== undefined) {
@@ -1142,6 +1140,22 @@ export class SnowflakeDestination implements DatabaseDestination {
       columns,
       options
     );
+  }
+
+  vectorColumnSql(): VectorColumnSql {
+    return {
+      dialect: 'snowflake',
+      query: async (sqlText, params = []) => {
+        await this.refreshConnectionIfNeeded();
+        const conn = this.getConn();
+        const result = await withRetry(
+          () => conn.execute({ sqlText, ...(params.length ? { binds: [...params] } : {}) }),
+          this.retryOpts('vector_labels')
+        );
+        this.throwIfCancelled();
+        return result.getRows();
+      },
+    };
   }
 
   async close(): Promise<void> {

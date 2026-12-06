@@ -3,6 +3,10 @@ import * as fs from 'node:fs';
 import { STAGING_DEADLINE, STAGING_DISK_FULL } from '@bobsled-inc/loader';
 import {
   PIPELINE_SUMMARY_VERSION,
+  VECTOR_COLUMN_EVENT,
+  VECTOR_COLUMN_PREPARED_EVENT,
+  VectorColumnPreparedSchema,
+  VectorColumnReportSchema,
   isObject,
   isSkippedReason,
   parseStderrMessage,
@@ -14,6 +18,8 @@ import type {
   PipelineSummaryMessage,
   SerializedErrorCause,
   SkippedReason,
+  VectorColumnPlan,
+  VectorColumnReport,
 } from '@bobsled-inc/protocol';
 
 export interface StreamSummary {
@@ -48,6 +54,14 @@ export interface PipelineSummary {
   startTime: number;
   /** Set when a staged load stopped for disk or time before it published anything. */
   stop?: PipelineStop;
+  /** One report per vector column, from the embed stage of a run with instructions. */
+  vectorColumns?: VectorColumnReport[];
+  /** The vector columns whose tables the load prepared, as `table\u0000column`. */
+  vectorPrepared?: string[];
+  /** Why the vector column reports can't be trusted, such as an event that isn't valid. */
+  vectorProblem?: string;
+  /** The plan of a run with vector column instructions. */
+  vectorPlan?: VectorColumnPlan;
 }
 
 function mergeStreamError(existingError?: string, nextError?: string): string | undefined {
@@ -76,6 +90,36 @@ function buildLoaderRowRegex(tablePrefix: string): RegExp {
 function extractLoaderErrorStream(message: string): string | undefined {
   const match = message.match(/^Failed to load stream "([^"]+)" to [^:]+:/);
   return match?.[1];
+}
+
+/**
+ * Reads a vector column report (embed stage) or confirmation (load stage) from the raw line.
+ * Display redaction can rewrite any text that matches a secret, a model id included, so the
+ * structured events are parsed before it; what is shown and logged stays redacted.
+ */
+function parseVectorColumnLine(summary: PipelineSummary, line: string, stage?: string): void {
+  const event =
+    stage === 'embed' ? VECTOR_COLUMN_EVENT : stage === 'load' ? VECTOR_COLUMN_PREPARED_EVENT : '';
+  if (!event || !line.startsWith('{') || !line.includes(event)) return;
+  let message: ReturnType<typeof parseStderrMessage> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (!isObject(parsed)) return;
+    message = parseStderrMessage(parsed);
+  } catch {
+    return;
+  }
+  if (message?.type !== 'LOG' || message.event !== event) return;
+  if (stage === 'embed') {
+    const report = VectorColumnReportSchema.safeParse(message.attributes);
+    if (report.success) (summary.vectorColumns ??= []).push(report.data);
+    else summary.vectorProblem ??= 'a vector column report from the embed stage is not valid';
+    return;
+  }
+  const prepared = VectorColumnPreparedSchema.safeParse(message.attributes);
+  if (prepared.success) {
+    (summary.vectorPrepared ??= []).push(`${prepared.data.table}\u0000${prepared.data.column}`);
+  } else summary.vectorProblem ??= 'a vector column confirmation from the load is not valid';
 }
 
 function parseStderrLine(summary: PipelineSummary, line: string, loaderRowRegex: RegExp): void {
@@ -329,7 +373,9 @@ export function createChunkProcessor(
   summary: PipelineSummary,
   tablePrefix: string,
   lineHandler?: (line: string) => void,
-  lineTransform?: (line: string) => string
+  lineTransform?: (line: string) => string,
+  /** The child the lines come from; vector column events count only from their own stage. */
+  stage?: string
 ): { flush: () => void; handle: (chunk: Buffer) => void } {
   let buffer = '';
   const loaderRowRegex = buildLoaderRowRegex(tablePrefix);
@@ -337,6 +383,7 @@ export function createChunkProcessor(
     if (!line) {
       return;
     }
+    parseVectorColumnLine(summary, line, stage);
     const processedLine = lineTransform ? lineTransform(line) : line;
     lineHandler?.(processedLine);
     parseStderrLine(summary, processedLine, loaderRowRegex);

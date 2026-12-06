@@ -28,15 +28,28 @@ pipelines:
 
 An embed block with `provider: host` takes the following fields:
 
-| Field           | Description                                                                                                                     |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `provider`      | `host`.                                                                                                                         |
-| `streams`       | The fields to embed, as for every provider. For a document resource, the key is the resource name and the only field is `text`. |
-| `dimension`     | Optional. If the host's model has a different length, the run fails before it writes anything. Dogsled never sends this value.  |
-| `auth_env_vars` | Accepted and unused. Dogsled adds the names that a host declares to every embed block.                                          |
+| Field           | Description                                                                                                                                                                                                                                                                                                                      |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `provider`      | `host`.                                                                                                                                                                                                                                                                                                                          |
+| `streams`       | The fields to embed, as for every provider. For a document resource, the key is the resource name and the only field is `text`.                                                                                                                                                                                                  |
+| `dimension`     | Optional. Without vector column instructions, if the host's model has a different length, the run fails before it writes anything. With instructions, each instruction's `dimensions` applies instead: a column whose host model has another length gets null vectors, and its text still loads. Dogsled never sends this value. |
+| `model`         | Optional. The exact id of the host's model: 1 to 200 printable ASCII characters without `"`, `'`, `\`, or backticks. See [Model](#model).                                                                                                                                                                                        |
+| `auth_env_vars` | Accepted and unused. Dogsled adds the names that a host declares to every embed block.                                                                                                                                                                                                                                           |
 
-Dogsled refuses `model`, `api_key`, `region`, `base_url`, and `cost_budget_usd` in a
+Dogsled refuses `api_key`, `region`, `base_url`, and `cost_budget_usd` in a
 `provider: host` block. `platform.models` has no `host` provider.
+
+### Model
+
+Without [vector column instructions](vector-column-labels.md), `model` works like `dimension`:
+Dogsled compares it with the `model.id` of the host's first response, and if they differ,
+the run fails before it writes anything. Dogsled doesn't send the value.
+
+With vector column instructions, which only a host application can give, every request
+names the instructed model of the vector column that it fills, and `model` doesn't choose
+a column's model; a run reports it as `requestedModel` when it differs. Dogsled doesn't
+check `dimension` in such a run either: each column's instruction sets its length. See
+[Requested models](#requested-models).
 
 ## Environment
 
@@ -84,10 +97,12 @@ The request body has the following form:
 }
 ```
 
-Treat `id` as opaque and return it unchanged. Ignore keys that you don't recognize.
+Treat `id` as opaque and return it unchanged. Ignore keys that you don't recognize. A run
+with vector column instructions also sends a `model` key; see [Requested models](#requested-models).
 
 The first request has `"inputs": []`. Dogsled sends it before any text and before it
-writes a table's schema, to learn the model and its limits. Each later request holds at
+writes a table's schema, to learn the model and its limits. A run with vector column
+instructions sends one first request for each instructed model. Each later request holds at
 most `limits.maxInputs` inputs, and fewer when the body would exceed 4 MiB of UTF-8. At
 most four requests run at the same time.
 
@@ -131,7 +146,9 @@ A response follows these rules:
 | `results[].error`           | A code for an input that you refuse: a lowercase letter, then up to 63 lowercase letters, digits, or underscores. |
 | `usage.tokens`              | Optional. A non-negative integer.                                                                                 |
 
-The model must stay the same in every response of a run. If the model changes between
+The model must stay the same in every response of a run. In a run with vector column
+instructions, which asks for a model in each request, every response must name the model
+that its request asked for. If the model changes between
 runs, rows that Dogsled loaded earlier keep the vectors of the earlier model, so run the
 pipeline once with `--full-refresh`. The first response can be up to 64 KiB and any other
 response up to 16 MiB, counted after decompression. Dogsled ignores keys that aren't listed
@@ -161,6 +178,46 @@ with the counts by code, and never with a text or an `id`:
 `counts` holds at most 20 codes; any further codes count under `other`. A run with
 `--quiet` prints only errors, so it leaves out this warning.
 
+## Requested models
+
+A run with [vector column instructions](vector-column-labels.md) doesn't write the vectors of
+two models into one column, so it tells the host which model to use. A label can't guard
+against every writer; see
+[What a label can't guarantee](vector-column-labels.md#what-a-label-cant-guarantee). Every
+request of such a run, the first one too, has a `model` key with the exact model id:
+
+```json
+{
+  "inputs": [{ "id": "0", "text": "Escalate refunds over 500." }],
+  "purpose": "document",
+  "model": "acme-embed-1"
+}
+```
+
+Embed with that model and return its id in `model.id`, or respond with status 409 and the
+following body:
+
+```json
+{ "error": "model_unavailable" }
+```
+
+Dogsled reads at most 4 KiB of a 409 body and never logs it. When the host can't embed with
+a column's model, or answers with another model, that column's rows get null vectors, and
+their text still loads. Dogsled never uses another model for the column, and its other
+columns embed as usual. If this happens after some rows have vectors, the remaining rows of
+that model get null vectors. Under the code `model_unavailable`, `embedding_inputs_rejected`
+counts each text of that model that got a null vector because of the refusal: every text of
+the batch of requests that met it, since none of their vectors are used, and every text
+already waiting for the next batch. Rows read after the refusal aren't sent and don't count
+there. Every row of the column that got a null vector because the column
+isn't usable this run, or because its request was refused, counts in the column's
+`rowsWithoutVector`. A row the host returns without a vector counts in `rowsRefused`
+instead. The run reports each column in an
+[`embedding.vector_column` event](vector-column-labels.md#reports).
+
+A run without vector column instructions sends no `model` key, and a 409 status fails the run as
+before.
+
 Chroma, ClickHouse, and Turbopuffer need a vector in every row. A null vector fails the
 load there, so a run with refused inputs continues only with other destinations.
 
@@ -168,12 +225,14 @@ load there, so a run with refused inputs continues only with other destinations.
 
 The following table shows how Dogsled handles each kind of failure:
 
-| What happens                                                 | What Dogsled does                                      |
-| ------------------------------------------------------------ | ------------------------------------------------------ |
-| Status 408, 429, or 5xx, a timeout, or a network error       | Tries up to four times, and then fails the run.        |
-| Status 401 or 403                                            | Fails the run immediately, without retrying the token. |
-| Any other status, a redirect, or a response that isn't valid | Fails the run immediately.                             |
-| A different model in a later response                        | Fails the run immediately.                             |
+| What happens                                                 | What Dogsled does                                                               |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| Status 408, 429, or 5xx, a timeout, or a network error       | Tries up to four times, and then fails the run.                                 |
+| Status 401 or 403                                            | Fails the run immediately, without retrying the token.                          |
+| Any other status, a redirect, or a response that isn't valid | Fails the run immediately.                                                      |
+| A different model in a later response                        | Fails the run immediately. With a requested model, writes null vectors instead. |
+| Status 409 `model_unavailable` for a requested model         | Writes null vectors for that model's columns, without retrying.                 |
+| A model other than the requested one in the first response   | Writes null vectors for that model's columns.                                   |
 
 Each attempt has 60 seconds, including the time to read the body. Between attempts,
 Dogsled waits with exponential backoff and jitter. It also waits at least as long as a
@@ -186,7 +245,9 @@ A failed run doesn't save which files it read, so the next run
 
 ## Text
 
-Dogsled cuts each text to `limits.maxInputCharacters` without splitting a surrogate pair.
+Dogsled cuts each text to `limits.maxInputCharacters` without splitting a surrogate pair. In a
+run with vector column instructions, each column's texts are cut to the limit of that
+column's own model.
 That's the only limit: the 8,191-token limit of the other providers doesn't apply, and
 Dogsled doesn't count tokens, because it doesn't know your model's tokenizer. To refuse
 an input that is too long for your model, return a code such as `too_long`. Dogsled warns
@@ -200,12 +261,13 @@ only to the `host` provider.
 
 Dogsled reports the following counters in its `METRIC` messages:
 
-| Metric                       | Counts                                                                                          |
-| ---------------------------- | ----------------------------------------------------------------------------------------------- |
-| `embedding_api_calls`        | Batches sent to the endpoint. A retried batch counts once, and the first request doesn't count. |
-| `embedding_inputs_rejected`  | Inputs that the host refused.                                                                   |
-| `embedding_tokens_processed` | The sum of `usage.tokens`.                                                                      |
-| `embedding_tokens_truncated` | Texts cut to `limits.maxInputCharacters`.                                                       |
+| Metric                       | Counts                                                                                                                                                                                          |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `embedding_api_calls`        | Batches sent to the endpoint, including one refused with `model_unavailable`. A retried batch counts once. The first request of each model, which asks for the model and limits, doesn't count. |
+| `embedding_inputs_rejected`  | Inputs that the host refused.                                                                                                                                                                   |
+| `embedding_tokens_processed` | The sum of `usage.tokens`.                                                                                                                                                                      |
+| `embedding_tokens_truncated` | Texts cut to `limits.maxInputCharacters`.                                                                                                                                                       |
+| `embedding_characters_sent`  | Characters of the texts sent, in JavaScript string units. Only runs with vector column instructions.                                                                                            |
 
 ## Security
 

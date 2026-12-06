@@ -242,7 +242,9 @@ and model in `embedded_from`, so that a query can be embedded the same way later
 ## Use a model the host application supplies
 
 With `provider: host`, the application that runs Dogsled supplies the embedding model,
-so the project holds no provider, model, or key:
+so the project holds no provider or key. `model` is optional; it names the host's model id
+and, without vector column instructions, fails the run when the host answers with another
+one:
 
 ```yaml
 embed:

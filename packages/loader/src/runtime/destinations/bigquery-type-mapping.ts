@@ -1,4 +1,5 @@
 import type { ColumnType, SchemaColumn } from '@bobsled-inc/protocol';
+import { loadDescriptionOf } from '../vector-columns/labels.js';
 
 /** Normalize BigQuery type aliases to canonical forms for comparison. */
 export function normalizeBqType(t: string): string {
@@ -42,9 +43,17 @@ export function buildBigQuerySchemaField(column: SchemaColumn): {
   name: string;
   mode?: 'NULLABLE' | 'REPEATED';
   type: string;
+  description?: string;
 } {
   if (column.type === 'vector') {
-    return { name: column.name, type: 'FLOAT64', mode: 'REPEATED' };
+    // A labelled vector column keeps its label when a load job replaces the table's schema.
+    const description = loadDescriptionOf(column);
+    return {
+      name: column.name,
+      type: 'FLOAT64',
+      mode: 'REPEATED',
+      ...(description === undefined ? {} : { description }),
+    };
   }
 
   return { name: column.name, type: mapBigQueryType(column), mode: 'NULLABLE' };

@@ -46,6 +46,13 @@ export async function prepareHostStage(
 
   const connection = await connectHostEmbedding({ ...options, ...requireHostEmbeddingEnv(env) });
   const { model, limits } = connection;
+  if (config.model !== undefined && config.model !== model.id) {
+    throw new CommandError(
+      `The embed config sets model "${config.model}", but the host's embedding model is ` +
+        `"${model.id}".`,
+      EXIT_VALIDATION
+    );
+  }
   if (config.dimension !== undefined && config.dimension !== model.dimensions) {
     throw new CommandError(
       `The embed config sets dimension ${config.dimension}, but the host's embedding model has ` +

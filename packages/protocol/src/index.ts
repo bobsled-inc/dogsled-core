@@ -23,3 +23,4 @@ export {
 
 export * from './model-provider-security.js';
 export * from './declared-environment.js';
+export * from './vector-columns.js';

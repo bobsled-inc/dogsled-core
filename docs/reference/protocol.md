@@ -211,7 +211,10 @@ same information in a form for people.
 `LOG` carries a `level` (`debug`, `info`, `warn`, or `error`), a `message`, and a `time`.
 It can also carry an `event` name with `attributes` for programs. The extractor reports
 its progress as `LOG` messages whose `event` starts with `progress.`, such as
-`progress.resource_start` and `progress.run_complete`.
+`progress.resource_start` and `progress.run_complete`. In a run with vector column
+instructions, the embed stage logs one `embedding.vector_column` event for each column, and
+the loader logs `embedding.vector_column_prepared` once it has prepared a column's table and
+checked its label. See [Vector column labels](vector-column-labels.md#reports).
 
 ### The `METRIC` message
 
@@ -239,7 +242,8 @@ The counters are `records_emitted`, `api_calls`, `duration_ms`, `batch_files`,
 `seed_rows_executed`, `documents_emitted`, `chunks_emitted`, `parse_errors_emitted`, and
 the embedding counters `embedding_api_calls`, `embedding_tokens_processed`,
 `embedding_tokens_truncated`, `embedding_duration_ms`, `embedding_records_processed`, and
-`embedding_inputs_rejected`. A copy resource adds `files_selected`, `files_deferred`,
+`embedding_inputs_rejected`. A run with [vector column instructions](vector-column-labels.md)
+adds `embedding_characters_sent`. A copy resource adds `files_selected`, `files_deferred`,
 `files_already_copied`, `files_changed_at_source`, and `copy_report_omitted`, and names
 its per-file report in `copy_report`, a path relative to the extractor's folder. For
 what they mean, see [Copy files as they are](../guides/extract-from-files.md#copy-files-as-they-are).

@@ -93,6 +93,8 @@ project from Get started.
 - [Protocol](reference/protocol.md): the messages between extraction and loading.
 - [Host-supplied embeddings](reference/host-embeddings.md): the endpoint that a host
   application provides for `provider: host`.
+- [Vector column labels](reference/vector-column-labels.md): how a host application
+  gives each vector column one exact embedding model.
 - [Glossary](reference/glossary.md): Dogsled terms and where each is explained.
 
 ### In-depth guides and reference

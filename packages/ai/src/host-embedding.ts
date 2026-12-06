@@ -4,8 +4,10 @@ import { boundResponse } from './bounded-response.js';
 import {
   HostEmbeddingError,
   invalidResponse,
+  isModelName,
   parseHostEmbeddingResponse,
   readLimits,
+  saysModelUnavailable,
   type HostEmbeddingErrorCode,
   type HostEmbeddingLimits,
   type HostEmbeddingModel,
@@ -28,6 +30,8 @@ const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 /** The first response holds no vectors. */
 const MAX_DESCRIPTION_BYTES = 64 * 1024;
+/** A 409 body names its error code and nothing longer. */
+const MAX_CONFLICT_BYTES = 4 * 1024;
 
 const TOKEN_RE = /^[\x21-\x7e]+$/;
 const NETWORK_CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -42,6 +46,12 @@ export interface HostEmbeddingOptions {
   startTimeout?: (milliseconds: number, onTimeout: () => void) => () => void;
   /** Backoff jitter, from 0 up to 1. */
   random?: () => number;
+  /**
+   * The exact model to embed with. Every request then names it, and the host must answer with
+   * that model or with HTTP 409 `model_unavailable`. Without it, requests name no model and the
+   * host chooses one, as before.
+   */
+  model?: string;
 }
 
 export interface HostEmbeddingResult {
@@ -80,6 +90,12 @@ export async function connectHostEmbedding(
 ): Promise<HostEmbeddingConnection> {
   const send = createSender(options);
   const described = await send([], new AbortController().signal);
+  if (options.model !== undefined && described.model.id !== options.model) {
+    throw new HostEmbeddingError(
+      'model_mismatch',
+      'The host embedding endpoint answered with a model other than the one requested.'
+    );
+  }
   const model = Object.freeze(described.model);
   const limits = Object.freeze(readLimits(described.limits));
 
@@ -88,7 +104,7 @@ export async function connectHostEmbedding(
     limits,
     textsInFlight: MAX_REQUESTS_IN_FLIGHT * limits.maxInputs,
     async embed(texts) {
-      const batches = splitIntoBatches(texts, limits.maxInputs);
+      const batches = splitIntoBatches(texts, limits.maxInputs, options.model);
       const responses = await sendBatches(batches, async (batch, signal) => {
         const response = await send(batch, signal);
         assertSameModel(response.model, model);
@@ -103,14 +119,18 @@ function requestInput(text: string, id: number): { id: string; text: string } {
   return { id: String(id), text };
 }
 
-function requestBody(texts: readonly string[]): string {
-  return JSON.stringify({ inputs: texts.map(requestInput), purpose: 'document' });
+function requestBody(texts: readonly string[], model?: string): string {
+  return JSON.stringify(
+    model === undefined
+      ? { inputs: texts.map(requestInput), purpose: 'document' }
+      : { inputs: texts.map(requestInput), purpose: 'document', model }
+  );
 }
 
 /** Batches of up to `maxInputs` texts whose request bodies are up to `MAX_REQUEST_BYTES`. */
-function splitIntoBatches(texts: readonly string[], maxInputs: number): string[][] {
+function splitIntoBatches(texts: readonly string[], maxInputs: number, model?: string): string[][] {
   const batches: string[][] = [];
-  const emptyBytes = Buffer.byteLength(requestBody([]));
+  const emptyBytes = Buffer.byteLength(requestBody([], model));
   let batch: string[] = [];
   let bytes = emptyBytes;
   for (const text of texts) {
@@ -167,7 +187,11 @@ async function sendBatches(
   await Promise.all(
     Array.from({ length: Math.min(MAX_REQUESTS_IN_FLIGHT, batches.length) }, worker)
   );
-  if (failure !== undefined) throw failure.error;
+  if (failure !== undefined) {
+    // Every batch a worker started was sent, the failed one and any it cancelled included.
+    if (failure.error instanceof HostEmbeddingError) failure.error.requests = next;
+    throw failure.error;
+  }
   return responses;
 }
 
@@ -203,6 +227,13 @@ function createSender(options: HostEmbeddingOptions): Send {
     );
   }
   const url = checkUrl(options.url);
+  const requestedModel = options.model;
+  if (requestedModel !== undefined && !isModelName(requestedModel)) {
+    throw new HostEmbeddingError(
+      'invalid_config',
+      'The requested embedding model must be 1 to 200 printable ASCII characters.'
+    );
+  }
   if (!TOKEN_RE.test(options.token)) {
     throw new HostEmbeddingError(
       'invalid_config',
@@ -235,6 +266,16 @@ function createSender(options: HostEmbeddingOptions): Send {
         controller.signal,
         discard
       );
+      if (requestedModel !== undefined && response.status === 409) {
+        const body = await readBody(response, MAX_CONFLICT_BYTES, controller.signal).catch(
+          () => new Uint8Array()
+        );
+        if (saysModelUnavailable(body)) throw modelUnavailable();
+        throw new HostEmbeddingError(
+          'http_status',
+          'The host embedding request failed with HTTP status 409.'
+        );
+      }
       const refused = refusedStatus(response);
       if (refused) {
         discard(response);
@@ -265,7 +306,7 @@ function createSender(options: HostEmbeddingOptions): Send {
         Accept: 'application/json',
         'Idempotency-Key': randomUUID(),
       },
-      body: requestBody(texts),
+      body: requestBody(texts, requestedModel),
     };
     for (let attempts = 1; ; attempts += 1) {
       const outcome = await attempt(init, texts.length, signal);
@@ -347,6 +388,13 @@ function redirected(): HostEmbeddingError {
   return new HostEmbeddingError(
     'redirect',
     'The host embedding endpoint answered with a redirect, which is not followed.'
+  );
+}
+
+function modelUnavailable(): HostEmbeddingError {
+  return new HostEmbeddingError(
+    'model_unavailable',
+    'The host embedding endpoint cannot embed with the requested model (HTTP status 409).'
   );
 }
 

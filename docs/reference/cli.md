@@ -802,20 +802,25 @@ Usage: dogsled load [options] [command]
 Loader commands
 
 Options:
-  -h, --help         display help for command
+  -h, --help               display help for command
 
 Commands:
-  run [args...]      Read protocol messages from stdin and load them into a
-                     destination
-  publish [args...]  Make a staged load visible: upload its files, or move its
-                     staged rows one table per transaction
-  discard [args...]  Drop what a staged load left: its staging tables and staged
-                     files
-  assert [args...]   Run SQL assertions against a DuckDB or BigQuery destination
-  check [args...]    Validate destination connectivity and permissions
-  query [args...]    Run a SQL query against a DuckDB or BigQuery database and
-                     print results
-  help [command]     display help for command
+  run [args...]            Read protocol messages from stdin and load them into
+                           a destination
+  publish [args...]        Make a staged load visible: upload its files, or move
+                           its staged rows one table per transaction
+  discard [args...]        Drop what a staged load left: its staging tables and
+                           staged files
+  assert [args...]         Run SQL assertions against a DuckDB or BigQuery
+                           destination
+  check [args...]          Validate destination connectivity and permissions
+  query [args...]          Run a SQL query against a DuckDB or BigQuery database
+                           and print results
+  vector-labels [args...]  Internal step of a pipeline run with vector column
+                           instructions: read the labels of its vector columns
+                           and print which take vectors (snowflake, bigquery,
+                           postgres)
+  help [command]           display help for command
 ```
 
 #### `dogsled load run`
@@ -941,6 +946,7 @@ Options:
   --staged-deadline <time>                            ISO 8601 time used to estimate whether publish fits before the deadline
   --staged-disk-reserve <size>                        Free disk that staged files, warehouse buffers and a pipeline capture must leave, for example 8GB (8e9 bytes). Default 8GiB. 0 turns the buffer and capture checks off
   --dry-run                                           Read protocol and print strategy table without loading
+  --vector-plan <path>                                Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (snowflake, bigquery, postgres)
   -h, --help                                          display help for command
 ```
 
@@ -1322,6 +1328,130 @@ Options:
   --key-filename <path>  BigQuery service account key file
   --yaml                 Emit results as YAML (overrides auto-JSON detection)
   -h, --help             display help for command
+```
+
+#### `dogsled load vector-labels`
+
+```text
+Usage: dogsled load vector-labels [options]
+
+Internal step of a pipeline run with vector column instructions: read the labels
+of its vector columns and print which take vectors (snowflake, bigquery,
+postgres)
+
+Options:
+  --format <format>                                   Output format: jsonl, csv, parquet, or arrow
+  --dest <dest>                                       Destination: local, gcs, s3, duckdb, ducklake, sqlite, bigquery, snowflake, postgres, mysql, mssql, databricks, clickhouse, turbopuffer, elasticsearch, chroma, or pgvector (default: "local")
+  --output-dir <dir>                                  Local output directory (default: "./output")
+  --gcs-bucket <bucket>                               GCS bucket name
+  --gcs-prefix <prefix>                               GCS object prefix
+  --s3-bucket <bucket>                                S3 bucket name
+  --s3-prefix <prefix>                                S3 object prefix
+  --s3-region <region>                                AWS region
+  --s3-role-arn <arn>                                 AWS IAM role ARN for assume-role credentials
+  --s3-external-id <id>                               AWS external ID for assume-role credentials
+  --stream-subfolder <path>                           Folder added inside each stream folder for local, gcs and s3 destinations (for example data/run-1)
+  --object-metadata <json>                            JSON object of text values stored as metadata on each file a copy writes to gcs and s3 destinations (for example '{"team":"data"}'); no $NAME in a value is expanded
+  --db-path <path>                                    DuckDB database file path
+  --ducklake-catalog-url <url>                        DuckLake catalog URL
+  --ducklake-data-path <path>                         DuckLake data path
+  --ducklake-alias <alias>                            DuckLake attach alias (default: "lake")
+  --target-schema <schema>                            Schema for DuckDB, DuckLake, SQLite, Snowflake (default: "main")
+  --project-id <id>                                   BigQuery project ID
+  --dataset-id <id>                                   BigQuery dataset ID
+  --location <location>                               BigQuery location
+  --key-filename <path>                               BigQuery service account key file
+  --bq-access-token <token>                           BigQuery pre-minted OAuth access token (mirrors dbt-bigquery oauth-secrets); takes precedence over --key-filename
+  --bq-token-command <command>                        Shell command printing JSON {"access_token","expires_at"} for a refreshable BigQuery/GCS token; refreshes mid-run. Takes precedence over --bq-access-token
+  --load-strategy <strategy>                          Database load strategy: append, merge, or full_refresh (overrides per-stream)
+  --stream-load-strategy <stream:strategy...>         Load strategy for one stream (repeatable). Wins over --load-strategy and the SCHEMA message. (default: {})
+  --stream-schema-behavior <stream:mode...>           Schema contract behavior for one stream (repeatable). Wins over --schema-behavior and the SCHEMA message. (default: {})
+  --stream-table <stream:table...>                    Destination table name for one stream (repeatable). Replaces --table-prefix + stream entirely. (default: {})
+  --stream-table-ownership-marker <stream:marker...>  Ownership marker for one reserved Snowflake table (repeatable). (default: {})
+  --schema-behavior <mode>                            Schema contract behavior: evolve, strict, or freeze (overrides per-stream)
+  --reconcile-schema <stream...>                      One-shot Snowflake schema reconciliation for a stream (repeatable; requires full_refresh) (default: [])
+  --log-format <format>                               Log output format: text or json (default: "text")
+  --memory-limit <size>                               DuckDB memory limit (e.g., 2GB, 512MB)
+  --buffer-size <count>                               Number of records to buffer before flushing in streaming mode (default: 10000)
+  --target-file-size <mb>                             Target file size in MB for BigQuery load jobs
+  --staging-format <format>                           BigQuery staging format: parquet or jsonl
+  --gcs-staging-bucket <bucket>                       GCS bucket for BigQuery staging files
+  --gcs-staging-prefix <prefix>                       GCS object prefix for BigQuery staging files
+  --max-concurrent-loads <count>                      Max concurrent load jobs
+  --checkpoint-dir <path>                             Directory for saving checkpoint state
+  --max-buffer-memory <size>                          Max memory for record buffers (e.g., 512MB, 2GB)
+  --metrics-file <path>                               Write JSON metrics summary to this file
+  --max-load-jobs <count>                             Max BigQuery load jobs before backpressure (default 9000)
+  --table-prefix <prefix>                             Prefix prepended to all table names (e.g. "vantage__")
+  --sf-account <account>                              Snowflake account identifier
+  --sf-username <user>                                Snowflake username
+  --sf-password <pass>                                Snowflake password
+  --sf-access-token <token>                           Snowflake pre-minted OIDC token; forces OAUTH
+  --sf-token-command <command>                        Command returning Snowflake OIDC token JSON
+  --sf-workload-identity-token <env>                  Snowflake workload identity token environment variable reference
+  --sf-private-key-path <path>                        Path to Snowflake private key file
+  --sf-private-key-passphrase <pass>                  Passphrase for Snowflake private key
+  --sf-warehouse <wh>                                 Snowflake warehouse
+  --sf-database <db>                                  Snowflake database
+  --sf-role <role>                                    Snowflake role
+  --query-tag <tag>                                   Trusted Snowflake query tag for this run
+  --postgres-host <host>                              Postgres host
+  --postgres-port <port>                              Postgres port
+  --postgres-database <db>                            Postgres database
+  --postgres-schema <schema>                          Postgres schema (default: "public")
+  --postgres-user <user>                              Postgres username
+  --postgres-password <pass>                          Postgres password
+  --postgres-ssl                                      Postgres SSL (default: false)
+  --mysql-host <host>                                 MySQL host
+  --mysql-port <port>                                 MySQL port
+  --mysql-database <database>                         MySQL database name
+  --mysql-user <user>                                 MySQL user
+  --mysql-password <password>                         MySQL password
+  --mysql-ssl                                         Use SSL for MySQL connection
+  --databricks-host <host>                            Databricks server hostname
+  --databricks-http-path <path>                       Databricks HTTP path
+  --databricks-token <token>                          Databricks access token
+  --databricks-oauth-client-id <id>                   Databricks OAuth M2M client ID
+  --databricks-oauth-client-secret <secret>           Databricks OAuth M2M client secret
+  --databricks-catalog <catalog>                      Databricks catalog
+  --databricks-schema <schema>                        Databricks schema
+  --clickhouse-host <host>                            ClickHouse host
+  --clickhouse-port <port>                            ClickHouse port
+  --clickhouse-database <db>                          ClickHouse database
+  --clickhouse-username <user>                        ClickHouse username
+  --clickhouse-password <pass>                        ClickHouse password
+  --clickhouse-ssl                                    Use HTTPS for the ClickHouse connection (default: false)
+  --clickhouse-vector-index                           Create a vector_similarity index for vector columns (ClickHouse 25.8+) (default: false)
+  --elasticsearch-host <host>                         Elasticsearch host
+  --elasticsearch-port <port>                         Elasticsearch port
+  --elasticsearch-index <index>                       Elasticsearch index name
+  --elasticsearch-api-key <key>                       Elasticsearch API key
+  --elasticsearch-username <username>                 Elasticsearch username
+  --elasticsearch-password <password>                 Elasticsearch password
+  --elasticsearch-ssl                                 Use HTTPS for Elasticsearch connection (default: false)
+  --elasticsearch-vector-dimension <dims>             Elasticsearch vector dimension
+  --chroma-host <host>                                Chroma server hostname
+  --chroma-port <port>                                Chroma port
+  --chroma-tenant <tenant>                            Chroma tenant
+  --chroma-database <database>                        Chroma database
+  --pgvector-host <host>                              PgVector host
+  --pgvector-port <port>                              PgVector port
+  --pgvector-database <db>                            PgVector database
+  --pgvector-schema <schema>                          PgVector schema (default: "public")
+  --pgvector-user <user>                              PgVector username
+  --pgvector-password <pass>                          PgVector password
+  --pgvector-ssl                                      PgVector SSL (default: false)
+  --vector-dimension <dim>                            Vector embedding dimension
+  --vector-columns <cols>                             Comma-separated list of vector columns
+  --turbopuffer-api-key <key>                         Turbopuffer API key (use $ENV_VAR)
+  --turbopuffer-region <region>                       Turbopuffer region (default gcp-us-central1)
+  --turbopuffer-namespace-prefix <prefix>             Prefix prepended to namespace names
+  --turbopuffer-distance-metric <metric>              cosine_distance or euclidean_squared
+  --turbopuffer-full-text-columns <cols>              Comma-separated string columns to index for BM25
+  --load-file <path>                                  Path to a target YAML file: an integration reference with optional overrides and defaults.
+  --load-integration <name>                           Destination integration name. Resolves integrations/<name>.yml. Lighter alternative to --load-file when only the integration is needed.
+  --vector-request <path>                             JSON file with the vector columns and host instructions
+  -h, --help                                          display help for command
 ```
 
 ### `dogsled model`
@@ -4378,6 +4508,9 @@ Options:
   -v, --verbose          Verbose output
   -q, --quiet            Suppress non-error output
   --log-format <format>  Control log format: json or pretty
+  --vector-plan <path>   Internal step of a pipeline run with vector column
+                         instructions: the plan to embed each vector column by
+                         (provider host only)
   -h, --help             display help for command
 ```
 

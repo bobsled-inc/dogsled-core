@@ -54,8 +54,11 @@ The configuration follows these rules:
 - A vector of another length than `dimension`, or one with a value that isn't finite,
   fails the run.
 - `provider: host` embeds with a model that the host application supplies:
-  `{ "provider": "host", "streams": { ... } }`, with an optional `dimension` that must
-  match the host's model. For more information, see
+  `{ "provider": "host", "streams": { ... } }`, with an optional `dimension` and `model`
+  that must match the host's model when the run has no vector column instructions. With
+  instructions, the block's `dimension` and `model` aren't checked: each column takes its
+  instruction's length, and a column whose host model has another length gets null
+  vectors. For more information, see
   [Host-supplied embeddings](../../docs/reference/host-embeddings.md).
 
 ## Quick start

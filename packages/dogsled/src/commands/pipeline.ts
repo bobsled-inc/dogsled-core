@@ -83,6 +83,13 @@ import {
   type StagedLoadInvocation,
 } from './pipeline-staged.js';
 import { addDatabaseDestinationOptions } from './pipeline-destination-options.js';
+import {
+  assertVectorColumnsRunShape,
+  planRunVectorColumns,
+  usesVectorColumns,
+  writeVectorPlan,
+  type VectorColumnsOptions,
+} from './pipeline-vector-columns.js';
 
 import type { ProcessResult, RunCommandDependencies } from '../runtime/process.js';
 import type { NamedDestination } from '../runner/config/schema.js';
@@ -138,6 +145,8 @@ export interface PipelineOptions {
   destinations?: NamedDestination[];
   destinationsJson?: string;
   embedConfigJson?: string;
+  /** The streams the run loads, so that only their vector columns are planned. */
+  vectorStreams?: string[];
   location?: string;
   /** Maximum records emitted per resource. Limited runs never advance durable state. */
   limit?: number;
@@ -231,6 +240,11 @@ export interface PipelineOptions {
   queryTag?: string;
   /** Write only to staging; the host publishes or discards it after the run. */
   staged?: PipelineStagedOptions;
+  /**
+   * Vector column instructions, from a trusted host only. Applies to a `provider: host` embed block
+   * with one Snowflake, BigQuery or Postgres destination.
+   */
+  vectorColumns?: VectorColumnsOptions;
 }
 
 export interface PipelineDependencies extends RunCommandDependencies, PipelineExecutionControl {
@@ -305,6 +319,7 @@ export async function runPipeline(
     if (options.staged) {
       assertStagedPipelineDestinations(options.dest ?? 'local', configuredDestinations);
     }
+    assertVectorColumnsRunShape(options, getEmbedConfig(options), configuredDestinations);
     if (configuredDestinations?.length) {
       return await runMultiDestPipeline(
         resourceNames,
@@ -350,14 +365,46 @@ async function runSingleDestPipeline(
     buildPipelineExtractArgs(resourceNames, options, preparedEmbed, false, childEnv)
   );
   const loadArgs = buildLoadArgs(options);
-  const loadInvocation = resolveCliInvocation('load', metaUrl, loadArgs);
   const loadEnv = buildLoadEnv(childEnv, options, runtimeEnv);
-  const extractEnv = await buildExtractEnv(childEnv);
-  const embedInvocation = preparedEmbed
-    ? resolveCliInvocation('embed', metaUrl, buildEmbedArgs(preparedEmbed.configPath, options))
-    : undefined;
+  const embedArgs = preparedEmbed ? buildEmbedArgs(preparedEmbed.configPath, options) : [];
   const embedTmpDir = preparedEmbed?.tmpDir;
   const embedConfigPath = preparedEmbed?.configPath;
+  let vectorPlan: Awaited<ReturnType<typeof planRunVectorColumns>> | undefined;
+  // The label step's log lines, redacted, written once the run's log file is open.
+  const labelLines: string[] = [];
+  if (preparedEmbed && embedConfig && usesVectorColumns(options, embedConfig)) {
+    // The embed stage never connects to the warehouse, so the plan comes first.
+    try {
+      throwIfPipelineAborted(dependencies.signal);
+      const plan = (vectorPlan = await planRunVectorColumns({
+        embed: embedConfig,
+        options: options.vectorColumns!,
+        streams: options.vectorStreams && new Set(options.vectorStreams),
+        loadArgs,
+        loadEnv,
+        folder: preparedEmbed.tmpDir,
+        metaUrl,
+        cwd: runtimeCwd,
+        dependencies,
+        onLog: (line) => labelLines.push(redact(line)),
+        ...(dependencies.signal ? { signal: dependencies.signal } : {}),
+      }));
+      const planPath = writeVectorPlan(preparedEmbed.tmpDir, plan);
+      embedArgs.push('--vector-plan', planPath);
+      loadArgs.push('--vector-plan', planPath);
+    } catch (error) {
+      for (const line of labelLines) {
+        writePipelineLogLine(line, options.logFormat, undefined, options.quiet);
+      }
+      maybeRemoveDir(embedTmpDir);
+      throw error;
+    }
+  }
+  const loadInvocation = resolveCliInvocation('load', metaUrl, loadArgs);
+  const extractEnv = await buildExtractEnv(childEnv);
+  const embedInvocation = preparedEmbed
+    ? resolveCliInvocation('embed', metaUrl, embedArgs)
+    : undefined;
 
   // Register close/error settlement immediately after every spawn. If a later
   // spawn or pipe precondition fails, earlier children are terminated and
@@ -425,11 +472,15 @@ async function runSingleDestPipeline(
   // Track pipeline metrics from stderr for summary — each child gets its own
   // chunk processor to avoid interleaving partial lines across streams.
   const summary = createPipelineSummary();
+  if (vectorPlan) summary.vectorPlan = vectorPlan;
   const tablePrefix = options.tablePrefix ?? '';
 
   let logStream: fs.WriteStream | undefined;
   if (options.logFile) {
     logStream = fs.createWriteStream(options.logFile, { flags: 'w' });
+  }
+  for (const line of labelLines) {
+    writePipelineLogLine(line, options.logFormat, logStream, options.quiet);
   }
 
   const pipelineChildren = embedChild
@@ -446,7 +497,8 @@ async function runSingleDestPipeline(
         summary,
         tablePrefix,
         (line) => writePipelineLogLine(line, options.logFormat, logStream, quietChild),
-        redact
+        redact,
+        stage
       );
       const flushChunk = () => processChunk.flush();
       child.stderr.on('data', (chunk: Buffer) => {

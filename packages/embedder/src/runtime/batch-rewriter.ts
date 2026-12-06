@@ -13,6 +13,11 @@ import type { BatchMessage } from '@bobsled-inc/protocol';
 import { outputColumnName } from '../output-column.js';
 import { assertEmbedResult, type EmbedBatchResult } from './embed-result.js';
 import { prepareEmbeddingText, type HostTextRules, type TextTruncation } from './embedding-text.js';
+import {
+  countsTruncationNow,
+  type PendingTruncation,
+  type VectorColumns,
+} from './vector-columns.js';
 
 export interface RewriteFieldConfig {
   field: string;
@@ -27,6 +32,8 @@ export interface RewriteBatchOptions {
   dimensions: number;
   hostText?: HostTextRules;
   embedFn: (texts: string[]) => Promise<EmbedBatchResult>;
+  /** Set when the host gives vector column instructions: each column embeds with its own model. */
+  vectorColumns?: VectorColumns;
   tmpDir?: string;
   onTruncation: (stream: string, field: string, truncation: TextTruncation) => void;
   onApiCall: (result: EmbedBatchResult, durationMs: number) => void;
@@ -39,6 +46,7 @@ interface PendingRecord {
   requests: Array<{
     outputName: string;
     text: string;
+    truncation?: PendingTruncation;
   }>;
 }
 
@@ -122,11 +130,7 @@ async function rewriteFile(
     crlfDelay: Infinity,
   });
   const pendingRecords: PendingRecord[] = [];
-  const pendingTexts: Array<{
-    recordIndex: number;
-    outputName: string;
-    text: string;
-  }> = [];
+  const pendingTexts: Array<PendingRecord['requests'][number] & { recordIndex: number }> = [];
 
   const flushPending = async (): Promise<void> => {
     if (pendingRecords.length === 0) {
@@ -135,12 +139,28 @@ async function rewriteFile(
 
     if (pendingTexts.length > 0) {
       const startedAt = Date.now();
-      const result = await options.embedFn(pendingTexts.map((entry) => entry.text));
+      const { stream } = options.message;
+      const { vectorColumns } = options;
+      const texts = pendingTexts.map((entry) => entry.text);
+      for (const { outputName, truncation } of pendingTexts) {
+        if (truncation && vectorColumns?.column(stream, outputName)?.usable) {
+          options.onTruncation(stream, truncation.field, truncation.truncation);
+        }
+      }
+      const result = vectorColumns
+        ? await vectorColumns.embed(
+            stream,
+            texts,
+            pendingTexts.map((entry) => entry.outputName)
+          )
+        : await options.embedFn(texts);
       options.onApiCall(result, Date.now() - startedAt);
       assertEmbedResult(result, pendingTexts.length, {
-        stream: options.message.stream,
+        stream,
         model: options.model,
-        dimensions: options.dimensions,
+        dimensions: vectorColumns
+          ? pendingTexts.map((entry) => vectorColumns.column(stream, entry.outputName)!.dimensions)
+          : options.dimensions,
       });
 
       for (const [index, entry] of pendingTexts.entries()) {
@@ -173,18 +193,29 @@ async function rewriteFile(
 
     for (const field of options.fields) {
       const outputName = outputColumnName(field.field, field.as);
-      const { text, truncation } = prepareEmbeddingText(record[field.field], options.hostText);
-      if (truncation) {
+      const column = options.vectorColumns?.column(options.message.stream, outputName);
+      const { text, truncation } = prepareEmbeddingText(
+        record[field.field],
+        column ? column.hostText : options.hostText
+      );
+      if (truncation && countsTruncationNow(column, text)) {
         options.onTruncation(options.message.stream, field.field, truncation);
       }
       if (text === null) {
         additions[outputName] = null;
         continue;
       }
+      if (column && !column.usable) {
+        // A column whose model is not used this run gets no vector of another model.
+        additions[outputName] = null;
+        column.rowsWithoutVector += 1;
+        continue;
+      }
 
       requests.push({
         outputName,
         text,
+        ...(column && truncation ? { truncation: { field: field.field, truncation } } : {}),
       });
     }
 
@@ -202,11 +233,7 @@ async function rewriteFile(
     const recordIndex = pendingRecords.push(pendingRecord) - 1;
 
     for (const request of requests) {
-      pendingTexts.push({
-        recordIndex,
-        outputName: request.outputName,
-        text: request.text,
-      });
+      pendingTexts.push({ recordIndex, ...request });
     }
 
     if (requests.length === 0) {

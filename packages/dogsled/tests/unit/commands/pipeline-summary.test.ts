@@ -391,6 +391,64 @@ describe('buildPipelineSummaryMessage', () => {
   });
 });
 
+describe('vector column events', () => {
+  const vectorLine = (event: string, attributes: unknown) =>
+    `${JSON.stringify({
+      _v: 1,
+      type: 'LOG',
+      level: 'info',
+      message: event,
+      time: '2026-12-01T00:00:00.000Z',
+      event,
+      attributes,
+    })}\n`;
+  const redact = (line: string) => line.replaceAll('acme', '[REDACTED]');
+
+  it('reads the reports and confirmations before redaction, and shows only redacted lines', () => {
+    const summary = createPipelineSummary();
+    const shown: string[] = [];
+    const report = {
+      stream: 'docs__chunks',
+      table: 'kb__docs__chunks',
+      column: 'text_embedding',
+      sourceColumn: 'text',
+      model: 'acme/embed-1',
+      dimensions: 3,
+      label: 'written',
+      foundLabel: null,
+      requestedModel: null,
+      rowsEmbedded: 2,
+      rowsRefused: 0,
+      rowsWithoutVector: 0,
+      nullReason: null,
+      charactersEmbedded: 40,
+    };
+    const embed = createChunkProcessor(
+      summary,
+      'kb__',
+      (line) => shown.push(line),
+      redact,
+      'embed'
+    );
+    embed.handle(Buffer.from(vectorLine('embedding.vector_column', report)));
+    const load = createChunkProcessor(summary, 'kb__', (line) => shown.push(line), redact, 'load');
+    load.handle(
+      Buffer.from(
+        vectorLine('embedding.vector_column_prepared', {
+          table: 'kb__acme',
+          column: 'text_embedding',
+        })
+      )
+    );
+
+    expect(summary.vectorProblem).toBeUndefined();
+    expect(summary.vectorColumns).toEqual([report]);
+    expect(summary.vectorPrepared).toEqual(['kb__acme\u0000text_embedding']);
+    expect(shown).toHaveLength(2);
+    expect(shown.join('\n')).not.toContain('acme');
+  });
+});
+
 describe('shouldDisplayPipelineLogLine', () => {
   const metric =
     '{"_v":1,"type":"METRIC","stream":"orders","metrics":{"records_emitted":5},"time":"2026-04-15T16:00:00.000Z"}';
