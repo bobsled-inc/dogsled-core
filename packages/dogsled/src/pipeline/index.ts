@@ -385,7 +385,7 @@ export async function runProjectPipeline(
     const vector =
       options.vectorColumns && status === 'success' ? finalizeVectorColumns(vectorSummary) : {};
     if (vector.error) {
-      errors.push({ code: 'RUNTIME_ERROR', message: vector.error });
+      errors.push({ code: 'RUNTIME_ERROR', message: redact(vector.error) });
       status = 'failure';
       exitCode = 1;
     }

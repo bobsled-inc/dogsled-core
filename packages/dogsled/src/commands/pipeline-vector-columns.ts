@@ -156,6 +156,12 @@ export interface PlanVectorColumnsInput {
   onLog?: (line: string) => void;
 }
 
+/** The most the label step may print: a plan is far smaller. */
+const MAX_PLAN_OUTPUT = 4 * 1024 * 1024;
+/** The longest log line the label step may write, and the most lines it may write. */
+const MAX_LOG_LINE = 64 * 1024;
+const MAX_LABEL_LOG_LINES = 1_000;
+
 /**
  * Ask the loader for each vector column's label before the embed stage starts: the embed
  * stage never connects to the warehouse. Reads only; the loader of the run writes labels.
@@ -193,20 +199,32 @@ export async function planRunVectorColumns(
   const removeSignalHandlers = setupPipelineSignalForwarding([child], input.signal);
   let stdout = '';
   let stderr = '';
+  let lineCount = 0;
+  let overflow: string | undefined;
   const errors: string[] = [];
+  const stop = (what: string): void => {
+    overflow ??= what;
+    child.kill();
+  };
   const noteLine = (line: string): void => {
+    lineCount += 1;
+    if (lineCount > MAX_LABEL_LOG_LINES) return;
     input.onLog?.(line);
     const error = extractErrorMessage(line);
     if (error) errors.push(error);
   };
   child.stdout?.on('data', (chunk: Buffer) => {
+    if (overflow) return;
     stdout += chunk.toString();
+    if (stdout.length > MAX_PLAN_OUTPUT) stop('printed more than a plan');
   });
   child.stderr?.on('data', (chunk: Buffer) => {
+    if (overflow) return;
     stderr += chunk.toString();
     const lines = stderr.split('\n');
     stderr = lines.pop() ?? '';
     for (const line of lines) if (line) noteLine(line);
+    if (stderr.length > MAX_LOG_LINE) stop('wrote a log line that is too long');
   });
   let exitCode: number;
   try {
@@ -215,6 +233,9 @@ export async function planRunVectorColumns(
     removeSignalHandlers();
   }
   throwIfPipelineAborted(input.signal);
+  if (overflow) {
+    throw new CommandError(`Reading the vector column labels ${overflow}, so it was stopped.`, 1);
+  }
   if (stderr) noteLine(stderr);
   if (exitCode !== 0) {
     throw new CommandError(

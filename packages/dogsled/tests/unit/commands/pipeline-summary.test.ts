@@ -423,7 +423,13 @@ describe('vector column events', () => {
       nullReason: null,
       charactersEmbedded: 40,
     };
-    const embed = createChunkProcessor(summary, 'kb__', (line) => shown.push(line), redact, 'embed');
+    const embed = createChunkProcessor(
+      summary,
+      'kb__',
+      (line) => shown.push(line),
+      redact,
+      'embed'
+    );
     embed.handle(Buffer.from(vectorLine('embedding.vector_column', report)));
     const load = createChunkProcessor(summary, 'kb__', (line) => shown.push(line), redact, 'load');
     load.handle(

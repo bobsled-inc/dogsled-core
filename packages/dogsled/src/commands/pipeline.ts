@@ -370,6 +370,8 @@ async function runSingleDestPipeline(
   const embedTmpDir = preparedEmbed?.tmpDir;
   const embedConfigPath = preparedEmbed?.configPath;
   let vectorPlan: Awaited<ReturnType<typeof planRunVectorColumns>> | undefined;
+  // The label step's log lines, redacted, written once the run's log file is open.
+  const labelLines: string[] = [];
   if (preparedEmbed && embedConfig && usesVectorColumns(options, embedConfig)) {
     // The embed stage never connects to the warehouse, so the plan comes first.
     try {
@@ -384,12 +386,16 @@ async function runSingleDestPipeline(
         metaUrl,
         cwd: runtimeCwd,
         dependencies,
+        onLog: (line) => labelLines.push(redact(line)),
         ...(dependencies.signal ? { signal: dependencies.signal } : {}),
       }));
       const planPath = writeVectorPlan(preparedEmbed.tmpDir, plan);
       embedArgs.push('--vector-plan', planPath);
       loadArgs.push('--vector-plan', planPath);
     } catch (error) {
+      for (const line of labelLines) {
+        writePipelineLogLine(line, options.logFormat, undefined, options.quiet);
+      }
       maybeRemoveDir(embedTmpDir);
       throw error;
     }
@@ -472,6 +478,9 @@ async function runSingleDestPipeline(
   let logStream: fs.WriteStream | undefined;
   if (options.logFile) {
     logStream = fs.createWriteStream(options.logFile, { flags: 'w' });
+  }
+  for (const line of labelLines) {
+    writePipelineLogLine(line, options.logFormat, logStream, options.quiet);
   }
 
   const pipelineChildren = embedChild

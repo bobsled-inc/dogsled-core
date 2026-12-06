@@ -347,6 +347,48 @@ describe('a run with vector column instructions', () => {
     expect(result).toMatchObject({ status: 'cancelled' });
   });
 
+  it('stops a label read that prints more than a plan', async () => {
+    const { result, children } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn('x'.repeat(5 * 1024 * 1024))
+    );
+    expect(result).toMatchObject({ status: 'failure' });
+    expect(children.map((child) => child.stage)).toEqual(['vector-labels']);
+    expect(JSON.stringify(result.errors)).toContain('printed more than a plan');
+  });
+
+  it('writes the log lines of the label read to the log file, redacted', async () => {
+    const root = makeProject('provider: host');
+    const logFile = path.join(root, 'run.log');
+    const line = JSON.stringify({
+      _v: 1,
+      type: 'LOG',
+      level: 'info',
+      message: 'label read with synthetic-host-token',
+      time: '2026-12-01T00:00:00.000Z',
+    });
+    await run(
+      root,
+      { vectorColumns: LABELS, logFile, quiet: false },
+      fakeSpawn(undefined, 0, line)
+    );
+    const written = fs.readFileSync(logFile, 'utf8');
+    expect(written).toContain('label read with');
+    expect(written).not.toContain('synthetic-host-token');
+  });
+
+  it('redacts secrets in the error of a report that cannot be trusted', async () => {
+    const token = 'kb__docs__chunks';
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS, env: { ...HOST_ENV, [HOST_EMBEDDING_TOKEN_ENV]: token } },
+      fakeSpawn(undefined, 0, '', { embed: [REPORT_LINE, REPORT_LINE] })
+    );
+    expect(JSON.stringify(result.errors)).toContain('is reported twice');
+    expect(JSON.stringify(result.errors)).not.toContain(token);
+  });
+
   it('fails when the label read prints no valid plan', async () => {
     const { result } = await run(
       makeProject('provider: host'),
