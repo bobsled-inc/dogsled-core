@@ -565,7 +565,11 @@ ${model ? `      model: ${model}\n` : ''}      streams:
         }),
       ]);
       expect(host.requests).toEqual([]);
-      expect(await labelOf(notedTable)).toBe('Written by the data team');
+      // The label write leaves the comment alone. A BigQuery full refresh load replaces the
+      // table schema, which drops descriptions other than labels, so the comment is gone there.
+      expect(await labelOf(notedTable)).toBe(
+        warehouse.name === 'bigquery' ? null : 'Written by the data team'
+      );
       const loaded = await counts(notedTable);
       expect(loaded.texts).toBeGreaterThan(0);
       expect(loaded.embedded).toBe(0);

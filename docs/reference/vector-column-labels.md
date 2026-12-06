@@ -63,8 +63,7 @@ A vector column that the run loads without an instruction fails the run before i
 anything.
 
 Instructions apply to a pipeline whose embed block has `provider: host` and whose one
-destination has the type `snowflake`, `bigquery`, or `postgres`. BigQuery support isn't yet
-verified against a live warehouse.
+destination has the type `snowflake`, `bigquery`, or `postgres`.
 
 - With an embed block of another provider, `runProjectPipeline` throws an error with exit
   code 2 before it starts anything, so that provider's vectors never reach a labelled column.
@@ -142,8 +141,9 @@ clear its comment first. A blank comment counts as no comment.
 
 PostgreSQL and Snowflake keep a column's comment through a full refresh that truncates the
 table. When a full refresh recreates the table, the load writes the label again. On
-BigQuery, the load job that replaces a table keeps the label in its schema; this isn't yet
-verified against a live warehouse. On BigQuery,
+BigQuery, the load job that replaces a table keeps the label in its schema, also for a
+column in the `mismatch` state. That load job removes the descriptions of other columns, and
+a column comment that Dogsled didn't write. On BigQuery,
 Dogsled changes a table's labels only when it creates or adopts a column, or when a load
 finds a label missing, to stay within BigQuery's limits on table changes.
 
