@@ -1156,19 +1156,29 @@ describe('load run with and without a vector plan', () => {
 
   it('finishes a running load but starts no queued one when a label check fails', async () => {
     const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    let markLoadStarted!: () => void;
+    const loadStarted = new Promise<void>((resolve) => (markLoadStarted = resolve));
+    let releaseLoad!: () => void;
+    const loadReleased = new Promise<void>((resolve) => (releaseLoad = resolve));
     let comment: string | null = null;
     const { dest, order } = destination((sql) => {
       if (sql.startsWith('COMMENT')) comment = LABEL_1;
       if (!sql.startsWith('SELECT')) return [];
       const read = comment;
       if (comment === LABEL_1) comment = other;
+      // The read at the STATE finds the other label. The run reaches its failure handler
+      // without waiting on I/O, so the held load goes on only after the handler has started.
+      else if (read === other) setImmediate(releaseLoad);
       return [{ TABLE_NAME: 'DOCS', COLUMN_NAME: 'BODY_EMBEDDING', COMMENT: read }];
     }, 'snowflake');
     dest.deleteRows = async (_schema, table) => {
       order.push(`deleted ${table}`);
     };
+    let loads = 0;
     dest.loadAndFinalize = async (_schema, table) => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      loads += 1;
+      markLoadStarted();
+      await loadReleased;
       order.push(`loaded ${table}`);
       return { rowsAffected: 1 };
     };
@@ -1192,28 +1202,33 @@ describe('load run with and without a vector plan', () => {
       } as DatabaseDestConfig,
       {
         createDatabaseDestination: () => dest,
-        input: Readable.from([
-          schemaLine('acme/embed-1'),
-          message({
-            type: 'SCHEMA',
-            stream: 'side',
-            schema: { columns: [{ name: 'note', type: 'string' }] },
-            key_properties: [],
-            load_strategy: 'append',
-          }),
-          // One delete and its load are running; two more loads wait in the queue.
-          message({ type: 'REPLACE', stream: 'side', key: 'note', values: ['a'] }),
-          record('a'),
-          record('b'),
-          record('c'),
-          message({ type: 'STATE', stream: 'docs', value: { record_count: 0 } }),
-        ]),
+        input: Readable.from(
+          (async function* () {
+            yield schemaLine('acme/embed-1');
+            yield message({
+              type: 'SCHEMA',
+              stream: 'side',
+              schema: { columns: [{ name: 'note', type: 'string' }] },
+              key_properties: [],
+              load_strategy: 'append',
+            });
+            yield message({ type: 'REPLACE', stream: 'side', key: 'note', values: ['a'] });
+            yield record('a');
+            yield record('b');
+            yield record('c');
+            // The STATE comes once the first delete and its load are running, with two more
+            // loads waiting in the queue.
+            await loadStarted;
+            yield message({ type: 'STATE', stream: 'docs', value: { record_count: 0 } });
+          })()
+        ),
         stdout: new BufferingWritable(),
         stderr: new BufferingWritable(),
         vectorPlan: planOf(planEntry()),
       }
     ).catch((thrown: unknown) => thrown);
     expect((error as Error).message).toContain('saved no state');
+    expect(loads).toBe(1);
     expect(order.filter((step) => step.endsWith(' side'))).toEqual(['deleted side', 'loaded side']);
     expect(order.indexOf('loaded side')).toBeLessThan(order.indexOf('close'));
   });
