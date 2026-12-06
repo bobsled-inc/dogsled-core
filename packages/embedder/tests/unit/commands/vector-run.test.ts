@@ -566,6 +566,305 @@ describe('vector column instructions in the embed stage', () => {
   });
 });
 
+describe('a moving vector column in the embed stage', () => {
+  const movePlan = (
+    phase: 'started' | 'filling' = 'started',
+    destinationStrategy: 'merge' | 'full_refresh' | null = null
+  ) =>
+    planOf(
+      entry('body_embedding', {
+        label: 'matched',
+        move: {
+          kind: 'fill',
+          currentModel: 'acme/embed-1',
+          currentDimensions: 2,
+          targetModel: 'acme/embed-2',
+          targetDimensions: 3,
+          phase,
+          reason: null,
+          needsFullRefresh: true,
+          nextColumn: 'body_embedding__next',
+          destinationStrategy,
+          actions: [],
+        },
+        fullRefresh: {
+          model: 'acme/embed-2',
+          dimensions: 3,
+          label: 'written',
+          foundLabel: null,
+          foreignComment: false,
+          requestedModel: null,
+          columnDimensions: null,
+          move: {
+            kind: 'full_refresh',
+            currentModel: 'acme/embed-1',
+            currentDimensions: 2,
+            targetModel: 'acme/embed-2',
+            targetDimensions: 3,
+            phase: 'ready',
+            reason: null,
+            needsFullRefresh: false,
+            nextColumn: 'body_embedding__next',
+            destinationStrategy,
+            actions: phase === 'started' ? ['drop_column'] : ['drop_next', 'drop_column'],
+          },
+        },
+      }),
+      entry('body_embedding__next', {
+        sourceColumn: 'body',
+        model: 'acme/embed-2',
+        dimensions: 3,
+        label: phase === 'started' ? 'written' : 'matched',
+        role: 'next',
+        baseColumn: 'body_embedding',
+        nextLabel: null,
+      })
+    );
+
+  it('gives new rows null in the column and the target model in its working column', async () => {
+    const { output, host, reports, error } = await run(
+      [schema, record(1, 'hello'), record(2, null)],
+      movePlan()
+    );
+    expect(error).toBeUndefined();
+    expect(vectorColumns(output)).toEqual([
+      {
+        name: 'body_embedding',
+        type: 'vector',
+        dimension: 2,
+        embedded_from: { column: 'body', provider: 'acme', model: 'acme/embed-1' },
+      },
+      {
+        name: 'body_embedding__next',
+        type: 'vector',
+        dimension: 3,
+        embedded_from: { column: 'body', provider: 'acme', model: 'acme/embed-2' },
+      },
+    ]);
+    expect(host.requests.filter((r) => r.inputs.length > 0)).toEqual([
+      { inputs: [{ id: '0', text: 'hello' }], purpose: 'document', model: 'acme/embed-2' },
+    ]);
+    expect(rows(output)).toEqual([
+      { id: 1, body: 'hello', title: null, body_embedding: null, body_embedding__next: [5, 5, 5] },
+      { id: 2, body: null, title: null, body_embedding: null, body_embedding__next: null },
+    ]);
+    expect(reports).toEqual([
+      expect.objectContaining({
+        level: 'info',
+        column: 'body_embedding',
+        model: 'acme/embed-1',
+        rowsEmbedded: 0,
+        rowsWithoutVector: 1,
+        nullReason: 'moving',
+        charactersEmbedded: 0,
+      }),
+      expect.objectContaining({
+        column: 'body_embedding__next',
+        model: 'acme/embed-2',
+        rowsEmbedded: 1,
+        nullReason: null,
+        charactersEmbedded: 5,
+      }),
+    ]);
+  });
+
+  it('embeds a chunks stream, whose chunk_id finds a row again, into the working column', async () => {
+    const chunks = {
+      ...schema,
+      stream: 'docs__chunks',
+      key_properties: [],
+      schema: {
+        columns: [
+          { name: 'chunk_id', type: 'string' },
+          { name: 'body', type: 'string' },
+        ],
+      },
+    };
+    const plan = movePlan();
+    const columns = plan.columns.map((column) => ({
+      ...column,
+      stream: 'docs__chunks',
+      table: 'docs__chunks',
+    }));
+    const { output, error } = await run(
+      [
+        chunks,
+        {
+          ...record(1, 'hello'),
+          stream: 'docs__chunks',
+          record: { chunk_id: 'c1', body: 'hello' },
+        },
+      ],
+      planOf(...columns),
+      { config: { streams: { docs__chunks: [{ field: 'body' }] } } }
+    );
+    expect(error).toBeUndefined();
+    expect(vectorColumns(output).map((column) => (column as { name?: string }).name)).toEqual([
+      'body_embedding',
+      'body_embedding__next',
+    ]);
+    expect(rows(output)[0]).toMatchObject({
+      body_embedding: null,
+      body_embedding__next: [5, 5, 5],
+    });
+  });
+
+  it('embeds the current model and adds no working column for a keyless stream', async () => {
+    const keyless = { ...schema, key_properties: [] };
+    const { output, host, reports, error } = await run(
+      [keyless, record(1, 'hello')],
+      movePlan('filling')
+    );
+    expect(error).toBeUndefined();
+    expect(vectorColumns(output)).toEqual([
+      expect.objectContaining({ name: 'body_embedding', dimension: 2 }),
+    ]);
+    expect(host.requests.filter((r) => r.inputs.length > 0)).toEqual([
+      { inputs: [{ id: '0', text: 'hello' }], purpose: 'document', model: 'acme/embed-1' },
+    ]);
+    expect(rows(output)).toEqual([{ id: 1, body: 'hello', title: null, body_embedding: [5, 5] }]);
+    expect(reports).toEqual([
+      expect.objectContaining({ column: 'body_embedding', rowsEmbedded: 1, nullReason: null }),
+    ]);
+  });
+
+  it.each([
+    ['the source sends no cursor', { ...schema, load_strategy: 'full_refresh' }, null],
+    ['the run sets it', schema, 'full_refresh'],
+  ] as const)(
+    'embeds the target model into the column in a full refresh when %s',
+    async (_case, message, destinationStrategy) => {
+      const { output, host, reports, error } = await run(
+        [message, record(1, 'hello')],
+        movePlan('filling', destinationStrategy)
+      );
+      expect(error).toBeUndefined();
+      expect(vectorColumns(output)).toEqual([
+        {
+          name: 'body_embedding',
+          type: 'vector',
+          dimension: 3,
+          embedded_from: { column: 'body', provider: 'acme', model: 'acme/embed-2' },
+        },
+      ]);
+      expect(host.requests.filter((r) => r.inputs.length > 0)).toEqual([
+        { inputs: [{ id: '0', text: 'hello' }], purpose: 'document', model: 'acme/embed-2' },
+      ]);
+      expect(rows(output)).toEqual([
+        { id: 1, body: 'hello', title: null, body_embedding: [5, 5, 5] },
+      ]);
+      expect(reports).toEqual([
+        expect.objectContaining({
+          column: 'body_embedding',
+          model: 'acme/embed-2',
+          label: 'written',
+          rowsEmbedded: 1,
+          nullReason: null,
+        }),
+      ]);
+    }
+  );
+
+  it("keeps the working column when the stream's own strategy beats a full refresh", async () => {
+    const { output, error } = await run(
+      [{ ...schema, load_strategy: 'full_refresh' }, record(1, 'hello')],
+      movePlan('filling', 'merge')
+    );
+    expect(error).toBeUndefined();
+    expect(rows(output)[0]).toMatchObject({
+      body_embedding: null,
+      body_embedding__next: [5, 5, 5],
+    });
+  });
+
+  it('finishes the move of a keyless table in a full refresh', async () => {
+    const { output, error } = await run(
+      [{ ...schema, key_properties: [], load_strategy: 'full_refresh' }, record(1, 'hello')],
+      movePlan('filling')
+    );
+    expect(error).toBeUndefined();
+    expect(rows(output)).toEqual([
+      { id: 1, body: 'hello', title: null, body_embedding: [5, 5, 5] },
+    ]);
+  });
+
+  it('stops when the stream changes its load strategy between two SCHEMAs', async () => {
+    const { error } = await run(
+      [schema, record(1, 'hello'), { ...schema, load_strategy: 'full_refresh' }],
+      movePlan()
+    );
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(String(error)).toContain('changed its load strategy or its key during the run');
+  });
+
+  it("cuts the working column's texts to the target model's own limit", async () => {
+    // The current model cuts at 5 characters, the target at 100.
+    const wide = fakeHost(undefined, (model) => ({
+      maxInputs: 1,
+      maxInputCharacters: model === 'acme/embed-1' ? 5 : 100,
+    }));
+    const kept = await run([schema, record(1, 'abcdefghij')], movePlan(), { host: wide });
+    expect(kept.error).toBeUndefined();
+    expect(wide.requests.filter((r) => r.inputs.length > 0)).toEqual([
+      { inputs: [{ id: '0', text: 'abcdefghij' }], purpose: 'document', model: 'acme/embed-2' },
+    ]);
+    expect(kept.metrics['embedding_tokens_truncated']).toBe(0);
+
+    // The current model is gone, and the target cuts at 5 characters.
+    const narrow = fakeHost(
+      (model) => model !== 'acme/embed-1',
+      () => ({ maxInputs: 1, maxInputCharacters: 5 })
+    );
+    const cut = await run([schema, record(1, 'abcdefghijklmnop')], movePlan(), { host: narrow });
+    expect(cut.error).toBeUndefined();
+    expect(narrow.requests.filter((r) => r.inputs.length > 0)).toEqual([
+      { inputs: [{ id: '0', text: 'abcde' }], purpose: 'document', model: 'acme/embed-2' },
+    ]);
+    expect(cut.metrics['embedding_tokens_truncated']).toBe(1);
+  });
+
+  it('warns when the target model gives the working column no vectors', async () => {
+    const host = fakeHost((model) => model !== 'acme/embed-2');
+    const { reports, logs, error } = await run([schema, record(1, 'hello')], movePlan(), { host });
+    expect(error).toBeUndefined();
+    expect(reports).toEqual([
+      expect.objectContaining({ level: 'warn', column: 'body_embedding', nullReason: 'moving' }),
+      expect.objectContaining({
+        column: 'body_embedding__next',
+        nullReason: 'model_unavailable',
+        rowsWithoutVector: 1,
+      }),
+    ]);
+    const message = logs.find(
+      (log) =>
+        log['event'] === 'embedding.vector_column' &&
+        (log['attributes'] as Record<string, unknown>)['column'] === 'body_embedding'
+    )!['message'];
+    expect(message).toContain('A full refresh now would leave the column without vectors');
+  });
+
+  it('refuses a moving column in a BATCH message', async () => {
+    const batch = {
+      _v: 1,
+      type: 'BATCH',
+      stream: 'docs',
+      encoding: { format: 'jsonl' },
+      manifest: ['file:///nowhere/docs-0.jsonl'],
+    };
+    const { error } = await run([schema, batch], movePlan());
+    expect(error).toMatchObject({ exitCode: 2 });
+    expect(String(error)).toContain("which a BATCH message can't carry");
+  });
+
+  it('refuses a plan whose working column belongs to another column', async () => {
+    const plan = movePlan();
+    plan.columns[1] = { ...plan.columns[1]!, baseColumn: 'title_embedding' };
+    const { error } = await run([schema], plan);
+    expect(error).toMatchObject({ exitCode: 2 });
+    expect(String(error)).toContain('names a working column of another column');
+  });
+});
+
 describe('embed.model without instructions', () => {
   it('fails when the host embeds with another model', async () => {
     const output = buffer();

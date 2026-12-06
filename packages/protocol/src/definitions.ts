@@ -99,6 +99,33 @@ export function isLoadStrategy(value: string): value is LoadStrategy {
   return LOAD_STRATEGY_SET.has(value);
 }
 
+/**
+ * The destination side of a stream's load strategy: the stream's own override, else the run's
+ * strategy (`--load-strategy`); `null` when neither is set.
+ */
+export function destinationLoadStrategy(
+  override: LoadStrategy | null | undefined,
+  runStrategy: LoadStrategy | null | undefined
+): LoadStrategy | null {
+  return override ?? runStrategy ?? null;
+}
+
+/**
+ * The strategy a stream loads with: the destination side (`destinationLoadStrategy`), else
+ * the SCHEMA's `load_strategy`, else `append`.
+ */
+export function effectiveLoadStrategy(
+  destination: LoadStrategy | null | undefined,
+  schemaStrategy: LoadStrategy | null | undefined
+): LoadStrategy {
+  return destination ?? schemaStrategy ?? 'append';
+}
+
+/** Merge without key properties appends. */
+export function loadStrategyForKeys(strategy: LoadStrategy, keys: readonly string[]): LoadStrategy {
+  return strategy === 'merge' && keys.length === 0 ? 'append' : strategy;
+}
+
 export const CURSOR_TYPES = ['string', 'number', 'integer', 'timestamp', 'lsn'] as const;
 export type CursorType = (typeof CURSOR_TYPES)[number];
 

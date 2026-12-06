@@ -443,7 +443,7 @@ describe('vector column events', () => {
 
     expect(summary.vectorProblem).toBeUndefined();
     expect(summary.vectorColumns).toEqual([report]);
-    expect(summary.vectorPrepared).toEqual(['kb__acme\u0000text_embedding']);
+    expect(summary.vectorPrepared).toEqual([{ table: 'kb__acme', column: 'text_embedding' }]);
     expect(shown).toHaveLength(2);
     expect(shown.join('\n')).not.toContain('acme');
   });

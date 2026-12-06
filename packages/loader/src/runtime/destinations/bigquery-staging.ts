@@ -242,6 +242,20 @@ export class BigQueryStagingDestination extends BigQueryDestination implements S
         );
         return this.waitForJob(job);
       },
+      tableColumns: async (schema, table) => {
+        const ref = (await this.getClient()).dataset(schema).table(table);
+        let metadata;
+        try {
+          [metadata] = await this.bqRetry(() => ref.getMetadata());
+        } catch (error) {
+          if ((error as { code?: unknown } | null)?.code === 404) return null;
+          throw error;
+        }
+        return (metadata.schema?.fields ?? []).map((field) => ({
+          name: field.name,
+          description: field.description ?? null,
+        }));
+      },
     };
   }
 

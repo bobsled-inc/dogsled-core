@@ -1,5 +1,17 @@
 import { z } from 'zod';
 
+import { effectiveLoadStrategy, loadStrategyForKeys, type LoadStrategy } from './definitions.js';
+import {
+  VECTOR_MOVE_KINDS,
+  VECTOR_MOVE_PHASES,
+  VECTOR_MOVE_REASONS,
+  vectorFillKey,
+  VectorColumnMoveSchema,
+  VectorMovePlanSchema,
+  VectorMoveReportSchema,
+} from './vector-moves.js';
+import type { VectorMovePlan, VectorMoveReport } from './vector-moves.js';
+
 /**
  * Vector column labels: a host application tells a run, for each vector column, the exact
  * embedding model and vector length to use. Dogsled labels each column with its model and
@@ -74,6 +86,7 @@ export const VECTOR_COLUMN_NULL_REASONS = [
   'model_unavailable',
   'dimensions_mismatch',
   'foreign_comment',
+  'moving',
 ] as const;
 export type VectorColumnNullReason = (typeof VECTOR_COLUMN_NULL_REASONS)[number];
 
@@ -94,10 +107,36 @@ export const VectorColumnInstructionSchema = z
     dimensions: DimensionsSchema,
     /** Label a column that has no Dogsled label with this model, and embed into it. */
     adopt: z.boolean().optional(),
+    /** Move the column to another model; until the host drops it, `model` is what it holds. */
+    move: VectorColumnMoveSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (instruction) =>
+      !instruction.move ||
+      instruction.move.model !== instruction.model ||
+      instruction.move.dimensions !== instruction.dimensions,
+    { message: 'a move needs another model or length than the column holds', path: ['move'] }
+  );
 
 export type VectorColumnInstruction = z.infer<typeof VectorColumnInstructionSchema>;
+
+/** What a full-refresh load does to a moving column instead: the column's fields and its move. */
+export const VectorMoveFullRefreshSchema = z
+  .object({
+    model: ModelIdSchema,
+    dimensions: DimensionsSchema,
+    label: z.enum(VECTOR_COLUMN_LABEL_STATES),
+    foundLabel: z
+      .object({ model: ModelIdSchema, dimensions: DimensionsSchema })
+      .strict()
+      .nullable(),
+    foreignComment: z.boolean(),
+    requestedModel: ModelIdSchema.nullable(),
+    columnDimensions: z.number().int().min(0).max(MAX_VECTOR_DIMENSIONS).nullable(),
+    move: VectorMovePlanSchema,
+  })
+  .strict();
 
 export const VectorColumnPlanEntrySchema = z
   .object({
@@ -128,6 +167,23 @@ export const VectorColumnPlanEntrySchema = z
      * the load keeps: `0` for a PostgreSQL `vector` without a declared length. `null` otherwise.
      */
     columnDimensions: z.number().int().min(0).max(MAX_VECTOR_DIMENSIONS).nullable(),
+    /**
+     * `next` for the working column of a moving column (`baseColumn`), which takes the target
+     * model's vectors. Absent for every other column.
+     */
+    role: z.literal('next').optional(),
+    baseColumn: NameSchema.optional(),
+    /** A working column's label as the run read it, watermark included, to keep on BigQuery. */
+    nextLabel: z.string().max(1024).nullable().optional(),
+    /**
+     * A moving column's plan for a load that is no full refresh, which the entry's fields
+     * describe. Absent without a move.
+     */
+    move: VectorMovePlanSchema.nullable().optional(),
+    /** For a moving column, what a load that is a full refresh does instead. */
+    fullRefresh: VectorMoveFullRefreshSchema.optional(),
+    /** For a column without a move whose working column has a Dogsled label. */
+    cleanup: z.enum(['drop_next', 'finish_rename']).optional(),
   })
   .strict();
 
@@ -140,6 +196,52 @@ export const VectorColumnPlanSchema = z
 
 export type VectorColumnPlanEntry = z.infer<typeof VectorColumnPlanEntrySchema>;
 export type VectorColumnPlan = z.infer<typeof VectorColumnPlanSchema>;
+
+/**
+ * How a load moves a column: `fill` as the entry plans it, `full_refresh` as its
+ * `fullRefresh` plans it, or `blocked`: the table is keyless, so the column embeds as it would
+ * without a move and its working column isn't added.
+ */
+export type VectorMoveMode = 'fill' | 'full_refresh' | 'blocked';
+
+/**
+ * A moving column's mode from its stream's SCHEMA: a load that is a full refresh finishes the
+ * move; otherwise a keyless table can't keep a working column. The embed and load stages
+ * decide from the same SCHEMA and the plan's destination strategy, so they agree.
+ */
+export function vectorMoveMode(
+  entry: VectorColumnPlanEntry,
+  schema: {
+    stream: string;
+    key_properties?: readonly string[] | undefined;
+    load_strategy?: LoadStrategy | undefined;
+    columns: ReadonlyArray<{ name: string }>;
+  }
+): VectorMoveMode {
+  const move = entry.move;
+  if (!move) return 'fill';
+  const strategy = loadStrategyForKeys(
+    effectiveLoadStrategy(move.destinationStrategy, schema.load_strategy),
+    schema.key_properties ?? []
+  );
+  if (strategy === 'full_refresh') return 'full_refresh';
+  return vectorMoveUsesNext(move) && vectorFillKey(schema) === null ? 'blocked' : 'fill';
+}
+
+/** Whether a move's plan adds or keeps a working column for the target model this run. */
+export function vectorMoveUsesNext(move: VectorMovePlan): boolean {
+  return move.phase === 'started' || move.phase === 'filling' || move.phase === 'restarted';
+}
+
+/** A moving column's entry for a mode; the same entry without a move. */
+export function vectorMoveEntry(
+  entry: VectorColumnPlanEntry,
+  mode: VectorMoveMode
+): VectorColumnPlanEntry {
+  if (mode !== 'full_refresh' || !entry.fullRefresh) return entry;
+  const { fullRefresh, ...rest } = entry;
+  return { ...rest, ...fullRefresh };
+}
 
 /** Whether the run embeds into a column in this label state. */
 export function labelStateEmbeds(state: VectorColumnLabelState): boolean {
@@ -170,6 +272,8 @@ export interface VectorColumnReport {
   nullReason: VectorColumnNullReason | null;
   /** Characters of the texts sent for this column, in JavaScript string units. */
   charactersEmbedded: number;
+  /** The column's move, for a run with a move instruction; `null` otherwise. */
+  move?: VectorMoveReport | null;
 }
 
 /** What a run asks the loader to look up: its vector columns and the host's instructions. */
@@ -209,6 +313,7 @@ export const VectorColumnReportSchema = z
     rowsWithoutVector: CountSchema,
     nullReason: z.enum(VECTOR_COLUMN_NULL_REASONS).nullable(),
     charactersEmbedded: CountSchema,
+    move: VectorMoveReportSchema.nullable().optional(),
   })
   .strict();
 
@@ -221,5 +326,22 @@ export const VECTOR_COLUMN_PREPARED_EVENT = 'embedding.vector_column_prepared';
 
 /** The attributes of an `embedding.vector_column_prepared` event. */
 export const VectorColumnPreparedSchema = z
-  .object({ table: NameSchema, column: NameSchema })
+  .object({
+    table: NameSchema,
+    column: NameSchema,
+    /**
+     * A moving column's phase once the load made its changes: the plan's, or `blocked` when
+     * the table is keyless and the move needs a full refresh.
+     */
+    move: z
+      .object({
+        kind: z.enum(VECTOR_MOVE_KINDS),
+        phase: z.enum(VECTOR_MOVE_PHASES),
+        reason: z.enum(VECTOR_MOVE_REASONS).nullable(),
+        needsFullRefresh: z.boolean(),
+      })
+      .strict()
+      .optional(),
+  })
   .strict();
+export type VectorColumnPrepared = z.infer<typeof VectorColumnPreparedSchema>;

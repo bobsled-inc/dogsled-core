@@ -623,6 +623,303 @@ describe('a run with vector column instructions', () => {
   });
 });
 
+describe('a run with a moving vector column', () => {
+  const MOVE = {
+    kind: 'fill',
+    currentModel: 'acme/embed-1',
+    currentDimensions: 3,
+    targetModel: 'acme/embed-2',
+    targetDimensions: 4,
+    phase: 'started',
+    reason: null,
+    needsFullRefresh: true,
+    nextColumn: 'text_embedding__next',
+    destinationStrategy: null,
+    actions: [],
+  };
+  const BASE = {
+    ...PLAN.columns[0]!,
+    label: 'matched',
+    requestedModel: null,
+    move: MOVE,
+    fullRefresh: {
+      model: 'acme/embed-2',
+      dimensions: 4,
+      label: 'written',
+      foundLabel: null,
+      foreignComment: false,
+      requestedModel: null,
+      columnDimensions: null,
+      move: {
+        ...MOVE,
+        kind: 'full_refresh',
+        phase: 'ready',
+        needsFullRefresh: false,
+        actions: ['drop_column'],
+      },
+    },
+  };
+  const NEXT = {
+    ...PLAN.columns[0]!,
+    column: 'text_embedding__next',
+    model: 'acme/embed-2',
+    dimensions: 4,
+    requestedModel: null,
+    role: 'next',
+    baseColumn: 'text_embedding',
+    nextLabel: null,
+  };
+  const MOVE_PLAN = JSON.stringify({ formatVersion: 1, columns: [BASE, NEXT] });
+  const baseReport = {
+    ...REPORT,
+    label: 'matched',
+    requestedModel: null,
+    rowsEmbedded: 0,
+    rowsWithoutVector: 2,
+    nullReason: 'moving',
+    charactersEmbedded: 0,
+  };
+  const nextReport = {
+    ...REPORT,
+    column: 'text_embedding__next',
+    model: 'acme/embed-2',
+    dimensions: 4,
+    requestedModel: null,
+    charactersEmbedded: 40,
+  };
+  const prepared = (column: string, move?: unknown) =>
+    logLine('embedding.vector_column_prepared', {
+      table: 'kb__docs__chunks',
+      column,
+      ...(move ? { move } : {}),
+    });
+  const moving = {
+    columns: [
+      { ...INSTRUCTION, move: { model: 'acme/embed-2', dimensions: 4, path: 'fill' as const } },
+    ],
+  };
+
+  it("reports the column with its move, counting its working column's characters", async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: moving },
+      fakeSpawn(MOVE_PLAN, 0, '', {
+        embed: [
+          logLine('embedding.vector_column', baseReport),
+          logLine('embedding.vector_column', nextReport),
+        ],
+        load: [
+          prepared('text_embedding', {
+            kind: 'fill',
+            phase: 'started',
+            reason: null,
+            needsFullRefresh: true,
+          }),
+          prepared('text_embedding__next'),
+        ],
+      })
+    );
+    expect(result).toMatchObject({ exitCode: 0, status: 'success' });
+    expect(result.vectorColumns).toEqual([
+      {
+        ...baseReport,
+        move: {
+          kind: 'fill',
+          targetModel: 'acme/embed-2',
+          targetDimensions: 4,
+          phase: 'started',
+          reason: null,
+          needsFullRefresh: true,
+          charactersUsed: 40,
+          targetNullReason: null,
+          targetRowsRefused: 0,
+          targetRowsWithoutVector: 0,
+        },
+      },
+    ]);
+  });
+
+  it("reports the target model's failures in the working column", async () => {
+    const refused = {
+      ...nextReport,
+      rowsEmbedded: 0,
+      rowsWithoutVector: 2,
+      nullReason: 'model_unavailable',
+      charactersEmbedded: 0,
+    };
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: moving },
+      fakeSpawn(MOVE_PLAN, 0, '', {
+        embed: [
+          logLine('embedding.vector_column', baseReport),
+          logLine('embedding.vector_column', refused),
+        ],
+        load: [
+          prepared('text_embedding', {
+            kind: 'fill',
+            phase: 'started',
+            reason: null,
+            needsFullRefresh: true,
+          }),
+          prepared('text_embedding__next'),
+        ],
+      })
+    );
+    expect(result.vectorColumns).toEqual([
+      expect.objectContaining({
+        nullReason: 'moving',
+        move: expect.objectContaining({
+          phase: 'started',
+          charactersUsed: 0,
+          targetNullReason: 'model_unavailable',
+          targetRowsRefused: 0,
+          targetRowsWithoutVector: 2,
+        }),
+      }),
+    ]);
+  });
+
+  it('reports a load that is a full refresh by its decision for one', async () => {
+    const finished = {
+      ...REPORT,
+      model: 'acme/embed-2',
+      dimensions: 4,
+      label: 'written',
+      requestedModel: null,
+      rowsRefused: 1,
+      charactersEmbedded: 30,
+    };
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: moving },
+      fakeSpawn(MOVE_PLAN, 0, '', {
+        embed: [logLine('embedding.vector_column', finished)],
+        load: [
+          prepared('text_embedding', {
+            kind: 'full_refresh',
+            phase: 'ready',
+            reason: null,
+            needsFullRefresh: false,
+          }),
+        ],
+      })
+    );
+    expect(result).toMatchObject({ exitCode: 0, status: 'success' });
+    expect(result.vectorColumns).toEqual([
+      {
+        ...finished,
+        move: {
+          kind: 'full_refresh',
+          targetModel: 'acme/embed-2',
+          targetDimensions: 4,
+          phase: 'ready',
+          reason: null,
+          needsFullRefresh: false,
+          charactersUsed: 30,
+          targetNullReason: null,
+          targetRowsRefused: 1,
+          targetRowsWithoutVector: 0,
+        },
+      },
+    ]);
+  });
+
+  it('reports a move that the load found blocked by a keyless table', async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: moving },
+      fakeSpawn(MOVE_PLAN, 0, '', {
+        embed: [
+          logLine('embedding.vector_column', {
+            ...baseReport,
+            rowsEmbedded: 2,
+            rowsWithoutVector: 0,
+            nullReason: null,
+            charactersEmbedded: 40,
+          }),
+        ],
+        load: [
+          prepared('text_embedding', {
+            kind: 'fill',
+            phase: 'blocked',
+            reason: null,
+            needsFullRefresh: true,
+          }),
+        ],
+      })
+    );
+    expect(result.vectorColumns).toEqual([
+      expect.objectContaining({
+        rowsEmbedded: 2,
+        move: expect.objectContaining({
+          phase: 'blocked',
+          needsFullRefresh: true,
+          charactersUsed: 0,
+        }),
+      }),
+    ]);
+  });
+
+  it.each([
+    [
+      'the working column was embedded although the move is blocked',
+      [baseReport, nextReport],
+      { kind: 'fill', phase: 'blocked', reason: null, needsFullRefresh: true },
+      'was embedded although its move keeps no working column',
+    ],
+    [
+      'the working column was embedded in a full refresh',
+      [
+        { ...baseReport, model: 'acme/embed-2', dimensions: 4, label: 'written', nullReason: null },
+        nextReport,
+      ],
+      { kind: 'full_refresh', phase: 'ready', reason: null, needsFullRefresh: false },
+      'was embedded although its move keeps no working column',
+    ],
+    [
+      'the column was embedded for the other decision',
+      [baseReport, nextReport],
+      { kind: 'full_refresh', phase: 'ready', reason: null, needsFullRefresh: false },
+      'differs from its plan',
+    ],
+    [
+      'the load reaches another phase than the plan',
+      [baseReport, nextReport],
+      { kind: 'fill', phase: 'ready', reason: null, needsFullRefresh: false },
+      "the load's phase of column",
+    ],
+    [
+      'the load confirms no move',
+      [baseReport, nextReport],
+      undefined,
+      "the load's phase of column",
+    ],
+  ])('fails when %s', async (_case, reports, move, problem) => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: moving },
+      fakeSpawn(MOVE_PLAN, 0, '', {
+        embed: reports.map((report) => logLine('embedding.vector_column', report)),
+        load: [prepared('text_embedding', move), prepared('text_embedding__next')],
+      })
+    );
+    expect(result).toMatchObject({ status: 'failure', exitCode: 1 });
+    expect(JSON.stringify(result.errors)).toContain(problem);
+  });
+
+  it("plans a full refresh from the load's own options", async () => {
+    const { children } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: moving, fullRefresh: true },
+      fakeSpawn(MOVE_PLAN, 0, '', { embed: [], load: [] })
+    );
+    expect(children[0]!.stage).toBe('vector-labels');
+    expect(children[0]!.args).toEqual(expect.arrayContaining(['--load-strategy', 'full_refresh']));
+    expect(children[0]!.request).not.toHaveProperty('fullRefresh');
+  });
+});
+
 describe('a run without vector column instructions', () => {
   it.each([
     ['no option', 'provider: host', undefined],
@@ -665,6 +962,13 @@ describe('the vectorColumns option', () => {
   ])('refuses %j', (value, message) => {
     expect(() => validateVectorColumnsOptions(value as unknown as VectorColumnsOptions)).toThrow(
       message
+    );
+  });
+
+  it('refuses a fill budget, which this version has no fill for', () => {
+    const value = { columns: [INSTRUCTION], fill: { budgetSeconds: 60 } };
+    expect(() => validateVectorColumnsOptions(value as unknown as VectorColumnsOptions)).toThrow(
+      expect.objectContaining({ message: 'vectorColumns has no option "fill".', exitCode: 2 })
     );
   });
 

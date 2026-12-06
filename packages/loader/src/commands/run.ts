@@ -15,7 +15,12 @@ import {
   type FileDestConfig,
   type BigQueryDestConfig,
 } from '../schemas/config.js';
-import { CommandError } from '@bobsled-inc/protocol';
+import {
+  CommandError,
+  destinationLoadStrategy,
+  effectiveLoadStrategy,
+  loadStrategyForKeys,
+} from '@bobsled-inc/protocol';
 import {
   createDefaultDatabaseDestination,
   isDatabaseDestConfig,
@@ -207,7 +212,7 @@ export async function runDatabaseLoader(
     ? new VectorColumnGuard(
         dependencies.vectorPlan,
         vectorLabelStore(rawConfig, destination),
-        (entry) => writeVectorColumnPrepared(stderr, entry)
+        (entry, move) => writeVectorColumnPrepared(stderr, entry, move)
       )
     : undefined;
 
@@ -350,14 +355,11 @@ export async function runDatabaseLoader(
    * `append`.
    */
   const resolveEffectiveStrategy = (stream: string): LoadStrategy =>
-    streamStrategyOverrides.get(stream) ??
-    cliLoadStrategy ??
-    streamStrategies.get(stream) ??
-    'append';
+    effectiveLoadStrategy(
+      destinationLoadStrategy(streamStrategyOverrides.get(stream), cliLoadStrategy),
+      streamStrategies.get(stream)
+    );
 
-  /** Merge without key properties appends. */
-  const loadStrategyForKeys = (strategy: LoadStrategy, keys: readonly string[]): LoadStrategy =>
-    strategy === 'merge' && keys.length === 0 ? 'append' : strategy;
   const resolveLoadStrategy = (stream: string): LoadStrategy =>
     loadStrategyForKeys(resolveEffectiveStrategy(stream), keyProperties.get(stream) ?? []);
 
@@ -693,8 +695,14 @@ export async function runDatabaseLoader(
               2
             );
           }
-          const effectiveStrategy =
-            streamStrategyOverrides.get(safeStream) ?? cliLoadStrategy ?? message.load_strategy;
+          const destinationStrategy = destinationLoadStrategy(
+            streamStrategyOverrides.get(safeStream),
+            cliLoadStrategy
+          );
+          const effectiveStrategy = effectiveLoadStrategy(
+            destinationStrategy,
+            message.load_strategy
+          );
           const loadStrategy = loadStrategyForKeys(effectiveStrategy, message.key_properties);
           stagedTables?.recordStrategy(safeStream, message.stream, loadStrategy);
           const effectiveSchemaBehavior =
@@ -756,7 +764,14 @@ export async function runDatabaseLoader(
               ),
               ...(isStagedStream(safeStream) ? { staged: true } : {}),
             };
-            vectorGuard?.checkSchema(safeStream, message.schema.columns);
+            vectorGuard?.checkSchema(safeStream, message.schema.columns, {
+              stream: message.stream,
+              key_properties: message.key_properties,
+              load_strategy: message.load_strategy,
+              destinationStrategy,
+              fullRefresh: loadStrategy === 'full_refresh',
+            });
+            await vectorGuard?.applyMoves(targetSchema, safeStream);
             await vectorGuard?.checkBeforeTableChange(targetSchema, safeStream, ensureOptions);
             await destination.ensureTable(
               targetSchema,

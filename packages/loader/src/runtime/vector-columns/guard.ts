@@ -1,11 +1,21 @@
 import {
   CommandError,
+  formatVectorColumnLabel,
   labelStateEmbeds,
+  nextColumnName,
   parseVectorColumnLabel,
+  splitNextColumnLabel,
+  vectorMoveEntry,
+  vectorMoveMode,
+  type LoadStrategy,
   type SchemaColumn,
+  type VectorColumnInstruction,
   type VectorColumnLabel,
   type VectorColumnPlan,
   type VectorColumnPlanEntry,
+  type VectorColumnPrepared,
+  type VectorMoveAction,
+  type VectorMoveMode,
 } from '@bobsled-inc/protocol';
 
 import {
@@ -13,9 +23,13 @@ import {
   hasText,
   setLoadDescription,
   VectorLabelConflictError,
+  VectorMoveConflictError,
+  warehouseColumnName,
   type ExistingColumn,
+  type MoveExpectation,
   type VectorLabelStore,
 } from './labels.js';
+import { decideCleanup, decideMove, needsEmptinessCheck } from './moves.js';
 import type { EnsureTableOptions } from '../destinations/database.js';
 import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
 
@@ -35,6 +49,24 @@ export function guardFailure(error: unknown, stream: string, destination: string
 }
 
 const AGAIN = 'Nothing was loaded into this table; run the pipeline again.';
+
+/** What the load knows of a stream from its SCHEMA, which decides how a move can run. */
+export interface VectorStreamShape {
+  stream: string;
+  key_properties?: readonly string[] | undefined;
+  load_strategy?: LoadStrategy | undefined;
+  /** The destination side of the table's load strategy, from the load's own options. */
+  destinationStrategy?: LoadStrategy | null;
+  /** The table's load is a full refresh. */
+  fullRefresh: boolean;
+}
+
+/** The label in a planned column's comment; a working column's second line is its watermark. */
+function labelIn(entry: VectorColumnPlanEntry, comment: string | null): VectorColumnLabel | null {
+  if (entry.role !== 'next') return parseVectorColumnLabel(comment);
+  const split = splitNextColumnLabel(comment);
+  return split ? parseVectorColumnLabel(split.labelLine) : null;
+}
 const LOADED =
   'Rows may have been loaded into this table, but the run saved no state for it. Run the ' +
   'pipeline again with a full refresh to replace their vectors, one run per table at a time.';
@@ -62,6 +94,12 @@ export class VectorColumnGuard {
   private readonly unverified = new Set<string>();
   /** BigQuery tables whose labels this run wrote and hasn't read back before a row change. */
   private readonly unloaded = new Set<string>();
+  /** The mode of each moving column, by table and column, from the table's first SCHEMA. */
+  private readonly modes = new Map<string, VectorMoveMode>();
+  /** Tables whose move changes this run made or decided against. */
+  private readonly moved = new Set<string>();
+  /** Tables whose columns this run dropped or renamed. */
+  private readonly altered = new Set<string>();
 
   /**
    * `onPrepared` hears of each planned column once, after its table is prepared and its label
@@ -70,11 +108,36 @@ export class VectorColumnGuard {
   constructor(
     private readonly plan: VectorColumnPlan,
     private readonly store: VectorLabelStore,
-    private readonly onPrepared?: (entry: VectorColumnPlanEntry) => void
+    private readonly onPrepared?: (
+      entry: VectorColumnPlanEntry,
+      move?: VectorColumnPrepared['move']
+    ) => void
   ) {}
 
-  private entries(table: string) {
-    return this.plan.columns.filter((entry) => entry.table === table);
+  /**
+   * How the load moves the column an entry belongs to, as the embed stage decided from the
+   * same SCHEMA: a full refresh finishes the move; a keyless table keeps no working column, so
+   * its move is `blocked` and the load makes no change for it.
+   */
+  private mode(entry: VectorColumnPlanEntry): VectorMoveMode {
+    const column = entry.role === 'next' ? (entry.baseColumn ?? '') : entry.column;
+    return this.modes.get(`${entry.table}\u0000${column}`) ?? 'fill';
+  }
+
+  private blocked(entry: VectorColumnPlanEntry): boolean {
+    return this.mode(entry) === 'blocked';
+  }
+
+  /**
+   * The table's planned columns as this load takes them: a moving column's decision for its
+   * mode, and a working column only for a move that keeps one.
+   */
+  private entries(table: string): VectorColumnPlanEntry[] {
+    return this.plan.columns.flatMap((entry) => {
+      if (entry.table !== table) return [];
+      if (entry.role === 'next') return this.mode(entry) === 'fill' ? [entry] : [];
+      return [vectorMoveEntry(entry, this.mode(entry))];
+    });
   }
 
   private embedding(table: string) {
@@ -82,7 +145,10 @@ export class VectorColumnGuard {
   }
 
   private async read(schema: string, table: string) {
-    const columns = (await this.store.readColumns(schema, [table])).get(table);
+    // BigQuery's INFORMATION_SCHEMA can lag behind a DROP or RENAME; the table's metadata can't.
+    const columns = this.altered.has(table)
+      ? await this.store.readTable(schema, table)
+      : (await this.store.readColumns(schema, [table])).get(table);
     return (column: string) => columns?.get(columnKey(this.store.dialect, column));
   }
 
@@ -96,7 +162,7 @@ export class VectorColumnGuard {
     comment: string | null,
     outcome = AGAIN
   ): boolean {
-    const label = parseVectorColumnLabel(comment);
+    const label = labelIn(entry, comment);
     if (label?.model === entry.model && label.dimensions === entry.dimensions) return true;
     if (label) {
       throw new VectorColumnGuardError(
@@ -106,6 +172,7 @@ export class VectorColumnGuard {
       );
     }
     if (hasText(comment)) {
+      // Line 1 of a working column's label is a column label; a second line alone is no label.
       throw new VectorColumnGuardError(
         `Vector column "${entry.column}" of table "${table}" now has a comment that Dogsled ` +
           `didn't write, which a label would overwrite. ${outcome}`,
@@ -119,7 +186,8 @@ export class VectorColumnGuard {
    * Check a SCHEMA against the plan, and give each vector column that takes no vectors the
    * length it has in the warehouse. Sends nothing to the warehouse.
    */
-  checkSchema(table: string, columns: readonly SchemaColumn[]): void {
+  checkSchema(table: string, columns: readonly SchemaColumn[], shape?: VectorStreamShape): void {
+    this.checkMoves(table, columns, shape);
     // A SCHEMA with other columns can make the destination replace the table, which drops
     // comments, so the labels of such a table are checked again.
     this.shapes.set(table, JSON.stringify(columns.map(({ name, type }) => [name, type])));
@@ -147,7 +215,10 @@ export class VectorColumnGuard {
         column.dimension = entry.columnDimensions;
       }
       if (this.store.dialect === 'bigquery') {
-        if (labelStateEmbeds(entry.label)) setLoadDescription(column, entry);
+        // A working column keeps its whole label, watermark included, through every load.
+        if (labelStateEmbeds(entry.label) && entry.role === 'next' && entry.nextLabel) {
+          setLoadDescription(column, entry.nextLabel);
+        } else if (labelStateEmbeds(entry.label)) setLoadDescription(column, entry);
         else if (entry.foundLabel) setLoadDescription(column, entry.foundLabel);
       }
     }
@@ -225,8 +296,218 @@ export class VectorColumnGuard {
       const key = `${entry.table}\u0000${entry.column}`;
       if (this.confirmed.has(key)) continue;
       this.confirmed.add(key);
-      this.onPrepared?.(entry);
+      if (!entry.move) {
+        this.onPrepared?.(entry);
+        continue;
+      }
+      this.onPrepared?.(
+        entry,
+        this.blocked(entry)
+          ? { kind: 'fill', phase: 'blocked', reason: null, needsFullRefresh: true }
+          : {
+              kind: entry.move.kind,
+              phase: entry.move.phase,
+              reason: entry.move.reason,
+              needsFullRefresh: entry.move.needsFullRefresh,
+            }
+      );
     }
+  }
+
+  /**
+   * For a table with moving columns, pick each one's mode from the SCHEMA, as the embed stage
+   * does (`vectorMoveMode`): a load that is a full refresh finishes the move, and otherwise the
+   * stream's key decides whether the table can keep a working column. The plan must have been
+   * made with this load's own load options, and every SCHEMA of the run must give the same
+   * mode. The SCHEMA's vector columns must then fit the mode, which `checkSchema` checks.
+   */
+  private checkMoves(
+    table: string,
+    columns: readonly SchemaColumn[],
+    shape: VectorStreamShape | undefined
+  ): void {
+    const moving = this.plan.columns.filter((entry) => entry.table === table && entry.move);
+    if (moving.length === 0) return;
+    if (!shape) {
+      throw new VectorColumnGuardError(
+        `Table "${table}" has a moving vector column, but the load doesn't know how it loads ` +
+          'the table, so nothing was loaded into this table.',
+        2
+      );
+    }
+    for (const entry of moving) {
+      const planned = entry.move!.destinationStrategy;
+      if (planned !== (shape.destinationStrategy ?? null)) {
+        throw new VectorColumnGuardError(
+          `Vector column "${entry.column}" of table "${table}" was planned for load strategy ` +
+            `"${planned ?? 'from the source'}", but this load uses ` +
+            `"${shape.destinationStrategy ?? 'the one from the source'}", so nothing was ` +
+            'loaded into this table.',
+          2
+        );
+      }
+      const mode = vectorMoveMode(entry, { ...shape, columns });
+      if ((mode === 'full_refresh') !== shape.fullRefresh) {
+        throw new VectorColumnGuardError(
+          `Vector column "${entry.column}" of table "${table}" can't tell whether this load is ` +
+            'a full refresh, so nothing was loaded into this table.',
+          2
+        );
+      }
+      const key = `${table}\u0000${entry.column}`;
+      const known = this.modes.get(key);
+      if (known !== undefined && known !== mode) {
+        throw new VectorColumnGuardError(
+          `Stream "${shape.stream}" changed its load strategy or its key during the run while ` +
+            `vector column "${entry.column}" of table "${table}" is moving. ${AGAIN}`,
+          1
+        );
+      }
+      this.modes.set(key, mode);
+    }
+  }
+
+  /**
+   * Make the table's planned move changes, once per run, after `checkSchema` and before the
+   * table is prepared. Before each statement it reads the labels again and decides from them
+   * as the plan did; when they no longer give the same changes, another run changed the
+   * table, and the load stops before it changes anything more.
+   */
+  async applyMoves(schema: string, table: string): Promise<void> {
+    if (this.moved.has(table)) return;
+    this.moved.add(table);
+    for (const entry of this.entries(table)) {
+      if (entry.role === 'next') continue;
+      const actions: VectorMoveAction[] | Array<'finish_rename'> = entry.move
+        ? this.blocked(entry)
+          ? []
+          : entry.move.actions
+        : entry.cleanup === 'drop_next'
+          ? ['drop_next']
+          : entry.cleanup === 'finish_rename'
+            ? ['finish_rename']
+            : [];
+      for (let index = 0; index < actions.length; index += 1) {
+        const columns = await this.store.readTable(schema, table);
+        const remaining = actions.slice(index);
+        if (!(await this.stillPlanned(schema, entry, columns, remaining))) {
+          throw this.changed(entry);
+        }
+        const find = (column: string) => columns?.get(columnKey(this.store.dialect, column));
+        const col = find(entry.column);
+        const next = find(nextColumnName(entry.column));
+        // On PostgreSQL the change checks again, in its own transaction, that the table is as
+        // just read.
+        const expect: MoveExpectation = {
+          columns: [
+            { name: col?.name ?? entry.column, comment: col ? col.comment : undefined },
+            {
+              name: next?.name ?? nextColumnName(entry.column),
+              comment: next ? next.comment : undefined,
+            },
+          ],
+          ...(actions[index] === 'drop_empty_column' ? { emptyColumn: col!.name } : {}),
+        };
+        this.altered.add(table);
+        try {
+          switch (actions[index]) {
+            case 'drop_next':
+              await this.store.dropColumn(schema, next!.table, next!.name, expect);
+              break;
+            case 'drop_empty_column':
+            case 'drop_column':
+              await this.store.dropColumn(schema, col!.table, col!.name, expect);
+              break;
+            case 'rename_next':
+            case 'finish_rename':
+              await this.rename(schema, entry, next!, expect);
+              break;
+          }
+        } catch (error) {
+          if (error instanceof VectorMoveConflictError) throw this.changed(entry);
+          throw error;
+        }
+      }
+    }
+  }
+
+  private changed(entry: VectorColumnPlanEntry): VectorColumnGuardError {
+    return new VectorColumnGuardError(
+      `Vector column "${entry.column}" of table "${entry.table}" or its working column changed ` +
+        `since the run read their labels: another run changed them. ${AGAIN}`,
+      1
+    );
+  }
+
+  /**
+   * Rename the working column to the column, then leave the column only its label: the
+   * working column's label can have a second line, which a column's label never has.
+   */
+  private async rename(
+    schema: string,
+    entry: VectorColumnPlanEntry,
+    next: ExistingColumn,
+    expect: MoveExpectation
+  ): Promise<void> {
+    const column = warehouseColumnName(this.store.dialect, entry.column);
+    await this.store.renameColumn(schema, next.table, next.name, column, expect);
+    const label = parseVectorColumnLabel(splitNextColumnLabel(next.comment)?.labelLine);
+    if (!label || next.comment === formatVectorColumnLabel(label)) return;
+    try {
+      await this.store.writeLabel(schema, next.table, column, label, next.comment ?? undefined);
+    } catch (error) {
+      if (error instanceof VectorLabelConflictError) throw this.changed(entry);
+      throw error;
+    }
+  }
+
+  /** Whether the labels read now give the changes still to make. */
+  private async stillPlanned(
+    schema: string,
+    entry: VectorColumnPlanEntry,
+    columns: ReadonlyMap<string, ExistingColumn> | undefined,
+    remaining: readonly string[]
+  ): Promise<boolean> {
+    const dialect = this.store.dialect;
+    const nextDeclared = this.plan.columns.some(
+      (other) =>
+        other.stream === entry.stream &&
+        other.role !== 'next' &&
+        columnKey(dialect, other.column) === columnKey(dialect, nextColumnName(entry.column))
+    );
+    if (!entry.move) {
+      const instruction = {
+        table: entry.table,
+        column: entry.column,
+        model: entry.model,
+        dimensions: entry.dimensions,
+      } satisfies VectorColumnInstruction;
+      return (
+        remaining.length === 1 &&
+        decideCleanup(instruction, dialect, columns, nextDeclared) === remaining[0]
+      );
+    }
+    const move = entry.move;
+    const input = {
+      instruction: {
+        table: entry.table,
+        column: entry.column,
+        model: move.currentModel,
+        dimensions: move.currentDimensions,
+        move: { model: move.targetModel, dimensions: move.targetDimensions, path: 'fill' as const },
+      },
+      dialect,
+      columns,
+      fullRefresh: move.kind === 'full_refresh',
+      nextNameTaken: nextDeclared,
+    };
+    let columnIsEmpty = false;
+    if (needsEmptinessCheck(input)) {
+      const col = columns!.get(columnKey(dialect, entry.column))!;
+      columnIsEmpty = !(await this.store.holdsVector(schema, col.table, col.name));
+    }
+    const decided = decideMove({ ...input, columnIsEmpty }).move.actions;
+    return decided.length === remaining.length && decided.every((a, i) => a === remaining[i]);
   }
 
   /**

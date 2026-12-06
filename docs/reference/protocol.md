@@ -214,7 +214,8 @@ its progress as `LOG` messages whose `event` starts with `progress.`, such as
 `progress.resource_start` and `progress.run_complete`. In a run with vector column
 instructions, the embed stage logs one `embedding.vector_column` event for each column, and
 the loader logs `embedding.vector_column_prepared` once it has prepared a column's table and
-checked its label. See [Vector column labels](vector-column-labels.md#reports).
+checked its label, with a moving column's phase. See
+[Vector column labels](vector-column-labels.md#reports).
 
 ### The `METRIC` message
 

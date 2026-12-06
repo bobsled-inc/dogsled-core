@@ -253,6 +253,19 @@ export async function rewriteBatch(options: RewriteBatchOptions): Promise<BatchM
     );
   }
 
+  // A moving column's rows go to its working column, which only RECORD messages handle.
+  for (const field of options.fields) {
+    const outputName = outputColumnName(field.field, field.as);
+    const column = options.vectorColumns?.column(options.message.stream, outputName);
+    if (column?.entry.move || options.vectorColumns?.next(options.message.stream, outputName)) {
+      throw new CommandError(
+        `Vector column "${outputName}" of stream "${options.message.stream}" is moving to another ` +
+          "model, which a BATCH message can't carry. Nothing was embedded.",
+        EXIT_VALIDATION
+      );
+    }
+  }
+
   const tmpRoot =
     options.tmpDir ??
     path.join(process.env['DOGSLED_EMBEDDER_TMP_DIR'] ?? '/tmp', `dogsled-embed-${process.pid}`);

@@ -10,6 +10,7 @@ import {
   isObject,
   isSkippedReason,
   parseStderrMessage,
+  type VectorColumnPrepared,
 } from '@bobsled-inc/protocol';
 import { escapeRegExp } from '../lib/regex.js';
 import { extractErrorMessage } from './pipeline-fanout.js';
@@ -56,8 +57,8 @@ export interface PipelineSummary {
   stop?: PipelineStop;
   /** One report per vector column, from the embed stage of a run with instructions. */
   vectorColumns?: VectorColumnReport[];
-  /** The vector columns whose tables the load prepared, as `table\u0000column`. */
-  vectorPrepared?: string[];
+  /** The vector columns whose tables the load prepared, with a moving column's phase. */
+  vectorPrepared?: VectorColumnPrepared[];
   /** Why the vector column reports can't be trusted, such as an event that isn't valid. */
   vectorProblem?: string;
   /** The plan of a run with vector column instructions. */
@@ -118,7 +119,7 @@ function parseVectorColumnLine(summary: PipelineSummary, line: string, stage?: s
   }
   const prepared = VectorColumnPreparedSchema.safeParse(message.attributes);
   if (prepared.success) {
-    (summary.vectorPrepared ??= []).push(`${prepared.data.table}\u0000${prepared.data.column}`);
+    (summary.vectorPrepared ??= []).push(prepared.data);
   } else summary.vectorProblem ??= 'a vector column confirmation from the load is not valid';
 }
 

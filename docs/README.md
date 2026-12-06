@@ -95,6 +95,8 @@ project from Get started.
   application provides for `provider: host`.
 - [Vector column labels](reference/vector-column-labels.md): how a host application
   gives each vector column one exact embedding model.
+- [Vector column moves](reference/vector-column-moves.md): how a host application moves a
+  labelled vector column to another embedding model.
 - [Glossary](reference/glossary.md): Dogsled terms and where each is explained.
 
 ### In-depth guides and reference

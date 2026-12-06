@@ -355,21 +355,33 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       return result;
     };
 
-    const labelOf = async (table: string): Promise<string | null> => {
-      const [row] = await db.query(warehouse.labelOf(table, 'text_embedding'));
+    const labelOf = async (table: string, column = 'text_embedding'): Promise<string | null> => {
+      const [row] = await db.query(warehouse.labelOf(table, column));
       const value = Object.entries(row ?? {}).find(([key]) => key.toLowerCase() === 'label')?.[1];
       return typeof value === 'string' && value !== '' ? value : null;
     };
 
-    const counts = async (table: string) => {
+    const counts = async (table: string, column = 'text_embedding') => {
       const [row] = await db.query(
-        `SELECT COUNT(*) AS total, SUM(CASE WHEN ${warehouse.hasVector('text_embedding')} THEN 1 ELSE 0 END) AS embedded, ` +
+        `SELECT COUNT(*) AS total, SUM(CASE WHEN ${warehouse.hasVector(column)} THEN 1 ELSE 0 END) AS embedded, ` +
           `SUM(CASE WHEN ${warehouse.col('text')} IS NOT NULL THEN 1 ELSE 0 END) AS texts FROM ${warehouse.ref(table)}`
       );
       const lower = Object.fromEntries(
         Object.entries(row!).map(([key, value]) => [key.toLowerCase(), Number(value ?? 0)])
       );
       return { total: lower['total']!, embedded: lower['embedded']!, texts: lower['texts']! };
+    };
+
+    /** The document resource; `incremental_append` reads only new or changed files. */
+    const writeResource = (method: 'full_refresh' | 'incremental_append'): void => {
+      const replication =
+        method === 'full_refresh'
+          ? '  method: full_refresh\n'
+          : '  method: incremental_append\n  cursor: { field: last_modified }\n';
+      fs.writeFileSync(
+        path.join(projectRoot, 'resources', 'files', 'docs.yml'),
+        `spec_version: '1'\ntype: resource\nname: docs\nintegration: files\nsource:\n  path: docs/*.md\n  format: document\nreplication:\n${replication}output:\n  document_id: { type: string }\n`
+      );
     };
 
     beforeAll(async () => {
@@ -384,10 +396,7 @@ ${model ? `      model: ${model}\n` : ''}      streams:
         path.join(projectRoot, 'integrations', 'files.yml'),
         `spec_version: '1'\ntype: integration\nname: files\nsource_type: local\nconnection:\n  base_directory: data\nauth:\n  type: none\n`
       );
-      fs.writeFileSync(
-        path.join(projectRoot, 'resources', 'files', 'docs.yml'),
-        `spec_version: '1'\ntype: resource\nname: docs\nintegration: files\nsource:\n  path: docs/*.md\n  format: document\nreplication:\n  method: full_refresh\noutput:\n  document_id: { type: string }\n`
-      );
+      writeResource('full_refresh');
       fs.writeFileSync(
         path.join(projectRoot, 'data', 'docs', 'refunds.md'),
         '# Refunds\n\nEscalate refunds over 500 to a lead.\n'
@@ -400,7 +409,12 @@ ${model ? `      model: ${model}\n` : ''}      streams:
     }, 120_000);
 
     afterAll(async () => {
-      for (const tablePrefix of [`${prefix}_plain_`, `${prefix}_`, `${prefix}_noted_`]) {
+      for (const tablePrefix of [
+        `${prefix}_plain_`,
+        `${prefix}_`,
+        `${prefix}_noted_`,
+        `${prefix}_moved_`,
+      ]) {
         for (const suffix of ['chunks', 'documents', 'parse_errors', 'acl']) {
           await db
             ?.query(`DROP TABLE IF EXISTS ${warehouse.ref(`${tablePrefix}docs__${suffix}`)}`)
@@ -574,5 +588,97 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       expect(loaded.texts).toBeGreaterThan(0);
       expect(loaded.embedded).toBe(0);
     }, 300_000);
+
+    it('moves a column through its working column, and the next full refresh load finishes it', async () => {
+      const moved = `${prefix}_moved_`;
+      const movedTable = `${moved}docs__chunks`;
+      const LABEL_2 = 'dogsled-embed v1: model=acme/embed-2, dims=4';
+      const moveTo = (from: string, to: string): Partial<RunProjectPipelineOptions> => ({
+        vectorColumns: {
+          columns: [
+            {
+              table: movedTable,
+              column: 'text_embedding',
+              model: from,
+              dimensions: 4,
+              move: { model: to, dimensions: 4, path: 'fill' },
+            },
+          ],
+        },
+      });
+      await run(moved, instruct(movedTable));
+
+      // An incremental read appends, so the move starts: the working column takes the target
+      // model's vectors and the column keeps its own.
+      writeResource('incremental_append');
+      const started = await run(moved, moveTo('acme/embed-1', 'acme/embed-2')).catch(
+        (error: unknown) => {
+          writeResource('full_refresh');
+          throw error;
+        }
+      );
+      expect(started.vectorColumns).toEqual([
+        expect.objectContaining({
+          model: 'acme/embed-1',
+          label: 'matched',
+          rowsEmbedded: 0,
+          nullReason: 'moving',
+          move: expect.objectContaining({
+            kind: 'fill',
+            phase: 'started',
+            needsFullRefresh: true,
+            targetNullReason: null,
+          }),
+        }),
+      ]);
+      expect(started.vectorColumns![0]!.move!.charactersUsed).toBeGreaterThan(0);
+      const startedInputs = host.requests.filter((request) => request.inputs > 0);
+      expect(startedInputs.length).toBeGreaterThan(0);
+      expect(startedInputs.every((request) => request.model === 'acme/embed-2')).toBe(true);
+      expect(await labelOf(movedTable)).toBe(LABEL_1);
+      expect(await labelOf(movedTable, 'text_embedding__next')).toBe(LABEL_2);
+      const next = await counts(movedTable, 'text_embedding__next');
+      expect(next.embedded).toBe(next.texts);
+
+      // A run with fullRefresh loads the table as a full refresh, so the move finishes.
+      const finished = await run(moved, {
+        ...moveTo('acme/embed-1', 'acme/embed-2'),
+        fullRefresh: true,
+      }).finally(() => writeResource('full_refresh'));
+      expect(finished.vectorColumns).toEqual([
+        expect.objectContaining({
+          model: 'acme/embed-2',
+          label: 'written',
+          nullReason: null,
+          move: expect.objectContaining({
+            kind: 'full_refresh',
+            phase: 'ready',
+            needsFullRefresh: false,
+          }),
+        }),
+      ]);
+      expect(finished.vectorColumns![0]!.move!.charactersUsed).toBeGreaterThan(0);
+      // Only the target model embeds; the current one gets a handshake without inputs.
+      const withInputs = host.requests.filter((request) => request.inputs > 0);
+      expect(withInputs.length).toBeGreaterThan(0);
+      expect(withInputs.every((request) => request.model === 'acme/embed-2')).toBe(true);
+      expect(await labelOf(movedTable)).toBe(LABEL_2);
+      expect(await labelOf(movedTable, 'text_embedding__next')).toBeNull();
+      const loaded = await counts(movedTable);
+      expect(loaded.embedded).toBe(loaded.texts);
+
+      // The resource reads every file each run, so its load is a full refresh: a move finishes
+      // in its next run without fullRefresh.
+      const back = await run(moved, moveTo('acme/embed-2', 'acme/embed-1'));
+      expect(back.vectorColumns).toEqual([
+        expect.objectContaining({
+          model: 'acme/embed-1',
+          label: 'written',
+          move: expect.objectContaining({ kind: 'full_refresh', phase: 'ready' }),
+        }),
+      ]);
+      expect(await labelOf(movedTable)).toBe(LABEL_1);
+      expect((await counts(movedTable)).embedded).toBe(loaded.texts);
+    }, 600_000);
   });
 });
