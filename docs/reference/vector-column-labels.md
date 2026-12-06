@@ -95,8 +95,8 @@ A run with instructions goes through the following steps:
    destination options of the run. It reads the comments of the run's tables in one
    metadata query for up to 1,000 tables, plus one `DESCRIBE TABLE` on Snowflake for each
    table with an unlabelled or mismatched column, and compares each vector column's label
-   with its instruction. It writes no label or table. Like a load, it can create the destination's
-   schema or dataset when it's missing.
+   with its instruction. It writes no label or table. Like a load, it can create the
+   destination's schema or dataset when it's missing.
 1. The embed stage asks the host for each instructed model, as described in
    [Requested models](host-embeddings.md#requested-models). It never connects to the
    warehouse.
@@ -105,13 +105,14 @@ A run with instructions goes through the following steps:
    of a column that takes vectors and has none: a new column, an adopted column, or a
    column whose label a full refresh removed. If another run labelled the column with
    another model before this check, the load stops before it writes a row into that table,
-   and you can run the pipeline again. Dogsled reads a label it wrote on Snowflake or
-   BigQuery back once more: on BigQuery before the run first deletes or loads rows of the
-   table, because its load job writes the label again, and the run then stops before it
-   changes any row; on Snowflake at the run's next state save, or at the end of its input
-   when no state comes first. On Snowflake another run's label can appear after rows were
-   loaded; the load then fails before it saves the state at that point. States that the run
-   saved earlier stay saved, and you need a full refresh; see
+   and you can run the pipeline again. On Snowflake and BigQuery, Dogsled reads a label it
+   wrote back again at the run's next state save, or at the end of its input when no state
+   comes first, and on BigQuery also before the run first deletes or loads rows of the
+   table, because its load job writes the label again (a conflict found there changes no
+   row). On both, another run's label can appear after rows were loaded: the run then fails
+   at the next state save or at the end of its input, before it saves the state at that
+   point. The rows it loaded stay, states it saved earlier stay saved, and you need a full
+   refresh; see
    [What a label can't guarantee](#what-a-label-cant-guarantee). On Snowflake, the load also
    reads the labels before each change that can replace the table, because a replaced table
    loses its comments.
@@ -271,11 +272,11 @@ the table is such a run, one at a time:
 - Concurrent runs into one table. On PostgreSQL, label writes of one table take a lock, and
   a label is written only over an empty comment or the same label, so the second of two
   runs with different models stops before it loads a row. Dogsled doesn't write labels
-  conditionally on Snowflake and BigQuery: it reads a label back after writing it, and
-  again on BigQuery before the run first deletes or loads rows of the table, or on Snowflake
-  at the run's next state save or at the end of its input, and fails the run when another
-  model's label appears. Rows that a Snowflake run loaded before that check stay in the
-  table. Run a full refresh to replace them. A BigQuery load job writes its run's label, so
+  conditionally on Snowflake and BigQuery: it reads a label back after writing it, again at
+  the run's next state save or at the end of its input, and on BigQuery also before the run
+  first deletes or loads rows of the table, and fails the run when another model's label
+  appears. Rows that the run loaded before that check stay in the table. Run a full refresh
+  to replace them. A BigQuery load job writes its run's label, so
   of two BigQuery runs that load one table at once, the last load decides the label.
 - A comment that someone writes between Dogsled's check and its label write is overwritten
   by the label, on every warehouse.

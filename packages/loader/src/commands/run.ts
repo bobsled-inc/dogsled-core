@@ -528,6 +528,8 @@ export async function runDatabaseLoader(
 
   // Track the first load error so we can fail fast
   let firstLoadError: Error | null = null;
+  /** Set when the run fails: loads that haven't started yet don't start. */
+  let stopping = false;
 
   // Per-stream serial chain for full_refresh and merge loads. Full refresh
   // truncates once before appending, while merge destinations snapshot and
@@ -564,6 +566,10 @@ export async function runDatabaseLoader(
       isStagedStream(stream);
     const replacement = replacements.take(stream);
     const run = async (): Promise<void> => {
+      // A failed run starts no more loads. One already running finishes, so a delete and its
+      // load stay together.
+      if (firstLoadError) throw firstLoadError;
+      if (stopping) return;
       // Before the first row of the table changes, deletes included.
       try {
         await vectorGuard?.checkBeforeLoad(targetSchema, stream);
@@ -906,7 +912,9 @@ export async function runDatabaseLoader(
     };
   } catch (error) {
     // Loads of other streams can still be running, for example when a label check fails at
-    // a STATE; let them settle before the destination closes. The run keeps its own error.
+    // a STATE; let them settle before the destination closes, and start no queued one. The
+    // run keeps its own error.
+    stopping = true;
     await Promise.allSettled([...pendingLoads.values()].flat());
     // A failed staged load publishes nothing, so its staging tables go now.
     await stagedTables?.dropAll();

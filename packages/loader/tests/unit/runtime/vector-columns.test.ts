@@ -1154,7 +1154,7 @@ describe('load run with and without a vector plan', () => {
     expect(order).not.toContain('load');
   });
 
-  it('lets the loads of other streams settle before it closes on a failed label check', async () => {
+  it('finishes a running load but starts no queued one when a label check fails', async () => {
     const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
     let comment: string | null = null;
     const { dest, order } = destination((sql) => {
@@ -1164,6 +1164,9 @@ describe('load run with and without a vector plan', () => {
       if (comment === LABEL_1) comment = other;
       return [{ TABLE_NAME: 'DOCS', COLUMN_NAME: 'BODY_EMBEDDING', COMMENT: read }];
     }, 'snowflake');
+    dest.deleteRows = async (_schema, table) => {
+      order.push(`deleted ${table}`);
+    };
     dest.loadAndFinalize = async (_schema, table) => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       order.push(`loaded ${table}`);
@@ -1173,6 +1176,13 @@ describe('load run with and without a vector plan', () => {
       order.push('close');
     };
     const message = (value: Record<string, unknown>) => `${JSON.stringify({ _v: 1, ...value })}\n`;
+    const record = (note: string) =>
+      message({
+        type: 'RECORD',
+        stream: 'side',
+        record: { note },
+        time_extracted: '2026-12-01T00:00:00.000Z',
+      });
     const error: unknown = await runDatabaseLoader(
       {
         ...config,
@@ -1191,12 +1201,11 @@ describe('load run with and without a vector plan', () => {
             key_properties: [],
             load_strategy: 'append',
           }),
-          message({
-            type: 'RECORD',
-            stream: 'side',
-            record: { note: 'a' },
-            time_extracted: '2026-12-01T00:00:00.000Z',
-          }),
+          // One delete and its load are running; two more loads wait in the queue.
+          message({ type: 'REPLACE', stream: 'side', key: 'note', values: ['a'] }),
+          record('a'),
+          record('b'),
+          record('c'),
           message({ type: 'STATE', stream: 'docs', value: { record_count: 0 } }),
         ]),
         stdout: new BufferingWritable(),
@@ -1205,7 +1214,7 @@ describe('load run with and without a vector plan', () => {
       }
     ).catch((thrown: unknown) => thrown);
     expect((error as Error).message).toContain('saved no state');
-    expect(order.indexOf('loaded side')).toBeGreaterThan(-1);
+    expect(order.filter((step) => step.endsWith(' side'))).toEqual(['deleted side', 'loaded side']);
     expect(order.indexOf('loaded side')).toBeLessThan(order.indexOf('close'));
   });
 
