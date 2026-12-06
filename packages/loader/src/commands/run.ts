@@ -905,6 +905,9 @@ export async function runDatabaseLoader(
       statesForwarded,
     };
   } catch (error) {
+    // Loads of other streams can still be running, for example when a label check fails at
+    // a STATE; let them settle before the destination closes. The run keeps its own error.
+    await Promise.allSettled([...pendingLoads.values()].flat());
     // A failed staged load publishes nothing, so its staging tables go now.
     await stagedTables?.dropAll();
     throw error;

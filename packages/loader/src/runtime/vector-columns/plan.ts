@@ -95,17 +95,19 @@ export async function planVectorColumns(
   const existing = await store.readColumns(schema, tables);
   const plan = decideVectorColumns(request, tableFor, existing, store.dialect);
   if (store.dialect !== 'snowflake') return plan;
-  // Snowflake's INFORMATION_SCHEMA has no vector length, so read it for unlabelled columns.
+  // Snowflake's INFORMATION_SCHEMA has no vector length, so read it for the columns that take
+  // no vectors and keep their length: an unlabelled one, and a mismatched one, whose label
+  // can name another length than the column has.
   const lengths = new Map<string, Map<string, number>>();
   for (const entry of plan.columns) {
-    if (entry.label !== 'missing') continue;
+    if (entry.label !== 'missing' && entry.label !== 'mismatch') continue;
     const found = existing.get(entry.table)?.get(columnKey('snowflake', entry.column));
     if (!found) continue;
     if (!lengths.has(entry.table)) {
       lengths.set(entry.table, await store.readSnowflakeVectorLengths(schema, found.table));
     }
     entry.columnDimensions =
-      lengths.get(entry.table)!.get(columnKey('snowflake', entry.column)) ?? null;
+      lengths.get(entry.table)!.get(columnKey('snowflake', entry.column)) ?? entry.columnDimensions;
   }
   return plan;
 }

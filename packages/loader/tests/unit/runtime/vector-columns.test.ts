@@ -501,6 +501,25 @@ describe('decideVectorColumns', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('reads the Snowflake length of a mismatched column instead of trusting its label', async () => {
+    const stale = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    const sql: VectorColumnSql = {
+      dialect: 'snowflake',
+      async query(statement) {
+        return statement.startsWith('DESCRIBE')
+          ? [{ name: 'BODY_EMBEDDING', type: 'VECTOR(FLOAT, 4)' }]
+          : [{ TABLE_NAME: 'DOCS', COLUMN_NAME: 'BODY_EMBEDDING', COMMENT: stale }];
+      },
+    };
+    const plan = await planVectorColumns(
+      new VectorLabelStore(sql),
+      'analytics',
+      request(),
+      sameName
+    );
+    expect(plan.columns[0]).toMatchObject({ label: 'mismatch', columnDimensions: 4 });
+  });
+
   it('names tables as the loader does', () => {
     const table = destinationTableNamer({
       tablePrefix: 'raw_',
@@ -854,6 +873,19 @@ describe('VectorColumnGuard', () => {
     expect(sfGuard.tablesToCheck()).toEqual(['docs']);
   });
 
+  it('reads a BigQuery label back before the first load even after a state save read it', async () => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    const { store, setComment } = storeWith(null, 'bigquery');
+    const guard = new VectorColumnGuard(planOf(planEntry()), store);
+    await guard.labelColumns('analytics', 'docs');
+    // A STATE of another stream reads the labels while the table has no rows yet.
+    await guard.checkBeforeState('analytics', 'docs');
+    setComment(other);
+    await expect(guard.checkBeforeLoad('analytics', 'docs')).rejects.toThrow(
+      'Nothing was loaded into this table'
+    );
+  });
+
   it('reads nothing more on PostgreSQL after a label write or before a state save', async () => {
     const { store, readColumns } = storeWith(null);
     const guard = new VectorColumnGuard(planOf(planEntry()), store);
@@ -1120,6 +1152,61 @@ describe('load run with and without a vector plan', () => {
     expect((error as Error).message).toContain('Nothing was loaded into this table');
     expect(order).not.toContain('deleteRows');
     expect(order).not.toContain('load');
+  });
+
+  it('lets the loads of other streams settle before it closes on a failed label check', async () => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    let comment: string | null = null;
+    const { dest, order } = destination((sql) => {
+      if (sql.startsWith('COMMENT')) comment = LABEL_1;
+      if (!sql.startsWith('SELECT')) return [];
+      const read = comment;
+      if (comment === LABEL_1) comment = other;
+      return [{ TABLE_NAME: 'DOCS', COLUMN_NAME: 'BODY_EMBEDDING', COMMENT: read }];
+    }, 'snowflake');
+    dest.loadAndFinalize = async (_schema, table) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      order.push(`loaded ${table}`);
+      return { rowsAffected: 1 };
+    };
+    dest.close = async () => {
+      order.push('close');
+    };
+    const message = (value: Record<string, unknown>) => `${JSON.stringify({ _v: 1, ...value })}\n`;
+    const error: unknown = await runDatabaseLoader(
+      {
+        ...config,
+        dest: 'snowflake',
+        targetSchema: 'analytics',
+        bufferSize: 1,
+      } as DatabaseDestConfig,
+      {
+        createDatabaseDestination: () => dest,
+        input: Readable.from([
+          schemaLine('acme/embed-1'),
+          message({
+            type: 'SCHEMA',
+            stream: 'side',
+            schema: { columns: [{ name: 'note', type: 'string' }] },
+            key_properties: [],
+            load_strategy: 'append',
+          }),
+          message({
+            type: 'RECORD',
+            stream: 'side',
+            record: { note: 'a' },
+            time_extracted: '2026-12-01T00:00:00.000Z',
+          }),
+          message({ type: 'STATE', stream: 'docs', value: { record_count: 0 } }),
+        ]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        vectorPlan: planOf(planEntry()),
+      }
+    ).catch((thrown: unknown) => thrown);
+    expect((error as Error).message).toContain('saved no state');
+    expect(order.indexOf('loaded side')).toBeGreaterThan(-1);
+    expect(order.indexOf('loaded side')).toBeLessThan(order.indexOf('close'));
   });
 
   it('refuses a plan together with staged mode', async () => {

@@ -94,8 +94,8 @@ A run with instructions goes through the following steps:
 1. Before the embed stage starts, the pipeline runs `dogsled load vector-labels` with the
    destination options of the run. It reads the comments of the run's tables in one
    metadata query for up to 1,000 tables, plus one `DESCRIBE TABLE` on Snowflake for each
-   table with an unlabelled column, and compares each vector column's label with its
-   instruction. It writes no label or table. Like a load, it can create the destination's
+   table with an unlabelled or mismatched column, and compares each vector column's label
+   with its instruction. It writes no label or table. Like a load, it can create the destination's
    schema or dataset when it's missing.
 1. The embed stage asks the host for each instructed model, as described in
    [Requested models](host-embeddings.md#requested-models). It never connects to the
@@ -109,8 +109,9 @@ A run with instructions goes through the following steps:
    BigQuery back once more: on BigQuery before the run first deletes or loads rows of the
    table, because its load job writes the label again, and the run then stops before it
    changes any row; on Snowflake at the run's next state save, or at the end of its input
-   when no state comes first. On Snowflake another run's label can appear after rows were loaded; the load then
-   fails before it saves any state, and you need a full refresh; see
+   when no state comes first. On Snowflake another run's label can appear after rows were
+   loaded; the load then fails before it saves the state at that point. States that the run
+   saved earlier stay saved, and you need a full refresh; see
    [What a label can't guarantee](#what-a-label-cant-guarantee). On Snowflake, the load also
    reads the labels before each change that can replace the table, because a replaced table
    loses its comments.
@@ -138,9 +139,11 @@ A vector column that a run without instructions loaded has no label, and the vec
 can be of any model. Set `adopt: true` only when the instruction's model made every vector
 in the column: Dogsled can't check it.
 
-On PostgreSQL, a label write never overwrites a comment that Dogsled didn't write. On
-Snowflake and BigQuery, Dogsled checks for such a comment just before it writes the label,
-which leaves a short window; see
+On PostgreSQL, a label write doesn't overwrite a comment that Dogsled didn't write, unless
+someone else commits one in the short gap between Dogsled's check and its write: the lock
+that the label write takes holds off other Dogsled runs only. On Snowflake and BigQuery,
+Dogsled checks for such a comment just before it writes the label, which leaves a similar
+window; see
 [What a label can't guarantee](#what-a-label-cant-guarantee). A full refresh that
 replaces the table can remove other comments, and Dogsled doesn't restore them. A column
 whose comment or description is
@@ -274,8 +277,8 @@ the table is such a run, one at a time:
   model's label appears. Rows that a Snowflake run loaded before that check stay in the
   table. Run a full refresh to replace them. A BigQuery load job writes its run's label, so
   of two BigQuery runs that load one table at once, the last load decides the label.
-- On Snowflake and BigQuery, a comment that someone writes between Dogsled's check and its
-  label write is overwritten by the label.
+- A comment that someone writes between Dogsled's check and its label write is overwritten
+  by the label, on every warehouse.
 - `adopt` is trusted: Dogsled can't check which model made the vectors already in a column.
 - A label is a plain comment or description. Anyone who can change comments on the table
   can edit or remove it.

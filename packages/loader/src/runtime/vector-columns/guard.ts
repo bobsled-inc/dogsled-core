@@ -60,6 +60,8 @@ export class VectorColumnGuard {
   private readonly confirmed = new Set<string>();
   /** Tables whose labels this run wrote and hasn't read back before a state save. */
   private readonly unverified = new Set<string>();
+  /** BigQuery tables whose labels this run wrote and hasn't read back before a row change. */
+  private readonly unloaded = new Set<string>();
 
   /**
    * `onPrepared` hears of each planned column once, after its table is prepared and its label
@@ -215,6 +217,7 @@ export class VectorColumnGuard {
         // Another run can have labelled the column between the read and the write.
         await this.verify(schema, table, AGAIN);
         this.unverified.add(table);
+        if (this.store.dialect === 'bigquery') this.unloaded.add(table);
       }
     }
     this.labelled.set(table, shape);
@@ -243,9 +246,10 @@ export class VectorColumnGuard {
    * so there the read-back waits for the state save or the end of the input.
    */
   async checkBeforeLoad(schema: string, table: string): Promise<void> {
-    if (this.store.dialect !== 'bigquery' || !this.unverified.has(table)) return;
+    // Its own obligation: a state save that read the labels earlier doesn't replace it.
+    if (!this.unloaded.has(table)) return;
     await this.verify(schema, table, AGAIN);
-    this.unverified.delete(table);
+    this.unloaded.delete(table);
   }
 
   /**

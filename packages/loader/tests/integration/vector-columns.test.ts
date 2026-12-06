@@ -235,6 +235,13 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       const rows = await sql(`SELECT COUNT(*) AS n FROM ${quoteTable(name)}`);
       return Number(Object.values(rows[0] ?? {})[0]);
     };
+    /** Wait until `ready` holds; a query that fails, such as on a table not made yet, waits. */
+    const waitUntil = async (ready: () => Promise<boolean>, what: string) => {
+      for (let tries = 0; !(await ready().catch(() => false)); tries += 1) {
+        if (tries > 120) throw new Error(`Gave up waiting: ${what}.`);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    };
 
     beforeAll(async () => {
       const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'loader-vector-labels-'));
@@ -490,7 +497,14 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
             () => 'written',
             (error: unknown) => error
           );
-          await new Promise((resolve) => setTimeout(resolve, 1_000));
+          await waitUntil(async () => {
+            const [row] = (
+              await holder.query(
+                "SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+              )
+            ).rows as { n: string }[];
+            return Number(row?.n) > 0;
+          }, 'the label write waiting for the lock');
           await holder.query(
             `COMMENT ON COLUMN ${quoteTable(name)}."body_embedding" IS '${LABEL_2}'`
           );
@@ -519,10 +533,8 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
           // chunks of a document resource; or there is no STATE at all.
           async function* input(): AsyncGenerator<string> {
             yield* lines(stream, 'acme/embed-1');
-            for (let tries = 0; (await labelOf(table(stream))) !== LABEL_1; tries += 1) {
-              if (tries > 60) throw new Error('The load never labelled the column.');
-              await new Promise((resolve) => setTimeout(resolve, 500));
-            }
+            // One row per batch: rows show only after the run wrote its label and read it back.
+            await waitUntil(async () => (await rowCount(table(stream))) === 2, 'rows loaded');
             await commentOn(table(stream), LABEL_2);
             if (withState) {
               yield line({ type: 'STATE', stream: 'resource', value: { record_count: 2 } });
@@ -530,24 +542,58 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
           }
           const stdout = new BufferingWritable();
           await expect(
-            runDatabaseLoader(config, {
+            runDatabaseLoader({ ...config, bufferSize: 1 } as DatabaseDestConfig, {
               input: Readable.from(input()),
               stdout,
               stderr: new BufferingWritable(),
               vectorPlan: planned,
             })
-          ).rejects.toThrow(
-            // A BigQuery load job writes the run's label again, so BigQuery reads it back
-            // before the first load instead.
-            config.dest === 'bigquery' && !withState
-              ? /acme\/embed-2.*Nothing was loaded/
-              : /acme\/embed-2.*saved no state/
-          );
+          ).rejects.toThrow(/acme\/embed-2.*saved no state/);
           expect(stdout.toString()).not.toContain('"STATE"');
-          if (config.dest === 'bigquery' && !withState) {
-            expect(await rowCount(table(stream))).toBe(0);
-          }
+          expect(await rowCount(table(stream))).toBe(2);
         }
+      },
+      300_000
+    );
+
+    it.skipIf(config.dest !== 'bigquery')(
+      'stops before any row on BigQuery when another model labels the column after a state save read it',
+      async () => {
+        const stream = 'late_load';
+        const side = 'late_side';
+        const planned = await plan(stream);
+        created.add(table(stream));
+        created.add(table(side));
+        async function* input(): AsyncGenerator<string> {
+          const [schemaLine, ...records] = lines(stream, 'acme/embed-1');
+          yield schemaLine!;
+          // A STATE of another stream reads the label back while this table has no rows.
+          yield line({
+            type: 'SCHEMA',
+            stream: side,
+            schema: { columns: [{ name: 'note', type: 'string' }] },
+            key_properties: [],
+            load_strategy: 'append',
+          });
+          yield line({ type: 'RECORD', stream: side, record: { note: 'a' }, time_extracted: at });
+          yield line({ type: 'STATE', stream: side, value: { record_count: 1 } });
+          // The run forwards that STATE only after it read the labels.
+          await waitUntil(async () => stdout.toString().includes('"STATE"'), 'the state saved');
+          await commentOn(table(stream), LABEL_2);
+          // BigQuery's column metadata can lag a moment behind the change.
+          await waitUntil(async () => (await labelOf(table(stream))) === LABEL_2, 'label visible');
+          yield* records;
+        }
+        const stdout = new BufferingWritable();
+        await expect(
+          runDatabaseLoader({ ...config, bufferSize: 1 } as DatabaseDestConfig, {
+            input: Readable.from(input()),
+            stdout,
+            stderr: new BufferingWritable(),
+            vectorPlan: planned,
+          })
+        ).rejects.toThrow(/acme\/embed-2.*Nothing was loaded/);
+        expect(await rowCount(table(stream))).toBe(0);
       },
       300_000
     );
