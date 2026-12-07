@@ -192,6 +192,29 @@ describe('host-managed model auth', () => {
     expect(connection).not.toHaveProperty('auth_env_vars');
   });
 
+  it('makes Nova Micro classification available only to an opted-in host', async () => {
+    const candidate = {
+      ...options,
+      hostManagedModelAuth: true,
+      platform: {
+        models: { review: { ...connection, provider: 'ai-gateway', model: 'amazon/nova-micro' } },
+      },
+    };
+    expect(() => jevRequest(createAgenticHost(candidate))).toThrow(
+      'classification requires a TypeSafe profile'
+    );
+
+    const host = createAgenticHost({ ...candidate, allowNovaMicroClassification: true });
+    const { request } = jevRequest(host);
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const resolve = vi.fn(async () => 'host-canary');
+    await expect(
+      createJevExecutor({ fetch, secretResolver: { resolve } })(request)
+    ).rejects.toThrow('Jev requires a classification assignment');
+    expect(resolve).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('keeps the built-in executor on the explicit resolver and fails closed on a missing key', async () => {
     vi.stubEnv('LLM_API_KEY', 'ambient-canary');
     const fetch = vi.fn<typeof globalThis.fetch>();

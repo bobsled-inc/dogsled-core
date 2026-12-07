@@ -18,6 +18,13 @@ export const AgenticProfileSchema = z
   })
   .strict();
 export type AgenticProfile = z.infer<typeof AgenticProfileSchema>;
+
+export function isNovaMicroClassificationProfile(
+  connection: Pick<AgenticProfile['connection'], 'provider' | 'model'>
+): boolean {
+  return connection.provider === 'ai-gateway' && connection.model === 'amazon/nova-micro';
+}
+
 export interface ResolvedAgenticStep {
   step: AgenticStep;
   input_columns: AgenticColumn[];
@@ -49,6 +56,8 @@ export function resolveAgenticModel(
      * then counts as declared. Validation only: values are never read.
      */
     hostManagedModelAuth?: boolean;
+    /** Enable classification with Nova Micro when the host executor supports it. */
+    allowNovaMicroClassification?: boolean;
   }
 ): ResolvedAgenticModel {
   const model = AgenticModelSpecSchema.parse(definition);
@@ -131,7 +140,14 @@ export function resolveAgenticModel(
       fail(`Model role "${name}" is not defined in platform.models`);
     }
     const profile = AgenticProfileSchema.parse({ name, connection: models![name] });
-    if (Boolean(step.classification) !== (profile.connection.provider === 'typesafe')) {
+    const novaMicro =
+      context.allowNovaMicroClassification === true &&
+      step.classification !== undefined &&
+      isNovaMicroClassificationProfile(profile.connection);
+    if (
+      !novaMicro &&
+      Boolean(step.classification) !== (profile.connection.provider === 'typesafe')
+    ) {
       fail(
         'TypeSafe profiles require classification, and classification requires a TypeSafe profile'
       );
@@ -141,7 +157,7 @@ export function resolveAgenticModel(
       (profile.connection.dimension || profile.connection.cost_budget_usd)
     ) {
       fail(
-        'TypeSafe classification does not support dimension or dollar budgets; use model token limits'
+        `${novaMicro ? 'Nova Micro' : 'TypeSafe'} classification does not support dimension or dollar budgets; use model token limits`
       );
     }
     const allowed_sources =

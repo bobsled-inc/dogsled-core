@@ -43,6 +43,8 @@ export interface AgenticHostOptions {
    * integration credentials still need declarations. Defaults to `false`.
    */
   hostManagedModelAuth?: boolean;
+  /** Enable classification with Nova Micro when the host executor supports it. */
+  allowNovaMicroClassification?: boolean;
   runnerOptions?: ResolveRunnerOptions;
   integrationSpecLoader?: AgenticResourceSpecLoader;
   tokensPerAssignment?: number;
@@ -114,6 +116,9 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
     inputs,
     platform: withHostModelDeclarations(options.platform, secretResolver.declaredSecretNames),
     ...(options.hostManagedModelAuth === true ? { hostManagedModelAuth: true } : {}),
+    ...(options.allowNovaMicroClassification === true
+      ? { allowNovaMicroClassification: true }
+      : {}),
     tokensPerAssignment: options.tokensPerAssignment,
     concurrency: options.concurrency ?? 1,
     minDispatchIntervalMs: options.minDispatchIntervalMs ?? 0,

@@ -7,7 +7,7 @@ import {
   AgenticClassificationSchema,
   validClassificationColumns,
 } from './model.js';
-import { AgenticProfileSchema } from './resolve.js';
+import { AgenticProfileSchema, isNovaMicroClassificationProfile } from './resolve.js';
 import {
   AGENTIC_MAX_ROWS,
   AgenticEvidenceSchema,
@@ -146,7 +146,12 @@ const AssignmentObjectSchema = z
     }
     const keyNames = Object.keys(work.group_key);
     if (Boolean(work.classification) !== (work.profile.connection.provider === 'typesafe')) {
-      issue('TypeSafe classification profile mismatch');
+      const connection = work.profile.connection;
+      if (!work.classification || !isNovaMicroClassificationProfile(connection)) {
+        issue('TypeSafe classification profile mismatch');
+      } else if (connection.dimension || connection.cost_budget_usd) {
+        issue('Nova Micro classification requires model token limits instead of profile budgets');
+      }
     }
     if (
       work.classification &&

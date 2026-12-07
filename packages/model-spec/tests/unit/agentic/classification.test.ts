@@ -5,6 +5,13 @@ import { runFixture } from './state-fixture.js';
 import { AgentAssignmentSchema } from '../../../src/agentic/assignment.js';
 import { assignment } from './fixtures.js';
 
+const novaMicro = {
+  provider: 'ai-gateway',
+  model: 'amazon/nova-micro',
+  api_key: '$TEST_KEY',
+  auth_env_vars: ['TEST_KEY'],
+} as const;
+
 function fixture() {
   const f = runFixture(1);
   const step = f.model.plan.steps[0]!;
@@ -28,6 +35,22 @@ describe('classification contract', () => {
       'Same place'
     );
   });
+  it('requires an explicit host opt-in for a Nova Micro classifier', () => {
+    const f = fixture();
+    f.host.platform.models.review = novaMicro;
+    expect(() => f.context()).toThrow('classification requires a TypeSafe profile');
+  });
+
+  it.each([
+    { provider: 'ai-gateway', model: 'amazon/nova-lite' },
+    { provider: 'openrouter', model: 'amazon/nova-micro' },
+  ])('does not extend the classification opt-in to $provider $model', (candidate) => {
+    const f = fixture();
+    f.host.allowNovaMicroClassification = true;
+    f.host.platform.models.review = { ...novaMicro, ...candidate };
+    expect(() => f.context()).toThrow('classification requires a TypeSafe profile');
+  });
+
   it.each(['agent_loop', 'skills', 'column', 'choices', 'collision', 'provider'])(
     'rejects unsupported %s',
     (kind) => {
@@ -78,39 +101,52 @@ describe('classification contract', () => {
   });
 });
 
-it('preserves choices through checkpoint resume and rejects duplicate groups before calls', async () => {
-  const f = fixture();
-  const stateStore = new MemoryStateStore();
-  const original = f.host.executeAgent;
-  const execute = vi.fn(async (request: Parameters<typeof original>[0]) => ({
-    ...(await original(request)),
-    status: 'succeeded' as const,
-    rows: [
-      {
-        ...request.assignment.group_key,
-        choice: 'same',
-        confidence: 0.8,
-        _dogsled_evidence: null,
-        _dogsled_confidence: 0.8,
-        _dogsled_reason: null,
-      },
-    ],
-  }));
-  f.host.executeAgent = execute;
-  await executeAgenticRun(f.host, f.context(), {
-    run: { id: 'classification', mode: 'start' },
-    stateStore,
-  });
-  expect(execute).toHaveBeenCalledTimes(1);
-  expect(execute.mock.calls[0]![0].assignment.classification?.choices.same).toBe('Same place');
-  await executeAgenticRun(f.host, f.context(), {
-    run: { id: 'classification', mode: 'resume' },
-    stateStore,
-  });
-  expect(execute).toHaveBeenCalledTimes(1);
-  f.host.prepare = async () => [{ pair_id: 'p0' }, { pair_id: 'p0' }];
-  await expect(
-    executeAgenticRun(f.host, f.context(), { run: { id: 'duplicate', mode: 'start' }, stateStore })
-  ).rejects.toThrow();
-  expect(execute).toHaveBeenCalledTimes(1);
-});
+it.each(['jev-latest', 'amazon/nova-micro'])(
+  'preserves the %s classifier and choices through dispatch and checkpoint resume',
+  async (classifier) => {
+    const f = fixture();
+    if (classifier === 'amazon/nova-micro') {
+      f.host.allowNovaMicroClassification = true;
+      f.host.platform.models.review = novaMicro;
+    }
+    const stateStore = new MemoryStateStore();
+    const original = f.host.executeAgent;
+    const execute = vi.fn(async (request: Parameters<typeof original>[0]) => ({
+      ...(await original(request)),
+      status: 'succeeded' as const,
+      rows: [
+        {
+          ...request.assignment.group_key,
+          choice: 'same',
+          confidence: 0.8,
+          _dogsled_evidence: null,
+          _dogsled_confidence: 0.8,
+          _dogsled_reason: null,
+        },
+      ],
+    }));
+    f.host.executeAgent = execute;
+    await executeAgenticRun(f.host, f.context(), {
+      run: { id: 'classification', mode: 'start' },
+      stateStore,
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls[0]![0].assignment).toMatchObject({
+      profile: { connection: { model: classifier } },
+      classification: { choices: { same: 'Same place', different: 'Different places' } },
+    });
+    await executeAgenticRun(f.host, f.context(), {
+      run: { id: 'classification', mode: 'resume' },
+      stateStore,
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    f.host.prepare = async () => [{ pair_id: 'p0' }, { pair_id: 'p0' }];
+    await expect(
+      executeAgenticRun(f.host, f.context(), {
+        run: { id: 'duplicate', mode: 'start' },
+        stateStore,
+      })
+    ).rejects.toThrow();
+    expect(execute).toHaveBeenCalledTimes(1);
+  }
+);
