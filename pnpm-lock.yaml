@@ -116,8 +116,8 @@ catalogs:
       specifier: ^19.3.1
       version: 19.3.1
     undici:
-      specifier: 8.14.0
-      version: 8.14.0
+      specifier: 8.13.1
+      version: 8.13.1
     unpdf:
       specifier: 2.2.3
       version: 2.2.3
@@ -507,7 +507,7 @@ importers:
         version: 3.4.0(asn1.js@5.4.1)
       undici:
         specifier: 'catalog:'
-        version: 8.14.0
+        version: 8.13.1
       yaml:
         specifier: catalog:app-packages
         version: 2.9.1
@@ -878,7 +878,7 @@ importers:
         version: 10.4.0
       undici:
         specifier: 'catalog:'
-        version: 8.14.0
+        version: 8.13.1
       yaml:
         specifier: catalog:app-packages
         version: 2.9.1
@@ -6362,8 +6362,8 @@ packages:
     resolution: {integrity: sha512-03KrMbjIFDWQR5RNPrSw3bd1r12JpyFQl9/yxjUbJtqkjmllqC5lFjZh6ujeuJCKr8EOQvRW872Oy/az+nLYxg==}
     engines: {node: '>=20.18.1'}
 
-  undici@8.14.0:
-    resolution: {integrity: sha512-MqM6wqORYo0jb1WFUwFKZTFWFz6VeBMPj9op5Hq+RvlrQjISQCyLEfx5+/iqOLWC/LL1HliJ5t0NP1BgYpXeVQ==}
+  undici@8.13.1:
+    resolution: {integrity: sha512-Kt7EaPjh0s93lJH/PmW3d5rhkcpUa6fS3jqZ7+YGxNd9L7Xy/i827xe4C2uhhq+pJebM4tQOl5AgHmW11G5Skg==}
     engines: {node: '>=22.19.0'}
 
   unicorn-magic@0.4.0:
@@ -12218,7 +12218,7 @@ snapshots:
 
   undici@7.30.1: {}
 
-  undici@8.14.0: {}
+  undici@8.13.1: {}
 
   unicorn-magic@0.4.0: {}
 

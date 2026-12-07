@@ -4127,7 +4127,7 @@ OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 ```
 
-## unpdf@2.2.2
+## unpdf@2.2.3
 
 Declared license: MIT
 Embedded file licenses: Apache-2.0, BSD-2-Clause, BSD-3-Clause, MIT

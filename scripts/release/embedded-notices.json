@@ -293,7 +293,7 @@
       }
     ]
   },
-  "unpdf@2.2.2": {
+  "unpdf@2.2.3": {
     "files": {
       "dist/licenses/LICENSE_JBIG2": "9e66b7f1b934a28b37f3bc4dac97915de1674271e79a0a88182a18ed9731b4d1",
       "dist/licenses/LICENSE_PDFJS_JBIG2": "aad3cce09842e00e9e11ad5e8fef8cc02fbc3a3768fe2f007443b9cee37aaee5"
