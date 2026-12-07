@@ -489,6 +489,21 @@ describe('provider: host', () => {
     expect(metrics(logs)).toMatchObject({ embedding_api_calls: 1 });
   });
 
+  it('keeps retrying past four attempts when the host sets a retry budget', async () => {
+    const host = fakeHost((_request, call) =>
+      call === 1
+        ? { limits: { retryBudgetSeconds: 60 } }
+        : call < 8
+          ? new Response(null, { status: 429 })
+          : {}
+    );
+    const { error, output, logs } = await run([schema, record(1, 'abc')], { host });
+    expect(error).toBeUndefined();
+    expect(records(output)[0]).toMatchObject({ body_embedding: [3, 1] });
+    expect(host.requests).toHaveLength(8);
+    expect(metrics(logs)).toMatchObject({ embedding_api_calls: 1 });
+  });
+
   it('embeds a record with more fields than four requests hold', async () => {
     const host = fakeHost(() => ({ limits: { maxInputs: 1 } }));
     const fields = Array.from({ length: 6 }, (_, index) => ({ field: 'body', as: `v${index}` }));

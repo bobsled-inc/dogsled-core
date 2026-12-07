@@ -25,6 +25,11 @@ const ATTEMPT_TIMEOUT_MS = 60_000;
 const BASE_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 8_000;
 const MAX_RETRY_AFTER_MS = 30_000;
+/**
+ * A backstop for a request with a retry budget, which normally gives up on time first: waits
+ * of at least 15 seconds, once capped, fit at most about 65 attempts into the longest budget.
+ */
+const MAX_BUDGET_ATTEMPTS = 100;
 /** One text always fits: it has up to 200,000 characters, of up to 6 bytes each in JSON. */
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -46,6 +51,8 @@ export interface HostEmbeddingOptions {
   startTimeout?: (milliseconds: number, onTimeout: () => void) => () => void;
   /** Backoff jitter, from 0 up to 1. */
   random?: () => number;
+  /** Milliseconds on a steady clock, for the host's retry budget. */
+  now?: () => number;
   /**
    * The exact model to embed with. Every request then names it, and the host must answer with
    * that model or with HTTP 409 `model_unavailable`. Without it, requests name no model and the
@@ -79,7 +86,19 @@ interface FailedAttempt {
   retryAfterMs: number;
 }
 
-type Send = (texts: readonly string[], signal: AbortSignal) => Promise<HostEmbeddingResponse>;
+/** How a batch is retried. */
+interface RetryPolicy {
+  /** Retry until this long after the first attempt, and at least `MAX_ATTEMPTS` times. */
+  budgetMs?: number;
+  /** Once aborted, a batch makes no further attempt, but an attempt under way finishes. */
+  stop?: AbortSignal;
+}
+
+type Send = (
+  texts: readonly string[],
+  signal: AbortSignal,
+  retry?: RetryPolicy
+) => Promise<HostEmbeddingResponse>;
 
 /**
  * Check the endpoint and token, ask the host for its model and limits without sending any
@@ -105,11 +124,17 @@ export async function connectHostEmbedding(
     textsInFlight: MAX_REQUESTS_IN_FLIGHT * limits.maxInputs,
     async embed(texts) {
       const batches = splitIntoBatches(texts, limits.maxInputs, options.model);
-      const responses = await sendBatches(batches, async (batch, signal) => {
-        const response = await send(batch, signal);
-        assertSameModel(response.model, model);
-        return response;
-      });
+      const budgetMs =
+        limits.retryBudgetSeconds === undefined ? undefined : limits.retryBudgetSeconds * 1000;
+      const responses = await sendBatches(
+        batches,
+        async (batch, signal, retry) => {
+          const response = await send(batch, signal, { ...retry, budgetMs });
+          assertSameModel(response.model, model);
+          return response;
+        },
+        budgetMs !== undefined
+      );
       return collectResults(batches, responses);
     },
   };
@@ -162,12 +187,17 @@ function assertSameModel(received: HostEmbeddingModel, expected: HostEmbeddingMo
   }
 }
 
-/** Send the batches with a few in flight. The first failure cancels the others. */
+/**
+ * Send the batches with a few in flight. The first failure cancels the others, or, with
+ * `letRunning`, lets the attempts under way finish and starts no further attempt.
+ */
 async function sendBatches(
   batches: ReadonlyArray<readonly string[]>,
-  send: Send
+  send: Send,
+  letRunning = false
 ): Promise<HostEmbeddingResponse[]> {
   const controller = new AbortController();
+  const stop = new AbortController();
   const responses = new Array<HostEmbeddingResponse>(batches.length);
   let next = 0;
   let failure: { error: unknown } | undefined;
@@ -177,10 +207,13 @@ async function sendBatches(
       const index = next;
       next += 1;
       try {
-        responses[index] = await send(batches[index]!, controller.signal);
+        responses[index] = await send(batches[index]!, controller.signal, {
+          stop: stop.signal,
+        });
       } catch (error) {
         failure ??= { error };
-        controller.abort();
+        stop.abort();
+        if (!letRunning) controller.abort();
       }
     }
   };
@@ -245,6 +278,7 @@ function createSender(options: HostEmbeddingOptions): Send {
   const delay = options.delay ?? waitFor;
   const startTimeout = options.startTimeout ?? startTimer;
   const random = options.random ?? Math.random;
+  const now = options.now ?? (() => performance.now());
 
   async function attempt(
     init: RequestInit,
@@ -296,7 +330,7 @@ function createSender(options: HostEmbeddingOptions): Send {
     }
   }
 
-  return async (texts, signal) => {
+  return async (texts, signal, retry = {}) => {
     const init: RequestInit = {
       method: 'POST',
       redirect: 'error',
@@ -308,18 +342,45 @@ function createSender(options: HostEmbeddingOptions): Send {
       },
       body: requestBody(texts, requestedModel),
     };
+    const { budgetMs, stop } = retry;
+    const waitSignal = stop ? AbortSignal.any([signal, stop]) : signal;
+    const started = now();
     for (let attempts = 1; ; attempts += 1) {
       const outcome = await attempt(init, texts.length, signal);
       if ('results' in outcome) return outcome;
-      if (attempts === MAX_ATTEMPTS) {
+      if (
+        (budgetMs === undefined && attempts === MAX_ATTEMPTS) ||
+        attempts === MAX_BUDGET_ATTEMPTS
+      ) {
         throw new HostEmbeddingError(
           outcome.code,
-          `The host embedding request ${outcome.problem} after ${MAX_ATTEMPTS} attempts.`
+          `The host embedding request ${outcome.problem} after ${attempts} attempts.`
         );
       }
-      const backoff = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** (attempts - 1));
-      await delay(Math.max(outcome.retryAfterMs, backoff * (0.5 + random() / 2)), signal);
-      if (signal.aborted) throw cancelled();
+      // With a retry budget, waits grow up to the longest Retry-After that Dogsled honours.
+      const maxBackoff = budgetMs === undefined ? MAX_BACKOFF_MS : MAX_RETRY_AFTER_MS;
+      const backoff = Math.min(maxBackoff, BASE_BACKOFF_MS * 2 ** (attempts - 1));
+      const wait = Math.max(outcome.retryAfterMs, backoff * (0.5 + jitter(random) / 2));
+      // A budget only adds attempts: a request is tried at least as often as without one.
+      if (budgetMs !== undefined && attempts >= MAX_ATTEMPTS && now() - started + wait > budgetMs) {
+        throw new HostEmbeddingError(
+          outcome.code,
+          `The host embedding request ${outcome.problem} after ${attempts} attempts; the ` +
+            `next wait would pass its ${budgetMs / 1000}-second retry budget.`
+        );
+      }
+      // An attempt that ended after another request failed is not tried again.
+      if (stop?.aborted) throw cancelled();
+      await delay(wait, waitSignal);
+      if (signal.aborted || stop?.aborted) throw cancelled();
+      // A wait can end late, so check again that the next attempt starts within the budget.
+      if (budgetMs !== undefined && attempts >= MAX_ATTEMPTS && now() - started > budgetMs) {
+        throw new HostEmbeddingError(
+          outcome.code,
+          `The host embedding request ${outcome.problem} after ${attempts} attempts; the ` +
+            `last wait ended after its ${budgetMs / 1000}-second retry budget.`
+        );
+      }
     }
   };
 }
@@ -365,6 +426,12 @@ function refusedStatus(response: Response): HostEmbeddingError | FailedAttempt |
 
 function isRedirect(status: number): boolean {
   return status >= 300 && status < 400;
+}
+
+/** A jitter from 0 to 1, whatever `random` returns; a value that is no number counts as 1. */
+function jitter(random: () => number): number {
+  const value = random();
+  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
 }
 
 function readRetryAfter(header: string | null): number {
