@@ -15,7 +15,11 @@ import {
 
 import { runDatabaseLoader } from '../../../src/commands/run.js';
 import type { DatabaseDestConfig } from '../../../src/commands/run-database-destination.js';
-import { destinationTableNamer, runVectorLabels } from '../../../src/commands/vector-labels.js';
+import {
+  destinationStrategies,
+  destinationTableNamer,
+  runVectorLabels,
+} from '../../../src/commands/vector-labels.js';
 import { buildBigQuerySchemaField } from '../../../src/runtime/destinations/bigquery-type-mapping.js';
 import type {
   DatabaseDestination,
@@ -835,7 +839,7 @@ describe('VectorColumnGuard', () => {
       raced.writeLabel.mockImplementationOnce(async () => raced.setComment(other));
       await expect(
         new VectorColumnGuard(planOf(planEntry()), raced.store).labelColumns('analytics', 'docs')
-      ).rejects.toThrow('Nothing was loaded into this table');
+      ).rejects.toThrow('Nothing from this SCHEMA on was loaded into this table');
 
       const later = storeWith(null, dialect);
       const guard = new VectorColumnGuard(planOf(planEntry()), later.store);
@@ -863,7 +867,7 @@ describe('VectorColumnGuard', () => {
     await guard.labelColumns('analytics', 'docs');
     bigquery.setComment(other);
     await expect(guard.checkBeforeLoad('analytics', 'docs')).rejects.toThrow(
-      'Nothing was loaded into this table'
+      'Nothing from this SCHEMA on was loaded into this table'
     );
     const snowflake = storeWith(null, 'snowflake');
     const sfGuard = new VectorColumnGuard(planOf(planEntry()), snowflake.store);
@@ -882,7 +886,7 @@ describe('VectorColumnGuard', () => {
     await guard.checkBeforeState('analytics', 'docs');
     setComment(other);
     await expect(guard.checkBeforeLoad('analytics', 'docs')).rejects.toThrow(
-      'Nothing was loaded into this table'
+      'Nothing from this SCHEMA on was loaded into this table'
     );
   });
 
@@ -990,6 +994,168 @@ describe('load run with and without a vector plan', () => {
     );
   });
 
+  it("keeps a moving column's working column when the stream's own strategy beats the run's full refresh", async () => {
+    const LABEL_2 = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 4 });
+    const { dest, fake } = destination((sql) =>
+      sql.startsWith('SELECT c.relname')
+        ? [
+            {
+              table_name: 'docs',
+              column_name: 'body_embedding',
+              comment: LABEL_1,
+              data_type: 'vector(3)',
+            },
+            {
+              table_name: 'docs',
+              column_name: 'body_embedding__next',
+              comment: LABEL_2,
+              data_type: 'vector(4)',
+            },
+          ]
+        : []
+    );
+    const overridden = {
+      ...config,
+      loadStrategy: 'full_refresh',
+      streamLoadStrategies: { docs: 'merge' },
+    } as DatabaseDestConfig;
+    const plan = await planVectorColumns(
+      new VectorLabelStore(fake.sql),
+      'analytics',
+      {
+        formatVersion: 1,
+        columns: [{ stream: 'docs', column: 'body_embedding', sourceColumn: 'body' }],
+        instructions: [
+          {
+            table: 'docs',
+            column: 'body_embedding',
+            model: 'acme/embed-1',
+            dimensions: 3,
+            move: { model: 'acme/embed-2', dimensions: 4, path: 'fill' },
+          },
+        ],
+        requestedModel: null,
+      },
+      destinationTableNamer(overridden),
+      destinationStrategies(overridden)
+    );
+    const stderr = new BufferingWritable();
+    await runDatabaseLoader(overridden, {
+      createDatabaseDestination: () => dest,
+      input: Readable.from([
+        `${JSON.stringify({
+          _v: 1,
+          type: 'SCHEMA',
+          stream: 'docs',
+          schema: {
+            columns: [
+              { name: 'id', type: 'integer' },
+              { name: 'body', type: 'string' },
+              vectorColumn(),
+              { ...vectorColumn('acme/embed-2', 4), name: 'body_embedding__next' },
+            ],
+          },
+          key_properties: ['id'],
+          load_strategy: 'append',
+        })}\n`,
+      ]),
+      stdout: new BufferingWritable(),
+      stderr,
+      vectorPlan: plan,
+    });
+    expect(fake.calls.some((call) => call.sql.includes('DROP COLUMN'))).toBe(false);
+    const prepared = stderr
+      .toString()
+      .split('\n')
+      .filter((line) => line.includes('embedding.vector_column_prepared'))
+      .map((line) => (JSON.parse(line) as { attributes: Record<string, unknown> }).attributes);
+    expect(prepared[0]).toMatchObject({
+      column: 'body_embedding',
+      move: { kind: 'fill', phase: 'filling', needsFullRefresh: true },
+    });
+  });
+
+  it('refuses a move on a table with an ownership marker before any change, and loads it without one', async () => {
+    const owned = {
+      ...config,
+      streamTableOwnershipMarkers: { docs: 'synthetic-owner' },
+    } as DatabaseDestConfig;
+    // A working column for another target, which a move drops before the table is prepared.
+    const LABEL_3 = formatVectorColumnLabel({ model: 'acme/embed-3', dimensions: 5 });
+    const run = async (move: boolean) => {
+      const { dest, fake, order } = destination((sql) =>
+        sql.startsWith('SELECT c.relname')
+          ? [
+              { table_name: 'docs', column_name: 'body_embedding', comment: LABEL_1 },
+              ...(move
+                ? [{ table_name: 'docs', column_name: 'body_embedding__next', comment: LABEL_3 }]
+                : []),
+            ]
+          : []
+      );
+      const plan = await planVectorColumns(
+        new VectorLabelStore(fake.sql),
+        'analytics',
+        {
+          formatVersion: 1,
+          columns: [{ stream: 'docs', column: 'body_embedding', sourceColumn: 'body' }],
+          instructions: [
+            {
+              table: 'docs',
+              column: 'body_embedding',
+              model: 'acme/embed-1',
+              dimensions: 3,
+              ...(move ? { move: { model: 'acme/embed-2', dimensions: 4, path: 'fill' } } : {}),
+            },
+          ],
+          requestedModel: null,
+        },
+        destinationTableNamer(owned),
+        destinationStrategies(owned)
+      );
+      const columns = [
+        { name: 'id', type: 'integer' },
+        { name: 'body', type: 'string' },
+        vectorColumn(),
+        ...(move ? [{ ...vectorColumn('acme/embed-2', 4), name: 'body_embedding__next' }] : []),
+      ];
+      const error: unknown = await runDatabaseLoader(owned, {
+        createDatabaseDestination: () => dest,
+        input: Readable.from([
+          `${JSON.stringify({
+            _v: 1,
+            type: 'SCHEMA',
+            stream: 'docs',
+            schema: { columns },
+            key_properties: ['id'],
+            load_strategy: 'append',
+          })}\n`,
+        ]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        vectorPlan: plan,
+      }).then(
+        () => null,
+        (thrown: unknown) => thrown
+      );
+      const changes = fake.calls.filter((call) => !call.sql.startsWith('SELECT'));
+      return { error, changes, order };
+    };
+
+    const refused = await run(true);
+    expect(refused.changes).toEqual([]);
+    expect(refused.error).toMatchObject({ exitCode: 2 });
+    expect((refused.error as Error).message).toContain(
+      "moves aren't supported yet on a table with an ownership marker"
+    );
+    expect(refused.order).not.toContain('ensureTable');
+
+    // Without a move, the same table loads as before.
+    const loaded = await run(false);
+    expect(loaded.error).toBeNull();
+    expect(loaded.order).toContain('ensureTable');
+  });
+
   it('reports a guard refusal as a stream failure without connection advice', async () => {
     const { dest } = destination();
     const error: unknown = await runDatabaseLoader(config, {
@@ -1001,8 +1167,61 @@ describe('load run with and without a vector plan', () => {
     }).catch((thrown: unknown) => thrown);
     expect(error).toMatchObject({ exitCode: 2 });
     expect((error as Error).message).toMatch(
-      /^Failed to load stream "docs" to postgres: Vector column "body_embedding" .* so nothing was loaded into this table\.$/
+      /^Failed to load stream "docs" to postgres: Vector column "body_embedding" .* so nothing from this SCHEMA on was loaded into this table\.$/
     );
+  });
+
+  it("stops at a later SCHEMA that finds another run's label, and says that nothing from that SCHEMA on was loaded", async () => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    let comment: string | null = null;
+    const { dest, order } = destination((sql) => {
+      if (sql.includes('COMMENT ON COLUMN')) comment = LABEL_1;
+      return sql.startsWith('SELECT')
+        ? [{ table_name: 'docs', column_name: 'body_embedding', comment }]
+        : [];
+    });
+    dest.loadAndFinalize = async () => {
+      order.push('load');
+      // Another run labels the column with another model once this run's first rows are in.
+      comment = other;
+      return { rowsAffected: 1 };
+    };
+    const message = (value: Record<string, unknown>) => `${JSON.stringify({ _v: 1, ...value })}\n`;
+    const error: unknown = await runDatabaseLoader(config, {
+      createDatabaseDestination: () => dest,
+      input: Readable.from([
+        schemaLine('acme/embed-1'),
+        message({
+          type: 'RECORD',
+          stream: 'docs',
+          record: { body: 'a', body_embedding: [0.1, 0.2, 0.3] },
+          time_extracted: '2026-12-01T00:00:00.000Z',
+        }),
+        // Other columns, so the load reads the labels again.
+        message({
+          type: 'SCHEMA',
+          stream: 'docs',
+          schema: {
+            columns: [
+              { name: 'body', type: 'string' },
+              vectorColumn(),
+              { name: 'title', type: 'string' },
+            ],
+          },
+          key_properties: [],
+          load_strategy: 'append',
+        }),
+      ]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      vectorPlan: planOf(planEntry()),
+    }).catch((thrown: unknown) => thrown);
+    expect(order).toEqual(['initialize', 'ensureTable', 'load', 'ensureTable']);
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect((error as Error).message).toMatch(
+      /another run changed it\. Nothing from this SCHEMA on was loaded into this table; run the pipeline again\.$/
+    );
+    expect((error as Error).message).not.toContain('Nothing was loaded into this table');
   });
 
   it('reads Snowflake labels before the table changes, and again before the state save', async () => {
@@ -1149,7 +1368,9 @@ describe('load run with and without a vector plan', () => {
         vectorPlan: planOf(planEntry()),
       }
     ).catch((thrown: unknown) => thrown);
-    expect((error as Error).message).toContain('Nothing was loaded into this table');
+    expect((error as Error).message).toContain(
+      'Nothing from this SCHEMA on was loaded into this table'
+    );
     expect(order).not.toContain('deleteRows');
     expect(order).not.toContain('load');
   });

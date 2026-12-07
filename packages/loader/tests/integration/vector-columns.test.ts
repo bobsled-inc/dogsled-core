@@ -1,13 +1,7 @@
 /**
  * Vector column labels against real warehouses. Each warehouse runs only when its variables are
- * set; without them the suite skips. Tables carry a random prefix and are dropped afterwards.
- *
- * - Postgres (with pgvector): DOGSLED_LOADER_POSTGRES_URL, for example
- *   postgresql://postgres@127.0.0.1:5432/loader_test. Each run uses its own schema.
- * - Snowflake (key pair): DOGSLED_LOADER_SNOWFLAKE_ACCOUNT, _USER, _ROLE, _WAREHOUSE, _DATABASE,
- *   _SCHEMA and _PRIVATE_KEY_PATH
- * - BigQuery (application default credentials): DOGSLED_LOADER_BIGQUERY_PROJECT, _DATASET and
- *   _LOCATION
+ * set (vector-warehouses.ts); without them the suite skips. Tables carry a random prefix and are
+ * dropped afterwards.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -43,72 +37,12 @@ import {
   VectorLabelStore,
 } from '../../src/runtime/vector-columns/labels.js';
 import { BufferingWritable } from '../helpers/stream.js';
+import { liveVectorConfigs } from './vector-warehouses.js';
 
 const env = process.env;
 const prefix = `vlab_${randomBytes(3).toString('hex')}_`;
 
-function postgresConfig(): DatabaseDestConfig | undefined {
-  const raw = env['DOGSLED_LOADER_POSTGRES_URL'];
-  if (!raw) return undefined;
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    // The message never repeats the value, which holds a password.
-    throw new Error('The PostgreSQL URL for the live test is not a valid URL.');
-  }
-  return {
-    dest: 'postgres',
-    host: url.hostname,
-    port: Number(url.port || 5432),
-    database: url.pathname.slice(1),
-    schema: `vlab_${randomBytes(3).toString('hex')}`,
-    username: decodeURIComponent(url.username),
-    password: decodeURIComponent(url.password),
-    ssl: false,
-    bufferSize: 1_000,
-    logFormat: 'text',
-    tablePrefix: prefix,
-  } as DatabaseDestConfig;
-}
-
-function snowflakeConfig(): DatabaseDestConfig | undefined {
-  const get = (name: string) => env[`DOGSLED_LOADER_SNOWFLAKE_${name}`];
-  if (!get('ACCOUNT')) return undefined;
-  return {
-    dest: 'snowflake',
-    account: get('ACCOUNT'),
-    username: get('USER'),
-    privateKeyPath: get('PRIVATE_KEY_PATH'),
-    authenticator: 'SNOWFLAKE_JWT',
-    warehouse: get('WAREHOUSE'),
-    database: get('DATABASE'),
-    targetSchema: get('SCHEMA'),
-    role: get('ROLE'),
-    bufferSize: 1_000,
-    logFormat: 'text',
-    tablePrefix: prefix,
-  } as unknown as DatabaseDestConfig;
-}
-
-function bigqueryConfig(): DatabaseDestConfig | undefined {
-  const get = (name: string) => env[`DOGSLED_LOADER_BIGQUERY_${name}`];
-  if (!get('PROJECT')) return undefined;
-  return {
-    dest: 'bigquery',
-    projectId: get('PROJECT'),
-    datasetId: get('DATASET'),
-    location: get('LOCATION'),
-    bufferSize: 1_000,
-    targetFileSizeMb: 256,
-    logFormat: 'text',
-    tablePrefix: prefix,
-  } as unknown as DatabaseDestConfig;
-}
-
-const configs = [postgresConfig(), snowflakeConfig(), bigqueryConfig()].filter(
-  (config): config is DatabaseDestConfig => config !== undefined
-);
+const configs = liveVectorConfigs(prefix);
 
 const at = '2026-12-01T00:00:00.000Z';
 const line = (message: Record<string, unknown>) => `${JSON.stringify({ _v: 1, ...message })}\n`;
@@ -592,7 +526,7 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
             stderr: new BufferingWritable(),
             vectorPlan: planned,
           })
-        ).rejects.toThrow(/acme\/embed-2.*Nothing was loaded/);
+        ).rejects.toThrow(/acme\/embed-2.*Nothing from this SCHEMA on was loaded/);
         expect(await rowCount(table(stream))).toBe(0);
       },
       300_000

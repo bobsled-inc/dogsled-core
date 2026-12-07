@@ -5,7 +5,11 @@ import { sanitizeTableName } from '../runtime/destinations/database.js';
 import { readProtocol } from '../runtime/protocol-reader.js';
 import { validateDistinctStreamTables } from './stream-overrides.js';
 
-import { CommandError } from '@bobsled-inc/protocol';
+import {
+  CommandError,
+  destinationLoadStrategy,
+  effectiveLoadStrategy,
+} from '@bobsled-inc/protocol';
 import type { LoadStrategy, SchemaBehavior } from '@bobsled-inc/protocol';
 
 export interface RunDryRunOptions {
@@ -61,8 +65,10 @@ export async function runDryRun(
     }
     if (message.type === 'SCHEMA') {
       seenStreams.add(message.stream);
-      const effectiveStrategy =
-        streamStrategyOverrides[message.stream] ?? cliStrategy ?? message.load_strategy;
+      const effectiveStrategy = effectiveLoadStrategy(
+        destinationLoadStrategy(streamStrategyOverrides[message.stream], cliStrategy),
+        message.load_strategy
+      );
       if (reconcileSchemaStreams.has(message.stream) && effectiveStrategy !== 'full_refresh') {
         throw new CommandError(
           `--reconcile-schema stream "${message.stream}" requires effective load strategy "full_refresh".`,

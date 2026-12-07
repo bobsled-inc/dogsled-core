@@ -13,6 +13,7 @@ import {
 } from '../../../src/commands/run.js';
 import { BufferingWritable } from '../../helpers/stream.js';
 import { resolveRunConfig } from '../../../src/commands/run-reconciliation.js';
+import type { DatabaseDestConfig } from '../../../src/commands/run-database-destination.js';
 
 import { CommandError } from '@bobsled-inc/protocol';
 
@@ -311,6 +312,45 @@ describe('runDatabaseLoader: parallel loading', () => {
       expect.any(Array),
       expect.objectContaining({ tableOwnershipMarker: 'temp-dataset-123' })
     );
+  });
+
+  it('finishes the loads already scheduled under a SCHEMA before the next SCHEMA changes its settings', async () => {
+    const keys: string[][] = [];
+    const dest = createMockDatabaseDestination();
+    dest.loadAndFinalize = async (_schema, _table, _file, _columns, _strategy, keyColumns) => {
+      // The first load is still running when the next SCHEMA arrives.
+      if (keys.length === 0) await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      keys.push([...keyColumns]);
+      return { rowsAffected: 1 };
+    };
+    const record = (id: number) =>
+      `${buildProtocolLine({ type: 'RECORD', stream: 'issues', record: { id, title: `t${id}` }, time_extracted: '2026-01-01T00:00:00.000Z' })}\n`;
+    await runDatabaseLoader(
+      {
+        dest: 'postgres',
+        host: '127.0.0.1',
+        port: 5432,
+        database: 'warehouse',
+        schema: 'analytics',
+        username: 'loader',
+        password: 'synthetic-password',
+        ssl: false,
+        bufferSize: 1,
+        logFormat: 'text',
+      } as DatabaseDestConfig,
+      {
+        createDatabaseDestination: () => dest,
+        input: Readable.from([
+          `${buildSchemaLine('issues', 'merge', ['id'])}\n`,
+          record(1),
+          record(2),
+          `${buildSchemaLine('issues', 'merge', ['title'])}\n`,
+        ]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+      }
+    );
+    expect(keys).toEqual([['id'], ['id']]);
   });
 
   it('passes reconciliation only to explicitly targeted Snowflake streams', async () => {

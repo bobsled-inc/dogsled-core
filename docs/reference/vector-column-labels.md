@@ -56,6 +56,7 @@ An instruction takes the following fields:
 | `model`      | The exact model to embed with: 1 to 200 printable ASCII characters without quotes, backslashes, or backticks.                    |
 | `dimensions` | The vector length of that model: 1 to 16384.                                                                                     |
 | `adopt`      | Optional. `true` labels a column that has no comment with this model, and embeds into it. See [Adopt a column](#adopt-a-column). |
+| `move`       | Optional. Moves the column to another model. See [Vector column moves](vector-column-moves.md).                                  |
 
 For any other field, a value that breaks these rules, or two instructions for the same
 column, `runProjectPipeline` throws an error with exit code 2 before it starts anything.
@@ -130,9 +131,8 @@ Each column gets one of the following label states:
 A column in the `mismatch` or `missing` state keeps its type and length: the load writes
 null vectors into it and doesn't change the table for it.
 
-Dogsled doesn't move a column to another model, and the embed block's `model` doesn't
-change the model a column gets. To give a column another model, load it into a new column
-or table.
+The embed block's `model` doesn't change the model a column gets. To give a column another
+model, use a [move](vector-column-moves.md), or load it into a new column or table.
 
 ### Adopt a column
 
@@ -165,7 +165,8 @@ finds a label missing, to stay within BigQuery's limits on table changes.
 ## Reports
 
 For each vector column, the embed stage logs one `embedding.vector_column` event. The
-event's level is `info` when the column took vectors, and `warn` otherwise:
+event's level is `info` when the column took vectors, or is moving and its target model took
+vectors, and `warn` otherwise:
 
 ```json
 {
@@ -206,7 +207,7 @@ the option and succeeded. The report says what the warehouse holds after the run
 - Dogsled takes the reports only from the embed stage and the confirmations only from the
   load, checks each against the plan, and fails the run when they don't match.
 
-Every attribute is always present:
+Every attribute but `move` is always present:
 
 | Attribute            | Value                                                                                                                                        |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -223,14 +224,16 @@ Every attribute is always present:
 | `rowsWithoutVector`  | Rows with text that got a null vector because the column wasn't usable this run, or because its request was refused.                         |
 | `nullReason`         | Why the column stopped taking vectors, from the following table, also when earlier rows got vectors. `null` when it took vectors throughout. |
 | `charactersEmbedded` | Characters of the texts sent for the column, in JavaScript string units (UTF-16).                                                            |
+| `move`               | Only in `result.vectorColumns`, for a column whose instruction has `move`. See [moves](vector-column-moves.md#reports).                      |
 
-| Null reason           | Meaning                                                                                                   |
-| --------------------- | --------------------------------------------------------------------------------------------------------- |
-| `model_mismatch`      | The column's label names another model or length.                                                         |
-| `label_missing`       | The column has no comment, and the instruction doesn't adopt it.                                          |
-| `model_unavailable`   | The host couldn't embed with the instructed model, before or during the run. The run used no other model. |
-| `dimensions_mismatch` | The host's first response for the instructed model declares another length than the instruction.          |
-| `foreign_comment`     | The column has a comment that Dogsled didn't write, so it takes no vectors, with or without `adopt`.      |
+| Null reason           | Meaning                                                                                                           |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `model_mismatch`      | The column's label names another model or length.                                                                 |
+| `label_missing`       | The column has no comment, and the instruction doesn't adopt it.                                                  |
+| `model_unavailable`   | The host couldn't embed with the instructed model, before or during the run. The run used no other model.         |
+| `dimensions_mismatch` | The host's first response for the instructed model declares another length than the instruction.                  |
+| `foreign_comment`     | The column has a comment that Dogsled didn't write, so it takes no vectors, with or without `adopt`.              |
+| `moving`              | The column is moving to another model; its working column takes the vectors. See [moves](vector-column-moves.md). |
 
 Rows whose text is null, empty, or blank get a null vector and count in neither
 `rowsRefused` nor `rowsWithoutVector`. When a later response for the model declares another
@@ -253,7 +256,6 @@ duplicate rows and leaves the null vectors, so use a full refresh.
 
 ## Not supported yet
 
-- Moving a column to another model.
 - Staged loads and runs with several destinations.
 - Concurrent runs into one table. Run one pipeline at a time for each table; see the next
   section for what Dogsled checks.

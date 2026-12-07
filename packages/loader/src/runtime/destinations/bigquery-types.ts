@@ -19,7 +19,9 @@ export interface BigQueryTableLike {
   getMetadata(): Promise<
     [
       {
-        schema?: { fields?: Array<{ name: string; type: string; mode?: string }> };
+        schema?: {
+          fields?: Array<{ name: string; type: string; mode?: string; description?: string }>;
+        };
         clustering?: { fields?: string[] };
         timePartitioning?: { field?: string; type?: string };
         labels?: Record<string, string>;

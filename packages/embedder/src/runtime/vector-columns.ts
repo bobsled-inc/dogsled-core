@@ -1,4 +1,5 @@
 import type {
+  LoadStrategy,
   LogMessage,
   VectorColumnNullReason,
   VectorColumnPlanEntry,
@@ -23,6 +24,8 @@ export interface VectorColumnState {
   rowsRefused: number;
   rowsWithoutVector: number;
   charactersEmbedded: number;
+  /** A working column that this run doesn't add after all; it is neither embedded nor reported. */
+  dropped?: boolean;
 }
 
 /**
@@ -31,6 +34,20 @@ export interface VectorColumnState {
  */
 export interface VectorColumns {
   column(stream: string, outputName: string): VectorColumnState | undefined;
+  /** The working column of a moving column, when the run adds it. */
+  next(stream: string, outputName: string): VectorColumnState | undefined;
+  /**
+   * Pick how each moving column of a stream moves, from its SCHEMA (`vectorMoveMode`): a load
+   * that is a full refresh embeds the target model into the column and adds no working column;
+   * a keyless table embeds as without a move and adds none. Every SCHEMA of the stream must
+   * give the same choice.
+   */
+  chooseMoves(schema: {
+    stream: string;
+    key_properties?: readonly string[] | undefined;
+    load_strategy?: LoadStrategy | undefined;
+    columns: ReadonlyArray<{ name: string }>;
+  }): void;
   /** Embed texts of one stream. `outputNames[i]` is the column of `texts[i]`. */
   embed(stream: string, texts: string[], outputNames: string[]): Promise<EmbedBatchResult>;
   /** One LOG message per column, for the end of the run. */

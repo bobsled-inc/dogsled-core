@@ -8,15 +8,20 @@ import {
   CommandError,
   EXIT_VALIDATION,
   labelStateEmbeds,
+  nextColumnName,
   PROTOCOL_VERSION,
   requireHostEmbeddingEnv,
   VECTOR_COLUMN_EVENT,
+  vectorMoveEntry,
+  vectorMoveLoadShape,
+  vectorMoveMode,
   type JsonObject,
   type LogMessage,
   type VectorColumnNullReason,
   type VectorColumnPlan,
   type VectorColumnPlanEntry,
   type VectorColumnReport,
+  type VectorMoveMode,
 } from '@bobsled-inc/protocol';
 
 import type { HostEmbedConfig } from '../config.js';
@@ -59,12 +64,19 @@ function planEntries(
     entries.set(entryKey, entry);
   }
   for (const entry of entries.values()) {
+    // A working column takes the same text as the column it belongs to.
+    const column = entry.role === 'next' ? entry.baseColumn : entry.column;
+    if (entry.role === 'next' && (!column || entry.column !== nextColumnName(column))) {
+      throw new CommandError(
+        'The vector column plan names a working column of another column.',
+        EXIT_VALIDATION
+      );
+    }
     const configured = (
       Object.hasOwn(config.streams, entry.stream) ? config.streams[entry.stream]! : []
     ).some(
       (field) =>
-        field.field === entry.sourceColumn &&
-        outputColumnName(field.field, field.as) === entry.column
+        field.field === entry.sourceColumn && outputColumnName(field.field, field.as) === column
     );
     if (!configured) {
       throw new CommandError(
@@ -82,7 +94,11 @@ function nullReasonOf(entry: VectorColumnPlanEntry): VectorColumnNullReason | nu
   return null;
 }
 
-function describe(report: VectorColumnReport): string {
+function describe(
+  report: VectorColumnReport,
+  entry: VectorColumnPlanEntry,
+  target?: VectorColumnState
+): string {
   const where = `Vector column "${report.column}" of table "${report.table}"`;
   switch (report.nullReason) {
     case null:
@@ -111,6 +127,23 @@ function describe(report: VectorColumnReport): string {
         `${where} uses model "${report.model}", which the host could not embed with, so ` +
         `${report.rowsWithoutVector} rows have null vectors and no other model was used`
       );
+    case 'moving': {
+      const moving =
+        `${where} is moving to model "${entry.move?.targetModel}", so ` +
+        `${report.rowsWithoutVector} new rows have null vectors here and get the target model ` +
+        'in its working column';
+      if (target?.nullReason) {
+        return (
+          `${moving}, but the host ${target.nullReason === 'model_unavailable' ? 'could not embed with that model' : "gave that model's vectors another length"}, ` +
+          `so ${target.rowsWithoutVector} rows have null vectors there too. A full refresh now ` +
+          'would leave the column without vectors'
+        );
+      }
+      if (target && target.rowsRefused > 0) {
+        return `${moving}; the host refused ${target.rowsRefused} of those texts`;
+      }
+      return moving;
+    }
     case 'dimensions_mismatch':
       return (
         `${where} needs ${report.dimensions} dimensions, but the host's model ` +
@@ -149,8 +182,11 @@ export async function prepareVectorStage(
     return connection;
   };
 
-  const states = new Map<string, VectorColumnState>();
-  for (const [entryKey, entry] of entries) {
+  /** A column's state as an entry plans it; `moving` when its working column takes the target. */
+  const stateFor = async (
+    entry: VectorColumnPlanEntry,
+    moving = false
+  ): Promise<VectorColumnState> => {
     let nullReason = nullReasonOf(entry);
     let provider = 'host';
     let hostText: HostTextRules = {};
@@ -163,26 +199,44 @@ export async function prepareVectorStage(
         hostText = { maxCharacters: connection.limits.maxInputCharacters };
       }
     }
-    states.set(entryKey, {
+    return {
       entry,
       provider,
       model: entry.model,
       dimensions: entry.dimensions,
       hostText,
-      usable: nullReason === null,
-      nullReason,
+      usable: nullReason === null && !moving,
+      nullReason: moving ? 'moving' : nullReason,
       rowsEmbedded: 0,
       rowsRefused: 0,
       rowsWithoutVector: 0,
       charactersEmbedded: 0,
+    };
+  };
+  /** Whether the plan gives a column a working column for the target model. */
+  const hasNext = (entry: VectorColumnPlanEntry): boolean =>
+    entries.get(key(entry.stream, nextColumnName(entry.column)))?.role === 'next';
+
+  const states = new Map<string, VectorColumnState>();
+  /** How a moving column embeds in each mode but `fill`, which `states` holds at first. */
+  const alternatives = new Map<string, Partial<Record<VectorMoveMode, VectorColumnState>>>();
+  for (const [entryKey, entry] of entries) {
+    const moving = entry.role !== 'next' && hasNext(entry);
+    states.set(entryKey, await stateFor(entry, moving));
+    if (!entry.move) continue;
+    alternatives.set(entryKey, {
+      full_refresh: await stateFor(vectorMoveEntry(entry, 'full_refresh')),
+      ...(moving ? { blocked: await stateFor(entry) } : {}),
     });
   }
+  /** How each moving column loads (`vectorMoveLoadShape`), once its stream's SCHEMA arrived. */
+  const shapes = new Map<string, string>();
 
   // Only the models of columns that take vectors set the batch size. Each column cuts its own
   // texts to its own model's limit.
   const usableConnections = [
     ...new Set(
-      [...states.values()]
+      [...states.values(), ...[...alternatives.values()].flatMap((byMode) => Object.values(byMode))]
         .filter((state) => state.usable)
         .map((state) => connections.get(state.model))
     ),
@@ -191,7 +245,39 @@ export async function prepareVectorStage(
   const textsInFlight = Math.max(0, ...usableConnections.map((c) => c.textsInFlight));
 
   const vectorColumns: VectorColumns = {
-    column: (stream, outputName) => states.get(key(stream, outputName)),
+    column: (stream, outputName) => {
+      const state = states.get(key(stream, outputName));
+      return state?.dropped ? undefined : state;
+    },
+    next: (stream, outputName) => {
+      const state = states.get(key(stream, nextColumnName(outputName)));
+      return state && state.entry.role === 'next' && !state.dropped ? state : undefined;
+    },
+    chooseMoves(schema) {
+      for (const [entryKey, entry] of entries) {
+        if (entry.stream !== schema.stream || !entry.move) continue;
+        const mode = vectorMoveMode(entry, schema);
+        const shape = vectorMoveLoadShape(entry, schema);
+        const known = shapes.get(entryKey);
+        if (known !== undefined) {
+          if (known !== shape) {
+            throw new CommandError(
+              `Stream "${schema.stream}" changed its load strategy or its key during the run ` +
+                `while vector column "${entry.column}" is moving. Nothing more was embedded; ` +
+                'run the pipeline again.',
+              1
+            );
+          }
+          continue;
+        }
+        shapes.set(entryKey, shape);
+        if (mode === 'fill') continue;
+        const alternative = alternatives.get(entryKey)?.[mode];
+        if (alternative) states.set(entryKey, alternative);
+        const next = states.get(key(entry.stream, nextColumnName(entry.column)));
+        if (next?.entry.role === 'next') next.dropped = true;
+      }
+    },
     async embed(stream, texts, outputNames) {
       const vectors = new Array<number[] | null>(texts.length).fill(null);
       const rejections = new Map<string, number>();
@@ -242,8 +328,12 @@ export async function prepareVectorStage(
           if (!isModelRefusal(error)) throw error;
           // Every request sent counts, the refused one included.
           apiCalls += error instanceof HostEmbeddingError ? (error.requests ?? 1) : 1;
-          // The model changed or went away during the run: its rows keep null vectors.
-          for (const state of states.values()) {
+          // The model changed or went away during the run: its rows keep null vectors, also in
+          // a moving column's state that a later SCHEMA picks.
+          const alternativeStates = [...alternatives.values()].flatMap((byMode) =>
+            Object.values(byMode)
+          );
+          for (const state of [...states.values(), ...alternativeStates]) {
             if (state.model === model && state.usable) {
               state.usable = false;
               state.nullReason = 'model_unavailable';
@@ -256,33 +346,45 @@ export async function prepareVectorStage(
       return { vectors, tokensUsed, apiCalls, rejections, charactersSent };
     },
     reports() {
-      return [...states.values()].map((state) => {
-        const report: VectorColumnReport = {
-          stream: state.entry.stream,
-          table: state.entry.table,
-          column: state.entry.column,
-          sourceColumn: state.entry.sourceColumn,
-          model: state.model,
-          dimensions: state.dimensions,
-          label: state.entry.label,
-          foundLabel: state.entry.foundLabel,
-          requestedModel: state.entry.requestedModel,
-          rowsEmbedded: state.rowsEmbedded,
-          rowsRefused: state.rowsRefused,
-          rowsWithoutVector: state.rowsWithoutVector,
-          nullReason: state.nullReason,
-          charactersEmbedded: state.charactersEmbedded,
-        };
-        return {
-          _v: PROTOCOL_VERSION,
-          type: 'LOG',
-          level: report.nullReason === null ? 'info' : 'warn',
-          message: describe(report),
-          time: new Date().toISOString(),
-          event: VECTOR_COLUMN_EVENT,
-          attributes: report as unknown as JsonObject,
-        } satisfies LogMessage;
-      });
+      return [...states.values()]
+        .filter((state) => !state.dropped)
+        .map((state) => {
+          const report: VectorColumnReport = {
+            stream: state.entry.stream,
+            table: state.entry.table,
+            column: state.entry.column,
+            sourceColumn: state.entry.sourceColumn,
+            model: state.model,
+            dimensions: state.dimensions,
+            label: state.entry.label,
+            foundLabel: state.entry.foundLabel,
+            requestedModel: state.entry.requestedModel,
+            rowsEmbedded: state.rowsEmbedded,
+            rowsRefused: state.rowsRefused,
+            rowsWithoutVector: state.rowsWithoutVector,
+            nullReason: state.nullReason,
+            charactersEmbedded: state.charactersEmbedded,
+          };
+          // A moving column's nulls are planned while its working column takes the vectors.
+          const target =
+            report.nullReason === 'moving'
+              ? states.get(key(state.entry.stream, nextColumnName(state.entry.column)))
+              : undefined;
+          const targetFailed =
+            target !== undefined && (target.nullReason !== null || target.rowsRefused > 0);
+          return {
+            _v: PROTOCOL_VERSION,
+            type: 'LOG',
+            level:
+              report.nullReason === null || (report.nullReason === 'moving' && !targetFailed)
+                ? 'info'
+                : 'warn',
+            message: describe(report, state.entry, target),
+            time: new Date().toISOString(),
+            event: VECTOR_COLUMN_EVENT,
+            attributes: report as unknown as JsonObject,
+          } satisfies LogMessage;
+        });
     },
   };
 

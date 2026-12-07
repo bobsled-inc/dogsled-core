@@ -253,6 +253,20 @@ export async function rewriteBatch(options: RewriteBatchOptions): Promise<BatchM
     );
   }
 
+  // A moving column that keeps a working column sends its rows there, which only RECORD
+  // messages handle. In a full refresh, or when the move is blocked, the column takes its
+  // vectors as any other column does.
+  for (const field of options.fields) {
+    const outputName = outputColumnName(field.field, field.as);
+    if (options.vectorColumns?.next(options.message.stream, outputName)) {
+      throw new CommandError(
+        `Vector column "${outputName}" of stream "${options.message.stream}" keeps a working column ` +
+          "for its move to another model, which a BATCH message can't carry. Nothing was embedded.",
+        EXIT_VALIDATION
+      );
+    }
+  }
+
   const tmpRoot =
     options.tmpDir ??
     path.join(process.env['DOGSLED_EMBEDDER_TMP_DIR'] ?? '/tmp', `dogsled-embed-${process.pid}`);

@@ -39,7 +39,8 @@ export interface EnrichSchemaOptions {
   provider: string;
   model: string;
   /** With vector column instructions, each column's own model and length. */
-  vectorColumns?: Pick<VectorColumns, 'column'>;
+  vectorColumns?: Pick<VectorColumns, 'column'> &
+    Partial<Pick<VectorColumns, 'next' | 'chooseMoves'>>;
 }
 
 export interface RunEmbedderOptions {
@@ -227,6 +228,14 @@ export function enrichSchema(message: SchemaMessage, options: EnrichSchemaOption
 
   const existingColumns = new Set(message.schema.columns.map((column) => column.name));
   const vectorColumns: SchemaColumn[] = [];
+  // Each moving column finishes in a load that is a full refresh, keeps a working column
+  // otherwise, or embeds as without a move when the table is keyless.
+  options.vectorColumns?.chooseMoves?.({
+    stream: message.stream,
+    key_properties: message.key_properties,
+    load_strategy: message.load_strategy,
+    columns: message.schema.columns,
+  });
 
   for (const field of fields) {
     if (!existingColumns.has(field.field)) {
@@ -262,6 +271,23 @@ export function enrichSchema(message: SchemaMessage, options: EnrichSchemaOption
       type: 'vector',
       dimension: recorded?.dimensions ?? options.dimensions,
       embedded_from: embeddedFrom,
+    });
+
+    // A moving column's working column takes the target model's vectors of the same text.
+    const next = options.vectorColumns?.next?.(message.stream, outputName);
+    if (!next) continue;
+    if (existingColumns.has(next.entry.column)) {
+      throw new CommandError(
+        `Working column "${next.entry.column}" of a moving vector column already exists in stream "${message.stream}"`,
+        EXIT_VALIDATION
+      );
+    }
+    existingColumns.add(next.entry.column);
+    vectorColumns.push({
+      name: next.entry.column,
+      type: 'vector',
+      dimension: next.dimensions,
+      embedded_from: { column: field.field, provider: next.provider, model: next.model },
     });
   }
 
@@ -467,6 +493,26 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
         );
         if (truncation && countsTruncationNow(column, text)) {
           noteTruncation(message.stream, field.field, truncation);
+        }
+        const next = vectorColumns?.next(message.stream, outputName);
+        if (next) {
+          // A moving column's text goes to its working column, with the target model, cut to
+          // that model's own limit, whatever the current model's limit leaves of it.
+          const target = prepareEmbeddingText(message.record[field.field], next.hostText);
+          if (target.truncation && countsTruncationNow(next, target.text)) {
+            noteTruncation(message.stream, field.field, target.truncation);
+          }
+          if (target.text === null) {
+            additions[next.entry.column] = null;
+          } else {
+            requests.push({
+              outputName: next.entry.column,
+              text: target.text,
+              ...(target.truncation
+                ? { truncation: { field: field.field, truncation: target.truncation } }
+                : {}),
+            });
+          }
         }
         if (text === null) {
           additions[outputName] = null;

@@ -7,10 +7,14 @@ import {
   VECTOR_COLUMN_FORMAT,
   VectorColumnInstructionSchema,
   VectorColumnPlanSchema,
+  vectorMoveEntry,
   type VectorColumnInstruction,
   type VectorColumnPlan,
+  type VectorColumnPlanEntry,
+  type VectorColumnPrepared,
   type VectorColumnReport,
   type VectorColumnRequest,
+  type VectorMoveMode,
 } from '@bobsled-inc/protocol';
 
 import { spawnCommand, waitForProcess } from '../runtime/process.js';
@@ -271,6 +275,11 @@ export function writeVectorPlan(folder: string, plan: VectorColumnPlan): string 
  * against the plan, for each column whose table the load prepared. A column whose table the
  * run didn't prepare, because its stream sent no SCHEMA, isn't reported: nothing changed for
  * it. Reports that can't be trusted give an error instead.
+ *
+ * A moving column is checked against the decision for the mode the load confirmed, and its
+ * report gains `move`: the phase from the load's confirmation, and how the target model did
+ * this run, from the report of the column that took it. A working column isn't reported on its
+ * own.
  */
 export function finalizeVectorColumns(summary: PipelineSummary | undefined): {
   reports?: VectorColumnReport[];
@@ -288,12 +297,39 @@ export function finalizeVectorColumns(summary: PipelineSummary | undefined): {
     }
     reports.set(keyOf(report), report);
   }
-  const prepared = new Set(summary.vectorPrepared ?? []);
+  const prepared = new Map<string, VectorColumnPrepared>();
+  for (const confirmation of summary.vectorPrepared ?? []) {
+    prepared.set(keyOf(confirmation), confirmation);
+  }
+  const planned = new Map(plan.columns.map((entry) => [keyOf(entry), entry]));
+  /** The mode the load confirmed for a moving column. */
+  const modeOf = (entry: VectorColumnPlanEntry): VectorMoveMode | undefined => {
+    const move = prepared.get(keyOf(entry))?.move;
+    if (!move) return undefined;
+    return move.phase === 'blocked'
+      ? 'blocked'
+      : move.kind === 'full_refresh'
+        ? 'full_refresh'
+        : 'fill';
+  };
   const result: VectorColumnReport[] = [];
-  for (const entry of plan.columns) {
+  const targets = new Map<string, VectorColumnReport>();
+  for (const planEntry of plan.columns) {
+    const where = `column "${planEntry.column}" of table "${planEntry.table}"`;
+    const base =
+      planEntry.role === 'next'
+        ? planned.get(keyOf({ table: planEntry.table, column: planEntry.baseColumn ?? '' }))
+        : undefined;
+    // A working column is added only by a move that keeps one.
+    const skipped = base !== undefined && (modeOf(base) ?? 'fill') !== 'fill';
+    const mode = planEntry.move ? modeOf(planEntry) : undefined;
+    const entry = mode ? vectorMoveEntry(planEntry, mode) : planEntry;
     const report = reports.get(keyOf(entry));
-    const where = `column "${entry.column}" of table "${entry.table}"`;
-    if (!report) return fail(`${where} has no report`);
+    if (!report) {
+      if (skipped) continue;
+      return fail(`${where} has no report`);
+    }
+    if (skipped) return fail(`${where} was embedded although its move keeps no working column`);
     if (
       report.stream !== entry.stream ||
       report.model !== entry.model ||
@@ -303,8 +339,54 @@ export function finalizeVectorColumns(summary: PipelineSummary | undefined): {
       return fail(`the report of ${where} differs from its plan`);
     }
     reports.delete(keyOf(entry));
-    if (prepared.has(keyOf(entry))) result.push(report);
+    if (entry.role === 'next') {
+      targets.set(keyOf({ table: entry.table, column: entry.baseColumn ?? '' }), report);
+      continue;
+    }
+    const confirmation = prepared.get(keyOf(entry));
+    if (!confirmation) continue;
+    if (!entry.move) {
+      if (confirmation.move) return fail(`the load reports a move for ${where}, which has none`);
+      result.push(report);
+      continue;
+    }
+    const outcome = confirmation.move;
+    if (!outcome || (outcome.phase !== entry.move.phase && outcome.phase !== 'blocked')) {
+      return fail(`the load's phase of ${where} differs from its plan`);
+    }
+    result.push(report);
   }
   if (reports.size > 0) return fail('a report names a column that was not planned');
-  return { reports: result };
+  return {
+    reports: result.map((report) => {
+      const entry = planned.get(keyOf(report));
+      const outcome = prepared.get(keyOf(report))?.move;
+      if (!entry?.move || !outcome) return report;
+      // The column that took the target model this run: the working column, or the column
+      // itself once it holds the target.
+      const holdsTarget =
+        report.model === entry.move.targetModel &&
+        report.dimensions === entry.move.targetDimensions;
+      const target = targets.get(keyOf(report)) ?? (holdsTarget ? report : undefined);
+      const targetNullReason =
+        target?.nullReason === 'model_unavailable' || target?.nullReason === 'dimensions_mismatch'
+          ? target.nullReason
+          : null;
+      return {
+        ...report,
+        move: {
+          kind: outcome.kind,
+          targetModel: entry.move.targetModel,
+          targetDimensions: entry.move.targetDimensions,
+          phase: outcome.phase,
+          reason: outcome.reason,
+          needsFullRefresh: outcome.needsFullRefresh,
+          charactersUsed: target?.charactersEmbedded ?? 0,
+          targetNullReason,
+          targetRowsRefused: target?.rowsRefused ?? 0,
+          targetRowsWithoutVector: targetNullReason ? target!.rowsWithoutVector : 0,
+        },
+      };
+    }),
+  };
 }

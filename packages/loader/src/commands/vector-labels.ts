@@ -7,10 +7,13 @@ import type { Command } from 'commander';
 
 import {
   CommandError,
+  destinationLoadStrategy,
+  type LoadStrategy,
   VectorColumnPlanSchema,
   VectorColumnRequestSchema,
   PROTOCOL_VERSION,
   VECTOR_COLUMN_PREPARED_EVENT,
+  type VectorColumnPrepared,
   type LogMessage,
   type VectorColumnPlan,
   type VectorColumnPlanEntry,
@@ -31,6 +34,7 @@ import {
 import { handleRunError } from './run-errors.js';
 import { addLoadOptions } from './run-options.js';
 import { resolveRunConfig, resolveRunOptions } from './run-reconciliation.js';
+import { resolveStreamStrategyOverrides } from './stream-overrides.js';
 
 /** The destinations that keep vector column labels. */
 export const VECTOR_LABEL_DESTINATIONS = ['snowflake', 'bigquery', 'postgres'] as const;
@@ -66,6 +70,23 @@ export function destinationTableNamer(
   const overrides = new Map(Object.entries(config.streamTables ?? {}));
   const prefix = config.tablePrefix ?? '';
   return (stream) => sanitizeTableName(overrides.get(stream) ?? prefix + stream);
+}
+
+/**
+ * The destination side of each table's load strategy, as `load run` resolves it from the same
+ * options: the stream's override, else the run's `--load-strategy`.
+ */
+export function destinationStrategies(
+  config: Pick<
+    DatabaseDestConfig,
+    'tablePrefix' | 'streamTables' | 'loadStrategy' | 'streamLoadStrategies'
+  >
+): (table: string) => LoadStrategy | null {
+  const overrides = resolveStreamStrategyOverrides(
+    config.streamLoadStrategies,
+    destinationTableNamer(config)
+  );
+  return (table) => destinationLoadStrategy(overrides.get(table), config.loadStrategy);
 }
 
 /** The label store of a destination that keeps labels. */
@@ -111,7 +132,13 @@ export async function runVectorLabels(
     const store = vectorLabelStore(config, destination);
     // Connects as a load does; like a load, it can create a missing schema or dataset.
     await destination.initialize();
-    const plan = await planVectorColumns(store, schema, request, destinationTableNamer(config));
+    const plan = await planVectorColumns(
+      store,
+      schema,
+      request,
+      destinationTableNamer(config),
+      destinationStrategies(config)
+    );
     (dependencies.stdout ?? process.stdout).write(`${JSON.stringify(plan)}\n`);
     return plan;
   } finally {
@@ -170,7 +197,11 @@ export function registerVectorLabelsCommand(program: Command): void {
  * Tell the pipeline that a planned vector column's table is prepared and its label checked,
  * so the run's report can say what the warehouse holds.
  */
-export function writeVectorColumnPrepared(stderr: Writable, entry: VectorColumnPlanEntry): void {
+export function writeVectorColumnPrepared(
+  stderr: Writable,
+  entry: VectorColumnPlanEntry,
+  move?: VectorColumnPrepared['move']
+): void {
   const message: LogMessage = {
     _v: PROTOCOL_VERSION,
     type: 'LOG',
@@ -178,7 +209,7 @@ export function writeVectorColumnPrepared(stderr: Writable, entry: VectorColumnP
     message: `Vector column "${entry.column}" of table "${entry.table}" is ready (label ${entry.label})`,
     time: new Date().toISOString(),
     event: VECTOR_COLUMN_PREPARED_EVENT,
-    attributes: { table: entry.table, column: entry.column },
+    attributes: { table: entry.table, column: entry.column, ...(move ? { move } : {}) },
   };
   stderr.write(`${JSON.stringify(message)}\n`);
 }
