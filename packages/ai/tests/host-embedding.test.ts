@@ -952,6 +952,30 @@ describe('attempts', () => {
       expect(clock.waits).toEqual([250, 500, 1000, 2000]);
     });
 
+    it('starts no further attempt when a wait ends late, after the budget', async () => {
+      const clock = waitingClock();
+      const host = fakeHost((request, call) =>
+        call === 1 ? budgetOf(5)(request) : new Response(null, { status: 503 })
+      );
+      const connection = await connect(host.fetch, {
+        ...clock,
+        // The fourth wait, of 2 seconds, ends 2 seconds late: 1.75 + 2 + 2 = 5.75 seconds.
+        delay: async (milliseconds: number) => {
+          await clock.delay(milliseconds);
+          if (clock.waits.length === 4) clock.advance(2000);
+        },
+      });
+      const error = await failure(connection.embed([TEXT]));
+
+      expect(clock.waits).toEqual([250, 500, 1000, 2000]);
+      expect(host.requests).toHaveLength(5);
+      expect(error).toMatchObject({ code: 'http_status', exitCode: 1 });
+      expect(error.message).toBe(
+        'The host embedding request failed with HTTP status 503 after 4 attempts; the last ' +
+          'wait ended after its 5-second retry budget.'
+      );
+    });
+
     it('counts the time of the first attempt against the budget', async () => {
       const clock = waitingClock();
       const host = fakeHost((request, call) => {

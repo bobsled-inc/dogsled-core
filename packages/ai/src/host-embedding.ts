@@ -373,6 +373,14 @@ function createSender(options: HostEmbeddingOptions): Send {
       if (stop?.aborted) throw cancelled();
       await delay(wait, waitSignal);
       if (signal.aborted || stop?.aborted) throw cancelled();
+      // A wait can end late, so check again that the next attempt starts within the budget.
+      if (budgetMs !== undefined && attempts >= MAX_ATTEMPTS && now() - started > budgetMs) {
+        throw new HostEmbeddingError(
+          outcome.code,
+          `The host embedding request ${outcome.problem} after ${attempts} attempts; the ` +
+            `last wait ended after its ${budgetMs / 1000}-second retry budget.`
+        );
+      }
     }
   };
 }
