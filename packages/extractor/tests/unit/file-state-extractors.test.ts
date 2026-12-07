@@ -33,7 +33,9 @@ afterEach(() => {
   vi.mocked(createFileStorageClient).mockReset();
 });
 
-type Overrides = Partial<Pick<FileResourceSpec, 'limits' | 'replication'>> & { path?: string };
+type Overrides = Partial<Pick<FileResourceSpec, 'name' | 'limits' | 'replication' | 'extract'>> & {
+  path?: string;
+};
 
 const compactReplication = {
   method: 'incremental_append',
@@ -415,9 +417,11 @@ describe('staged runs near the disk limit', () => {
       ...stored(`in/${minute}.csv`, minute),
       ...(listedSize === undefined ? {} : { listedSize }),
     }));
-  /** A disk with `startGiB` free that loses `perFileGiB` for every file downloaded. */
-  const shrinkingDisk = (store: MemoryStore, startGiB: number, perFileGiB: number) => async () =>
-    (startGiB - perFileGiB * store.downloads.length) * GiB;
+  /** A disk with `startGiB` free that loses `perFileGiB` for every file downloaded from now on. */
+  const shrinkingDisk = (store: MemoryStore, startGiB: number, perFileGiB: number) => {
+    const before = store.downloads.length;
+    return async () => (startGiB - perFileGiB * (store.downloads.length - before)) * GiB;
+  };
   const disk = (
     freeDiskBytes: () => Promise<number>,
     options: { reserveBytes?: number; captureDestinations?: number } = {}
@@ -430,30 +434,121 @@ describe('staged runs near the disk limit', () => {
     });
 
   it('leaves the file that would not fit and every later one for the next run', async () => {
-    const store = memoryStore('s3', files(5));
+    const store = memoryStore('s3', files(5, GiB));
     const state: ExtractorState = { streams: {} };
     const resource = rowsResource({
       replication: compactReplication,
       limits: { max_tracked_files: 1 },
     });
 
-    // 8.5 GiB free before the second file, 8 GiB before the third: 256 MiB more would pass 8 GiB.
+    // 1 GiB files, taken as 3 GiB and 16 MiB each: with 9 GiB free the fourth would pass 8 GiB.
     const first = await rowsRun(store, 's3', state, {
       nowMinutes: 120,
       resource,
-      stagingDisk: await disk(shrinkingDisk(store, 9, 0.5)),
+      stagingDisk: await disk(shrinkingDisk(store, 18, 3)),
     });
-    expect(first.read).toEqual(['in/0.csv', 'in/1.csv']);
+    expect(first.read).toEqual(['in/0.csv', 'in/1.csv', 'in/2.csv']);
     expect(first.warnings).toEqual([
-      'Resource orders stopped early because staging is near the disk limit, with 3 more ' +
+      'Resource orders stopped early because staging is near the disk limit, with 2 more ' +
         'files to read. The next run continues with them.',
     ]);
-    expect(first.deferred).toBe(3);
-    expect(saved(state)?.settled).toEqual([at(1), 'in/1.csv']);
+    expect(first.deferred).toBe(2);
+    expect(saved(state)?.settled).toEqual([at(2), 'in/2.csv']);
 
     const next = await rowsRun(store, 's3', state, { nowMinutes: 180, resource });
-    expect(next.read).toEqual(['in/2.csv', 'in/3.csv', 'in/4.csv']);
+    expect(next.read).toEqual(['in/3.csv', 'in/4.csv']);
     expect(store.downloads).toEqual(files(5).map((file) => file.key));
+  });
+
+  it('allows for files that grew more than three times their size', async () => {
+    const store = memoryStore('s3', files(5, GiB));
+    const free = shrinkingDisk(store, 27, 5);
+
+    // 1 GiB files that take 5 GiB each. Taken as 3 GiB, the fourth would get in with 12 GiB free.
+    const result = await rowsRun(
+      store,
+      's3',
+      { streams: {} },
+      { nowMinutes: 120, stagingDisk: await disk(free) }
+    );
+    expect(result.read).toEqual(['in/0.csv', 'in/1.csv', 'in/2.csv']);
+    expect(await free()).toBeGreaterThanOrEqual(8 * GiB);
+  });
+
+  it('reads many small files while there is room for them', async () => {
+    const KiB = 1024;
+    const store = memoryStore('s3', files(200, KiB));
+    // 100 MiB above the reserve, and 3 KiB more used for each 1 KiB file.
+    const free = async () => 8 * GiB + 100 * KiB ** 2 - 3 * KiB * store.downloads.length;
+
+    const result = await rowsRun(
+      store,
+      's3',
+      { streams: {} },
+      { nowMinutes: 240, stagingDisk: await disk(free) }
+    );
+    expect(result.read).toHaveLength(200);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('lets the next file through when the first file fails to read', async () => {
+    const store = memoryStore('s3', files(3));
+    store.failing.add('in/0.csv');
+    const state: ExtractorState = { streams: {} };
+    const resource = rowsResource({
+      replication: compactReplication,
+      limits: { max_tracked_files: 1 },
+    });
+
+    const first = await rowsRun(store, 's3', state, {
+      nowMinutes: 120,
+      resource,
+      stagingDisk: await disk(async () => 1),
+    });
+    expect(first.read).toEqual(['in/1.csv']);
+    expect(first.warnings).toEqual([
+      expect.stringMatching(/^Skipping s3:\/\/landing\/in\/0\.csv: access denied/),
+      'Resource orders stopped early because staging is near the disk limit, with 1 more ' +
+        'file to read. The next run continues with them.',
+    ]);
+    expect(tokens(state)).toBe(1);
+    expect(saved(state)).not.toHaveProperty('settled');
+
+    store.failing.delete('in/0.csv');
+    const next = await rowsRun(store, 's3', state, { nowMinutes: 180, resource });
+    expect(next.read).toEqual(['in/0.csv', 'in/2.csv']);
+  });
+
+  it('shares the disk between the Resources of a run, in the order it reads them', async () => {
+    const returned = (minute: number) => ({
+      ...stored(`ret/${minute}.csv`, minute),
+      listedSize: GiB,
+    });
+    const store = memoryStore('s3', [...files(4, GiB), returned(0), returned(1)]);
+    const state: ExtractorState = { streams: {} };
+    const orders = rowsResource();
+    const returns = rowsResource({ name: 'returns', path: 'ret/*.csv' });
+    const runBoth = async (nowMinutes: number) => {
+      // 1 GiB files that take 3 GiB each, from 18 GiB free.
+      const stagingDisk = await disk(shrinkingDisk(store, 18, 3));
+      return [
+        await rowsRun(store, 's3', state, { nowMinutes, resource: orders, stagingDisk }),
+        await rowsRun(store, 's3', state, { nowMinutes, resource: returns, stagingDisk }),
+      ];
+    };
+
+    const [first, firstReturns] = await runBoth(120);
+    expect(first!.read).toEqual(['in/0.csv', 'in/1.csv', 'in/2.csv']);
+    expect(firstReturns!.read).toEqual([]);
+    expect(firstReturns!.warnings).toEqual([
+      'Resource returns stopped early because staging is near the disk limit, with 2 more ' +
+        'files to read. The next run continues with them.',
+    ]);
+    expect(tokens(state, 'landing/returns')).toBe(0);
+
+    const [next, nextReturns] = await runBoth(180);
+    expect(next!.read).toEqual(['in/3.csv']);
+    expect(nextReturns!.read).toEqual(['ret/0.csv', 'ret/1.csv']);
   });
 
   it('reads one file a run even when the disk starts below the reserve', async () => {
@@ -471,7 +566,7 @@ describe('staged runs near the disk limit', () => {
   });
 
   it('keeps room for each destination to stage the capture', async () => {
-    // 4 GiB files, taken as 12 GiB each, and 10 GiB used per file read, from 100 GiB free.
+    // 4 GiB files, taken as 12 GiB and 16 MiB each, and 10 GiB used per file read, from 100 GiB free.
     const run = async (captureDestinations?: number) => {
       const store = memoryStore('s3', files(4, 4 * GiB));
       const stagingDisk = await disk(shrinkingDisk(store, 100, 10), { captureDestinations });
@@ -489,6 +584,10 @@ describe('staged runs near the disk limit', () => {
     [
       'a full_refresh Resource',
       { resource: rowsResource({ replication: { method: 'full_refresh' } }) },
+    ],
+    [
+      'a full_refresh load strategy',
+      { resource: rowsResource({ extract: { table: { load_strategy: 'full_refresh' } } }) },
     ],
   ])('reads every file with %s, which replaces the table', async (_, options) => {
     const store = memoryStore('s3', files(3));

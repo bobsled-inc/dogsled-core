@@ -425,7 +425,9 @@ With several destinations, the run also stops
 when the capture of the extracted rows would leave less than 8 GiB free. A file
 resource that reads rows or documents stops taking new files before either limit, when
 the next file would likely pass the reserve. The run then succeeds with what it staged,
-and the next run continues with the remaining files. A full refresh never stops early.
+and the next run continues with the remaining files. A run whose load replaces a table
+never stops early: a full refresh, or a `full_refresh` load strategy on the resource,
+pipeline, or a destination.
 `staged` takes
 `diskReserveBytes` to change that reserve for every loader and for the capture, for
 example to fit a machine whose temp folder is small. A reserve of 0 turns off the buffer

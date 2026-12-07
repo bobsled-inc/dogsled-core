@@ -109,7 +109,9 @@ Always use `process.exitCode = N; return;` — never `process.exit()`.
   (`stagedLoadArgs()`, which publish and discard reuse) and the capture's disk watch
   (`watchCaptureDisk()`), and reaches the extractor with the staging folder (`stagedExtractArgs()`),
   so a file Resource that reads rows or documents stops taking files first and leaves the rest
-  for the next run. Without it all use the loader's 8 GiB. The loader's staged files and
+  for the next run. `buildPipelineExtractArgs()` leaves those flags out when any load of the run
+  replaces a table, since a partial read would replace it with a subset. Without it all use the
+  loader's 8 GiB. The loader's staged files and
   warehouse buffers read it there. `validateStagedOptions()` refuses a bad `diskReserveBytes` or `deadlineAt` before the
   run creates anything (`prepareInvocationState()` makes a state folder when the caller passes
   `state`). A reserve of 0 turns off the buffer and capture checks

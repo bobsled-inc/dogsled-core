@@ -674,10 +674,16 @@ async function runMultiDestPipeline(
   // it read. The commit after the loads saves it from there. A staged run's extractor checks its
   // disk knowing that each destination stages the whole capture after extraction.
   const extractInvocation = resolveCliInvocation('extract', metaUrl, [
-    ...buildPipelineExtractArgs(resourceNames, options, preparedEmbed, true, childEnv),
+    ...buildPipelineExtractArgs(
+      resourceNames,
+      options,
+      preparedEmbed,
+      true,
+      childEnv,
+      destinations.length
+    ),
     '--staged-state',
     stagedStatePath(captureDir),
-    ...(options.staged ? ['--staged-capture-destinations', String(destinations.length)] : []),
   ]);
   const embedInvocation = preparedEmbed
     ? resolveCliInvocation('embed', metaUrl, buildEmbedArgs(preparedEmbed.configPath, options))

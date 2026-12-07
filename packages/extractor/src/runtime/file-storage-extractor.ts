@@ -185,8 +185,9 @@ export async function extractFileStorageResource({
     readAll: readAllFiles,
     nowMs,
   });
-  // A run that reads every file replaces its tables, so it never stops for the disk.
-  const disk = readAllFiles ? undefined : stagingDisk;
+  // A run that replaces its table must load every file it selects, so it never stops for the disk.
+  const replacesTable = readAllFiles || resource.extract?.table?.load_strategy === 'full_refresh';
+  const disk = replacesTable ? undefined : stagingDisk;
   const maxFiles = resource.limits?.max_files_per_run ?? 10_000;
   const maxFileSize = resource.limits?.max_file_size_bytes ?? 5_368_709_120;
 
@@ -293,7 +294,7 @@ export async function extractFileStorageResource({
       // Only mark files we fully consumed; a mid-file limit stop would permanently skip the tail
       if (!limitHitMidFile) {
         tracker.read(entry);
-        disk?.fileRead();
+        disk?.fileRead(file, downloadedBytes);
         filesProcessed += 1;
       }
       if (limit !== undefined && recordCount >= limit) break;

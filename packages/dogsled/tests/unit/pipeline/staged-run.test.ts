@@ -37,6 +37,12 @@ const KENNEL = `  kennel:
     type: duckdb
     db_path: kennel.duckdb
 `;
+const WAREHOUSE = `  warehouse:
+    type: bigquery
+    project: example-project
+    dataset: example_dataset
+    credentials_access_token: \${{ env.WAREHOUSE_TOKEN }}
+`;
 
 function makeProject(destinations: string, names: string[]): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dogsled-staged-run-'));
@@ -90,6 +96,19 @@ pipelines:
 `
   );
   return root;
+}
+
+/** Sets `setting` on the project's pipeline, or replaces its Resource list with it. */
+function withPipeline(root: string, setting: string): void {
+  const file = path.join(root, 'dogsled.yml');
+  const yaml = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(
+    file,
+    yaml.replace(
+      'resources: [items]',
+      setting.startsWith('resources:') ? setting : `${setting}\n    resources: [items]`
+    )
+  );
 }
 
 interface Spawned {
@@ -673,6 +692,37 @@ describe('staged runs through runProjectPipeline', () => {
     );
   });
 
+  it.each<[string, string, string[], string?]>([
+    ['a destination', `${LANDING}    load_strategy: full_refresh\n`, ['landing']],
+    [
+      'one fan-out destination',
+      `${LANDING}${ARCHIVE}    load_strategy: full_refresh\n`,
+      ['landing', 'archive'],
+    ],
+    ['the pipeline', LANDING, ['landing'], 'load_strategy: full_refresh'],
+    // Per-Resource load strategies need a database destination.
+    [
+      'a Resource',
+      WAREHOUSE,
+      ['warehouse'],
+      'resources:\n      - resource: items\n        load_strategy: full_refresh',
+    ],
+  ])('gives the extractor no disk to stop for when %s replaces its tables', async (...test) => {
+    const [, destinations, names, setting] = test;
+    const project = makeProject(destinations, names);
+    if (setting) withPipeline(project, setting);
+    const { spawn, spawned } = harness();
+    const result = await run(project, spawn, {
+      env: { HOST_SOURCE_TOKEN: 'synthetic-token', WAREHOUSE_TOKEN: 'synthetic-warehouse-token' },
+      declaredEnvNames: ['HOST_SOURCE_TOKEN', 'WAREHOUSE_TOKEN'],
+    });
+    expect(result.status).toBe('success');
+    const extract = spawned.find((entry) => entry.kind === 'extract')!;
+    expect(extract.args).not.toContain('--staged-disk');
+    expect(extract.args).not.toContain('--staged-capture-destinations');
+    await result.staged!.discard();
+  });
+
   it('keeps the capture of a fan-out to the disk reserve it was given', async () => {
     const free = async () => 5_000_000_000;
     // 5 GB is under the default reserve of 8 GiB and over a reserve of 1 GB.
@@ -768,13 +818,6 @@ describe('staged runs through runProjectPipeline', () => {
     expect(result.errors[0]?.message).toMatch(/Staged mode does not support duckdb/);
   });
 });
-
-const WAREHOUSE = `  warehouse:
-    type: bigquery
-    project: example-project
-    dataset: example_dataset
-    credentials_access_token: \${{ env.WAREHOUSE_TOKEN }}
-`;
 
 const tokenEnv = (generation: number) => ({
   HOST_SOURCE_TOKEN: 'synthetic-token',
