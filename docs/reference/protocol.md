@@ -244,7 +244,9 @@ The counters are `records_emitted`, `api_calls`, `duration_ms`, `output_wait_ms`
 the embedding counters `embedding_api_calls`, `embedding_tokens_processed`,
 `embedding_tokens_truncated`, `embedding_duration_ms`, `embedding_records_processed`, and
 `embedding_inputs_rejected`. A run with [vector column instructions](vector-column-labels.md)
-adds `embedding_characters_sent`. A copy resource adds `files_selected`, `files_deferred`,
+adds `embedding_characters_sent`. A file resource that reads rows or documents adds
+`files_deferred`, the files that the cap or a staged run's disk left for a later run. A
+copy resource adds `files_selected`, `files_deferred`,
 `files_already_copied`, `files_changed_at_source`, and `copy_report_omitted`, and names
 its per-file report in `copy_report`, a path relative to the extractor's folder. For
 what they mean, see [Copy files as they are](../guides/extract-from-files.md#copy-files-as-they-are).

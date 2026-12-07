@@ -264,7 +264,10 @@ export interface MetricMessage {
     bytes_downloaded?: number;
     /** Copy Resources: files this run chose to copy, at most `max_files_per_run`. */
     files_selected?: number;
-    /** Copy Resources: files to copy that the cap left for a later run. */
+    /**
+     * File Resources: files that the cap left for a later run, and for rows and documents also
+     * those a staged run left when its disk ran low.
+     */
     files_deferred?: number;
     /** Copy Resources: files an earlier run copied, which the saved state skips. */
     files_already_copied?: number;

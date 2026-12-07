@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 
 import { CommandError } from '@bobsled-inc/protocol';
-import { stagedExtractorStatePath } from './pipeline-staged.js';
+import { stagedExtractArgs, stagedExtractorStatePath } from './pipeline-staged.js';
 import type { PipelineOptions } from './pipeline.js';
 
 /**
@@ -69,6 +69,7 @@ export function buildPipelineExtractArgs(
       : embed && stagedStatePath(embed.tmpDir);
   if (heldState) args.push('--staged-state', heldState);
   if (heldState && options.staged) args.push('--hold-all-state');
+  if (options.staged) args.push(...stagedExtractArgs(options.staged));
   if (options.batchSize) args.push('--batch-size', String(options.batchSize));
   if (options.limit) args.push('--limit', String(options.limit));
   if (options.stateBackend) args.push('--state-backend', options.stateBackend);

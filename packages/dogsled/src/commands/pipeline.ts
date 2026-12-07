@@ -671,11 +671,13 @@ async function runMultiDestPipeline(
   );
 
   // A file source keeps its state in the capture folder: its STATE messages leave out the files
-  // it read. The commit after the loads saves it from there.
+  // it read. The commit after the loads saves it from there. A staged run's extractor checks its
+  // disk knowing that each destination stages the whole capture after extraction.
   const extractInvocation = resolveCliInvocation('extract', metaUrl, [
     ...buildPipelineExtractArgs(resourceNames, options, preparedEmbed, true, childEnv),
     '--staged-state',
     stagedStatePath(captureDir),
+    ...(options.staged ? ['--staged-capture-destinations', String(destinations.length)] : []),
   ]);
   const embedInvocation = preparedEmbed
     ? resolveCliInvocation('embed', metaUrl, buildEmbedArgs(preparedEmbed.configPath, options))

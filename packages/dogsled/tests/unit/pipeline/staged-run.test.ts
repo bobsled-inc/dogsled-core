@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 
-import { formatBytes } from '@bobsled-inc/loader';
+import { DEFAULT_STAGED_DISK_RESERVE_BYTES, formatBytes } from '@bobsled-inc/loader';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -639,6 +639,38 @@ describe('staged runs through runProjectPipeline', () => {
     for (const discard of discards) {
       expect(flag(discard.args, '--staged-disk-reserve')).toBe('4000000000B');
     }
+  });
+
+  it('tells the extractor which disk to keep free, and how many destinations stage a capture', async () => {
+    const single = harness();
+    const result = await run(makeProject(LANDING, ['landing']), single.spawn);
+    const extract = single.spawned.find((entry) => entry.kind === 'extract')!;
+    const load = single.spawned.find((entry) => entry.kind === 'run')!;
+    expect(flag(extract.args, '--staged-disk')).toBe(
+      path.dirname(flag(load.args, '--staged-dir')!)
+    );
+    expect(flag(extract.args, '--staged-disk-reserve')).toBe(
+      String(DEFAULT_STAGED_DISK_RESERVE_BYTES)
+    );
+    expect(extract.args).not.toContain('--staged-capture-destinations');
+    await result.staged!.discard();
+
+    const fanOut = harness();
+    const fanned = await run(
+      makeProject(`${LANDING}${ARCHIVE}`, ['landing', 'archive']),
+      fanOut.spawn,
+      { staged: { attempt: 'attempt-1', diskReserveBytes: 4_000_000_000 } }
+    );
+    const fanOutExtract = fanOut.spawned.find((entry) => entry.kind === 'extract')!;
+    expect(flag(fanOutExtract.args, '--staged-disk-reserve')).toBe('4000000000');
+    expect(flag(fanOutExtract.args, '--staged-capture-destinations')).toBe('2');
+    await fanned.staged!.discard();
+
+    const notStaged = harness();
+    await run(makeProject(LANDING, ['landing']), notStaged.spawn, { staged: undefined });
+    expect(notStaged.spawned.find((entry) => entry.kind === 'extract')!.args).not.toContain(
+      '--staged-disk'
+    );
   });
 
   it('keeps the capture of a fan-out to the disk reserve it was given', async () => {

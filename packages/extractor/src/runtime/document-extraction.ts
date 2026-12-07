@@ -35,6 +35,7 @@ import {
   safeStagePath,
   streamKey,
 } from './file-storage-extractor.js';
+import { stagingDiskStopMessage, type StagingDisk } from './staging-disk.js';
 import type { StateStore, StreamBookmark } from './state.js';
 
 /**
@@ -86,6 +87,8 @@ export interface DocumentExtractOptions {
   startedAt: number;
   /** The run's clock. On S3 and GCS the settled point stays `lookback_seconds` behind it. */
   nowMs?: () => number;
+  /** A staged run's disk: the run stops taking files before its staged data would fill it. */
+  stagingDisk?: StagingDisk;
 }
 
 export interface DocumentExtractResult {
@@ -224,6 +227,8 @@ export async function extractDocumentResource(
     readAll: readAllFiles,
     nowMs: opts.nowMs ?? Date.now,
   });
+  // A run that reads every file replaces its tables, so it never stops for the disk.
+  const disk = readAllFiles ? undefined : opts.stagingDisk;
   const maxFiles = resource.limits?.max_files_per_run ?? 10_000;
   const onError = source.parse?.on_error ?? 'record';
 
@@ -236,6 +241,7 @@ export async function extractDocumentResource(
   const capturePermissions = source.permissions?.capture ?? true;
 
   let filesProcessed = 0;
+  let filesDeferred = 0;
   let documentsEmitted = 0;
   let chunksEmitted = 0;
   let parseErrorsEmitted = 0;
@@ -308,12 +314,19 @@ export async function extractDocumentResource(
     // Oldest first, so a capped run leaves only newer files for the next. Failed reads count
     // too, so a path full of unreadable files cannot make one run download without bound.
     const selected = tracker.select();
-    if (tracker.leftUnread > 0) {
+    filesDeferred = tracker.leftUnread;
+    if (filesDeferred > 0) {
       await logger.warn(maxFilesReachedMessage(resource.name, maxFiles, alwaysStartsOver));
     }
 
-    for (const entry of selected) {
+    for (const [index, entry] of selected.entries()) {
       const { file } = entry;
+      // Files this run does not try stay unread, so the next run starts with them.
+      if (disk && !(await disk.fits(file))) {
+        filesDeferred += selected.length - index;
+        await logger.warn(stagingDiskStopMessage(resource.name, filesDeferred));
+        break;
+      }
       const safeUri = sanitizeUriForError(file.uri);
       const stagedPath = safeStagePath(tempDir, file);
       let bytes: Uint8Array;
@@ -503,6 +516,7 @@ export async function extractDocumentResource(
       }
 
       tracker.read(entry);
+      disk?.fileRead();
       filesProcessed += 1;
       if (opts.limit !== undefined && chunksEmitted >= opts.limit) break;
     }
@@ -513,6 +527,7 @@ export async function extractDocumentResource(
 
     await logger.metric(resource.name, {
       files_processed: filesProcessed,
+      files_deferred: filesDeferred,
       documents_emitted: documentsEmitted,
       chunks_emitted: chunksEmitted,
       parse_errors_emitted: parseErrorsEmitted,

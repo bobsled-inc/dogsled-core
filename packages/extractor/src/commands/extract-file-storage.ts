@@ -17,6 +17,7 @@ import {
 } from '../runtime/errors.js';
 import { extractFileStorageResource } from '../runtime/file-storage-extractor.js';
 import type { ResourceResult } from '../runtime/run-summary.js';
+import type { StagingDisk } from '../runtime/staging-disk.js';
 import type { StateStore } from '../runtime/state.js';
 import { getErrorMessage } from '../framework/core/shared.js';
 
@@ -41,6 +42,7 @@ export async function runFileStorageResourceExtraction({
   startedAt,
   circuitBreaker,
   copyReport,
+  stagingDisk,
 }: {
   integration: IntegrationSpec;
   resource: FileResourceSpec | FileCopyResourceSpec;
@@ -57,6 +59,8 @@ export async function runFileStorageResourceExtraction({
   circuitBreaker: ResourceCircuitBreaker;
   /** Where a copy Resource writes its per-file report, and the folder its path is relative to. */
   copyReport?: { runDir: string; stateDir: string };
+  /** A staged run's disk. A copy writes each file at once instead of staging it, so it ignores it. */
+  stagingDisk?: StagingDisk;
 }): Promise<FileStorageCommandResult> {
   const controller = new AbortController();
   const abortForSignal = (signal: NodeJS.Signals): void => {
@@ -118,7 +122,8 @@ export async function runFileStorageResourceExtraction({
           ? `, ${copied.filesChangedAtSource} skipped as changed at the source`
           : '');
     } else {
-      recordCount = (await extractFileStorageResource({ ...shared, resource })).recordCount;
+      recordCount = (await extractFileStorageResource({ ...shared, resource, stagingDisk }))
+        .recordCount;
       completed = `${recordCount} records`;
     }
     controller.signal.throwIfAborted();

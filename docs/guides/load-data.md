@@ -422,7 +422,11 @@ renewed values through the `env` option of `publish` or `discard`. A staged run 
 stops for disk or time reports `STAGING_DISK_FULL` or `STAGING_DEADLINE` in
 `result.errors`. Staged data remains unpublished and direct writes may remain.
 With several destinations, the run also stops
-when the capture of the extracted rows would leave less than 8 GiB free. `staged` takes
+when the capture of the extracted rows would leave less than 8 GiB free. A file
+resource that reads rows or documents stops taking new files before either limit, when
+the next file would likely pass the reserve. The run then succeeds with what it staged,
+and the next run continues with the remaining files. A full refresh never stops early.
+`staged` takes
 `diskReserveBytes` to change that reserve for every loader and for the capture, for
 example to fit a machine whose temp folder is small. A reserve of 0 turns off the buffer
 and capture checks. On the command line, `8GB` means 8e9 bytes, not 8 GiB.

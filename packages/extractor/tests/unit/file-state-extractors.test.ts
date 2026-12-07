@@ -6,6 +6,7 @@ import { extractDocumentResource } from '../../src/runtime/document-extraction.j
 import { Emitter } from '../../src/runtime/emitter.js';
 import { createFileStorageClient } from '../../src/runtime/file-storage-client.js';
 import { extractFileStorageResource } from '../../src/runtime/file-storage-extractor.js';
+import { StagingDisk } from '../../src/runtime/staging-disk.js';
 import { ExtractorStateSchema } from '../../src/schemas/state.js';
 import { FakeWritable } from '../helpers/fixtures.js';
 import {
@@ -63,7 +64,13 @@ async function rowsRun(
   store: MemoryStore,
   kind: StoreKind,
   state: ExtractorState,
-  options: { nowMinutes: number; resource?: FileResourceSpec; integration?: IntegrationSpec }
+  options: {
+    nowMinutes: number;
+    resource?: FileResourceSpec;
+    integration?: IntegrationSpec;
+    fullRefresh?: boolean;
+    stagingDisk?: StagingDisk;
+  }
 ) {
   vi.mocked(createFileStorageClient).mockResolvedValueOnce(store.client);
   const stdout = new FakeWritable();
@@ -77,14 +84,21 @@ async function rowsRun(
     state,
     stateStore: memoryStateStore(state),
     advanceState: true,
+    fullRefresh: options.fullRefresh,
     nowMs: () => msAt(options.nowMinutes),
+    stagingDisk: options.stagingDisk,
   });
   const read = controlLines(stdout)
     .filter((line) => line['type'] === 'RECORD')
     .map((line) => String((line['record'] as Record<string, unknown>)['id']));
   // Hosts and the file store validate saved state against this schema.
   expect(ExtractorStateSchema.safeParse(state).success).toBe(true);
-  return { read: read.sort(), warnings: warningsIn(stderr) };
+  const metric = controlLines(stderr).find((line) => line['type'] === 'METRIC');
+  return {
+    read: read.sort(),
+    warnings: warningsIn(stderr),
+    deferred: (metric?.['metrics'] as Record<string, unknown> | undefined)?.['files_deferred'],
+  };
 }
 
 const saved = (state: ExtractorState, stream = 'landing/orders') => state.streams[stream];
@@ -92,6 +106,26 @@ const tokens = (state: ExtractorState, stream?: string) =>
   (saved(state, stream)?.seen ?? '').length / 11;
 const retried = (state: ExtractorState, stream?: string) =>
   (saved(state, stream)?.retry ?? '').length / 11;
+
+const documentResource = (): FileResourceSpec =>
+  ({
+    spec_version: '1',
+    type: 'resource',
+    name: 'docs',
+    description: '',
+    input: {},
+    source: {
+      kind: 'document',
+      path: 'docs/*.md',
+      parse: { formats: ['md'], on_error: 'record' },
+      chunk: { max_tokens: 200, overlap_tokens: 20, tokenizer: 'cl100k_base' },
+      permissions: { capture: false, enforcement: { enabled: false } },
+    },
+    replication: { method: 'incremental_append', cursor: { field: 'last_modified' } },
+    limits: { max_tracked_files: 1 },
+    extract: {},
+    output: { document_id: { type: 'string' } },
+  }) as unknown as FileResourceSpec;
 
 describe('structured file state: exact tracking by default', () => {
   it.each(['s3', 'gcs'] as const)(
@@ -329,26 +363,6 @@ describe('structured file state: GCS', () => {
 });
 
 describe('document file state: upgrade', () => {
-  const documentResource = (): FileResourceSpec =>
-    ({
-      spec_version: '1',
-      type: 'resource',
-      name: 'docs',
-      description: '',
-      input: {},
-      source: {
-        kind: 'document',
-        path: 'docs/*.md',
-        parse: { formats: ['md'], on_error: 'record' },
-        chunk: { max_tokens: 200, overlap_tokens: 20, tokenizer: 'cl100k_base' },
-        permissions: { capture: false, enforcement: { enabled: false } },
-      },
-      replication: { method: 'incremental_append', cursor: { field: 'last_modified' } },
-      limits: { max_tracked_files: 1 },
-      extract: {},
-      output: { document_id: { type: 'string' } },
-    }) as unknown as FileResourceSpec;
-
   // Test 8, document state with document_version_id.
   it('reads a document state with document_version_id once, then saves version 2', async () => {
     const a = stored('docs/a.md', 0, '# A\n\nfirst.\n');
@@ -391,5 +405,147 @@ describe('document file state: upgrade', () => {
     expect(stream).not.toHaveProperty('settled');
     expect(JSON.stringify(stream)).not.toContain('document_version_id');
     expect(tokens(state, 'landing/docs')).toBe(2);
+  });
+});
+
+describe('staged runs near the disk limit', () => {
+  const GiB = 1024 ** 3;
+  const files = (count: number, listedSize?: number) =>
+    Array.from({ length: count }, (_, minute) => ({
+      ...stored(`in/${minute}.csv`, minute),
+      ...(listedSize === undefined ? {} : { listedSize }),
+    }));
+  /** A disk with `startGiB` free that loses `perFileGiB` for every file downloaded. */
+  const shrinkingDisk = (store: MemoryStore, startGiB: number, perFileGiB: number) => async () =>
+    (startGiB - perFileGiB * store.downloads.length) * GiB;
+  const disk = (
+    freeDiskBytes: () => Promise<number>,
+    options: { reserveBytes?: number; captureDestinations?: number } = {}
+  ) =>
+    StagingDisk.open({
+      folder: '/staging',
+      reserveBytes: options.reserveBytes ?? 8 * GiB,
+      freeDiskBytes,
+      ...(options.captureDestinations ? { captureDestinations: options.captureDestinations } : {}),
+    });
+
+  it('leaves the file that would not fit and every later one for the next run', async () => {
+    const store = memoryStore('s3', files(5));
+    const state: ExtractorState = { streams: {} };
+    const resource = rowsResource({
+      replication: compactReplication,
+      limits: { max_tracked_files: 1 },
+    });
+
+    // 8.5 GiB free before the second file, 8 GiB before the third: 256 MiB more would pass 8 GiB.
+    const first = await rowsRun(store, 's3', state, {
+      nowMinutes: 120,
+      resource,
+      stagingDisk: await disk(shrinkingDisk(store, 9, 0.5)),
+    });
+    expect(first.read).toEqual(['in/0.csv', 'in/1.csv']);
+    expect(first.warnings).toEqual([
+      'Resource orders stopped early because staging is near the disk limit, with 3 more ' +
+        'files to read. The next run continues with them.',
+    ]);
+    expect(first.deferred).toBe(3);
+    expect(saved(state)?.settled).toEqual([at(1), 'in/1.csv']);
+
+    const next = await rowsRun(store, 's3', state, { nowMinutes: 180, resource });
+    expect(next.read).toEqual(['in/2.csv', 'in/3.csv', 'in/4.csv']);
+    expect(store.downloads).toEqual(files(5).map((file) => file.key));
+  });
+
+  it('reads one file a run even when the disk starts below the reserve', async () => {
+    const store = memoryStore('s3', files(3));
+    const state: ExtractorState = { streams: {} };
+    const full = async () => 1;
+
+    const runs = [];
+    for (const nowMinutes of [120, 180, 240]) {
+      runs.push(
+        (await rowsRun(store, 's3', state, { nowMinutes, stagingDisk: await disk(full) })).read
+      );
+    }
+    expect(runs).toEqual([['in/0.csv'], ['in/1.csv'], ['in/2.csv']]);
+  });
+
+  it('keeps room for each destination to stage the capture', async () => {
+    // 4 GiB files, taken as 12 GiB each, and 10 GiB used per file read, from 100 GiB free.
+    const run = async (captureDestinations?: number) => {
+      const store = memoryStore('s3', files(4, 4 * GiB));
+      const stagingDisk = await disk(shrinkingDisk(store, 100, 10), { captureDestinations });
+      return (await rowsRun(store, 's3', { streams: {} }, { nowMinutes: 120, stagingDisk })).read;
+    };
+
+    // Two destinations: (20 + 12) GiB × 3 passes the 92 GiB above the reserve at the third file.
+    expect(await run(2)).toEqual(['in/0.csv', 'in/1.csv']);
+    // One destination stages as it reads: 70 GiB free less 12 GiB stays above the reserve.
+    expect(await run()).toHaveLength(4);
+  });
+
+  it.each([
+    ['--full-refresh', { fullRefresh: true }],
+    [
+      'a full_refresh Resource',
+      { resource: rowsResource({ replication: { method: 'full_refresh' } }) },
+    ],
+  ])('reads every file with %s, which replaces the table', async (_, options) => {
+    const store = memoryStore('s3', files(3));
+    const stagingDisk = await disk(async () => 1);
+    const result = await rowsRun(
+      store,
+      's3',
+      { streams: {} },
+      { nowMinutes: 120, stagingDisk, ...options }
+    );
+    expect(result.read).toHaveLength(3);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('reads on when the free disk cannot be read', async () => {
+    const store = memoryStore('s3', files(3));
+    const stagingDisk = await disk(async () => {
+      throw new Error('statfs failed');
+    });
+    const result = await rowsRun(store, 's3', { streams: {} }, { nowMinutes: 120, stagingDisk });
+    expect(result.read).toHaveLength(3);
+  });
+
+  it('leaves documents for the next run the same way, except in a full refresh', async () => {
+    const store = memoryStore(
+      's3',
+      [0, 1, 2].map((minute) => stored(`docs/${minute}.md`, minute, `# Doc ${minute}\n\nText.\n`))
+    );
+    const state: ExtractorState = { streams: {} };
+    const documentsRun = async (stagingDisk?: StagingDisk, fullRefresh?: boolean) => {
+      vi.mocked(createFileStorageClient).mockResolvedValueOnce(store.client);
+      const stderr = new FakeWritable();
+      const before = store.downloads.length;
+      await extractDocumentResource({
+        integration: integrationFor('s3'),
+        resource: documentResource(),
+        integrationName: 'landing',
+        emitter: new Emitter('stdout', 'output', { stdoutStream: new FakeWritable() }),
+        logger: new ControlLogger({ stream: stderr }),
+        state,
+        stateStore: memoryStateStore(state),
+        advanceState: true,
+        fullRefresh,
+        startedAt: Date.now(),
+        nowMs: () => msAt(120),
+        ...(stagingDisk ? { stagingDisk } : {}),
+      });
+      return { read: store.downloads.slice(before), warnings: warningsIn(stderr) };
+    };
+
+    const first = await documentsRun(await disk(shrinkingDisk(store, 8.5, 0.5)));
+    expect(first.read).toEqual(['docs/0.md']);
+    expect(first.warnings).toEqual([
+      'Resource docs stopped early because staging is near the disk limit, with 2 more files ' +
+        'to read. The next run continues with them.',
+    ]);
+    expect((await documentsRun()).read).toEqual(['docs/1.md', 'docs/2.md']);
+    expect((await documentsRun(await disk(async () => 1), true)).read).toHaveLength(3);
   });
 });

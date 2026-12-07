@@ -435,7 +435,9 @@ export interface RunProjectPipelineStagedOptions {
   /**
    * Bytes of disk the run leaves free. Its staged files, its buffered warehouse rows and, with
    * several destinations, the capture of the extracted rows each stop before they would leave
-   * less, and the run fails with `STAGING_DISK_FULL`. Default: 8 GiB. Set it to what fits the
+   * less, and the run fails with `STAGING_DISK_FULL`. Before that, a file Resource that reads rows
+   * or documents stops taking files: the run succeeds with what it staged and leaves the rest for
+   * the next run. A full refresh never stops early. Default: 8 GiB. Set it to what fits the
    * machine's disk. 0 turns the buffer and capture checks off; staged files still stop when the
    * next file would not fit at all.
    */

@@ -20,6 +20,7 @@ import { ExtractorConfigError, ExtractorDataError } from './errors.js';
 import { createFileStorageClient } from './file-storage-client.js';
 import { readFileRecords } from './file-format-reader.js';
 import { FileStateTracker, fileScope } from './file-state.js';
+import { stagingDiskStopMessage, type StagingDisk } from './staging-disk.js';
 import type { StateStore, StreamBookmark } from './state.js';
 
 export interface FileStorageExtractOptions {
@@ -36,6 +37,8 @@ export interface FileStorageExtractOptions {
   signal?: AbortSignal;
   /** The run's clock. On S3 and GCS the settled point stays `lookback_seconds` behind it. */
   nowMs?: () => number;
+  /** A staged run's disk: the run stops taking files before its staged data would fill it. */
+  stagingDisk?: StagingDisk;
 }
 
 export interface FileStorageExtractResult {
@@ -161,6 +164,7 @@ export async function extractFileStorageResource({
   limit,
   signal,
   nowMs = Date.now,
+  stagingDisk,
 }: FileStorageExtractOptions): Promise<FileStorageExtractResult> {
   const client = await createFileStorageClient(integration);
   let resources: FileStorageResources;
@@ -172,20 +176,24 @@ export async function extractFileStorageResource({
   }
   const { engine, tempDir } = resources;
   const alwaysStartsOver = resource.replication.method === 'full_refresh';
+  const readAllFiles = fullRefresh === true || alwaysStartsOver;
   const tracker = rowsFileState({
     integration,
     resource,
     integrationName,
     state,
-    readAll: fullRefresh === true || alwaysStartsOver,
+    readAll: readAllFiles,
     nowMs,
   });
+  // A run that reads every file replaces its tables, so it never stops for the disk.
+  const disk = readAllFiles ? undefined : stagingDisk;
   const maxFiles = resource.limits?.max_files_per_run ?? 10_000;
   const maxFileSize = resource.limits?.max_file_size_bytes ?? 5_368_709_120;
 
   let filesListed = 0;
   let filesSkipped = 0;
   let filesProcessed = 0;
+  let filesDeferred = 0;
   let bytesDownloaded = 0;
   let recordCount = 0;
   let schemaEmitted = false;
@@ -213,13 +221,20 @@ export async function extractFileStorageResource({
     // Oldest first, so a capped run leaves only newer files for the next. Failed reads count
     // too, so a path full of unreadable files cannot make one run download without bound.
     const selected = tracker.select();
-    if (tracker.leftUnread > 0) {
+    filesDeferred = tracker.leftUnread;
+    if (filesDeferred > 0) {
       await logger.warn(maxFilesReachedMessage(resource.name, maxFiles, alwaysStartsOver));
     }
 
-    for (const entry of selected) {
+    for (const [index, entry] of selected.entries()) {
       const { file } = entry;
       signal?.throwIfAborted();
+      // Files this run does not try stay unread, so the next run starts with them.
+      if (disk && !(await disk.fits(file))) {
+        filesDeferred += selected.length - index;
+        await logger.warn(stagingDiskStopMessage(resource.name, filesDeferred));
+        break;
+      }
       const stagedPath = safeStagePath(tempDir, file);
       let downloadedBytes = 0;
       let read: Awaited<ReturnType<typeof readFileRecords>>;
@@ -278,6 +293,7 @@ export async function extractFileStorageResource({
       // Only mark files we fully consumed; a mid-file limit stop would permanently skip the tail
       if (!limitHitMidFile) {
         tracker.read(entry);
+        disk?.fileRead();
         filesProcessed += 1;
       }
       if (limit !== undefined && recordCount >= limit) break;
@@ -292,6 +308,7 @@ export async function extractFileStorageResource({
       files_listed: filesListed,
       files_skipped: filesSkipped,
       files_processed: filesProcessed,
+      files_deferred: filesDeferred,
       bytes_downloaded: bytesDownloaded,
       records_emitted: recordCount,
     } as Parameters<ControlLogger['metric']>[1]);
