@@ -516,7 +516,7 @@ export async function extractDocumentResource(
       }
 
       tracker.read(entry);
-      disk?.fileRead(file, bytes.byteLength);
+      await disk?.fileRead(file, bytes.byteLength);
       filesProcessed += 1;
       if (opts.limit !== undefined && chunksEmitted >= opts.limit) break;
     }

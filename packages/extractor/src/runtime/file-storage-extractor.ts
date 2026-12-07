@@ -294,7 +294,7 @@ export async function extractFileStorageResource({
       // Only mark files we fully consumed; a mid-file limit stop would permanently skip the tail
       if (!limitHitMidFile) {
         tracker.read(entry);
-        disk?.fileRead(file, downloadedBytes);
+        await disk?.fileRead(file, downloadedBytes);
         filesProcessed += 1;
       }
       if (limit !== undefined && recordCount >= limit) break;

@@ -475,6 +475,60 @@ describe('staged runs near the disk limit', () => {
     expect(await free()).toBeGreaterThanOrEqual(8 * GiB);
   });
 
+  it('measures growth only while files are read', async () => {
+    const store = memoryStore('s3', files(5, GiB));
+    let usedBefore = 0;
+    // 1 GiB files that take 3 GiB each, from 100 GiB free.
+    const free = async () => (100 - usedBefore - 3 * store.downloads.length) * GiB;
+    const stagingDisk = await disk(free);
+    // An earlier Resource of the run, such as an API Resource, staged 50 GiB.
+    usedBefore = 50;
+
+    const result = await rowsRun(store, 's3', { streams: {} }, { nowMinutes: 120, stagingDisk });
+    expect(result.read).toHaveLength(5);
+  });
+
+  it('takes no measure of growth from a small first file', async () => {
+    const MiB = 1024 ** 2;
+    const store = memoryStore('s3', [
+      { ...stored('in/0.csv', 0), listedSize: 1024 },
+      ...[1, 2, 3].map((minute) => ({
+        ...stored(`in/${minute}.csv`, minute),
+        listedSize: 100 * MiB,
+      })),
+    ]);
+    // The 1 KiB file takes 10 MiB, as a loader's first files do, and each 100 MiB file 300 MiB.
+    const free = async () => {
+      const reads = store.downloads.length;
+      return 12 * GiB - (reads === 0 ? 0 : 10 * MiB + 300 * MiB * (reads - 1));
+    };
+
+    const result = await rowsRun(
+      store,
+      's3',
+      { streams: {} },
+      { nowMinutes: 120, stagingDisk: await disk(free) }
+    );
+    expect(result.read).toHaveLength(4);
+  });
+
+  it('takes a file to grow fifty times its size at most', async () => {
+    const store = memoryStore('s3', files(3, GiB));
+    // Something else takes 100 GiB while the first 1 GiB file is read. Later files take 3 GiB.
+    const free = async () => {
+      const reads = store.downloads.length;
+      return (180 - (reads === 0 ? 0 : 100 + 3 * (reads - 1))) * GiB;
+    };
+
+    const result = await rowsRun(
+      store,
+      's3',
+      { streams: {} },
+      { nowMinutes: 120, stagingDisk: await disk(free) }
+    );
+    expect(result.read).toHaveLength(3);
+  });
+
   it('reads many small files while there is room for them', async () => {
     const KiB = 1024;
     const store = memoryStore('s3', files(200, KiB));

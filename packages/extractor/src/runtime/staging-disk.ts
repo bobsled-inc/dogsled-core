@@ -34,6 +34,12 @@ const STAGED_FILE_OVERHEAD_BYTES = 16 * 1024 ** 2;
 /** The least a file is taken to grow while staged, as a multiple of its size. */
 const MIN_STAGED_GROWTH = 3;
 
+/** The most a file is taken to grow while staged, as a multiple of its size. */
+const MAX_STAGED_GROWTH = 50;
+
+/** How much the run's files must hold before the disk they took sets how much files grow. */
+const MIN_GROWTH_SAMPLE_BYTES = 64 * 1024 ** 2;
+
 /** Why a file Resource left files for the next run, in the words of `maxFilesReachedMessage`. */
 export function stagingDiskStopMessage(resourceName: string, filesLeft: number): string {
   return (
@@ -46,7 +52,8 @@ export function stagingDiskStopMessage(resourceName: string, filesLeft: number):
  * The disk a staged run keeps its data on until it publishes. A file Resource that reads rows or
  * documents asks before each file whether the file fits, and leaves it and the rest for the next
  * run when it does not. Each run reads at least one file, so a backlog always moves. The loaders'
- * own disk checks, which fail the run, still catch what this estimate misses.
+ * own disk checks, which fail the run, still catch what this estimate misses: the run's first
+ * file, and a file that grows much more than the files read before it.
  *
  * The Resources of a run share the disk in the order the run reads them, so a later Resource can
  * wait while an earlier one reads a backlog. Only the run's first file skips the check: a later
@@ -55,8 +62,11 @@ export function stagingDiskStopMessage(resourceName: string, filesLeft: number):
  */
 export class StagingDisk {
   private filesRead = 0;
-  /** The size of the files read, which the free disk they took is measured against. */
-  private bytesRead = 0;
+  /** The free disk before the file being read, when it could be read. */
+  private freeBeforeFile: number | undefined;
+  /** The size of the files whose read was measured, and the disk those reads took. */
+  private sampledBytes = 0;
+  private sampledUse = 0;
 
   private constructor(
     private readonly options: StagingDiskOptions,
@@ -72,22 +82,15 @@ export class StagingDisk {
     return new StagingDisk(options, free, freeAtStart);
   }
 
-  /** Counts a file the run has read, by its listed size or else the bytes downloaded for it. */
-  fileRead(file: Pick<ListedFile, 'size'>, downloadedBytes: number): void {
-    this.filesRead += 1;
-    this.bytesRead += file.size ?? downloadedBytes;
-  }
-
-  /** Whether the run may read this file. A disk whose free space can't be read lets it. */
+  /**
+   * Whether the run may read this file. A disk whose free space can't be read lets it. Call it
+   * just before reading the file.
+   */
   async fits(file: Pick<ListedFile, 'size'>): Promise<boolean> {
-    if (this.filesRead === 0) return true;
-    let free: number;
-    try {
-      free = await this.free(this.options.folder);
-    } catch {
-      return true;
-    }
-    const next = this.stagedBytes(file, free);
+    const free = await this.readFree();
+    this.freeBeforeFile = free;
+    if (this.filesRead === 0 || free === undefined) return true;
+    const next = this.stagedBytes(file);
     const { reserveBytes, captureDestinations } = this.options;
     // A loader stages each file as the extractor sends it.
     if (captureDestinations === undefined) return free - next >= reserveBytes;
@@ -98,15 +101,37 @@ export class StagingDisk {
   }
 
   /**
-   * The disk a file is taken to need while staged: its size times three, or times what the files
-   * this run read took for each byte when that is more, as when compressed files expand.
+   * Counts a file the run has read, just after it emitted the file's records, and measures the
+   * disk the read took against its listed size, or else the bytes downloaded for it.
    */
-  private stagedBytes(file: Pick<ListedFile, 'size'>, free: number): number {
+  async fileRead(file: Pick<ListedFile, 'size'>, downloadedBytes: number): Promise<void> {
+    this.filesRead += 1;
+    const before = this.freeBeforeFile;
+    this.freeBeforeFile = undefined;
+    const after = before === undefined ? undefined : await this.readFree();
+    if (before === undefined || after === undefined) return;
+    this.sampledBytes += file.size ?? downloadedBytes;
+    this.sampledUse += Math.max(0, before - after);
+  }
+
+  private async readFree(): Promise<number | undefined> {
+    try {
+      return await this.free(this.options.folder);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The disk a file is taken to need while staged: its size times three, or times what the files
+   * this run read took for each byte when that is more, as when compressed files expand. That
+   * counts only once the files read hold enough to measure, and stops at fifty times.
+   */
+  private stagedBytes(file: Pick<ListedFile, 'size'>): number {
     if (file.size === undefined) return UNKNOWN_SIZE_STAGED_BYTES;
     const seen =
-      this.freeAtStart === undefined || this.bytesRead === 0
-        ? 0
-        : (this.freeAtStart - free) / this.bytesRead;
-    return Math.max(MIN_STAGED_GROWTH, seen) * file.size + STAGED_FILE_OVERHEAD_BYTES;
+      this.sampledBytes < MIN_GROWTH_SAMPLE_BYTES ? 0 : this.sampledUse / this.sampledBytes;
+    const growth = Math.min(MAX_STAGED_GROWTH, Math.max(MIN_STAGED_GROWTH, seen));
+    return growth * file.size + STAGED_FILE_OVERHEAD_BYTES;
   }
 }
