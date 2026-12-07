@@ -1,7 +1,8 @@
 import * as path from 'node:path';
 
 import { CommandError } from '@bobsled-inc/protocol';
-import { stagedExtractorStatePath } from './pipeline-staged.js';
+import { getDestinations } from './pipeline-run-helpers.js';
+import { stagedExtractArgs, stagedExtractorStatePath } from './pipeline-staged.js';
 import type { PipelineOptions } from './pipeline.js';
 
 /**
@@ -25,12 +26,29 @@ export function stagedStatePath(folder: string): string {
   return path.join(folder, 'extractor-state.json');
 }
 
+/**
+ * Whether a load of the run replaces a table, for every Resource, at one destination, or for one
+ * Resource. Its extractor must then load every file it selects, so it gets no disk to stop for.
+ */
+function loadReplacesTables(options: PipelineOptions): boolean {
+  const destinations = getDestinations(options);
+  const strategies = [
+    ...(destinations?.length
+      ? destinations.map((destination) => options.loadStrategy ?? destination.load_strategy)
+      : [options.loadStrategy]),
+    ...Object.values(options.resourceLoadStrategy ?? {}),
+  ];
+  return options.fullRefresh === true || strategies.includes('full_refresh');
+}
+
 export function buildPipelineExtractArgs(
   resourceNames: string[],
   options: PipelineOptions,
   embed: { configPath: string; tmpDir: string } | undefined,
   deferStateWrite: boolean,
-  extractorEnv: NodeJS.ProcessEnv
+  extractorEnv: NodeJS.ProcessEnv,
+  /** Set when the run captures the extract for several destinations: how many there are. */
+  captureDestinations?: number
 ): string[] {
   // Resource names come from Project configuration and land in argv as
   // positionals, so one must never parse as a flag: `--host-env-names-json`
@@ -69,6 +87,9 @@ export function buildPipelineExtractArgs(
       : embed && stagedStatePath(embed.tmpDir);
   if (heldState) args.push('--staged-state', heldState);
   if (heldState && options.staged) args.push('--hold-all-state');
+  if (options.staged && !loadReplacesTables(options)) {
+    args.push(...stagedExtractArgs(options.staged, captureDestinations));
+  }
   if (options.batchSize) args.push('--batch-size', String(options.batchSize));
   if (options.limit) args.push('--limit', String(options.limit));
   if (options.stateBackend) args.push('--state-backend', options.stateBackend);

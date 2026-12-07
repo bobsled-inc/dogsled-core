@@ -477,6 +477,35 @@ output:
     ).rejects.toThrow('--staged-state needs --integration.');
   });
 
+  it('holds the files a staged run leaves near its disk limit for the next run', async () => {
+    write('data/docs/b.md', 'Walk the dogs at dawn.\n');
+    const seen = (): string | undefined =>
+      (JSON.parse(fs.readFileSync(statePath(), 'utf8')) as ExtractorState).streams['files/docs']
+        ?.seen;
+    // No disk has this much free, so the run reads only the one file every run reads.
+    const reserve = String(Number.MAX_SAFE_INTEGER);
+    await extract(
+      '--advance-state',
+      '--staged-state',
+      stagedPath,
+      '--staged-disk',
+      root,
+      '--staged-disk-reserve',
+      reserve
+    );
+    await commit('--staged-state', stagedPath);
+    expect(seen()).toHaveLength(11);
+
+    fs.rmSync(stagedPath);
+    await extract('--advance-state', '--staged-state', stagedPath);
+    await commit('--staged-state', stagedPath);
+    expect(seen()).toHaveLength(22);
+
+    await expect(extract('--staged-disk-reserve', reserve)).rejects.toThrow(
+      '--staged-disk-reserve and --staged-capture-destinations need --staged-disk.'
+    );
+  });
+
   function writeApiSource(): void {
     write(
       'integrations/files.yml',

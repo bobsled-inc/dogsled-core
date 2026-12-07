@@ -886,6 +886,13 @@ and it logs a warning. A one-time full refresh of an incremental resource also s
 at the limit, so the table holds only those files until later runs add the rest.
 To read every file in one run, raise `limits.max_files_per_run` or narrow `source.path`.
 
+A staged run of a resource that reads rows or documents also stops before a file
+that would likely bring free disk below the run's reserve. It reads at least one
+file, logs a warning, and leaves the rest for the next run, as the file limit does.
+A run that replaces the table doesn't stop early: a full refresh, or a `full_refresh`
+load strategy. The first file, or a file that grows much more than the files before it,
+can still fill the disk. For more information, see [Load data](load-data.md).
+
 A run reports every file listed above the size limit. A document resource with
 `parse.on_error: fail` stops at the first one.
 

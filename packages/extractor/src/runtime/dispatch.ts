@@ -15,6 +15,7 @@ import type { ControlLogger } from './control.js';
 import { extractDocumentResource } from './document-extraction.js';
 import { ExtractorDataError, type ResourceCircuitBreaker } from './errors.js';
 import type { ResourceResult } from './run-summary.js';
+import type { StagingDisk } from './staging-disk.js';
 import type { StateStore } from './state.js';
 import { isFileStorageSource } from './file-storage-extractor.js';
 import {
@@ -78,6 +79,8 @@ export interface DispatchContext {
   circuitBreaker: ResourceCircuitBreaker;
   /** Where a copy Resource writes its per-file report, and the folder its path is relative to. */
   copyReport?: { runDir: string; stateDir: string };
+  /** A staged run's disk, which a file Resource that reads rows or documents keeps free. */
+  stagingDisk?: StagingDisk;
 }
 
 export interface DispatchResult {
@@ -124,6 +127,7 @@ export async function dispatchSourceKind(ctx: DispatchContext): Promise<Dispatch
         startedAt: ctx.startedAt,
         circuitBreaker: ctx.circuitBreaker,
         ...(ctx.copyReport ? { copyReport: ctx.copyReport } : {}),
+        ...(ctx.stagingDisk ? { stagingDisk: ctx.stagingDisk } : {}),
       });
       return {
         handled: true,
@@ -152,6 +156,7 @@ export async function dispatchSourceKind(ctx: DispatchContext): Promise<Dispatch
           fullRefresh: ctx.fullRefresh,
           limit: ctx.limit,
           startedAt: ctx.startedAt,
+          ...(ctx.stagingDisk ? { stagingDisk: ctx.stagingDisk } : {}),
         });
       } catch (error) {
         const failure = await reportFileStorageFailure({

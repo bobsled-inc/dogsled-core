@@ -17,6 +17,7 @@ import { hasExplicitForEachInputs, normalizeForEachConfig } from '../runtime/for
 import { orderResourcesForExtraction } from '../runtime/resource-order.js';
 import { resolveStateStore } from '../runtime/state-backend.js';
 import { openStagedState } from '../runtime/staged-state.js';
+import { StagingDisk } from '../runtime/staging-disk.js';
 import { isFileStorageSource } from '../runtime/file-storage-extractor.js';
 import type { StateStore } from '../runtime/state.js';
 import { isSnowflakeWarehouseSource, isWarehouseResource } from '../runtime/warehouse-extractor.js';
@@ -53,6 +54,8 @@ import {
 import {
   collectResourceVia,
   parseBatchFormat,
+  parseByteCount,
+  stagingDiskOptions,
   type ExtractCommandOptions,
   type ExtractOptions,
 } from './extract-command-options.js';
@@ -149,6 +152,11 @@ export function registerExtractCommand(program: Command): void {
     )
     .addOption(new Option('--staged-state <path>').hideHelp())
     .addOption(new Option('--hold-all-state').hideHelp())
+    .addOption(new Option('--staged-disk <folder>').hideHelp())
+    .addOption(new Option('--staged-disk-reserve <bytes>').argParser(parseByteCount).hideHelp())
+    .addOption(
+      new Option('--staged-capture-destinations <count>').argParser(parsePositiveInt).hideHelp()
+    )
     .option('--warehouse <selector>', 'Pipeline-scoped Snowflake warehouse selector')
     .option('--query-tag <tag>', 'Snowflake query tag for this execution')
     .action(async (resourceNames: string[], rawOpts: ExtractCommandOptions) => {
@@ -168,6 +176,9 @@ export function registerExtractCommand(program: Command): void {
         opts.emitModelSpecSource,
         opts.embedConfigFile
       );
+      // Read before this run stages anything.
+      const stagingDiskConfig = stagingDiskOptions(opts);
+      const stagingDisk = stagingDiskConfig && (await StagingDisk.open(stagingDiskConfig));
       let stateStore: StateStore;
       let state: ExtractorState;
       try {
@@ -520,6 +531,7 @@ export function registerExtractCommand(program: Command): void {
                 defaultSchemaBehavior: ctx.config.default_load?.defaults?.schema_behavior,
                 embedConfigFromFile,
                 resourceResults,
+                ...(stagingDisk ? { stagingDisk } : {}),
               });
             totalRecords += integrationRecords;
 

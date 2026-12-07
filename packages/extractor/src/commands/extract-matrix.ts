@@ -38,6 +38,7 @@ import type {
   ResourceSpec,
 } from '../types/index.js';
 import type { ResourceResult } from '../runtime/run-summary.js';
+import type { StagingDisk } from '../runtime/staging-disk.js';
 import { extractResource, shouldAdvanceDurableState } from './extract-resource.js';
 import { mergeResourceInputs, type ResourceInputsMap } from './resource-inputs.js';
 import { createIterationFailures, reportResourceFailure } from './resource-failure.js';
@@ -93,6 +94,8 @@ export interface ExtractResourcesWithMatricesParams {
   defaultSchemaBehavior: SchemaBehavior | undefined;
   embedConfigFromFile: EmbedConfigFile | undefined;
   resourceResults: ResourceResult[];
+  /** A staged run's disk, shared by every Resource of the run. */
+  stagingDisk?: StagingDisk;
 }
 
 export async function extractResourcesWithMatrices(
@@ -122,6 +125,7 @@ export async function extractResourcesWithMatrices(
     defaultSchemaBehavior,
     embedConfigFromFile,
     resourceResults,
+    stagingDisk,
   } = context;
   let totalRecords = 0;
   let failedResources = 0;
@@ -592,6 +596,7 @@ export async function extractResourcesWithMatrices(
         startedAt,
         circuitBreaker,
         ...(copyReport ? { copyReport } : {}),
+        ...(stagingDisk ? { stagingDisk } : {}),
       });
       if (dispatch.handled) {
         totalRecords += dispatch.recordsEmitted;

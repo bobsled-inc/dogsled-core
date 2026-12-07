@@ -71,6 +71,27 @@ export function stagedLoadArgs(staged: PipelineStagedOptions, key: string): stri
 }
 
 /**
+ * The extractor flags that let a file Resource that reads rows or documents stop taking files
+ * before its staged data would leave less than the reserve free, and leave the rest for the next
+ * run. A run with several destinations adds how many stage its capture.
+ */
+export function stagedExtractArgs(
+  staged: PipelineStagedOptions,
+  captureDestinations: number | undefined
+): string[] {
+  const reserve = staged.diskReserveBytes ?? DEFAULT_STAGED_DISK_RESERVE_BYTES;
+  return [
+    '--staged-disk',
+    staged.root,
+    '--staged-disk-reserve',
+    String(reserve),
+    ...(captureDestinations === undefined
+      ? []
+      : ['--staged-capture-destinations', String(captureDestinations)]),
+  ];
+}
+
+/**
  * Where a staged run keeps the extractor's held state until publish. With one destination the
  * extractor writes it here; with several, the run copies it here from its capture folder.
  */
