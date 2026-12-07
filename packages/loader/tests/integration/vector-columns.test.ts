@@ -526,7 +526,7 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
             stderr: new BufferingWritable(),
             vectorPlan: planned,
           })
-        ).rejects.toThrow(/acme\/embed-2.*Nothing was loaded/);
+        ).rejects.toThrow(/acme\/embed-2.*Nothing from this SCHEMA on was loaded/);
         expect(await rowCount(table(stream))).toBe(0);
       },
       300_000

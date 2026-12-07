@@ -219,7 +219,7 @@ describe('the load stage of a move', () => {
     const plan = planFor(w);
     w.state.set(COL, { comment: label(C) });
     await expect(load(w, plan, [vector(COL, A), vector(NEXT, B)])).rejects.toThrow(
-      /changed since the run read their labels: another run changed them\. Nothing was loaded/
+      /changed since the run read their labels: another run changed them\. Nothing from this SCHEMA on was loaded/
     );
     expect(w.ddl).toEqual([]);
   });
@@ -374,14 +374,21 @@ describe('the load stage of a move', () => {
     expect(w.ddl).toEqual([]);
   });
 
-  it('stops when the stream changes its load strategy between two SCHEMAs', async () => {
+  it('stops when the stream changes its load strategy between two SCHEMAs, and says that the rows sent before stay loaded', async () => {
     const w = warehouse({ [COL]: { comment: label(A) } });
     const guard = new VectorColumnGuard(planFor(w), w.store);
     guard.checkSchema('docs', [vector(COL, A), vector(NEXT, B)], keyed);
     expect(() => guard.checkSchema('docs', [vector(COL, B)], refreshed)).toThrow(
       expect.objectContaining({
         exitCode: 1,
-        message: expect.stringContaining('changed its load strategy or its key during the run'),
+        message: expect.stringMatching(
+          /changed its load strategy or its key during the run.*Rows that it sent before this SCHEMA stay loaded/
+        ),
+      })
+    );
+    expect(() => guard.checkSchema('docs', [vector(COL, B)], refreshed)).toThrow(
+      expect.objectContaining({
+        message: expect.not.stringContaining('Nothing was loaded into this table'),
       })
     );
   });
@@ -504,6 +511,28 @@ describe('a move of a keyless table', () => {
       fullRefresh: false,
     });
     expect(prepared[0]!.move!.phase).toBe('started');
+  });
+
+  it("stops when a document stream's chunks get key_properties between two SCHEMAs", () => {
+    const w = warehouse({ [COL]: { comment: label(A) } });
+    const columns = [
+      { name: 'chunk_id', type: 'string' } as SchemaColumn,
+      vector(COL, A),
+      vector(NEXT, B),
+    ];
+    const plan = planFor(w);
+    for (const entry of plan.columns) entry.stream = 'docs__chunks';
+    const chunks: VectorStreamShape = { ...keyless, stream: 'docs__chunks' };
+    const guard = new VectorColumnGuard(plan, w.store);
+    guard.checkSchema('docs', columns, chunks);
+    expect(() =>
+      guard.checkSchema('docs', columns, { ...chunks, key_properties: ['chunk_id'] })
+    ).toThrow(
+      expect.objectContaining({
+        exitCode: 1,
+        message: expect.stringContaining('changed its load strategy or its key during the run'),
+      })
+    );
   });
 });
 

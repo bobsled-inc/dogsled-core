@@ -839,7 +839,7 @@ describe('VectorColumnGuard', () => {
       raced.writeLabel.mockImplementationOnce(async () => raced.setComment(other));
       await expect(
         new VectorColumnGuard(planOf(planEntry()), raced.store).labelColumns('analytics', 'docs')
-      ).rejects.toThrow('Nothing was loaded into this table');
+      ).rejects.toThrow('Nothing from this SCHEMA on was loaded into this table');
 
       const later = storeWith(null, dialect);
       const guard = new VectorColumnGuard(planOf(planEntry()), later.store);
@@ -867,7 +867,7 @@ describe('VectorColumnGuard', () => {
     await guard.labelColumns('analytics', 'docs');
     bigquery.setComment(other);
     await expect(guard.checkBeforeLoad('analytics', 'docs')).rejects.toThrow(
-      'Nothing was loaded into this table'
+      'Nothing from this SCHEMA on was loaded into this table'
     );
     const snowflake = storeWith(null, 'snowflake');
     const sfGuard = new VectorColumnGuard(planOf(planEntry()), snowflake.store);
@@ -886,7 +886,7 @@ describe('VectorColumnGuard', () => {
     await guard.checkBeforeState('analytics', 'docs');
     setComment(other);
     await expect(guard.checkBeforeLoad('analytics', 'docs')).rejects.toThrow(
-      'Nothing was loaded into this table'
+      'Nothing from this SCHEMA on was loaded into this table'
     );
   });
 
@@ -1167,8 +1167,61 @@ describe('load run with and without a vector plan', () => {
     }).catch((thrown: unknown) => thrown);
     expect(error).toMatchObject({ exitCode: 2 });
     expect((error as Error).message).toMatch(
-      /^Failed to load stream "docs" to postgres: Vector column "body_embedding" .* so nothing was loaded into this table\.$/
+      /^Failed to load stream "docs" to postgres: Vector column "body_embedding" .* so nothing from this SCHEMA on was loaded into this table\.$/
     );
+  });
+
+  it("stops at a later SCHEMA that finds another run's label, and says that nothing from that SCHEMA on was loaded", async () => {
+    const other = formatVectorColumnLabel({ model: 'acme/embed-2', dimensions: 3 });
+    let comment: string | null = null;
+    const { dest, order } = destination((sql) => {
+      if (sql.includes('COMMENT ON COLUMN')) comment = LABEL_1;
+      return sql.startsWith('SELECT')
+        ? [{ table_name: 'docs', column_name: 'body_embedding', comment }]
+        : [];
+    });
+    dest.loadAndFinalize = async () => {
+      order.push('load');
+      // Another run labels the column with another model once this run's first rows are in.
+      comment = other;
+      return { rowsAffected: 1 };
+    };
+    const message = (value: Record<string, unknown>) => `${JSON.stringify({ _v: 1, ...value })}\n`;
+    const error: unknown = await runDatabaseLoader(config, {
+      createDatabaseDestination: () => dest,
+      input: Readable.from([
+        schemaLine('acme/embed-1'),
+        message({
+          type: 'RECORD',
+          stream: 'docs',
+          record: { body: 'a', body_embedding: [0.1, 0.2, 0.3] },
+          time_extracted: '2026-12-01T00:00:00.000Z',
+        }),
+        // Other columns, so the load reads the labels again.
+        message({
+          type: 'SCHEMA',
+          stream: 'docs',
+          schema: {
+            columns: [
+              { name: 'body', type: 'string' },
+              vectorColumn(),
+              { name: 'title', type: 'string' },
+            ],
+          },
+          key_properties: [],
+          load_strategy: 'append',
+        }),
+      ]),
+      stdout: new BufferingWritable(),
+      stderr: new BufferingWritable(),
+      vectorPlan: planOf(planEntry()),
+    }).catch((thrown: unknown) => thrown);
+    expect(order).toEqual(['initialize', 'ensureTable', 'load', 'ensureTable']);
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect((error as Error).message).toMatch(
+      /another run changed it\. Nothing from this SCHEMA on was loaded into this table; run the pipeline again\.$/
+    );
+    expect((error as Error).message).not.toContain('Nothing was loaded into this table');
   });
 
   it('reads Snowflake labels before the table changes, and again before the state save', async () => {
@@ -1315,7 +1368,9 @@ describe('load run with and without a vector plan', () => {
         vectorPlan: planOf(planEntry()),
       }
     ).catch((thrown: unknown) => thrown);
-    expect((error as Error).message).toContain('Nothing was loaded into this table');
+    expect((error as Error).message).toContain(
+      'Nothing from this SCHEMA on was loaded into this table'
+    );
     expect(order).not.toContain('deleteRows');
     expect(order).not.toContain('load');
   });

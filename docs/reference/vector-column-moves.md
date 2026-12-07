@@ -51,11 +51,11 @@ In that run, Dogsled drops the working column if there is one, replaces the colu
 of the target model's length before it loads a row, and embeds every row with the target
 model.
 
-A full refresh replaces the column before any row is embedded. Run it only after a run that
-shows the target working: a report whose `move.charactersUsed` is above 0, whose
-`move.targetNullReason` is `null`, and whose `move.targetRowsRefused` is 0. A `blocked` run
-sends nothing to the target model, so it shows nothing about it. Otherwise the column comes
-back with null vectors in every row.
+A full refresh replaces the column before it loads a row, whether or not the target model
+works. Run it only after a run that shows the target working: a report whose
+`move.charactersUsed` is above 0, whose `move.targetNullReason` is `null`, and whose
+`move.targetRowsRefused` is 0. A `blocked` run sends nothing to the target model, so it
+shows nothing about it. Otherwise the column comes back with null vectors in every row.
 
 A run with `fullRefresh: true` doesn't apply a resource's own `load_strategy`, so it
 finishes every move. Without it, a resource's own `load_strategy` decides: for example, a
@@ -89,8 +89,9 @@ move finishes only by a full refresh.
 
 Dogsled treats a column named `<column>__next` that has a Dogsled label as the working
 column of a move of `<column>`, unless the run declares a vector column of that name. If you
-stop declaring such a column while `<column>` has an instruction, the next run drops it as
-the working column of a cancelled move.
+stop declaring such a column while `<column>` has an instruction, the next run can drop it,
+or rename it to `<column>`, as a working column left over (see the end of
+[What a run does](#what-a-run-does)).
 
 ## Changes to the table
 
@@ -104,9 +105,12 @@ Every change is safe to repeat, so a run that stops between two changes is finis
 next run from the columns and labels alone.
 
 Moves aren't supported yet on a table with an ownership marker (`table_ownership_marker`, or
-`--stream-table-ownership-marker`). A run with a move for such a table, or with a working
-column of an earlier move to drop, stops with exit code 2 before it changes anything. Remove
-`move`, or load the stream without the marker.
+`--stream-table-ownership-marker`). A run with a move for such a table stops with exit code 2
+before it changes anything. So does a run without `move` that would drop or rename a working
+column left over (see the end of [What a run does](#what-a-run-does)), such as the working
+column of a move that you cancelled by removing `move`. For a move, remove `move` or load
+the stream without the marker. For a working column left over, drop it yourself, or load the
+stream once without the marker so that the run drops or renames it.
 
 One state needs your help. If a full refresh stops after it adds the column again and
 before it labels it, the column has no label and the working column is gone. The next run

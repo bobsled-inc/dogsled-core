@@ -49,7 +49,8 @@ export function guardFailure(error: unknown, stream: string, destination: string
   );
 }
 
-const AGAIN = 'Nothing was loaded into this table; run the pipeline again.';
+/** The rows of the stream's earlier SCHEMAs can already be loaded when the load stops. */
+const AGAIN = 'Nothing from this SCHEMA on was loaded into this table; run the pipeline again.';
 
 /** What the load knows of a stream from its SCHEMA, which decides how a move can run. */
 export interface VectorStreamShape {
@@ -201,7 +202,8 @@ export class VectorColumnGuard {
       if (!columns.some((column) => column.type === 'vector' && column.name === entry.column)) {
         throw new VectorColumnGuardError(
           `Vector column "${entry.column}" of table "${table}" has planned changes, but the ` +
-            "stream's SCHEMA doesn't carry it, so nothing was loaded into this table.",
+            "stream's SCHEMA doesn't carry it, so nothing from this SCHEMA on was loaded into " +
+            'this table.',
           2
         );
       }
@@ -215,7 +217,7 @@ export class VectorColumnGuard {
       if (!entry) {
         throw new VectorColumnGuardError(
           `Vector column "${column.name}" of table "${table}" has no host instruction, so ` +
-            'nothing was loaded into this table.',
+            'nothing from this SCHEMA on was loaded into this table.',
           2
         );
       }
@@ -224,7 +226,8 @@ export class VectorColumnGuard {
         throw new VectorColumnGuardError(
           `Vector column "${column.name}" of table "${table}" carries model ` +
             `"${declared ?? 'none'}" with ${column.dimension} dimensions, but its instruction ` +
-            `names "${entry.model}" with ${entry.dimensions}, so nothing was loaded into this table.`,
+            `names "${entry.model}" with ${entry.dimensions}, so nothing from this SCHEMA on was ` +
+            'loaded into this table.',
           2
         );
       }
@@ -312,7 +315,7 @@ export class VectorColumnGuard {
         if (!found) {
           throw new VectorColumnGuardError(
             `Vector column "${entry.column}" of table "${table}" is missing after its table ` +
-              'was prepared, so nothing was loaded into this table.',
+              'was prepared, so nothing from this SCHEMA on was loaded into this table.',
             1
           );
         }
@@ -401,9 +404,12 @@ export class VectorColumnGuard {
       const loadShape = vectorMoveLoadShape(entry, { ...shape, columns });
       const known = this.loadShapes.get(key);
       if (known !== undefined && known !== loadShape) {
+        // The loads of the stream's earlier SCHEMA finished before this one was checked.
         throw new VectorColumnGuardError(
           `Stream "${shape.stream}" changed its load strategy or its key during the run while ` +
-            `vector column "${entry.column}" of table "${table}" is moving. ${AGAIN}`,
+            `vector column "${entry.column}" of table "${table}" is moving. Rows that it sent ` +
+            'before this SCHEMA stay loaded, and nothing after it was loaded; run the pipeline ' +
+            'again.',
           1
         );
       }

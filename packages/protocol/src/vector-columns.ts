@@ -229,22 +229,26 @@ export function vectorMoveMode(
 }
 
 /**
- * What a moving column's load takes from its stream's SCHEMA: the mode, the load strategy, and
- * the key a working column finds rows by. Every SCHEMA of the stream in one run must give the
- * same, so the embed and load stages never switch how they move the column part-way.
+ * What a moving column's load takes from its stream's SCHEMA: the mode, the load strategy, the
+ * key a working column finds rows by, and the SCHEMA's own `key_properties`, which can change
+ * while that key doesn't, as for a document stream's chunks. Every SCHEMA of the stream in one
+ * run must give the same, so the embed and load stages never switch how they move the column
+ * part-way.
  */
 export function vectorMoveLoadShape(
   entry: VectorColumnPlanEntry,
   schema: Parameters<typeof vectorMoveMode>[1]
 ): string {
+  const keys = schema.key_properties ?? [];
   const strategy = loadStrategyForKeys(
     effectiveLoadStrategy(entry.move?.destinationStrategy ?? null, schema.load_strategy),
-    schema.key_properties ?? []
+    keys
   );
   return JSON.stringify([
     vectorMoveMode(entry, schema),
     strategy,
     vectorFillKey(schema)?.key ?? null,
+    keys,
   ]);
 }
 
