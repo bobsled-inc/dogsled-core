@@ -140,6 +140,7 @@ A response follows these rules:
 | `limits`                    | Optional. Dogsled reads it from the first response only.                                                          |
 | `limits.maxInputs`          | 1 to 100. The default is 32.                                                                                      |
 | `limits.maxInputCharacters` | 1 to 200,000 JavaScript string units (UTF-16). The default is 32,000.                                             |
+| `limits.retryBudgetSeconds` | Optional. 1 to 900: how long Dogsled keeps retrying a request. See [Failures](#failures).                         |
 | `results`                   | One entry for each input, in any order. Empty for the first request.                                              |
 | `results[].id`              | The `id` of an input. Each `id` appears once.                                                                     |
 | `results[].embedding`       | `model.dimensions` finite numbers. An entry has either `embedding` or `error`, not both.                          |
@@ -225,19 +226,41 @@ load there, so a run with refused inputs continues only with other destinations.
 
 The following table shows how Dogsled handles each kind of failure:
 
-| What happens                                                 | What Dogsled does                                                               |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| Status 408, 429, or 5xx, a timeout, or a network error       | Tries up to four times, and then fails the run.                                 |
-| Status 401 or 403                                            | Fails the run immediately, without retrying the token.                          |
-| Any other status, a redirect, or a response that isn't valid | Fails the run immediately.                                                      |
-| A different model in a later response                        | Fails the run immediately. With a requested model, writes null vectors instead. |
-| Status 409 `model_unavailable` for a requested model         | Writes null vectors for that model's columns, without retrying.                 |
-| A model other than the requested one in the first response   | Writes null vectors for that model's columns.                                   |
+| What happens                                                 | What Dogsled does                                                              |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| Status 408, 429, or 5xx, a timeout, or a network error       | Tries four times or more with `limits.retryBudgetSeconds`, then fails the run. |
+| Status 401 or 403                                            | Fails the run without retrying the token.                                      |
+| Any other status, a redirect, or a response that isn't valid | Fails the run without retrying.                                                |
+| A different model in a later response                        | Fails the run without retrying. With a requested model, writes null vectors.   |
+| Status 409 `model_unavailable` for a requested model         | Writes null vectors for that model's columns, without retrying.                |
+| A model other than the requested one in the first response   | Writes null vectors for that model's columns.                                  |
 
 Each attempt has 60 seconds, including the time to read the body. Between attempts,
 Dogsled waits with exponential backoff and jitter. It also waits at least as long as a
 `Retry-After` header in whole seconds, up to 30 seconds. When one request fails, Dogsled
-cancels the others. There is no fallback to another provider and no price list, so
+cancels the others.
+
+When the first response sets `limits.retryBudgetSeconds`, Dogsled gives each later request at
+least four attempts, and after that keeps retrying until that many seconds have passed since
+its first attempt. The wait between attempts doubles up to 30 seconds, with jitter. After the
+fourth attempt, Dogsled gives up when the next wait would end after the budget, for example
+when `Retry-After`, which Dogsled honours up to 30 seconds, asks for longer than the time
+left. An attempt that starts within the budget can still take its full 60 seconds. So a
+request can fail up to a minute after its budget, or later if its first four attempts take
+longer: four attempts can take up to five and a half minutes, as without a budget.
+
+With a budget, when one request fails, the attempts already on the way finish instead of
+being cancelled, but no request makes a further attempt. Dogsled waits up to 60 seconds for
+them, but doesn't use their vectors, because the run fails, or because a refused model's rows
+get null vectors. It starts no further request for those texts. A host that answers 429 when
+a shared rate limit is reached can set the budget to cover a burst instead of failing the run.
+
+The budget doesn't cover the first request, which asks for the limits and is tried four
+times, so don't rate-limit it: it has no inputs. Every attempt at a batch sends the same
+`Idempotency-Key`, so keep each key for at least the budget plus 60 seconds, and never less
+than six minutes.
+
+There is no fallback to another provider and no price list, so
 `cost_budget_usd` and `platform.budget` don't apply.
 
 A failed run doesn't save which files it read, so the next run
