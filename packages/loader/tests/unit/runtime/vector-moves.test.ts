@@ -574,6 +574,15 @@ describe("the working column's label", () => {
     expect(splitNextColumnLabel(text)!.watermark).toEqual({ order: '2026-12-01', key: null });
   });
 
+  it('writes only a watermark that its reader takes back, such as a key of at most 16 values', () => {
+    const key = Array.from({ length: 17 }, (_, index) => index);
+    const { text, watermark } = formatNextColumnLabel(line, { order: '2026-12-01', key });
+    expect(watermark).toBe('order_only');
+    expect(splitNextColumnLabel(text)!.watermark).toEqual({ order: '2026-12-01', key: null });
+    const none = formatNextColumnLabel(line, { order: null, key });
+    expect(none).toEqual({ text: line, watermark: 'none' });
+  });
+
   it('keeps no watermark when even the order value would not fit', () => {
     const longLine = formatVectorColumnLabel({ model: 'm'.repeat(200), dimensions: 4 });
     const { text, watermark } = formatNextColumnLabel(longLine, {

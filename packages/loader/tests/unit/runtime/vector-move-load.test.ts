@@ -387,6 +387,62 @@ describe('the load stage of a move', () => {
   });
 });
 
+describe("the SCHEMAs of a moving column's stream", () => {
+  it.each([
+    ['its key', { ...keyed, key_properties: ['title'] }],
+    ['its load strategy', { ...keyed, load_strategy: 'append' as const }],
+  ])('stops when the stream changes %s, whatever the mode', (_case, second) => {
+    const w = warehouse({ [COL]: { comment: label(A) } });
+    const guard = new VectorColumnGuard(planFor(w), w.store);
+    guard.checkSchema('docs', [vector(COL, A), vector(NEXT, B)], keyed);
+    expect(() => guard.checkSchema('docs', [vector(COL, A), vector(NEXT, B)], second)).toThrow(
+      expect.objectContaining({ exitCode: 1 })
+    );
+  });
+
+  it('takes the same SCHEMA again', () => {
+    const w = warehouse({ [COL]: { comment: label(A) } });
+    const guard = new VectorColumnGuard(planFor(w), w.store);
+    guard.checkSchema('docs', [vector(COL, A), vector(NEXT, B)], keyed);
+    expect(() => guard.checkSchema('docs', [vector(COL, A), vector(NEXT, B)], keyed)).not.toThrow();
+  });
+
+  it('refuses a SCHEMA without the moving column before any change', async () => {
+    const w = warehouse({ [COL]: { comment: label(A) }, [NEXT]: { comment: label(B) } });
+    const id = { name: 'id', type: 'integer' } as SchemaColumn;
+    await expect(load(w, planFor(w), [id], refreshed)).rejects.toMatchObject({
+      exitCode: 2,
+      message: expect.stringContaining("the stream's SCHEMA doesn't carry it"),
+    });
+    // Without its working column, in a load that keeps one.
+    await expect(load(w, planFor(w), [vector(COL, A)], keyed)).rejects.toMatchObject({
+      exitCode: 2,
+    });
+    // Without a column whose working column a clean-up drops.
+    await expect(load(w, planFor(w, { move: undefined }), [id], keyed)).rejects.toMatchObject({
+      exitCode: 2,
+      message: expect.stringContaining("the stream's SCHEMA doesn't carry it"),
+    });
+    expect(w.ddl).toEqual([]);
+  });
+
+  it('refuses a clean-up on a table with an ownership marker before any change', async () => {
+    const owned: VectorStreamShape = { ...keyed, ownershipMarker: true };
+    const w = warehouse({ [COL]: { comment: label(A) }, [NEXT]: { comment: label(B) } });
+    await expect(
+      load(w, planFor(w, { move: undefined }), [vector(COL, A)], owned)
+    ).rejects.toMatchObject({
+      exitCode: 2,
+      message: expect.stringContaining(`working column "${NEXT}" left by an earlier move`),
+    });
+    expect(w.ddl).toEqual([]);
+    // Without a planned change, the table loads as before.
+    const plain = warehouse({ [COL]: { comment: label(A) } });
+    await load(plain, planFor(plain, { move: undefined }), [vector(COL, A)], owned);
+    expect(plain.ddl).toEqual([]);
+  });
+});
+
 describe('a move of a keyless table', () => {
   const keyless: VectorStreamShape = {
     stream: 'docs',
@@ -538,6 +594,38 @@ describe('the statements of a move change', () => {
         `IF EXISTS (SELECT 1 FROM "analytics"."docs" WHERE "${COL}" IS NOT NULL) THEN ${raise}` +
         `ALTER TABLE "analytics"."docs" DROP COLUMN "${COL}"; END $dogsled_vector_label$`,
     ]);
+  });
+
+  it('checks a long comment that the read kept only part of by its length', async () => {
+    // A comment of 600 blanks and a word, which the read keeps as one blank and the word.
+    const notes = `${' '.repeat(600)}notes`;
+    const calls: string[] = [];
+    const sql: VectorColumnSql = {
+      dialect: 'postgres',
+      async query(statement) {
+        calls.push(statement);
+        return statement.startsWith('SELECT c.relname')
+          ? [
+              { table_name: 'docs', column_name: COL, comment: label(A), data_type: 'vector(3)' },
+              { table_name: 'docs', column_name: NEXT, comment: notes, data_type: 'vector(4)' },
+            ]
+          : [];
+      },
+    };
+    const store = new VectorLabelStore(sql);
+    expect((await store.readTable('analytics', 'docs'))?.get(NEXT)).toMatchObject({
+      comment: ' notes',
+      commentCut: true,
+    });
+    const w = warehouse({ [COL]: { comment: label(A) }, [NEXT]: { comment: notes } });
+    const guard = new VectorColumnGuard(planFor(w), store);
+    guard.checkSchema('docs', [vector(COL, B)], refreshed);
+    await guard.applyMoves('analytics', 'docs');
+    const drop = calls.find((statement) => statement.includes('DROP COLUMN'))!;
+    expect(drop).toContain(
+      `AND a.attname = E'${NEXT}' AND NOT a.attisdropped; ` +
+        'IF NOT coalesce(present, false) OR coalesce(char_length(existing), 0) <= 512 THEN'
+    );
   });
 
   it('renames in the same kind of transaction', async () => {

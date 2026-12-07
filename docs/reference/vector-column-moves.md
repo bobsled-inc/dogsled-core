@@ -52,15 +52,17 @@ of the target model's length before it loads a row, and embeds every row with th
 model.
 
 A full refresh replaces the column before any row is embedded. Run it only after a run that
-shows the target working: a report whose `move.targetNullReason` is `null`. Otherwise the
-column comes back with null vectors in every row.
+shows the target working: a report whose `move.charactersUsed` is above 0, whose
+`move.targetNullReason` is `null`, and whose `move.targetRowsRefused` is 0. A `blocked` run
+sends nothing to the target model, so it shows nothing about it. Otherwise the column comes
+back with null vectors in every row.
 
 A run with `fullRefresh: true` doesn't apply a resource's own `load_strategy`, so it
 finishes every move. Without it, a resource's own `load_strategy` decides: for example, a
 resource with a key and no incremental cursor whose own `load_strategy` is `merge` loads as
-a merge, and its move stays `filling` with `needsFullRefresh: true`. When `dogsled load run` is used
-directly, a stream's `--stream-load-strategy` wins over `--load-strategy full_refresh` in
-the same way.
+a merge, and its move stays `filling` with `needsFullRefresh: true`. When `dogsled load run`
+is used directly, a stream's `--stream-load-strategy` wins over `--load-strategy
+full_refresh` in the same way.
 
 If a full refresh stops part-way, run it again. An incremental run after it reports the
 move `ready`, but the rows that the full refresh didn't rewrite hold null vectors.
@@ -75,7 +77,9 @@ length, labelled with the target model. During a move:
   vector in the column, with the null reason `moving`. A row's text is sent once, with the
   target model only, within the target model's own text limit, so new rows can't be found by
   meaning until the move finishes.
-- The column keeps its rows and their vectors of the current model.
+- Rows that a load doesn't write again keep their vectors of the current model in the
+  column. A row that a load writes again, such as a changed row in a merge, gets a null
+  vector there.
 - The working column's label can carry a second line that Dogsled uses for its own
   bookkeeping. A run compares the first line with the target model's label; a second line
   must be Dogsled's own, or the comment counts as one that Dogsled didn't write.
@@ -90,11 +94,25 @@ the working column of a cancelled move.
 
 ## Changes to the table
 
-The load stage makes every change before it prepares the table, and reads the labels again
-just before each change. If another run changed them since the run read them, the load
-stops before it changes anything more, and you can run the pipeline again. A change that the
-warehouse refuses fails the run's load. Every change is safe to repeat, so a run that stops
-part-way through is finished by the next run from the columns and labels alone.
+The load stage makes every change before it prepares the table. Just before each change it
+reads the labels again and decides again from them. If they no longer give the same
+changes, for example because another run changed them, the load stops before it changes
+anything more, and you can run the pipeline again. A working column whose label names
+another Dogsled model is a working column for another target either way, so a run that
+plans to drop it still drops it. A change that the warehouse refuses fails the run's load.
+Every change is safe to repeat, so a run that stops between two changes is finished by the
+next run from the columns and labels alone.
+
+Moves aren't supported yet on a table with an ownership marker (`table_ownership_marker`, or
+`--stream-table-ownership-marker`). A run with a move for such a table, or with a working
+column of an earlier move to drop, stops with exit code 2 before it changes anything. Remove
+`move`, or load the stream without the marker.
+
+One state needs your help. If a full refresh stops after it adds the column again and
+before it labels it, the column has no label and the working column is gone. The next run
+reports `conflict` (`label_missing`) and changes nothing, because Dogsled never takes over a
+column without a label on its own. To finish, give the target as `model` with
+`adopt: true` and without `move`, and run a full refresh.
 
 On PostgreSQL, each change is one statement that waits at most five seconds for the table's
 lock, takes the lock that label writes use, reads both labels again, checks again that a
@@ -190,8 +208,10 @@ otherwise. A full refresh doesn't resolve a conflict. `reason` says why:
 | `name_too_long`        | On PostgreSQL, `<column>__next` would be longer than 63 bytes.                                      |
 
 A run also refuses a move when the embed block names another column under the working
-column's name. A stream that sends a `BATCH` message for a moving column fails the run's
-embed stage before it embeds anything.
+column's name. A stream that sends a `BATCH` message for a column whose move keeps a working
+column fails the run's embed stage before it embeds anything. The only changes such a run
+can have made add the working column or drop one for another target. In a full refresh, or
+when the move is `blocked`, a `BATCH` message embeds as for any other column.
 
 ## Reports
 
@@ -219,6 +239,9 @@ search to it, and give the target as `model` from the next run on.
 
 ## Search during a move
 
-Until the move is `ready`, search with the current model reads COL, whose new rows have
-null vectors. Treat a column as moving when your record says so, when COL is missing, or
-when a `<column>__next` column exists, and don't search a working column.
+Until the move is `ready`, search COL with the model that the run's report gives as `model`.
+That is the current model until the working column takes COL's place, and COL's new rows
+have null vectors. After a `swapped` run, COL holds the target model, and its rows that the
+move never reached have null vectors until a full refresh. Treat a column as moving when
+your record says so, when COL is missing, or when a `<column>__next` column exists, and
+don't search a working column.

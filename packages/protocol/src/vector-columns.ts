@@ -228,6 +228,26 @@ export function vectorMoveMode(
   return vectorMoveUsesNext(move) && vectorFillKey(schema) === null ? 'blocked' : 'fill';
 }
 
+/**
+ * What a moving column's load takes from its stream's SCHEMA: the mode, the load strategy, and
+ * the key a working column finds rows by. Every SCHEMA of the stream in one run must give the
+ * same, so the embed and load stages never switch how they move the column part-way.
+ */
+export function vectorMoveLoadShape(
+  entry: VectorColumnPlanEntry,
+  schema: Parameters<typeof vectorMoveMode>[1]
+): string {
+  const strategy = loadStrategyForKeys(
+    effectiveLoadStrategy(entry.move?.destinationStrategy ?? null, schema.load_strategy),
+    schema.key_properties ?? []
+  );
+  return JSON.stringify([
+    vectorMoveMode(entry, schema),
+    strategy,
+    vectorFillKey(schema)?.key ?? null,
+  ]);
+}
+
 /** Whether a move's plan adds or keeps a working column for the target model this run. */
 export function vectorMoveUsesNext(move: VectorMovePlan): boolean {
   return move.phase === 'started' || move.phase === 'filling' || move.phase === 'restarted';

@@ -6,6 +6,7 @@ import {
   parseVectorColumnLabel,
   splitNextColumnLabel,
   vectorMoveEntry,
+  vectorMoveLoadShape,
   vectorMoveMode,
   type LoadStrategy,
   type SchemaColumn,
@@ -59,6 +60,8 @@ export interface VectorStreamShape {
   destinationStrategy?: LoadStrategy | null;
   /** The table's load is a full refresh. */
   fullRefresh: boolean;
+  /** The table has an ownership marker, which the destination checks when it prepares it. */
+  ownershipMarker?: boolean;
 }
 
 /** The label in a planned column's comment; a working column's second line is its watermark. */
@@ -96,6 +99,8 @@ export class VectorColumnGuard {
   private readonly unloaded = new Set<string>();
   /** The mode of each moving column, by table and column, from the table's first SCHEMA. */
   private readonly modes = new Map<string, VectorMoveMode>();
+  /** How each moving column loads (`vectorMoveLoadShape`), from its stream's first SCHEMA. */
+  private readonly loadShapes = new Map<string, string>();
   /** Tables whose move changes this run made or decided against. */
   private readonly moved = new Set<string>();
   /** Tables whose columns this run dropped or renamed. */
@@ -187,7 +192,20 @@ export class VectorColumnGuard {
    * length it has in the warehouse. Sends nothing to the warehouse.
    */
   checkSchema(table: string, columns: readonly SchemaColumn[], shape?: VectorStreamShape): void {
+    if (shape?.ownershipMarker) this.refuseOwnedTableChanges(table);
     this.checkMoves(table, columns, shape);
+    // A move or a clean-up changes the table before it is prepared, so the SCHEMA must carry
+    // every column that the change is for.
+    for (const entry of this.entries(table)) {
+      if (!entry.move && !entry.cleanup && entry.role !== 'next') continue;
+      if (!columns.some((column) => column.type === 'vector' && column.name === entry.column)) {
+        throw new VectorColumnGuardError(
+          `Vector column "${entry.column}" of table "${table}" has planned changes, but the ` +
+            "stream's SCHEMA doesn't carry it, so nothing was loaded into this table.",
+          2
+        );
+      }
+    }
     // A SCHEMA with other columns can make the destination replace the table, which drops
     // comments, so the labels of such a table are checked again.
     this.shapes.set(table, JSON.stringify(columns.map(({ name, type }) => [name, type])));
@@ -222,6 +240,31 @@ export class VectorColumnGuard {
         else if (entry.foundLabel) setLoadDescription(column, entry.foundLabel);
       }
     }
+  }
+
+  /**
+   * Move changes run before the destination prepares the table, which is where it checks the
+   * table's ownership marker, so a table with a marker takes no planned move or clean-up.
+   */
+  private refuseOwnedTableChanges(table: string): void {
+    const entry = this.plan.columns.find(
+      (candidate) => candidate.table === table && (candidate.move || candidate.cleanup)
+    );
+    if (!entry) return;
+    const column = entry.role === 'next' ? (entry.baseColumn ?? entry.column) : entry.column;
+    const unsupported =
+      "this table has an ownership marker, and moves aren't supported yet on a table with an " +
+      'ownership marker, so nothing was loaded into this table.';
+    throw new VectorColumnGuardError(
+      entry.cleanup
+        ? `Vector column "${column}" of table "${table}" has a working column ` +
+            `"${nextColumnName(column)}" left by an earlier move, but ${unsupported} Drop the ` +
+            'working column yourself, or load the stream without a table ownership marker.'
+        : `Vector column "${column}" of table "${table}" has a planned move, but ${unsupported} ` +
+            "Remove `move` from the column's instruction, or load the stream without a table " +
+            'ownership marker.',
+      2
+    );
   }
 
   /**
@@ -355,14 +398,16 @@ export class VectorColumnGuard {
         );
       }
       const key = `${table}\u0000${entry.column}`;
-      const known = this.modes.get(key);
-      if (known !== undefined && known !== mode) {
+      const loadShape = vectorMoveLoadShape(entry, { ...shape, columns });
+      const known = this.loadShapes.get(key);
+      if (known !== undefined && known !== loadShape) {
         throw new VectorColumnGuardError(
           `Stream "${shape.stream}" changed its load strategy or its key during the run while ` +
             `vector column "${entry.column}" of table "${table}" is moving. ${AGAIN}`,
           1
         );
       }
+      this.loadShapes.set(key, loadShape);
       this.modes.set(key, mode);
     }
   }
@@ -400,10 +445,15 @@ export class VectorColumnGuard {
         // just read.
         const expect: MoveExpectation = {
           columns: [
-            { name: col?.name ?? entry.column, comment: col ? col.comment : undefined },
+            {
+              name: col?.name ?? entry.column,
+              comment: col ? col.comment : undefined,
+              ...(col?.commentCut ? { cut: true } : {}),
+            },
             {
               name: next?.name ?? nextColumnName(entry.column),
               comment: next ? next.comment : undefined,
+              ...(next?.commentCut ? { cut: true } : {}),
             },
           ],
           ...(actions[index] === 'drop_empty_column' ? { emptyColumn: col!.name } : {}),

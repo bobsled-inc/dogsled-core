@@ -38,6 +38,8 @@ export interface ExistingColumn {
   table: string;
   name: string;
   comment: string | null;
+  /** `comment` holds only part of a longer comment (`boundComment`). */
+  commentCut?: boolean;
   /** The column's vector length, when the metadata query reports it (PostgreSQL). */
   dimensions?: number | null;
 }
@@ -123,7 +125,8 @@ export class VectorMoveConflictError extends Error {
  * must hold no vector.
  */
 export interface MoveExpectation {
-  columns: ReadonlyArray<{ name: string; comment: string | null | undefined }>;
+  /** Each column's comment as read, `undefined` for no column; `cut` when it was only a part. */
+  columns: ReadonlyArray<{ name: string; comment: string | null | undefined; cut?: boolean }>;
   emptyColumn?: string;
 }
 
@@ -262,7 +265,7 @@ function postgresMoveBlock(
 ): string {
   const qualified = `${quote('postgres', schema)}.${quote('postgres', table)}`;
   const raise = `RAISE EXCEPTION '${POSTGRES_MOVE_CONFLICT}'; END IF; `;
-  const checks = expect.columns.map(({ name, comment }) => {
+  const checks = expect.columns.map(({ name, comment, cut }) => {
     const read =
       'present := false; existing := NULL; ' +
       'SELECT true, pg_catalog.col_description(a.attrelid, a.attnum) INTO present, existing ' +
@@ -277,7 +280,7 @@ function postgresMoveBlock(
       );
     }
     // A comment the run kept only the start of is someone else's text: it must still be long.
-    if (comment.length > MAX_COMMENT_CHARACTERS) {
+    if (cut === true || comment.length > MAX_COMMENT_CHARACTERS) {
       return `${read}IF ${missing} OR coalesce(char_length(existing), 0) <= ${MAX_COMMENT_CHARACTERS} THEN ${raise}`;
     }
     return `${read}IF ${missing} OR existing IS DISTINCT FROM ${literal('postgres', comment)} THEN ${raise}`;
@@ -362,6 +365,9 @@ export class VectorLabelStore {
         table,
         name,
         comment: comment === null ? null : boundComment(comment),
+        ...(comment !== null && comment.length > MAX_COMMENT_CHARACTERS + 1
+          ? { commentCut: true }
+          : {}),
         ...(dialect === 'postgres' ? { dimensions: vectorLength(type) } : {}),
       });
       found.set(key, columns);
@@ -506,6 +512,9 @@ export class VectorLabelStore {
           table,
           name: field.name,
           comment: field.description === null ? null : boundComment(field.description),
+          ...(field.description !== null && field.description.length > MAX_COMMENT_CHARACTERS + 1
+            ? { commentCut: true }
+            : {}),
         },
       ])
     );

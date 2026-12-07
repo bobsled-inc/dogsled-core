@@ -13,6 +13,7 @@ import {
   requireHostEmbeddingEnv,
   VECTOR_COLUMN_EVENT,
   vectorMoveEntry,
+  vectorMoveLoadShape,
   vectorMoveMode,
   type JsonObject,
   type LogMessage,
@@ -228,8 +229,8 @@ export async function prepareVectorStage(
       ...(moving ? { blocked: await stateFor(entry) } : {}),
     });
   }
-  /** The mode each moving column took, once its stream's SCHEMA arrived. */
-  const modes = new Map<string, VectorMoveMode>();
+  /** How each moving column loads (`vectorMoveLoadShape`), once its stream's SCHEMA arrived. */
+  const shapes = new Map<string, string>();
 
   // Only the models of columns that take vectors set the batch size. Each column cuts its own
   // texts to its own model's limit.
@@ -256,9 +257,10 @@ export async function prepareVectorStage(
       for (const [entryKey, entry] of entries) {
         if (entry.stream !== schema.stream || !entry.move) continue;
         const mode = vectorMoveMode(entry, schema);
-        const known = modes.get(entryKey);
+        const shape = vectorMoveLoadShape(entry, schema);
+        const known = shapes.get(entryKey);
         if (known !== undefined) {
-          if (known !== mode) {
+          if (known !== shape) {
             throw new CommandError(
               `Stream "${schema.stream}" changed its load strategy or its key during the run ` +
                 `while vector column "${entry.column}" is moving. Nothing more was embedded; ` +
@@ -268,7 +270,7 @@ export async function prepareVectorStage(
           }
           continue;
         }
-        modes.set(entryKey, mode);
+        shapes.set(entryKey, shape);
         if (mode === 'fill') continue;
         const alternative = alternatives.get(entryKey)?.[mode];
         if (alternative) states.set(entryKey, alternative);
@@ -326,8 +328,12 @@ export async function prepareVectorStage(
           if (!isModelRefusal(error)) throw error;
           // Every request sent counts, the refused one included.
           apiCalls += error instanceof HostEmbeddingError ? (error.requests ?? 1) : 1;
-          // The model changed or went away during the run: its rows keep null vectors.
-          for (const state of states.values()) {
+          // The model changed or went away during the run: its rows keep null vectors, also in
+          // a moving column's state that a later SCHEMA picks.
+          const alternativeStates = [...alternatives.values()].flatMap((byMode) =>
+            Object.values(byMode)
+          );
+          for (const state of [...states.values(), ...alternativeStates]) {
             if (state.model === model && state.usable) {
               state.usable = false;
               state.nullReason = 'model_unavailable';

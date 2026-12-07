@@ -729,12 +729,14 @@ export async function runDatabaseLoader(
             reconcileSchemaStreams,
             seenReconcileSchemaStreams
           );
+          // Loads already scheduled read the stream's settings when they start, so they finish
+          // under the previous schema before anything below changes or refuses those settings.
+          await drainStreamLoads(safeStream);
           // Flush any records buffered under the previous schema before updating
           const existingBuffer = buffers.get(safeStream);
           if (existingBuffer) {
             const flushedPath = await existingBuffer.flush();
             if (flushedPath) {
-              await drainStreamLoads(safeStream);
               scheduleLoad(
                 flushedPath,
                 safeStream,
@@ -770,6 +772,7 @@ export async function runDatabaseLoader(
               load_strategy: message.load_strategy,
               destinationStrategy,
               fullRefresh: loadStrategy === 'full_refresh',
+              ownershipMarker: streamTableOwnershipMarkerOverrides.has(safeStream),
             });
             await vectorGuard?.applyMoves(targetSchema, safeStream);
             await vectorGuard?.checkBeforeTableChange(targetSchema, safeStream, ensureOptions);

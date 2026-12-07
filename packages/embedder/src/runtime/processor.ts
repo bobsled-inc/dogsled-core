@@ -495,19 +495,16 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
           noteTruncation(message.stream, field.field, truncation);
         }
         const next = vectorColumns?.next(message.stream, outputName);
-        if (text === null) {
-          additions[outputName] = null;
-          if (next) additions[next.entry.column] = null;
-          continue;
-        }
         if (next) {
           // A moving column's text goes to its working column, with the target model, cut to
-          // that model's own limit.
+          // that model's own limit, whatever the current model's limit leaves of it.
           const target = prepareEmbeddingText(message.record[field.field], next.hostText);
           if (target.truncation && countsTruncationNow(next, target.text)) {
             noteTruncation(message.stream, field.field, target.truncation);
           }
-          if (target.text !== null) {
+          if (target.text === null) {
+            additions[next.entry.column] = null;
+          } else {
             requests.push({
               outputName: next.entry.column,
               text: target.text,
@@ -516,6 +513,10 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
                 : {}),
             });
           }
+        }
+        if (text === null) {
+          additions[outputName] = null;
+          continue;
         }
         if (column && !column.usable) {
           // A column whose model is not used this run gets no vector of another model.

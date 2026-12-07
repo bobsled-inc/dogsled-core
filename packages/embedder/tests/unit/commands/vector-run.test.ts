@@ -797,6 +797,98 @@ describe('a moving vector column in the embed stage', () => {
     expect(String(error)).toContain('changed its load strategy or its key during the run');
   });
 
+  it.each([
+    ['its key', { ...schema, key_properties: ['title'] }],
+    ['its load strategy', { ...schema, load_strategy: 'merge' }],
+  ])('stops when the stream changes %s between two SCHEMAs', async (_case, second) => {
+    const { error } = await run([schema, record(1, 'hello'), second], movePlan());
+    expect(error).toMatchObject({ exitCode: 1 });
+  });
+
+  it('takes the same SCHEMA again', async () => {
+    const { error } = await run(
+      [schema, record(1, 'hello'), schema, record(2, 'again')],
+      movePlan()
+    );
+    expect(error).toBeUndefined();
+  });
+
+  it("sends a working column's text to the target model even when the current model's limit leaves none", async () => {
+    // The current model keeps 1 character, a blank; the target keeps all of it.
+    const host = fakeHost(undefined, (model) => ({
+      maxInputs: 1,
+      maxInputCharacters: model === 'acme/embed-1' ? 1 : 100,
+    }));
+    const { output, error } = await run([schema, record(1, ' hello')], movePlan(), { host });
+    expect(error).toBeUndefined();
+    expect(host.requests.filter((r) => r.inputs.length > 0)).toEqual([
+      { inputs: [{ id: '0', text: ' hello' }], purpose: 'document', model: 'acme/embed-2' },
+    ]);
+    expect(rows(output)[0]).toMatchObject({
+      body_embedding: null,
+      body_embedding__next: [6, 6, 6],
+    });
+  });
+
+  it("sends no more texts to a model that the host refused, also for a column's full refresh", async () => {
+    // The host takes the target model's handshake, then refuses its texts.
+    const host: ReturnType<typeof fakeHost> = fakeHost(
+      (model, call) => model !== 'acme/embed-2' || host.requests[call - 1]!.inputs.length === 0
+    );
+    const notes = { ...schema, stream: 'notes' };
+    const plan = planOf(
+      entry('body_embedding', {
+        stream: 'notes',
+        table: 'notes',
+        model: 'acme/embed-2',
+        dimensions: 3,
+      }),
+      ...movePlan('filling').columns
+    );
+    const { error } = await run(
+      [
+        notes,
+        { ...record(1, 'first'), stream: 'notes' },
+        // This SCHEMA sends the notes text first, which the host refuses.
+        { ...schema, load_strategy: 'full_refresh' },
+        record(2, 'second'),
+      ],
+      plan,
+      { host, config: { streams: { notes: [{ field: 'body' }], docs: [{ field: 'body' }] } } }
+    );
+    expect(error).toBeUndefined();
+    expect(
+      host.requests.filter((r) => r.inputs.length > 0 && r.model === 'acme/embed-2')
+    ).toHaveLength(1);
+  });
+
+  it('embeds a BATCH message in a full refresh, where the column takes the target model', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'vector-embed-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'docs-0.jsonl');
+    writeFileSync(file, `${JSON.stringify({ id: 1, body: 'hello' })}\n`);
+    const { output, error } = await run(
+      [
+        { ...schema, load_strategy: 'full_refresh' },
+        {
+          _v: 1,
+          type: 'BATCH',
+          stream: 'docs',
+          encoding: { format: 'jsonl' },
+          manifest: [pathToFileURL(file).href],
+        },
+      ],
+      movePlan('filling'),
+      { env: { ...ENV, DOGSLED_EMBEDDER_TMP_DIR: dir } }
+    );
+    expect(error).toBeUndefined();
+    const batch = output.find((message) => message['type'] === 'BATCH')!;
+    const [written] = batch['manifest'] as string[];
+    expect(lines(readFileSync(new URL(written!), 'utf8'))).toEqual([
+      { id: 1, body: 'hello', body_embedding: [5, 5, 5] },
+    ]);
+  });
+
   it("cuts the working column's texts to the target model's own limit", async () => {
     // The current model cuts at 5 characters, the target at 100.
     const wide = fakeHost(undefined, (model) => ({

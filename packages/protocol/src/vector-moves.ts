@@ -185,8 +185,13 @@ export function formatNextColumnLabel(
 ): { text: string; watermark: 'full' | 'order_only' | 'none' } {
   if (watermark === null) return { text: label, watermark: 'none' };
   const fits = (value: FillWatermark): string | undefined => {
-    const text = `${label}\n${WATERMARK_PREFIX}${asciiJson({ order: value.order, key: value.key })}`;
-    return text.length <= MAX_VECTOR_LABEL_CHARACTERS ? text : undefined;
+    // Only a watermark that the label's reader accepts back, such as a key of at most 16 values.
+    const parsed = FillWatermarkSchema.safeParse({ order: value.order, key: value.key });
+    if (!parsed.success) return undefined;
+    const text = `${label}\n${WATERMARK_PREFIX}${asciiJson(parsed.data)}`;
+    return text.length <= MAX_VECTOR_LABEL_CHARACTERS && splitNextColumnLabel(text) !== null
+      ? text
+      : undefined;
   };
   const full = fits(watermark);
   if (full !== undefined) return { text: full, watermark: 'full' };
