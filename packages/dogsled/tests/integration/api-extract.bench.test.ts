@@ -442,6 +442,7 @@ function report(name: string, s: Scenario, m: Measured) {
     headroomMs: round(m.wallMs - overlappedMs),
     summary: {
       extract_ms: streams['items']?.['extract_ms'],
+      output_wait_ms: streams['items']?.['output_wait_ms'] ?? 0,
       load_ms: streams['items']?.['load_ms'],
       api_calls: streams['items']?.['api_calls'],
     },
@@ -484,14 +485,15 @@ describe.skipIf(!enabled)('API extraction throughput benchmark', () => {
         `${r.serverMs} | ${r.outsideHttpMs} (${Math.round(r.outsideHttpShare * 100)}%) | ` +
         `${r.startupMs} / ${r.gapsMs - r.stallMs} / ${r.stallMs} / ${r.tailMs} | ` +
         `${r.overlappedMs} | ` +
-        `${r.summary.extract_ms} | ${r.summary.load_ms} | ${r.summary.api_calls} | ` +
+        `${r.summary.extract_ms} | ${r.summary.output_wait_ms} | ${r.summary.load_ms} | ` +
+        `${r.summary.api_calls} | ` +
         `${r.cpuMs['extract'] ?? '-'} / ${r.cpuMs['load'] ?? '-'} | ` +
         `${r.pagesPerSec} | ${r.rowsPerSec} | ${r.mbPerSec} |`
     );
     process.stdout.write(
       [
-        '| Scenario | Pages | Rows | MB | Wall ms | Server ms | Outside HTTP ms | Startup / steady / stalls / tail ms | Overlapped ms | extract_ms | load_ms | api_calls | CPU extract / load ms | Pages/s | Rows/s | MB/s |',
-        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+        '| Scenario | Pages | Rows | MB | Wall ms | Server ms | Outside HTTP ms | Startup / steady / stalls / tail ms | Overlapped ms | extract_ms | output_wait_ms | load_ms | api_calls | CPU extract / load ms | Pages/s | Rows/s | MB/s |',
+        '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
         ...rows,
         '',
       ].join('\n')

@@ -12,6 +12,7 @@ import type { DuckDbWriter } from '../runtime/duckdb-writer.js';
 import { getFormatDef } from '../runtime/formats.js';
 import { readProtocol } from '../runtime/protocol-reader.js';
 import { RecordBuffer } from '../runtime/record-buffer.js';
+import { StreamWriteTime } from '../runtime/stream-write-time.js';
 import { type FileDestConfig } from '../schemas/config.js';
 import {
   CommandError,
@@ -172,6 +173,17 @@ export async function runFileLoader(
   let statesForwarded = 0;
   const flushCounts = new Map<string, number>();
   let totalFlushBytes = 0;
+  const writeTime = new StreamWriteTime();
+  /** The stream each sanitized name came from, as the extractor's METRIC names it. */
+  const sourceStreams = new Map<string, string>();
+  /**
+   * `dogsled pipeline` adds `loadMs` to the stream's load time, as it does for a table: the time
+   * the stream had a file in flight since the last such line, so files that overlap count once.
+   */
+  const loadFields = (stream: string) => ({
+    stream: sourceStreams.get(stream) ?? stream,
+    loadMs: writeTime.take(stream),
+  });
 
   const getOrCreateBuffer = (stream: string): RecordBuffer => {
     let buffer = buffers.get(stream);
@@ -207,6 +219,7 @@ export async function runFileLoader(
     let publishSourcePath = sourcePath;
     let removeTempOutput = false;
     let convertMs = 0;
+    const endWrite = writeTime.start(stream);
 
     try {
       if (!cleanupSource && canDirectlyPublishSource(rawConfig.format, sourceEncoding)) {
@@ -244,6 +257,7 @@ export async function runFileLoader(
         totalFlushBytes += bytes;
         logger.metric('flush_bytes', bytes, { stream });
         logger.metric('conversion_ms', Math.round(convertMs), { stream });
+        logger.info(`${stream}: staged ${destinationPath}`, loadFields(stream));
         return;
       }
 
@@ -262,8 +276,9 @@ export async function runFileLoader(
       }
       logger.metric('conversion_ms', Math.round(convertMs), { stream });
       logger.metric('publish_ms', Math.round(publishMs), { stream });
-      logger.info(`${stream}: wrote ${uri}`);
+      logger.info(`${stream}: wrote ${uri}`, loadFields(stream));
     } finally {
+      endWrite();
       if (cleanupSource) {
         await fs.rm(sourcePath, { force: true });
       }
@@ -364,15 +379,18 @@ export async function runFileLoader(
         `its temp file is not a file with one link and the size the message states (${message.size} bytes)`
       );
     }
+    const endWrite = writeTime.start(stream);
     const publishStart = performance.now();
     let storedChecksum: string | undefined;
-    const uri = await destination.publish(sourcePath, destinationPath, {
-      copy: true,
-      metadata: copyMetadata(message, stream),
-      onStoredChecksum: (checksum) => {
-        storedChecksum = checksum;
-      },
-    });
+    const uri = await destination
+      .publish(sourcePath, destinationPath, {
+        copy: true,
+        metadata: copyMetadata(message, stream),
+        onStoredChecksum: (checksum) => {
+          storedChecksum = checksum;
+        },
+      })
+      .finally(endWrite);
     const publishMs = performance.now() - publishStart;
     // The sender counts a deleted temp file as written, so delete it only after the write.
     await fs.rm(sourcePath, { force: true });
@@ -391,6 +409,7 @@ export async function runFileLoader(
             stream: message.stream,
             relative_key: message.relative_key,
             destination_checksum: storedChecksum ?? null,
+            loadMs: writeTime.take(stream),
           }
         : undefined
     );
@@ -460,11 +479,13 @@ export async function runFileLoader(
           const existingBuffer = buffers.get(safeStream);
           if (existingBuffer) await writeBuffer(existingBuffer, safeStream);
           schemas.set(safeStream, message.schema);
+          sourceStreams.set(safeStream, message.stream);
           break;
         }
         case 'BATCH': {
           await finishWrite();
           const safeStream = sanitizeStreamName(message.stream);
+          sourceStreams.set(safeStream, message.stream);
           for (const uri of message.manifest) {
             await convertAndPublish(fileUriToPath(uri), safeStream, false, message.encoding);
           }

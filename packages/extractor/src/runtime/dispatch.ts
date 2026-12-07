@@ -216,6 +216,7 @@ export async function dispatchSourceKind(ctx: DispatchContext): Promise<Dispatch
         records_emitted: whResult.recordCount,
         api_calls: 0,
         duration_ms: whDuration,
+        ...ctx.emitter.takeOutputWait(ctx.resource.name, whDuration),
       });
       await ctx.logger.info(
         `Completed: ${ctx.integrationName}/${ctx.resource.name} (${whResult.recordCount} records)`

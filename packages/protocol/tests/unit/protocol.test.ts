@@ -503,3 +503,20 @@ describe('MetricMessage embedding fields', () => {
     expect(message.metrics.records_emitted).toBe(10);
   });
 });
+
+describe('MetricMessage output_wait_ms', () => {
+  it('keeps output_wait_ms and drops metric keys that this version does not know', () => {
+    const message = parseStderrMessage({
+      _v: 1,
+      type: 'METRIC',
+      stream: 'issues',
+      time: '2026-12-04T00:00:00Z',
+      metrics: { records_emitted: 3, duration_ms: 1000, output_wait_ms: 600, from_later: 'x' },
+    });
+
+    expect(message).toMatchObject({
+      metrics: { records_emitted: 3, duration_ms: 1000, output_wait_ms: 600 },
+    });
+    expect(message.type === 'METRIC' && 'from_later' in message.metrics).toBe(false);
+  });
+});
