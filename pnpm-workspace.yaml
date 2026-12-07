@@ -14,7 +14,7 @@ catalog:
   '@types/pg': 8.23.1
   ai: 6.0.336
   ajv: 8.20.0
-  cron-parser: 5.10.6
+  cron-parser: 5.10.7
   google-auth-library: 9.15.1
   highlight.js: 11.12.0
   js-tiktoken: 1.0.21
@@ -27,7 +27,7 @@ catalog:
   playwright: 1.65.1
   react-test-renderer: ^19.3.1
   undici: 8.13.1
-  unpdf: 2.2.2
+  unpdf: 2.2.3
   vite-tsconfig-paths: 6.1.1
   vitest: 4.1.12
 
@@ -105,7 +105,7 @@ allowBuilds:
 
 catalogs:
   app-packages:
-    compromise: 14.20.0
+    compromise: 14.21.0
     jsonpath-plus: 10.4.0
     yaml: 2.9.1
   aws-sdk:

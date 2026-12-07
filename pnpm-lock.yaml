@@ -29,8 +29,8 @@ catalogs:
       version: 3.6.0
   app-packages:
     compromise:
-      specifier: 14.20.0
-      version: 14.20.0
+      specifier: 14.21.0
+      version: 14.21.0
     jsonpath-plus:
       specifier: 10.4.0
       version: 10.4.0
@@ -80,8 +80,8 @@ catalogs:
       specifier: 8.20.0
       version: 8.20.0
     cron-parser:
-      specifier: 5.10.6
-      version: 5.10.6
+      specifier: 5.10.7
+      version: 5.10.7
     google-auth-library:
       specifier: 9.15.1
       version: 9.15.1
@@ -119,8 +119,8 @@ catalogs:
       specifier: 8.13.1
       version: 8.13.1
     unpdf:
-      specifier: 2.2.2
-      version: 2.2.2
+      specifier: 2.2.3
+      version: 2.2.3
     vite-tsconfig-paths:
       specifier: 6.1.1
       version: 6.1.1
@@ -321,7 +321,7 @@ importers:
         version: 8.3.1
       cron-parser:
         specifier: 'catalog:'
-        version: 5.10.6
+        version: 5.10.7
       highlight.js:
         specifier: 'catalog:'
         version: 11.12.0
@@ -584,7 +584,7 @@ importers:
         version: 6.0.2
       unpdf:
         specifier: 'catalog:'
-        version: 2.2.2
+        version: 2.2.3
       vitest:
         specifier: catalog:testing
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@25.9.12)(@vitest/coverage-v8@4.1.12)(jsdom@26.1.0)(vite@7.3.7(@types/node@25.9.12)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)(yaml@2.9.1))
@@ -793,7 +793,7 @@ importers:
         version: 14.0.3
       compromise:
         specifier: catalog:app-packages
-        version: 14.20.0
+        version: 14.21.0
       yaml:
         specifier: catalog:app-packages
         version: 2.9.1
@@ -3983,8 +3983,8 @@ packages:
     resolution: {integrity: sha512-KRs7WVDKg86PWiuAqhDrAQnTXZKraVcCc6vFdL14qrZ/DcWwuRo7VoiYXalXO7S5GKpqYiVEwCbgFDfxNHKJBQ==}
     engines: {node: ^12.20.0 || >=14}
 
-  compromise@14.20.0:
-    resolution: {integrity: sha512-XFtjCI4hs8jde5uY/3KqlKQ12dt4h1mAYVPnss0o91ia0971VdluY4ZN9GlxbV9zI8DW2YP+NzGqpnsFFidenA==}
+  compromise@14.21.0:
+    resolution: {integrity: sha512-b33R1jm4wbJ2I/PmhrMmQkmYs9T5pcQ/KwbwPHt63Q4FN4n7F+otgarsHV9NSV0ijuaw0RHHg/MyK+E4sFpSzg==}
     engines: {node: '>=18'}
     hasBin: true
 
@@ -4032,8 +4032,8 @@ packages:
     resolution: {integrity: sha512-9IkYqtX3YHPCzoVg1Py+o9057a3i0fp7S530UWokCSaFVTc7CwXPRiOjRjBQQ18ZCNafx78YfnG+HALxtVmOGA==}
     engines: {node: '>=10.0.0'}
 
-  cron-parser@5.10.6:
-    resolution: {integrity: sha512-kpoxgQyveO1l29nw+FWdvmotyV7eOSzGHQpxiXOEZIDOjqO1iR6kfgJ0PVHTuV26uBemKq3ppzma7dHFAG7viw==}
+  cron-parser@5.10.7:
+    resolution: {integrity: sha512-ST6Y7vq40qyah/5sGTKpj2DpABiRL9khy8xC+amICUXbwAWXzzzWs11wxyV/hG+SVQHMLyUKRxBZpqElsJo8+Q==}
     engines: {node: '>=18'}
 
   cross-spawn@7.1.2:
@@ -6365,9 +6365,8 @@ packages:
     resolution: {integrity: sha512-wH590V9VNgYH9g3lH9wWjTrUoKsjLF6sGLjhR4sH1LWpLmCOH0Zf7PukhDA8BiS7KHe4oPNkcTHqYkj7SOGUOw==}
     engines: {node: '>=20'}
 
-  unpdf@2.2.2:
-    resolution: {integrity: sha512-oYnk0gwtIFVtkDbrll9SOEpXT4yCpCVkqQ/pxgxm9oNZ0GwpkEtRsrJZdyAvXHjaerrQTDFMaGWKWG+CKnb4cw==}
-    engines: {node: '>=24'}
+  unpdf@2.2.3:
+    resolution: {integrity: sha512-fDdQW4Wh+fYow4W0/Cid+Hh4ql1hw3RxhpwXCVHrDzwOpcptqww5QejjssClz7l/srO1S8ObdYswXQbtg+bjbg==}
     peerDependencies:
       '@napi-rs/canvas': ^0.1.69 || ^1.0.0
       pdfjs-dist: '*'
@@ -9582,7 +9581,7 @@ snapshots:
 
   commander@9.5.0: {}
 
-  compromise@14.20.0:
+  compromise@14.21.0:
     dependencies:
       efrt: 2.9.0
       suffix-thumb: 6.1.0
@@ -9622,7 +9621,7 @@ snapshots:
       nan: 2.29.0
     optional: true
 
-  cron-parser@5.10.6:
+  cron-parser@5.10.7:
     dependencies:
       luxon: 3.7.2
 
@@ -12207,7 +12206,7 @@ snapshots:
 
   unicorn-magic@0.4.0: {}
 
-  unpdf@2.2.2: {}
+  unpdf@2.2.3: {}
 
   unpipe@1.0.0: {}
 

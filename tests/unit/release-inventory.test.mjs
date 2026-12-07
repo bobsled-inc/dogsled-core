@@ -49,11 +49,11 @@ describe('published inventory', () => {
       licenses: [{ expression: 'Apache-2.0' }],
       properties: [
         { name: 'dogsled:inlined', value: 'true' },
-        { name: 'dogsled:vendored-in', value: 'pkg:npm/unpdf@2.2.2' },
+        { name: 'dogsled:vendored-in', value: 'pkg:npm/unpdf@2.2.3' },
       ],
     });
     expect(sbom.dependencies).toContainEqual({
-      ref: 'pkg:npm/unpdf@2.2.2',
+      ref: 'pkg:npm/unpdf@2.2.3',
       dependsOn: ['pkg:npm/pdfjs-dist@6.5.438'],
     });
     expect(sbom.components.find((component) => component.name === 'commander')).toMatchObject({
