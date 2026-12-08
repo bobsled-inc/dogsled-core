@@ -20,7 +20,7 @@ import {
 } from './sql-publication-dialect.js';
 import {
   AgenticRunKeySchema,
-  AgenticRunSnapshotSchema,
+  agenticCheckpointSchemasFor,
   AgenticStateError,
   digestAgenticState,
   transitionAgenticCheckpoint,
@@ -95,9 +95,10 @@ export function createWarehouseCheckpointStore(
   return {
     cursors: createWarehouseAgenticCursorStore(integration, options, knownDatasets),
     limits,
-    async acquire(rawKey) {
+    async acquire(rawKey, validation) {
       throwIfCancelled(options.signal);
       const key = AgenticRunKeySchema.parse(rawKey);
+      const schema = agenticCheckpointSchemasFor(validation).snapshot;
       const hash = digestAgenticState(key).slice(0, 48);
       const control = `${namespace}.${q(`__dogsled_cp_${hash}_c`)}`;
       const payloads = `${namespace}.${q(`__dogsled_cp_${hash}_p`)}`;
@@ -262,7 +263,7 @@ export function createWarehouseCheckpointStore(
           }
           let snapshot: AgenticRunSnapshot;
           try {
-            snapshot = AgenticRunSnapshotSchema.parse(JSON.parse(text));
+            snapshot = schema.parse(JSON.parse(text));
           } catch {
             throw new AgenticStateError('corrupt');
           }
@@ -289,7 +290,7 @@ export function createWarehouseCheckpointStore(
           validated = false
         ) => {
           guard();
-          const value = validated ? snapshot : AgenticRunSnapshotSchema.parse(snapshot);
+          const value = validated ? snapshot : schema.parse(snapshot);
           if (digestAgenticState(value.key) !== digestAgenticState(key)) {
             throw new AgenticStateError('conflict');
           }
@@ -373,8 +374,8 @@ export function createWarehouseCheckpointStore(
               if (!previous) throw new AgenticStateError('missing');
               // Transition a copy of the validated state, then validate only the result.
               const next: AgenticRunSnapshot = JSON.parse(previous.json);
-              if (!transitionAgenticCheckpoint(next, command, Date.now())) return next;
-              return save(AgenticRunSnapshotSchema.parse(next), previous, true);
+              if (!transitionAgenticCheckpoint(next, command, Date.now(), validation)) return next;
+              return save(schema.parse(next), previous, true);
             }),
           release: () =>
             serial(async () => {

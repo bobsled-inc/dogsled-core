@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 /**
  * The store used when a host supplies none and no checkpoint_store is configured. New runs
  * use a DuckDB file each when the optional driver is available, and otherwise the file store.
@@ -143,7 +144,8 @@ async function openRunFile(
   project: string,
   key: AgenticRunKey,
   { directory: stateDirectory, ownership }: LocalAgenticOwnership,
-  options: DefaultAgenticStateOptions
+  options: DefaultAgenticStateOptions,
+  validation?: AgentAssignmentValidationOptions
 ): Promise<AgenticStateSession> {
   const retentionMs = options.retentionMs ?? AGENTIC_ROW_RETENTION_MS;
   const directory = ensureRunDirectory(project);
@@ -156,11 +158,16 @@ async function openRunFile(
   try {
     // No signal after this point. A stopping run still saves answers it has paid for, and a
     // local commit takes about a millisecond, so there is nothing to cancel.
-    session = await openAgenticRowSession(duckDbHeldBackend(file), key, {
-      ownership: { mode: 'exclusive', assert: ownership.assert },
-      limits: duckDbRowDialect.limits,
-      retentionMs,
-    });
+    session = await openAgenticRowSession(
+      duckDbHeldBackend(file),
+      key,
+      {
+        ownership: { mode: 'exclusive', assert: ownership.assert },
+        limits: duckDbRowDialect.limits,
+        retentionMs,
+      },
+      validation
+    );
   } catch (error) {
     if (error instanceof AgenticStateError) throw error;
     throw new AgenticStateError(
@@ -251,7 +258,7 @@ export function createDefaultAgenticStateStore(
       commit: async (key, signature, runId, values) =>
         (await resolveCursors()).commit(key, signature, runId, values),
     },
-    async acquire(rawKey) {
+    async acquire(rawKey, validation) {
       throwIfCancelled(signal);
       const key = AgenticRunKeySchema.parse(rawKey);
       const available = await isDuckDbAvailable();
@@ -271,9 +278,9 @@ export function createDefaultAgenticStateStore(
         }
         if (!inFileStore && fs.existsSync(file) && !available) throw duckDbRequired(key);
         if (inFileStore || !available) {
-          return await localAgenticStateStore(project, held).acquire(key);
+          return await localAgenticStateStore(project, held).acquire(key, validation);
         }
-        return await openRunFile(project, key, held, options);
+        return await openRunFile(project, key, held, options, validation);
       } catch (error) {
         held.ownership.release();
         throw error;

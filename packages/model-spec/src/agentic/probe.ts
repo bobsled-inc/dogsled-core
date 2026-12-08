@@ -46,6 +46,8 @@ export interface ExperimentalAgenticProbe {
    * declared when the run resolves profiles. Defaults to `false`.
    */
   hostManagedModelAuth?: boolean;
+  /** Enable classification with Nova Micro when the host executor supports it. */
+  allowNovaMicroClassification?: boolean;
   tokensPerAssignment?: number;
   /** Maximum active assignments in this process. Defaults to 1; range 1–64. */
   concurrency?: number;

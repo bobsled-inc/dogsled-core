@@ -1,5 +1,5 @@
 import {
-  AgentAssignmentSchema,
+  agentAssignmentSchemaFor,
   AgenticProfileSchema,
   resolveAgenticModel,
 } from '@bobsled-inc/model-spec/agentic';
@@ -136,7 +136,7 @@ describe('host-managed model auth', () => {
   function jevRequest(host: ReturnType<typeof createAgenticHost>) {
     const resolved = resolveAgenticModel(definition, { ...host, inputs });
     const step = resolved.steps[0]!;
-    const assignment = AgentAssignmentSchema.parse({
+    const assignment = agentAssignmentSchemaFor(host).parse({
       contract_version: 2,
       model_name: 'pair_matches',
       run_id: 'r',
@@ -190,6 +190,29 @@ describe('host-managed model auth', () => {
     expect(host.hostManagedModelAuth).toBe(true);
     expect(host.platform.models!.review).toEqual(connection);
     expect(connection).not.toHaveProperty('auth_env_vars');
+  });
+
+  it('makes Nova Micro classification available only to an opted-in host', async () => {
+    const candidate = {
+      ...options,
+      hostManagedModelAuth: true,
+      platform: {
+        models: { review: { ...connection, provider: 'ai-gateway', model: 'amazon/nova-micro' } },
+      },
+    };
+    expect(() => jevRequest(createAgenticHost(candidate))).toThrow(
+      'classification requires a TypeSafe profile'
+    );
+
+    const host = createAgenticHost({ ...candidate, allowNovaMicroClassification: true });
+    const { request } = jevRequest(host);
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const resolve = vi.fn(async () => 'host-canary');
+    await expect(
+      createJevExecutor({ fetch, secretResolver: { resolve } })(request)
+    ).rejects.toThrow('TypeSafe classification profile mismatch');
+    expect(resolve).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('keeps the built-in executor on the explicit resolver and fails closed on a missing key', async () => {

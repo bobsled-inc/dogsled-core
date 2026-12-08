@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import { attemptsAreConsistent, preparationRevisionOf, workMatchesRun } from './checkpoint-work.js';
 import { measureCheckpoint, type CheckpointMeasure } from './checkpoint-json.js';
 import { isExactJson } from './json-equal.js';
@@ -13,6 +14,7 @@ import {
   AgenticRunSnapshotSchema,
   AgenticTokensSchema,
   AgenticWorkProgressSchema,
+  agenticCheckpointSchemasFor,
   applyParsedCommand,
   isOverchargedAttempt,
   transitionAgenticCheckpoint,
@@ -32,6 +34,7 @@ type Work = AgenticRunSnapshot['work'][number];
  */
 interface VerifiedFacts extends CheckpointMeasure {
   jsonBytes: number;
+  novaMicroOptIn: boolean;
   overcharged: boolean;
   /** The newest saved time the schema compares with the clock. */
   latestTime: number;
@@ -56,10 +59,17 @@ function deepFreeze(value: unknown): void {
 }
 
 /** A state with a time ahead of the clock fails the schema, so it stops being verified too. */
-export function isVerifiedCheckpoint(value: unknown): value is AgenticRunSnapshot {
+export function isVerifiedCheckpoint(
+  value: unknown,
+  validation?: AgentAssignmentValidationOptions
+): value is AgenticRunSnapshot {
   if (typeof value !== 'object' || value === null) return false;
   const facts = verified.get(value);
-  return facts !== undefined && facts.latestTime <= Date.now();
+  return (
+    facts !== undefined &&
+    facts.novaMicroOptIn === (validation?.allowNovaMicroClassification === true) &&
+    facts.latestTime <= Date.now()
+  );
 }
 
 /** The snapshot's size as JSON. A verified snapshot already knows it, so nothing is read. */
@@ -132,8 +142,11 @@ type SnapshotParse = ReturnType<typeof AgenticRunSnapshotSchema.safeParse>;
  * reader of it sees, such as one with a hidden toJSON, cannot be vouched for. It gets the schema's
  * verdict on the value itself and stays unverified, so the complete path keeps handling it.
  */
-export function safeParseVerifiedCheckpoint(value: unknown): SnapshotParse {
-  return verify(value) as SnapshotParse;
+export function safeParseVerifiedCheckpoint(
+  value: unknown,
+  validation?: AgentAssignmentValidationOptions
+): SnapshotParse {
+  return verify(value, undefined, validation) as SnapshotParse;
 }
 
 /**
@@ -144,27 +157,33 @@ export function safeParseVerifiedCheckpoint(value: unknown): SnapshotParse {
  */
 export function parseVerifiedCheckpointWithin(
   value: unknown,
-  limits: AgenticStoreLimits
+  limits: AgenticStoreLimits,
+  validation?: AgentAssignmentValidationOptions
 ): AgenticRunSnapshot {
-  const parsed = verify(value, limits);
+  const parsed = verify(value, limits, validation);
   if (parsed === 'too_large') throw new AgenticStateError('corrupt');
   if (!parsed.success) throw parsed.error;
   if (agenticCheckpointLimitError(parsed.data, limits)) throw new AgenticStateError('corrupt');
   return parsed.data;
 }
 
-function verify(value: unknown, limits?: AgenticStoreLimits): SnapshotParse | 'too_large' {
-  if (isVerifiedCheckpoint(value)) return { success: true, data: value };
+function verify(
+  value: unknown,
+  limits?: AgenticStoreLimits,
+  validation?: AgentAssignmentValidationOptions
+): SnapshotParse | 'too_large' {
+  if (isVerifiedCheckpoint(value, validation)) return { success: true, data: value };
+  const schema = agenticCheckpointSchemasFor(validation).snapshot;
   // Measured first: it bounds the value and refuses what JSON.stringify would throw on.
   const size = measureCheckpoint(value);
   const text = size && JSON.stringify(value);
   const copy: unknown = text && JSON.parse(text);
   if (!size || !text || !isExactJson(copy, value)) {
-    return AgenticRunSnapshotSchema.safeParse(value);
+    return schema.safeParse(value);
   }
   const measured = { ...size, ...countsOf(copy), jsonBytes: Buffer.byteLength(text) };
   if (limits && agenticSizeLimitError(measured, limits)) return 'too_large';
-  const parsed = AgenticRunSnapshotSchema.safeParse(copy);
+  const parsed = schema.safeParse(copy);
   if (!parsed.success) return parsed;
   const snapshot = parsed.data;
   const holders = new Map<string, number[]>();
@@ -175,6 +194,7 @@ function verify(value: unknown, limits?: AgenticStoreLimits): SnapshotParse | 't
   verified.set(snapshot, {
     ...size,
     jsonBytes: measured.jsonBytes,
+    novaMicroOptIn: validation?.allowNovaMicroClassification === true,
     overcharged: snapshot.work.some((work) => work.attempts.some(isOverchargedAttempt)),
     latestTime: latestTimeOf(snapshot),
     holders,
@@ -183,8 +203,11 @@ function verify(value: unknown, limits?: AgenticStoreLimits): SnapshotParse | 't
 }
 
 /** As safeParseVerifiedCheckpoint, throwing what AgenticRunSnapshotSchema.parse would throw. */
-export function parseVerifiedCheckpoint(value: unknown): AgenticRunSnapshot {
-  const parsed = safeParseVerifiedCheckpoint(value);
+export function parseVerifiedCheckpoint(
+  value: unknown,
+  validation?: AgentAssignmentValidationOptions
+): AgenticRunSnapshot {
+  const parsed = safeParseVerifiedCheckpoint(value, validation);
   if (!parsed.success) throw parsed.error;
   return parsed.data;
 }
@@ -285,6 +308,7 @@ function proveChange(
     values,
     textBytes,
     jsonBytes: bytes,
+    novaMicroOptIn: facts.novaMicroOptIn,
     overcharged: facts.overcharged || work.attempts.some(isOverchargedAttempt),
     latestTime: finishedAt ? Math.max(facts.latestTime, Date.parse(finishedAt)) : facts.latestTime,
     holders: facts.holders,
@@ -305,9 +329,10 @@ export function advanceVerifiedCheckpoint(
   value: unknown,
   input: AgenticCheckpointCommand,
   now: number,
-  limits: AgenticStoreLimits
+  limits: AgenticStoreLimits,
+  validation?: AgentAssignmentValidationOptions
 ): AgenticRunSnapshot | undefined {
-  if (!isVerifiedCheckpoint(value)) return undefined;
+  if (!isVerifiedCheckpoint(value, validation)) return undefined;
   const facts = verified.get(value)!;
   try {
     if (input.type !== 'start_attempt' && input.type !== 'finish_attempt') return undefined;
@@ -327,7 +352,7 @@ export function advanceVerifiedCheckpoint(
     items[command.work] = work;
     Object.freeze(items);
     const next = { ...value, work: items };
-    if (!applyParsedCommand(next, command, now, lookups(value, facts))) return value;
+    if (!applyParsedCommand(next, command, now, lookups(value, facts), validation)) return value;
     const proved = proveChange(value, next, command.work, facts, limits);
     if (!proved) return undefined;
     deepFreeze(work);
@@ -353,15 +378,16 @@ export function applyAgenticCheckpointWithin(
   value: AgenticRunSnapshot,
   input: AgenticCheckpointCommand,
   now: number,
-  limits: AgenticStoreLimits
+  limits: AgenticStoreLimits,
+  validation?: AgentAssignmentValidationOptions
 ): AgenticRunSnapshot {
-  const advanced = advanceVerifiedCheckpoint(value, input, now, limits);
+  const advanced = advanceVerifiedCheckpoint(value, input, now, limits, validation);
   if (advanced) return advanced;
-  const state = isVerifiedCheckpoint(value)
+  const state = isVerifiedCheckpoint(value, validation)
     ? jsonCopy(value)
-    : AgenticRunSnapshotSchema.parse(value);
-  transitionAgenticCheckpoint(state, input, now);
-  const next = parseVerifiedCheckpoint(state);
+    : agenticCheckpointSchemasFor(validation).snapshot.parse(value);
+  transitionAgenticCheckpoint(state, input, now, validation);
+  const next = parseVerifiedCheckpoint(state, validation);
   const error = agenticCheckpointLimitError(next, limits);
   if (error) throw error;
   return next;

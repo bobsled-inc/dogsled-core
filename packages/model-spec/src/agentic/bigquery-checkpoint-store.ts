@@ -99,7 +99,7 @@ export function createBigQueryCheckpointStore(
     limits,
     expiresRuns: true,
     cursors: bigQueryCheckpointCursorStore(backend, signal),
-    async acquire(rawKey) {
+    async acquire(rawKey, validation) {
       throwIfCancelled(signal);
       const key = AgenticRunKeySchema.parse(rawKey);
       const hash = digestAgenticState(key);
@@ -284,7 +284,15 @@ export function createBigQueryCheckpointStore(
         if (commit.epoch > epoch) throw loseOwnership();
         if (commit.revision === -1) return { snapshot: null, head: '', commit: commit.id };
         await renewIfDue();
-        const snapshot = await readBigQuerySnapshot(readDb, log, logHash, key, commit, renewIfDue);
+        const snapshot = await readBigQuerySnapshot(
+          readDb,
+          log,
+          logHash,
+          key,
+          commit,
+          renewIfDue,
+          validation
+        );
         await renewIfDue();
         await markCommitted();
         return { snapshot, head: commit.head, commit: commit.id };
@@ -342,7 +350,7 @@ export function createBigQueryCheckpointStore(
             commands,
             async (state, command) => {
               if (!isProvableCommand(command)) await renewIfDue();
-              return applyAgenticCheckpointWithin(state, command, Date.now(), limits);
+              return applyAgenticCheckpointWithin(state, command, Date.now(), limits, validation);
             }
           );
           if (snapshot.revision !== before.snapshot.revision) return save(before, snapshot, writes);
@@ -364,7 +372,7 @@ export function createBigQueryCheckpointStore(
           use(async () => {
             const before = await current();
             if (before.snapshot) throw new AgenticStateError('conflict');
-            const snapshot = parseVerifiedCheckpoint(initial);
+            const snapshot = parseVerifiedCheckpoint(initial, validation);
             if (
               digestAgenticState(snapshot.key) !== hash ||
               snapshot.revision !== 0 ||

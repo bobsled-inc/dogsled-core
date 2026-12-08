@@ -7,7 +7,7 @@ import {
   AgenticClassificationSchema,
   validClassificationColumns,
 } from './model.js';
-import { AgenticProfileSchema } from './resolve.js';
+import { AgenticProfileSchema, isNovaMicroClassificationProfile } from './resolve.js';
 import {
   AGENTIC_MAX_ROWS,
   AgenticEvidenceSchema,
@@ -66,7 +66,7 @@ const CompletedInputSchema = InputSchema.extend({
   processed_keys: z.array(KeySchema).min(1).max(AGENTIC_MAX_ROWS),
 }).strict();
 
-const AssignmentObjectSchema = z
+const AssignmentObject = z
   .object({
     contract_version: z.literal(2),
     model_name: identifierSchema,
@@ -126,8 +126,14 @@ const AssignmentObjectSchema = z
     allowed_sources: z.array(IdentitySchema).max(256),
     allowed_tools: AgenticToolNamesSchema.optional(),
   })
-  .strict()
-  .superRefine((work, ctx) => {
+  .strict();
+
+export interface AgentAssignmentValidationOptions {
+  readonly allowNovaMicroClassification?: boolean;
+}
+
+const assignmentObjectSchema = (allowNovaMicroClassification: boolean) =>
+  AssignmentObject.superRefine((work, ctx) => {
     const issue = (message: string): void => ctx.addIssue({ code: 'custom', message });
     if (
       !AgenticColumnsSchema.safeParse(work.input.columns).success ||
@@ -145,7 +151,15 @@ const AssignmentObjectSchema = z
       issue('Output metadata columns are reserved');
     }
     const keyNames = Object.keys(work.group_key);
-    if (Boolean(work.classification) !== (work.profile.connection.provider === 'typesafe')) {
+    const connection = work.profile.connection;
+    const novaMicro = allowNovaMicroClassification && isNovaMicroClassificationProfile(connection);
+    if (novaMicro && !work.classification) {
+      issue('Nova Micro classification profiles require a classification step');
+    } else if (work.classification && novaMicro) {
+      if (connection.dimension || connection.cost_budget_usd) {
+        issue('Nova Micro classification requires model token limits instead of profile budgets');
+      }
+    } else if (Boolean(work.classification) !== (connection.provider === 'typesafe')) {
       issue('TypeSafe classification profile mismatch');
     }
     if (
@@ -251,8 +265,16 @@ const AssignmentObjectSchema = z
     }
   });
 
-export const AgentAssignmentSchema = AgenticJsonSchema.pipe(AssignmentObjectSchema);
+export const AgentAssignmentSchema = AgenticJsonSchema.pipe(assignmentObjectSchema(false));
+const NovaMicroAgentAssignmentSchema = AgenticJsonSchema.pipe(assignmentObjectSchema(true));
 export type AgentAssignment = z.infer<typeof AgentAssignmentSchema>;
+
+/** Selects assignment validation from trusted host configuration, never the assignment payload. */
+export function agentAssignmentSchemaFor(options?: AgentAssignmentValidationOptions) {
+  return options?.allowNovaMicroClassification === true
+    ? NovaMicroAgentAssignmentSchema
+    : AgentAssignmentSchema;
+}
 
 const OutcomeFields = {
   contract_version: z.literal(2),
@@ -371,9 +393,10 @@ export function createAgentAssignmentOutputSchema(assignment: AgentAssignment) {
 /** Pure validation, not durable attempt acceptance. The state store must still fence commits. */
 export function parseAgentAssignmentOutcome(
   assignment: AgentAssignment,
-  value: unknown
+  value: unknown,
+  options?: AgentAssignmentValidationOptions
 ): AgentAssignmentOutcome {
-  return parseOutcome(AgentAssignmentSchema.parse(assignment), value);
+  return parseOutcome(agentAssignmentSchemaFor(options).parse(assignment), value);
 }
 
 /** Validates an attempt's outcome against `work`, which must be AgentAssignmentSchema output.

@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import { AgenticStateError, digestAgenticState, transitionAgenticCheckpoint } from './state.js';
 import type { AgenticRunSnapshot, AgenticCheckpointCommand } from './state.js';
 import {
@@ -34,17 +35,18 @@ function provedReceipt(
   before: AgenticRunSnapshot,
   command: AgenticCheckpointCommand,
   requestedAt: number,
-  limits: AgenticStoreLimits
+  limits: AgenticStoreLimits,
+  validation?: AgentAssignmentValidationOptions
 ): AgenticRunSnapshot | undefined {
-  if (!isVerifiedCheckpoint(before)) return undefined;
+  if (!isVerifiedCheckpoint(before, validation)) return undefined;
   try {
     const appliedAt =
       command.type === 'finish_attempt'
         ? finishTime(value as AgenticRunSnapshot, command, requestedAt)
         : requestedAt;
     if (appliedAt === undefined) return undefined;
-    const expected = advanceVerifiedCheckpoint(before, command, appliedAt, limits);
-    const shared = isVerifiedCheckpoint(value);
+    const expected = advanceVerifiedCheckpoint(before, command, appliedAt, limits, validation);
+    const shared = isVerifiedCheckpoint(value, validation);
     if (!expected || !isExactJson(expected, value, shared)) return undefined;
     return shared ? value : expected;
   } catch {
@@ -62,16 +64,19 @@ export function validateAgenticReceipt(
   before: AgenticRunSnapshot,
   command?: AgenticCheckpointCommand,
   requestedAt = Date.now(),
-  limits: AgenticStoreLimits = AGENTIC_DEFAULT_STORE_LIMITS
+  limits: AgenticStoreLimits = AGENTIC_DEFAULT_STORE_LIMITS,
+  validation?: AgentAssignmentValidationOptions
 ): AgenticRunSnapshot {
-  const proved = command && provedReceipt(value, before, command, requestedAt, limits);
+  const proved = command && provedReceipt(value, before, command, requestedAt, limits, validation);
   if (proved) return proved;
   // A read that is exactly verified state is valid by that equality, however large the run.
-  if (!command && isVerifiedCheckpoint(before) && isExactJson(before, value)) return before;
+  if (!command && isVerifiedCheckpoint(before, validation) && isExactJson(before, value)) {
+    return before;
+  }
   let snapshot: AgenticRunSnapshot;
   try {
     // A response larger than `limits` is refused before any schema reads it.
-    snapshot = parseVerifiedCheckpointWithin(value, limits);
+    snapshot = parseVerifiedCheckpointWithin(value, limits, validation);
   } catch {
     throw new AgenticStateError('corrupt');
   }
@@ -80,19 +85,19 @@ export function validateAgenticReceipt(
     appliedAt = finishTime(snapshot, command, requestedAt);
     if (appliedAt === undefined) throw new AgenticStateError('corrupt');
   }
-  if (command && isVerifiedCheckpoint(before)) {
+  if (command && isVerifiedCheckpoint(before, validation)) {
     // The command has the same effect on a copy of verified state. The response was validated
     // above, so an equal expected state is valid too.
     try {
       const expected = JSON.parse(JSON.stringify(before)) as AgenticRunSnapshot;
-      transitionAgenticCheckpoint(expected, command, appliedAt);
+      transitionAgenticCheckpoint(expected, command, appliedAt, validation);
       if (jsonEqual(expected, snapshot)) return snapshot;
     } catch {
       // The complete check below reproduces the error.
     }
   }
   const expected = command
-    ? applyAgenticCheckpointWithin(before, command, appliedAt, limits)
+    ? applyAgenticCheckpointWithin(before, command, appliedAt, limits, validation)
     : before;
   if (digestAgenticState(snapshot) !== digestAgenticState(expected)) {
     throw new AgenticStateError('corrupt');
@@ -126,20 +131,21 @@ export function validateAgenticReceipts(
   before: AgenticRunSnapshot,
   commands: readonly AgenticCheckpointCommand[],
   requestedAt = Date.now(),
-  limits: AgenticStoreLimits = AGENTIC_DEFAULT_STORE_LIMITS
+  limits: AgenticStoreLimits = AGENTIC_DEFAULT_STORE_LIMITS,
+  validation?: AgentAssignmentValidationOptions
 ): AgenticRunSnapshot {
   if (commands.length === 1) {
-    return validateAgenticReceipt(value, before, commands[0], requestedAt, limits);
+    return validateAgenticReceipt(value, before, commands[0], requestedAt, limits, validation);
   }
-  if (isVerifiedCheckpoint(before)) {
+  if (isVerifiedCheckpoint(before, validation)) {
     try {
       const times = appliedTimes(value as AgenticRunSnapshot, commands, requestedAt);
       let expected: AgenticRunSnapshot | undefined = times && before;
       for (const [index, command] of commands.entries()) {
         if (!expected) break;
-        expected = advanceVerifiedCheckpoint(expected, command, times![index]!, limits);
+        expected = advanceVerifiedCheckpoint(expected, command, times![index]!, limits, validation);
       }
-      const shared = isVerifiedCheckpoint(value);
+      const shared = isVerifiedCheckpoint(value, validation);
       if (expected && isExactJson(expected, value, shared)) {
         return shared ? (value as AgenticRunSnapshot) : expected;
       }
@@ -150,7 +156,7 @@ export function validateAgenticReceipts(
   let snapshot: AgenticRunSnapshot;
   try {
     // A response larger than `limits` is refused before any schema reads it.
-    snapshot = parseVerifiedCheckpointWithin(value, limits);
+    snapshot = parseVerifiedCheckpointWithin(value, limits, validation);
   } catch {
     throw new AgenticStateError('corrupt');
   }
@@ -158,7 +164,7 @@ export function validateAgenticReceipts(
   if (!times) throw new AgenticStateError('corrupt');
   let expected = before;
   for (const [index, command] of commands.entries()) {
-    expected = applyAgenticCheckpointWithin(expected, command, times[index]!, limits);
+    expected = applyAgenticCheckpointWithin(expected, command, times[index]!, limits, validation);
   }
   if (!jsonEqual(snapshot, expected)) throw new AgenticStateError('corrupt');
   return snapshot;

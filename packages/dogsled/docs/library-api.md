@@ -415,14 +415,24 @@ covers only the own `api_key` name of each profile, so an undeclared embedding k
 fails. The Project Skills functions accept both options for compatibility, and they don't
 need them.
 
-| Entry point                                                                                                   | Subpath                      | Where the options go                                                             |
-| ------------------------------------------------------------------------------------------------------------- | ---------------------------- | -------------------------------------------------------------------------------- |
-| `validateProjectPipelines`, `resolveProjectPipelines`, `loadProjectPipelineConfig`, `generateProjectManifest` | `/manifest`                  | The options object.                                                              |
-| `loadDogsledConfig`                                                                                           | package root and `/manifest` | The second argument.                                                             |
-| `parseReverseEtlProject`                                                                                      | `/reverse-etl`               | The third argument (`ReverseEtlHostDeclarations`).                               |
-| `runProjectPipeline`                                                                                          | `/pipeline`                  | The options object, with `env`.                                                  |
-| `createAgenticHost`                                                                                           | `/agentic`                   | `hostManagedModelAuth`; names through `secretResolver` or `declaredSecretNames`. |
-| `resolveAgenticModel`                                                                                         | `/model-spec/agentic`        | The context: `declaredSecretNames`, `hostManagedModelAuth`.                      |
+| Entry point                                                                                                   | Subpath                      | Where the options go                                                                                                                    |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `validateProjectPipelines`, `resolveProjectPipelines`, `loadProjectPipelineConfig`, `generateProjectManifest` | `/manifest`                  | The options object.                                                                                                                     |
+| `loadDogsledConfig`                                                                                           | package root and `/manifest` | The second argument.                                                                                                                    |
+| `parseReverseEtlProject`                                                                                      | `/reverse-etl`               | The third argument (`ReverseEtlHostDeclarations`).                                                                                      |
+| `runProjectPipeline`                                                                                          | `/pipeline`                  | The options object, with `env`.                                                                                                         |
+| `createAgenticHost`                                                                                           | `/agentic`                   | `hostManagedModelAuth` and `allowNovaMicroClassification` in the host options. Names through `secretResolver` or `declaredSecretNames`. |
+| `resolveAgenticModel`                                                                                         | `/model-spec/agentic`        | `declaredSecretNames`, `hostManagedModelAuth`, and `allowNovaMicroClassification` in the context.                                       |
+
+An application that embeds Dogsled and runs its own classifier can set
+`allowNovaMicroClassification: true` to use an `ai-gateway` profile with model
+`amazon/nova-micro` for classification. In that application's executor, validate assignments with
+`agentAssignmentSchemaFor({ allowNovaMicroClassification: true })` and pass the
+same option to `parseAgentAssignmentOutcome`. Choose the option from host
+configuration. A custom state store receives the option as the second argument
+to `acquire` and can use it with `agenticCheckpointSchemasFor` and
+`applyAgenticCheckpoint`. A custom store that ignores the option and uses the default
+schemas rejects Nova Micro classification checkpoints.
 
 ### Use host-supplied embeddings
 

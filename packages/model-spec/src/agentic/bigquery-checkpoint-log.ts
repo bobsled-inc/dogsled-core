@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import type { SqlAppendRow } from '@bobsled-inc/connections';
 import { parseVerifiedCheckpointWithin } from './checkpoint-verified.js';
 import {
@@ -219,7 +220,8 @@ export async function readBigQuerySnapshot(
   hash: string,
   key: AgenticRunKey,
   commit: BigQueryLogCommit,
-  beforeStatement: () => Promise<void>
+  beforeStatement: () => Promise<void>,
+  validation?: AgentAssignmentValidationOptions
 ): Promise<AgenticRunSnapshot> {
   const summary = await readBigQuerySummary(db, table, hash, commit);
   const writes = await readAgenticWrites(
@@ -238,7 +240,8 @@ export async function readBigQuerySnapshot(
   try {
     return parseVerifiedCheckpointWithin(
       rebuildAgenticSnapshot({ key, revision: commit.revision, summary }, writes),
-      limits
+      limits,
+      validation
     );
   } catch {
     throw new AgenticStateError('corrupt');

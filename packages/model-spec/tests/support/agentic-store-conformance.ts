@@ -27,7 +27,11 @@ import {
   resolveAgenticStoreLimits,
   type AgenticStoreLimits,
 } from '../../src/agentic/store-limits.js';
-import { runFixture } from '../unit/agentic/state-fixture.js';
+import {
+  classificationRunFixture,
+  novaMicroProfile,
+  runFixture,
+} from '../unit/agentic/state-fixture.js';
 import {
   currentCommand,
   mapScenario,
@@ -208,6 +212,32 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
     }, timeout);
 
     describe('create and read', () => {
+      it('reopens Nova Micro checkpoints only with the host opt-in', async () => {
+        const handle = await open();
+        const f = classificationRunFixture();
+        f.host.allowNovaMicroClassification = true;
+        f.host.platform.models.review = novaMicroProfile;
+        const key = { scope: 'host-test', model: f.model.name, id: 'classification' };
+        await executeAgenticRun(f.host, f.context(), {
+          projectDirectory: '/unused',
+          stateStore: handle.store,
+          run: { id: key.id, scope: key.scope, mode: 'start' },
+        });
+
+        const defaultSession = await acquire(handle.reopen(), key);
+        try {
+          await expect(defaultSession.read()).rejects.toEqual(stateError('corrupt'));
+        } finally {
+          await defaultSession.release();
+        }
+
+        const session = await handle.reopen().acquire(key, { allowNovaMicroClassification: true });
+        sessions.push(session);
+        const snapshot = await session.read();
+        expect(snapshot?.work[0]?.assignment.profile.connection.model).toBe('amazon/nova-micro');
+        expect(snapshot?.status).toBe('execution_complete');
+      });
+
       it('reads null for a run that does not exist', async () => {
         const session = await acquire((await open()).store, map.key);
         expect(await session.read()).toBeNull();
