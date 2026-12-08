@@ -10,6 +10,7 @@ import {
   type LoadResult,
 } from './database.js';
 import { withRetry, type RetryOptions } from '../retry.js';
+import { copyLoadedRows } from './snowflake-copy-result.js';
 import type { LoaderLogger } from '../logger.js';
 import type { SnowflakeConnectionLike } from './snowflake.js';
 
@@ -261,7 +262,7 @@ export async function loadSnowflakeAndFinalize(
       await executeOwned(conn, setLoadedAtSql(qualifiedTable), 'backfill_loaded_at');
     }
     context.logger?.metric('load_job_ms', performance.now() - loadStart, { stream: safeTable });
-    return { rowsAffected: result.getAffectedRows() };
+    return { rowsAffected: copyLoadedRows(result) };
   }
 
   if (strategy === 'full_refresh') {
@@ -287,7 +288,7 @@ export async function loadSnowflakeAndFinalize(
       await executeOwned(conn, setLoadedAtSql(qualifiedTable), 'backfill_loaded_at');
     }
     context.logger?.metric('load_job_ms', performance.now() - loadStart, { stream: safeTable });
-    return { rowsAffected: result.getAffectedRows() };
+    return { rowsAffected: copyLoadedRows(result) };
   }
 
   // Merge strategy — staging table was pre-created above so we could upload into
@@ -436,7 +437,7 @@ export async function loadSnowflakeFromUri(
         `FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE ON_ERROR = 'ABORT_STATEMENT'`,
       'copy_from_uri'
     );
-    rowsAffected += result.getAffectedRows();
+    rowsAffected += copyLoadedRows(result);
   }
   return { rowsAffected };
 }

@@ -30,6 +30,7 @@ import {
   SnowflakeDestination,
 } from './snowflake.js';
 import { assertSnowflakeWorkloadIdentityUsable } from './snowflake-connection.js';
+import { copyLoadedRows } from './snowflake-copy-result.js';
 import { buildSnowflakeCopyIntoSql } from './snowflake-loading.js';
 import { mapSnowflakeColumnType, normalizeSnowflakeType } from './snowflake-type-mapping.js';
 
@@ -43,7 +44,7 @@ import type {
   StagingPrepared,
   StagingTableRef,
 } from './database.js';
-import type { SnowflakeConnectionLike, SnowflakeStatementResult } from './snowflake.js';
+import type { SnowflakeConnectionLike } from './snowflake.js';
 
 /** Snowflake identifiers hold up to 255 characters. */
 export const SNOWFLAKE_MAX_TABLE_NAME_LENGTH = 255;
@@ -76,35 +77,6 @@ export function snowflakeStagingColumns(
     [SYSTEM_COLUMNS.TIME_EXTRACTED.toUpperCase(), 'TIMESTAMP_TZ'],
     [SYSTEM_COLUMNS.LOADED_AT.toUpperCase(), 'TIMESTAMP_TZ'],
   ]);
-}
-
-/**
- * The rows a COPY INTO loaded: the sum of `rows_loaded` over its result, which has one row per
- * file. The driver's own count is of updated rows, which a COPY is not, so it cannot be trusted
- * to say how many rows a COPY loaded. A COPY that found no file to load answers with its status
- * alone, and loaded none. Both keys are read in any case. A COPY that the loader sends again after
- * a lost reply finds its file loaded already, or purged, and so counts none, which leaves the
- * manifest's count short.
- */
-export function copyLoadedRows(result: SnowflakeStatementResult): number {
-  let total = 0;
-  let listed = false;
-  for (const row of result.getRows()) {
-    for (const [key, value] of Object.entries(row)) {
-      if (key.toLowerCase() !== 'rows_loaded') continue;
-      const count = Number(value);
-      if (Number.isFinite(count)) {
-        total += count;
-        listed = true;
-      }
-    }
-  }
-  if (listed) return total;
-  const first: Record<string, unknown> = result.getRows()[0] ?? {};
-  const statusKey = Object.keys(first).find((key) => key.toLowerCase() === 'status');
-  const status = statusKey === undefined ? undefined : first[statusKey];
-  if (typeof status === 'string' && /0 files processed/i.test(status)) return 0;
-  return result.getAffectedRows();
 }
 
 /** Quote a stored column name exactly as Snowflake holds it. */

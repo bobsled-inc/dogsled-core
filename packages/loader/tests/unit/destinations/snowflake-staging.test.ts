@@ -6,10 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { StagingNotPermittedError } from '../../../src/runtime/destinations/database.js';
 import { SnowflakeDestination } from '../../../src/runtime/destinations/snowflake.js';
-import {
-  copyLoadedRows,
-  SnowflakeStagingDestination,
-} from '../../../src/runtime/destinations/snowflake-staging.js';
+import { copyLoadedRows } from '../../../src/runtime/destinations/snowflake-copy-result.js';
+import { SnowflakeStagingDestination } from '../../../src/runtime/destinations/snowflake-staging.js';
 
 import type { StagedTablePublish } from '../../../src/runtime/destinations/database.js';
 import type {
