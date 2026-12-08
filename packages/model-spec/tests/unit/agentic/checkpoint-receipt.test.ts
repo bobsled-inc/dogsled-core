@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { validateAgenticReceipt } from '../../../src/agentic/checkpoint-receipt.js';
+import { createHash } from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  validateAgenticReceipt,
+  validateAgenticReceipts,
+} from '../../../src/agentic/checkpoint-receipt.js';
 import { isVerifiedCheckpoint } from '../../../src/agentic/checkpoint-verified.js';
 import { executeAgenticRun } from '../../../src/agentic/run.js';
 import { applyAgenticCheckpoint } from '../../../src/agentic/state.js';
@@ -8,7 +12,12 @@ import type {
   AgenticRunSnapshot,
   AgenticStateStore,
 } from '../../../src/agentic/state.js';
-import { MemoryStateStore, runFixture } from './state-fixture.js';
+import {
+  classificationRunFixture,
+  MemoryStateStore,
+  novaMicroProfile,
+  runFixture,
+} from './state-fixture.js';
 import { countSnapshotValidations } from '../../support/snapshot-validations.js';
 
 interface Step {
@@ -17,13 +26,13 @@ interface Step {
   response: AgenticRunSnapshot;
 }
 /** Records each command with the response of a supplied store during a real run. */
-async function recordRun() {
+async function recordRun(f = runFixture(3)) {
   const memory = new MemoryStateStore();
   const steps: Step[] = [];
   let initial: AgenticRunSnapshot | undefined;
   const store: AgenticStateStore = {
-    async acquire(key) {
-      const session = await memory.acquire(key);
+    async acquire(key, validation) {
+      const session = await memory.acquire(key, validation);
       return {
         ...session,
         async create(value) {
@@ -39,7 +48,6 @@ async function recordRun() {
       };
     },
   };
-  const f = runFixture(3);
   await executeAgenticRun(f.host, f.context(), {
     projectDirectory: '/unused',
     stateStore: store,
@@ -65,6 +73,68 @@ const outcome = (run: () => unknown) => {
 };
 
 describe('coordinator receipt validation', () => {
+  it('reconciles an opted-in Nova Micro batch of finishes through the complete check', async () => {
+    const f = classificationRunFixture(2);
+    const validation = { allowNovaMicroClassification: true };
+    f.host.allowNovaMicroClassification = true;
+    f.host.platform.models.review = novaMicroProfile;
+    f.host.concurrency = 2;
+    const execute = f.host.executeAgent;
+    const bothStarted = Promise.withResolvers<void>();
+    let started = 0;
+    f.host.executeAgent = async (request) => {
+      if (++started === 2) bothStarted.resolve();
+      await bothStarted.promise;
+      return execute(request);
+    };
+    const { steps } = await recordRun(f);
+    const start = steps.findIndex(({ command }) => command.type === 'finish_attempt');
+    const before = steps[start - 1]!.response;
+    const [first, second] = steps.slice(start, start + 2);
+    expect([first!.command.type, second!.command.type]).toEqual([
+      'finish_attempt',
+      'finish_attempt',
+    ]);
+
+    // The coordinator cannot use the proof path when it receives separate copies.
+    expect(
+      validateAgenticReceipts(
+        structuredClone(second!.response),
+        structuredClone(before),
+        [first!.command, second!.command],
+        first!.requestedAt,
+        undefined,
+        validation
+      )
+    ).toEqual(second!.response);
+  });
+
+  it('pins the Nova Micro run identity and sealed checkpoint bytes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2025-03-01T00:00:00.000Z') });
+    try {
+      const f = classificationRunFixture();
+      f.host.allowNovaMicroClassification = true;
+      f.host.platform.models.review = novaMicroProfile;
+      const prepare = f.host.prepare;
+      f.host.prepare = async (input) => {
+        f.host.allowNovaMicroClassification = false;
+        return prepare(input);
+      };
+      const { steps } = await recordRun(f);
+      const seal = steps[0]!;
+      expect(seal.command.type).toBe('seal_work');
+      expect({
+        identity: seal.response.identity,
+        checkpoint: createHash('sha256').update(JSON.stringify(seal.response)).digest('hex'),
+      }).toEqual({
+        identity: 'b706558b0728da8a82625d72948758cb535de538475e24780ff7bb49e087b88a',
+        checkpoint: '3d4e43dac1b80a567b983ad8639c0346578a5a818b9475ee017bca9b58b04874',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('accepts exactly the responses the complete check accepts, validating at most once', async () => {
     const { initial, steps } = await recordRun();
     expect(steps.map((step) => step.command.type)).toEqual([

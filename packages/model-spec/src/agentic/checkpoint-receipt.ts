@@ -70,8 +70,9 @@ export function validateAgenticReceipt(
   const proved = command && provedReceipt(value, before, command, requestedAt, limits, validation);
   if (proved) return proved;
   // A read that is exactly verified state is valid by that equality, however large the run.
-  if (!command && isVerifiedCheckpoint(before, validation) && isExactJson(before, value))
+  if (!command && isVerifiedCheckpoint(before, validation) && isExactJson(before, value)) {
     return before;
+  }
   let snapshot: AgenticRunSnapshot;
   try {
     // A response larger than `limits` is refused before any schema reads it.
@@ -163,7 +164,7 @@ export function validateAgenticReceipts(
   if (!times) throw new AgenticStateError('corrupt');
   let expected = before;
   for (const [index, command] of commands.entries()) {
-    expected = applyAgenticCheckpointWithin(expected, command, times[index]!, limits);
+    expected = applyAgenticCheckpointWithin(expected, command, times[index]!, limits, validation);
   }
   if (!jsonEqual(snapshot, expected)) throw new AgenticStateError('corrupt');
   return snapshot;

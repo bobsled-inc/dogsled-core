@@ -4,7 +4,11 @@ import {
   AgenticUsageSchema,
   parseAgentAssignmentOutcome,
 } from './assignment.js';
-import type { AgentAssignment, AgentAssignmentOutcome } from './assignment.js';
+import type {
+  AgentAssignment,
+  AgentAssignmentOutcome,
+  AgentAssignmentValidationOptions,
+} from './assignment.js';
 import { agenticChargeableTokens } from './executor.js';
 import type { ExperimentalAgenticProbe } from './probe.js';
 import { createAssignmentBudget } from './call-budget.js';
@@ -16,11 +20,12 @@ export async function invokeAgenticAssignment(
   host: Omit<ExperimentalAgenticProbe, 'publish'>,
   template: AgentAssignment,
   attemptId: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  validation: AgentAssignmentValidationOptions | undefined
 ) {
   const lifetime = new AbortController();
   const assignmentSignal = AbortSignal.any([signal, lifetime.signal]);
-  const assignment = agentAssignmentSchemaFor(host).parse(
+  const assignment = agentAssignmentSchemaFor(validation).parse(
     structuredClone({ ...template, attempt_id: attemptId })
   );
   const label = `step "${assignment.step_id}" assignment ${assignment.shard_id}`;
@@ -70,7 +75,7 @@ export async function invokeAgenticAssignment(
           error: { kind: 'validation', code, retryable: true },
           usage: reportedUsage(),
         },
-        host
+        validation
       );
     const denied = access?.denied();
     if (denied) {
@@ -79,7 +84,7 @@ export async function invokeAgenticAssignment(
       outcome = failedAttempt('source_access_denied');
     } else {
       try {
-        outcome = parseAgentAssignmentOutcome(assignment, result, host);
+        outcome = parseAgentAssignmentOutcome(assignment, result, validation);
       } catch (error) {
         invalidOutput = describeZodIssues(error);
         outcome = failedAttempt('invalid_executor_output');

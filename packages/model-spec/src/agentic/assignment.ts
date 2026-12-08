@@ -129,7 +129,7 @@ const AssignmentObject = z
   .strict();
 
 export interface AgentAssignmentValidationOptions {
-  allowNovaMicroClassification?: boolean;
+  readonly allowNovaMicroClassification?: boolean;
 }
 
 const assignmentObjectSchema = (allowNovaMicroClassification: boolean) =>

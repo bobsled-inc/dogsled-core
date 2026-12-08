@@ -1,39 +1,19 @@
 import { describe, it, expect, vi } from 'vitest';
 import { executeAgenticRun } from '../../../src/agentic/run.js';
-import { MemoryStateStore } from './state-fixture.js';
-import { runFixture } from './state-fixture.js';
+import {
+  classificationRunFixture as fixture,
+  MemoryStateStore,
+  novaMicroProfile as novaMicro,
+  runFixture,
+} from './state-fixture.js';
 import {
   AgentAssignmentSchema,
   agentAssignmentSchemaFor,
 } from '../../../src/agentic/assignment.js';
 import { assignment } from './fixtures.js';
 
-const novaMicro = {
-  provider: 'ai-gateway',
-  model: 'amazon/nova-micro',
-  api_key: '$TEST_KEY',
-  auth_env_vars: ['TEST_KEY'],
-} as const;
-
 const optIn = { allowNovaMicroClassification: true };
 
-function fixture() {
-  const f = runFixture(1);
-  const step = f.model.plan.steps[0]!;
-  step.classification = { choices: { same: 'Same place', different: 'Different places' } };
-  step.columns = [
-    step.columns[0]!,
-    { name: 'choice', type: 'string', nullable: false },
-    { name: 'confidence', type: 'number', nullable: false },
-  ];
-  f.host.platform.models.review = {
-    provider: 'typesafe',
-    model: 'jev-latest',
-    api_key: '$TEST_KEY',
-    auth_env_vars: ['TEST_KEY'],
-  };
-  return f;
-}
 function classificationAssignment() {
   const a = assignment();
   return {
@@ -162,22 +142,7 @@ it.each(['jev-latest', 'amazon/nova-micro'])(
       f.host.platform.models.review = novaMicro;
     }
     const stateStore = new MemoryStateStore();
-    const original = f.host.executeAgent;
-    const execute = vi.fn(async (request: Parameters<typeof original>[0]) => ({
-      ...(await original(request)),
-      status: 'succeeded' as const,
-      rows: [
-        {
-          ...request.assignment.group_key,
-          choice: 'same',
-          confidence: 0.8,
-          _dogsled_evidence: null,
-          _dogsled_confidence: 0.8,
-          _dogsled_reason: null,
-        },
-      ],
-    }));
-    f.host.executeAgent = execute;
+    const execute = vi.spyOn(f.host, 'executeAgent');
     await executeAgenticRun(f.host, f.context(), {
       run: { id: 'classification', mode: 'start' },
       stateStore,

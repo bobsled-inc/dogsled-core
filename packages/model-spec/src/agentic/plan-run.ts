@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import { normalizeCursor, type AgenticCursorValues } from './cursor.js';
 import { isCancellationError, runCancellable, throwIfCancelled } from '@bobsled-inc/connections';
 import { boundedAgenticRows } from './rows.js';
@@ -25,6 +26,7 @@ export async function executeAgenticPlan(
     checkpoint: (command: AgenticCheckpointCommand) => Promise<AgenticRunSnapshot>;
     checkpointGroup?: (commands: AgenticCheckpointCommand[]) => Promise<AgenticRunSnapshot | null>;
     checkpointLimits?: AgenticStoreLimits;
+    validation?: AgentAssignmentValidationOptions;
     signal: AbortSignal;
     abort: () => void;
     concurrency: number;
@@ -155,7 +157,9 @@ export async function executeAgenticPlan(
         expected_revision: snapshot.revision,
         step_id: step.id,
         // Built from frozen saved state; a supplied store receives data of its own.
-        assignments: structuredClone(buildAgenticStepAssignments(snapshot, index, host)),
+        assignments: structuredClone(
+          buildAgenticStepAssignments(snapshot, index, options.validation)
+        ),
       });
     }
     await scheduleAgenticAssignments(host, {

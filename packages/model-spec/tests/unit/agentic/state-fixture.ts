@@ -64,6 +64,45 @@ export function runFixture(count = 20) {
   return { host, model, context };
 }
 
+export const novaMicroProfile = {
+  provider: 'ai-gateway',
+  model: 'amazon/nova-micro',
+  api_key: '$TEST_KEY',
+  auth_env_vars: ['TEST_KEY'],
+} as const;
+
+export function classificationRunFixture(count = 1) {
+  const f = runFixture(count);
+  const step = f.model.plan.steps[0]!;
+  step.classification = { choices: { same: 'Same place', different: 'Different places' } };
+  step.columns = [
+    step.columns[0]!,
+    { name: 'choice', type: 'string', nullable: false },
+    { name: 'confidence', type: 'number', nullable: false },
+  ];
+  f.host.platform.models.review = {
+    provider: 'typesafe',
+    model: 'jev-latest',
+    api_key: '$TEST_KEY',
+    auth_env_vars: ['TEST_KEY'],
+  };
+  const execute = f.host.executeAgent;
+  f.host.executeAgent = async (request) => ({
+    ...(await execute(request)),
+    status: 'succeeded',
+    rows: [
+      {
+        ...request.assignment.group_key,
+        choice: 'same',
+        confidence: 0.8,
+        _dogsled_evidence: null,
+        _dogsled_confidence: 0.8,
+        _dogsled_reason: null,
+      },
+    ],
+  });
+  return f;
+}
 /** A supplied-store contract fixture. Production hosts must persist this transaction durably. */
 export class MemoryStateStore implements AgenticStateStore {
   runs = new Map<string, AgenticRunSnapshot>();

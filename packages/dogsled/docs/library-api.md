@@ -426,13 +426,13 @@ need them.
 
 An application that embeds Dogsled and runs its own classifier can set
 `allowNovaMicroClassification: true` to use an `ai-gateway` profile with model
-`amazon/nova-micro` for classification. Validate assignment payloads with
+`amazon/nova-micro` for classification. In that application’s executor, validate assignments with
 `agentAssignmentSchemaFor({ allowNovaMicroClassification: true })` and pass the
 same option to `parseAgentAssignmentOutcome`. Choose the option from host
 configuration. A custom state store receives the option as the second argument
 to `acquire` and can use it with `agenticCheckpointSchemasFor` and
-`applyAgenticCheckpoint`. The default schemas still require a TypeSafe profile
-for classification.
+`applyAgenticCheckpoint`. A custom store that ignores the option and uses the default
+schemas rejects Nova Micro classification checkpoints.
 
 ### Use host-supplied embeddings
 

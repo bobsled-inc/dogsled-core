@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import {
   agenticDeadlineAt,
   agenticSpendCapError,
@@ -32,6 +33,7 @@ export async function scheduleAgenticAssignments(
     /** What the store holds, so that a group is worked out as the store will apply it. Omitted:
      * the default limits. */
     checkpointLimits?: AgenticStoreLimits;
+    validation?: AgentAssignmentValidationOptions;
     signal: AbortSignal;
     abort: () => void;
     concurrency: number;
@@ -41,11 +43,11 @@ export async function scheduleAgenticAssignments(
 ): Promise<void> {
   let snapshot = options.snapshot;
   const runSignal = options.signal;
-  const { concurrency, minDispatchIntervalMs } = options;
+  const { concurrency, minDispatchIntervalMs, validation } = options;
   const spendCap = snapshot.accounting === 'spend_cap';
   const limits = options.checkpointLimits ?? AGENTIC_DEFAULT_STORE_LIMITS;
   const predict = (state: AgenticRunSnapshot, command: AgenticCheckpointCommand) =>
-    applyAgenticCheckpointWithin(state, command, Date.now(), limits, host);
+    applyAgenticCheckpointWithin(state, command, Date.now(), limits, validation);
   const checkpoint = async (command: AgenticCheckpointCommand) => {
     snapshot = await options.checkpoint(command);
     return snapshot;
@@ -127,7 +129,8 @@ export async function scheduleAgenticAssignments(
         },
       },
       attemptId,
-      runSignal
+      runSignal,
+      validation
     );
   }
   function dispatch(index: number, attemptId: string) {

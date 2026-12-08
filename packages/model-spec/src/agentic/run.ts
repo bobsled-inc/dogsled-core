@@ -14,7 +14,7 @@ import { parseVerifiedCheckpointWithin } from './checkpoint-verified.js';
 import { jsonEqual } from './json-equal.js';
 import { isCancellationError, runCancellable, throwIfCancelled } from '@bobsled-inc/connections';
 import type { JsonValue } from '@bobsled-inc/protocol';
-import { agentAssignmentSchemaFor } from './assignment.js';
+import { agentAssignmentSchemaFor, type AgentAssignmentValidationOptions } from './assignment.js';
 import { AgenticHostError } from './errors.js';
 import { assertAgenticPricing } from './spend.js';
 import { agenticDeadlinePassed, statementTimeoutReason } from './state-errors.js';
@@ -106,12 +106,16 @@ export async function executeAgenticRun(
     reset: true,
     retryFailed: options.retryFailedAssignments,
   };
+  const validation =
+    host.allowNovaMicroClassification === true
+      ? Object.freeze({ allowNovaMicroClassification: true })
+      : undefined;
   // A new session must reload durable state; never reuse the expired coordinator.
   let timedOut: AgenticStateError | undefined;
   for (let attempt = 0; ; attempt++) {
     throwIfCancelled(options.signal);
     try {
-      return await executeOwnedAgenticRun(host, context, options, execution);
+      return await executeOwnedAgenticRun(host, context, options, execution, validation);
     } catch (error) {
       throwIfCancelled(options.signal);
       if (!(error instanceof AgenticStateError) || error.code !== 'lease_lost' || attempt >= 2) {
@@ -140,7 +144,8 @@ async function executeOwnedAgenticRun(
   host: Omit<ExperimentalAgenticProbe, 'publish'>,
   context: Omit<AgenticProbeContext, 'signal' | 'maxRows' | 'maxBytes'>,
   options: AgenticRunOptions & { projectDirectory: string; signal?: AbortSignal },
-  execution: { id: string; startedAt: string; reset: boolean; retryFailed?: boolean }
+  execution: { id: string; startedAt: string; reset: boolean; retryFailed?: boolean },
+  validation: AgentAssignmentValidationOptions | undefined
 ): Promise<AgenticExecutionResult> {
   throwIfCancelled(options.signal);
   if (!['start', 'resume'].includes(options.run.mode)) throw new AgenticStateError('conflict');
@@ -249,8 +254,6 @@ async function executeOwnedAgenticRun(
     }
     assertAgenticPricing(context.resolved, host.priceUsage);
   };
-  const validation =
-    host.allowNovaMicroClassification === true ? { allowNovaMicroClassification: true } : undefined;
   const session = await storage(async () =>
     validation ? store.acquire(key, validation) : store.acquire(key)
   );
@@ -479,6 +482,7 @@ async function executeOwnedAgenticRun(
         checkpoint,
         ...(checkpointGroup ? { checkpointGroup } : {}),
         checkpointLimits,
+        validation,
         signal: runSignal,
         abort: () => coordinator.abort(),
         concurrency,
@@ -581,6 +585,7 @@ async function executeOwnedAgenticRun(
       checkpoint,
       ...(checkpointGroup ? { checkpointGroup } : {}),
       checkpointLimits,
+      validation,
       signal: runSignal,
       abort: () => coordinator.abort(),
       concurrency,
