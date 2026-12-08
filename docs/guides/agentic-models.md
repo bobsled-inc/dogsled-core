@@ -101,6 +101,10 @@ Dogsled runs one of the following executors, which you choose with `--agent-exec
   a model role with `provider: typesafe`. For more information, see
   [Classify rows with Jev](../../packages/model-spec/docs/jev-classification.md).
 
+An application that embeds Dogsled and runs its own classifier can set
+[`allowNovaMicroClassification`](../../packages/dogsled/docs/library-api.md#host-declaration-options)
+to let a classification step name an `ai-gateway` profile with model `amazon/nova-micro`.
+
 The [agentic-pairs example](../../examples/agentic-pairs/) contains a reference
 executor that calls the model role's provider through `@bobsled-inc/dogsled/ai`, and a
 loop executor for `agent_loop` steps.

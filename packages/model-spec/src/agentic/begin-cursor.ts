@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import { isCancellationError, throwIfCancelled } from '@bobsled-inc/connections';
 import {
   AgenticCursorConflict,
@@ -24,7 +25,8 @@ export async function beginAgenticCursor(
   signature: string,
   runId: string,
   allowTakeover: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  validation?: AgentAssignmentValidationOptions
 ): Promise<AgenticCursorValues> {
   let previousRunId: string;
   try {
@@ -37,7 +39,10 @@ export async function beginAgenticCursor(
   throwIfCancelled(signal);
   const previousKey = { scope: key.scope, model: key.model, id: previousRunId };
   // Acquisition must exclude a live coordinator, including its publication work.
-  const session = await states.acquire(previousKey).catch((error: unknown) => {
+  const acquisition = validation
+    ? states.acquire(previousKey, validation)
+    : states.acquire(previousKey);
+  const session = await acquisition.catch((error: unknown) => {
     if (isCancellationError(error, signal)) throw error;
     throw new AgenticStateError('takeover_blocked');
   });
@@ -54,7 +59,7 @@ export async function beginAgenticCursor(
     const limits = agenticCheckpointLimits(
       resolveAgenticStoreLimits(session.limits ? session : states)
     );
-    const previous = parseVerifiedCheckpointWithin(raw, limits);
+    const previous = parseVerifiedCheckpointWithin(raw, limits, validation);
     if (
       digestAgenticState(previous.key) !== digestAgenticState(previousKey) ||
       (previous.definition as { target?: unknown }).target !== key.target
@@ -77,11 +82,19 @@ export async function beginAgenticCursor(
           previous,
           command,
           requestedAt,
-          limits
+          limits,
+          validation
         );
       } catch {
         // A lost reply is not a reason to undo or skip retirement.
-        validateAgenticReceipt(await session.read(), previous, command, requestedAt, limits);
+        validateAgenticReceipt(
+          await session.read(),
+          previous,
+          command,
+          requestedAt,
+          limits,
+          validation
+        );
       }
     }
     throwIfCancelled(signal);

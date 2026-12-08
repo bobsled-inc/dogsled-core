@@ -1,5 +1,5 @@
 import {
-  AgentAssignmentSchema,
+  agentAssignmentSchemaFor,
   AgenticProfileSchema,
   resolveAgenticModel,
 } from '@bobsled-inc/model-spec/agentic';
@@ -136,7 +136,7 @@ describe('host-managed model auth', () => {
   function jevRequest(host: ReturnType<typeof createAgenticHost>) {
     const resolved = resolveAgenticModel(definition, { ...host, inputs });
     const step = resolved.steps[0]!;
-    const assignment = AgentAssignmentSchema.parse({
+    const assignment = agentAssignmentSchemaFor(host).parse({
       contract_version: 2,
       model_name: 'pair_matches',
       run_id: 'r',
@@ -210,7 +210,7 @@ describe('host-managed model auth', () => {
     const resolve = vi.fn(async () => 'host-canary');
     await expect(
       createJevExecutor({ fetch, secretResolver: { resolve } })(request)
-    ).rejects.toThrow('Jev requires a classification assignment');
+    ).rejects.toThrow('TypeSafe classification profile mismatch');
     expect(resolve).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
   });

@@ -34,6 +34,8 @@ import { isBoundedCheckpoint } from './checkpoint-json.js';
 import { applyAgenticCheckpointWithin } from './checkpoint-verified.js';
 import {
   AgentAssignmentSchema,
+  agentAssignmentSchemaFor,
+  type AgentAssignmentValidationOptions,
   AgentAssignmentOutcomeSchema,
   parseAttemptOutcome,
 } from './assignment.js';
@@ -87,7 +89,7 @@ const PlanInputsSchema = z
       .strict()
   )
   .refine((inputs) => Object.keys(inputs).length <= 256);
-const SnapshotObjectSchema = z
+const SnapshotObject = z
   .object({
     version: z.literal(2),
     revision: z.number().int().nonnegative(),
@@ -133,10 +135,12 @@ const SnapshotObjectSchema = z
       .array(z.object({ id: Identity, revision: z.number().int().positive() }).strict())
       .max(256)
       .optional(),
-    work: z.array(AgenticWorkStateSchema).max(MAX_RUN_ROWS),
   })
-  .strict()
-  .superRefine((run, ctx) => {
+  .strict();
+const snapshotObjectSchema = (assignment: typeof AgentAssignmentSchema) =>
+  SnapshotObject.extend({
+    work: z.array(AgenticWorkStateSchema.extend({ assignment })).max(MAX_RUN_ROWS),
+  }).superRefine((run, ctx) => {
     const invalid = (): void =>
       ctx.addIssue({ code: 'custom', message: 'Invalid execution checkpoint' });
     if (!checkpointIsConsistent(run)) invalid();
@@ -203,14 +207,16 @@ const SnapshotObjectSchema = z
     }
     if (run.status === 'execution_complete' && run.work.some((work) => !work.accepted)) invalid();
   });
-export const AgenticRunSnapshotSchema = z
-  .custom<unknown>(
-    isBoundedCheckpoint,
-    `The run checkpoint exceeds its limits of ${AGENTIC_MAX_STORE_LIMITS.maxCheckpointBytes / 1048576} MiB and ${agenticCheckpointValues(AGENTIC_MAX_STORE_LIMITS).toLocaleString('en-US')} values; process fewer or smaller rows per run`
-  )
-  .pipe(SnapshotObjectSchema);
+const snapshotSchema = (assignment: typeof AgentAssignmentSchema) =>
+  z
+    .custom<unknown>(
+      isBoundedCheckpoint,
+      `The run checkpoint exceeds its limits of ${AGENTIC_MAX_STORE_LIMITS.maxCheckpointBytes / 1048576} MiB and ${agenticCheckpointValues(AGENTIC_MAX_STORE_LIMITS).toLocaleString('en-US')} values; process fewer or smaller rows per run`
+    )
+    .pipe(snapshotObjectSchema(assignment));
+export const AgenticRunSnapshotSchema = snapshotSchema(AgentAssignmentSchema);
 export type AgenticRunSnapshot = z.infer<typeof AgenticRunSnapshotSchema>;
-const CommandObjectSchema = z.discriminatedUnion('type', [
+const leadingCommands = [
   z
     .object({
       type: z.literal('supersede'),
@@ -252,25 +258,30 @@ const CommandObjectSchema = z.discriminatedUnion('type', [
       expected_revision: z.number().int().nonnegative(),
     })
     .strict(),
-  z
-    .object({
-      type: z.literal('seal_work'),
-      operation_id: z.literal('seal_work'),
-      expected_revision: z.number().int().nonnegative(),
-      assignments: z.array(AgentAssignmentSchema).max(MAX_RUN_ROWS),
-      plan_inputs: PlanInputsSchema.optional(),
-      cursor_values: z.lazy(() => CursorValuesSchema).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('append_step'),
-      operation_id: Identity,
-      expected_revision: z.number().int().nonnegative(),
-      step_id: Identity,
-      assignments: z.array(AgentAssignmentSchema).max(MAX_RUN_ROWS),
-    })
-    .strict(),
+] as const;
+const workCommands = (assignment: typeof AgentAssignmentSchema) =>
+  [
+    z
+      .object({
+        type: z.literal('seal_work'),
+        operation_id: z.literal('seal_work'),
+        expected_revision: z.number().int().nonnegative(),
+        assignments: z.array(assignment).max(MAX_RUN_ROWS),
+        plan_inputs: PlanInputsSchema.optional(),
+        cursor_values: z.lazy(() => CursorValuesSchema).optional(),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal('append_step'),
+        operation_id: Identity,
+        expected_revision: z.number().int().nonnegative(),
+        step_id: Identity,
+        assignments: z.array(assignment).max(MAX_RUN_ROWS),
+      })
+      .strict(),
+  ] as const;
+const trailingCommands = [
   z
     .object({
       type: z.literal('start_attempt'),
@@ -302,11 +313,35 @@ const CommandObjectSchema = z.discriminatedUnion('type', [
       expected_revision: z.number().int().nonnegative(),
     })
     .strict(),
-]);
-export const AgenticCheckpointCommandSchema = z
-  .custom<unknown>(isBoundedCheckpoint, 'Command exceeds bounded JSON limits')
-  .pipe(CommandObjectSchema);
+] as const;
+const commandObjectSchema = (assignment: typeof AgentAssignmentSchema) =>
+  z.discriminatedUnion('type', [
+    ...leadingCommands,
+    ...workCommands(assignment),
+    ...trailingCommands,
+  ]);
+const checkpointCommandSchema = (assignment: typeof AgentAssignmentSchema) =>
+  z
+    .custom<unknown>(isBoundedCheckpoint, 'Command exceeds bounded JSON limits')
+    .pipe(commandObjectSchema(assignment));
+export const AgenticCheckpointCommandSchema = checkpointCommandSchema(AgentAssignmentSchema);
 export type AgenticCheckpointCommand = z.infer<typeof AgenticCheckpointCommandSchema>;
+
+const defaultCheckpointSchemas = {
+  snapshot: AgenticRunSnapshotSchema,
+  command: AgenticCheckpointCommandSchema,
+};
+const novaAssignmentSchema = agentAssignmentSchemaFor({ allowNovaMicroClassification: true });
+const novaCheckpointSchemas = {
+  snapshot: snapshotSchema(novaAssignmentSchema),
+  command: checkpointCommandSchema(novaAssignmentSchema),
+};
+
+export function agenticCheckpointSchemasFor(validation?: AgentAssignmentValidationOptions) {
+  return validation?.allowNovaMicroClassification === true
+    ? novaCheckpointSchemas
+    : defaultCheckpointSchemas;
+}
 /** The host must durably commit before resolving and fence every call after ownership is lost.
  * read() returns null only for a missing run, never for a storage failure.
  * create() is insert-only; checkpoint() applies applyAgenticCheckpoint atomically.
@@ -337,7 +372,11 @@ export interface AgenticStateStore {
   /** The store removes old runs, though never one with a publication, so a cursor reservation
    * can outlive its run. Takeover may then replace it instead of reporting the run missing. */
   expiresRuns?: boolean;
-  acquire(key: AgenticRunKey): Promise<AgenticStateSession>;
+  /** Validation is host configuration for this session and is never part of the checkpoint. */
+  acquire(
+    key: AgenticRunKey,
+    validation?: AgentAssignmentValidationOptions
+  ): Promise<AgenticStateSession>;
 }
 /** Legacy finishes digest only outcome and charge; spend-cap finishes add their price. */
 export function finishDigest(
@@ -366,9 +405,10 @@ export function digestAgenticState(value: unknown): string {
 export function applyAgenticCheckpoint(
   value: AgenticRunSnapshot,
   input: AgenticCheckpointCommand,
-  now = Date.now()
+  now = Date.now(),
+  validation?: AgentAssignmentValidationOptions
 ): AgenticRunSnapshot {
-  return applyAgenticCheckpointWithin(value, input, now, AGENTIC_DEFAULT_STORE_LIMITS);
+  return applyAgenticCheckpointWithin(value, input, now, AGENTIC_DEFAULT_STORE_LIMITS, validation);
 }
 
 /** The two questions a transition asks about the whole run. */
@@ -388,13 +428,19 @@ export function isOverchargedAttempt(
 export function transitionAgenticCheckpoint(
   state: AgenticRunSnapshot,
   input: AgenticCheckpointCommand,
-  now: number
+  now: number,
+  validation?: AgentAssignmentValidationOptions
 ): boolean {
-  return applyParsedCommand(state, AgenticCheckpointCommandSchema.parse(input), now, {
-    hasOvercharge: () => state.work.some((item) => item.attempts.some(isOverchargedAttempt)),
-    hasAttempt: (attemptId) =>
-      state.work.some((item) => item.attempts.some((attempt) => attempt.id === attemptId)),
-  });
+  return applyParsedCommand(
+    state,
+    agenticCheckpointSchemasFor(validation).command.parse(input),
+    now,
+    {
+      hasOvercharge: () => state.work.some((item) => item.attempts.some(isOverchargedAttempt)),
+      hasAttempt: (attemptId) =>
+        state.work.some((item) => item.attempts.some((attempt) => attempt.id === attemptId)),
+    }
+  );
 }
 
 /** As transitionAgenticCheckpoint, for `command` already parsed. A start or finish of an attempt

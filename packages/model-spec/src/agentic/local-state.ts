@@ -13,7 +13,7 @@ import {
 } from '../compiler/durable-file.js';
 import {
   AgenticRunKeySchema,
-  AgenticRunSnapshotSchema,
+  agenticCheckpointSchemasFor,
   AgenticStateError,
   applyAgenticCheckpoint,
   digestAgenticState,
@@ -90,8 +90,9 @@ export function localAgenticStateStore(
   return {
     cursors: createLocalAgenticCursorStore(project),
     limits,
-    async acquire(rawKey): Promise<AgenticStateSession> {
+    async acquire(rawKey, validation): Promise<AgenticStateSession> {
       const key = AgenticRunKeySchema.parse(rawKey);
+      const schema = agenticCheckpointSchemasFor(validation).snapshot;
       const hash = digestAgenticState(key);
       const { directory, ownership } = held ?? acquireLocalRunOwnership(project, key);
       let closed = false;
@@ -130,7 +131,7 @@ export function localAgenticStateStore(
           if (ref !== `${hash}-${digestAgenticState(parsed)}.json`) {
             throw new AgenticStateError('corrupt');
           }
-          const snapshot = AgenticRunSnapshotSchema.parse(parsed);
+          const snapshot = schema.parse(parsed);
           if (digestAgenticState(snapshot.key) !== hash) throw new AgenticStateError('corrupt');
           // The schema accepts what the largest store holds. This one holds the defaults.
           if (agenticCheckpointLimitError(snapshot, limits)) throw new AgenticStateError('corrupt');
@@ -142,7 +143,7 @@ export function localAgenticStateStore(
       };
       const write = (snapshot: AgenticRunSnapshot, expected: number | null): AgenticRunSnapshot => {
         guard();
-        const validated = AgenticRunSnapshotSchema.parse(snapshot);
+        const validated = schema.parse(snapshot);
         if (digestAgenticState(validated.key) !== hash) throw new AgenticStateError('conflict');
         const tooLarge = agenticCheckpointLimitError(validated, limits);
         if (tooLarge) throw tooLarge;
@@ -209,7 +210,7 @@ export function localAgenticStateStore(
         async checkpoint(command) {
           const current = read();
           if (!current) throw new AgenticStateError('missing');
-          const next = applyAgenticCheckpoint(current, command);
+          const next = applyAgenticCheckpoint(current, command, Date.now(), validation);
           return next.revision === current.revision ? current : write(next, current.revision);
         },
         async release() {

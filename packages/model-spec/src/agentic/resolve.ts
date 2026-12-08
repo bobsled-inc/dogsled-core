@@ -142,8 +142,10 @@ export function resolveAgenticModel(
     const profile = AgenticProfileSchema.parse({ name, connection: models![name] });
     const novaMicro =
       context.allowNovaMicroClassification === true &&
-      step.classification !== undefined &&
       isNovaMicroClassificationProfile(profile.connection);
+    if (novaMicro && !step.classification) {
+      fail('Nova Micro classification profiles require a classification step');
+    }
     if (
       !novaMicro &&
       Boolean(step.classification) !== (profile.connection.provider === 'typesafe')

@@ -1,7 +1,7 @@
 import { assignmentLimits } from './limits.js';
 /** Pure construction of durable plan assignments from saved inputs and accepted work. */
 import type { JsonValue } from '@bobsled-inc/protocol';
-import { AgentAssignmentSchema } from './assignment.js';
+import { agentAssignmentSchemaFor, type AgentAssignmentValidationOptions } from './assignment.js';
 import type { AgentAssignment } from './assignment.js';
 import { AGENTIC_MAX_ROWS, createAgenticRowSchema, boundedAgenticRows } from './rows.js';
 import { AgenticStateError } from './state-errors.js';
@@ -160,7 +160,8 @@ function stepInput(run: AgenticRunSnapshot, ref: string): InputData {
 
 export function buildAgenticStepAssignments(
   run: AgenticRunSnapshot,
-  stepIndex: number
+  stepIndex: number,
+  validation?: AgentAssignmentValidationOptions
 ): AgentAssignment[] {
   const definition = run.definition as unknown as PlanDefinition;
   const { resolved } = definition;
@@ -245,7 +246,7 @@ export function buildAgenticStepAssignments(
     )
       ? resolved.model.grain
       : [...new Set([...grouping.group_by, ...keys])];
-    return AgentAssignmentSchema.parse({
+    return agentAssignmentSchemaFor(validation).parse({
       contract_version: 2,
       model_name: resolved.model.name,
       run_id: run.key.id,

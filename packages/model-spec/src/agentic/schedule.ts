@@ -45,7 +45,7 @@ export async function scheduleAgenticAssignments(
   const spendCap = snapshot.accounting === 'spend_cap';
   const limits = options.checkpointLimits ?? AGENTIC_DEFAULT_STORE_LIMITS;
   const predict = (state: AgenticRunSnapshot, command: AgenticCheckpointCommand) =>
-    applyAgenticCheckpointWithin(state, command, Date.now(), limits);
+    applyAgenticCheckpointWithin(state, command, Date.now(), limits, host);
   const checkpoint = async (command: AgenticCheckpointCommand) => {
     snapshot = await options.checkpoint(command);
     return snapshot;

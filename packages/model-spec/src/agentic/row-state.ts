@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 /**
  * A state session over rows. It keeps the snapshot in memory under its ownership, applies
  * each command with the shared transition, and writes only what changed: immutable rows,
@@ -67,7 +68,8 @@ interface Durable {
 export async function openAgenticRowSession(
   backend: AgenticRowBackend,
   rawKey: AgenticRunKey,
-  options: AgenticRowSessionOptions
+  options: AgenticRowSessionOptions,
+  validation?: AgentAssignmentValidationOptions
 ): Promise<AgenticStateSession> {
   throwIfCancelled(options.signal);
   const key = AgenticRunKeySchema.parse(rawKey);
@@ -241,7 +243,8 @@ export async function openAgenticRowSession(
       // A run this store could not have written reads as damaged, as it always has.
       snapshot = parseVerifiedCheckpointWithin(
         rebuildAgenticSnapshot({ key, revision, summary: header.summary }, writes),
-        limits
+        limits,
+        validation
       );
     } catch {
       throw new AgenticStateError('corrupt');
@@ -335,7 +338,7 @@ export async function openAgenticRowSession(
           async (state, command) => {
             // Each command that reads the whole run keeps the heartbeat waiting, as one alone does.
             if (!isProvableCommand(command)) await freshen(db);
-            return applyAgenticCheckpointWithin(state, command, Date.now(), limits);
+            return applyAgenticCheckpointWithin(state, command, Date.now(), limits, validation);
           }
         );
         if (snapshot !== before.snapshot) return save(db, before, snapshot, writes);
@@ -368,7 +371,7 @@ export async function openAgenticRowSession(
           guard();
           const before = await current(db);
           if (before.snapshot !== null) throw new AgenticStateError('conflict');
-          const value = parseVerifiedCheckpoint(snapshot);
+          const value = parseVerifiedCheckpoint(snapshot, validation);
           if (
             digestAgenticState(value.key) !== hash ||
             value.revision !== 0 ||

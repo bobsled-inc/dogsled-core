@@ -26,13 +26,18 @@ export function createAgenticRowStore(
       ...cancellation,
       ...(legacyCursors ? { legacy: legacyCursors } : {}),
     }),
-    acquire: (key) =>
-      openAgenticRowSession(backend, key, {
-        ownership: { mode: 'lease', leaseMs },
-        limits,
-        retentionMs,
-        ...cancellation,
-        ...(groupCommit ? { groupCommit } : {}),
-      }),
+    acquire: (key, validation) =>
+      openAgenticRowSession(
+        backend,
+        key,
+        {
+          ownership: { mode: 'lease', leaseMs },
+          limits,
+          retentionMs,
+          ...cancellation,
+          ...(groupCommit ? { groupCommit } : {}),
+        },
+        validation
+      ),
   };
 }

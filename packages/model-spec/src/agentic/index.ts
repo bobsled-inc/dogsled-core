@@ -5,6 +5,8 @@ export * from './resolve.js';
 export {
   AgenticUsageSchema,
   AgentAssignmentSchema,
+  agentAssignmentSchemaFor,
+  type AgentAssignmentValidationOptions,
   AgentAssignmentOutcomeSchema,
   createAgentAssignmentRowSchema,
   createAgentAssignmentOutputSchema,
@@ -31,6 +33,7 @@ export {
   AgenticAttemptStateSchema,
   AgenticWorkStateSchema,
   AgenticRunSnapshotSchema,
+  agenticCheckpointSchemasFor,
   AgenticCheckpointCommandSchema,
   digestAgenticState,
   finishDigest,

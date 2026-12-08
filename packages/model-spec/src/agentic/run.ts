@@ -14,7 +14,7 @@ import { parseVerifiedCheckpointWithin } from './checkpoint-verified.js';
 import { jsonEqual } from './json-equal.js';
 import { isCancellationError, runCancellable, throwIfCancelled } from '@bobsled-inc/connections';
 import type { JsonValue } from '@bobsled-inc/protocol';
-import { AgentAssignmentSchema } from './assignment.js';
+import { agentAssignmentSchemaFor } from './assignment.js';
 import { AgenticHostError } from './errors.js';
 import { assertAgenticPricing } from './spend.js';
 import { agenticDeadlinePassed, statementTimeoutReason } from './state-errors.js';
@@ -249,7 +249,11 @@ async function executeOwnedAgenticRun(
     }
     assertAgenticPricing(context.resolved, host.priceUsage);
   };
-  const session = await storage(async () => store.acquire(key));
+  const validation =
+    host.allowNovaMicroClassification === true ? { allowNovaMicroClassification: true } : undefined;
+  const session = await storage(async () =>
+    validation ? store.acquire(key, validation) : store.acquire(key)
+  );
   let snapshot: AgenticRunSnapshot;
   try {
     // A store that keeps runs in more than one place says what this run's storage holds.
@@ -261,7 +265,7 @@ async function executeOwnedAgenticRun(
         try {
           // Verified once here, so later receipts are checked against it without reading the run.
           // A run larger than the store holds is refused before the schema reads it.
-          return parseVerifiedCheckpointWithin(saved, checkpointLimits);
+          return parseVerifiedCheckpointWithin(saved, checkpointLimits, validation);
         } catch {
           throw new AgenticStateError('corrupt', {
             reason: 'invalid_checkpoint',
@@ -325,7 +329,8 @@ async function executeOwnedAgenticRun(
           initial,
           undefined,
           Date.now(),
-          checkpointLimits
+          checkpointLimits,
+          validation
         )
       );
     }
@@ -345,7 +350,8 @@ async function executeOwnedAgenticRun(
               ? { caps: { tokens: model.limits.tokens ?? null, microusd: costCapMicrousd } }
               : {}),
           },
-          checkpointLimits
+          checkpointLimits,
+          validation
         )
       );
     }
@@ -374,7 +380,8 @@ async function executeOwnedAgenticRun(
               cursorSignature,
               key.id,
               options.run.mode === 'start' && snapshot.status === 'preparing',
-              options.signal
+              options.signal,
+              validation
             )
           )
         : undefined;
@@ -400,7 +407,8 @@ async function executeOwnedAgenticRun(
         snapshot,
         context,
         runSignal,
-        checkpointLimits
+        checkpointLimits,
+        validation
       );
     }
     const checkpoint = async (command: AgenticCheckpointCommand): Promise<AgenticRunSnapshot> => {
@@ -412,13 +420,21 @@ async function executeOwnedAgenticRun(
           before,
           command,
           requestedAt,
-          checkpointLimits
+          checkpointLimits,
+          validation
         );
       } catch {
         // Confirm the complete effect after an uncertain response. Presence alone is not a receipt.
         const observed = await storage(async () => session.read());
         if (!observed) throw new AgenticStateError('missing');
-        snapshot = validateAgenticReceipt(observed, before, command, requestedAt, checkpointLimits);
+        snapshot = validateAgenticReceipt(
+          observed,
+          before,
+          command,
+          requestedAt,
+          checkpointLimits,
+          validation
+        );
       }
       await reportProgress(before, command);
       return snapshot;
@@ -449,7 +465,8 @@ async function executeOwnedAgenticRun(
           before,
           commands,
           requestedAt,
-          checkpointLimits
+          checkpointLimits,
+          validation
         );
         await reportProgress(before, commands);
         return snapshot;
@@ -508,7 +525,7 @@ async function executeOwnedAgenticRun(
       const work = rows
         .map((row, index) => {
           const attemptId = `${runId}:${index}:template`;
-          return AgentAssignmentSchema.parse({
+          return agentAssignmentSchemaFor(validation).parse({
             contract_version: 2,
             model_name: model.name,
             run_id: runId,
@@ -610,7 +627,8 @@ async function executeOwnedAgenticRun(
         runSignal,
         reusedCompletion,
         options.signal,
-        limits
+        limits,
+        validation
       );
     }
     if (incremental && snapshot.publication === 'confirmed' && !snapshot.cursors_committed) {

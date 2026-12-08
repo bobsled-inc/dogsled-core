@@ -155,7 +155,7 @@ export async function executeAgenticPlan(
         expected_revision: snapshot.revision,
         step_id: step.id,
         // Built from frozen saved state; a supplied store receives data of its own.
-        assignments: structuredClone(buildAgenticStepAssignments(snapshot, index)),
+        assignments: structuredClone(buildAgenticStepAssignments(snapshot, index, host)),
       });
     }
     await scheduleAgenticAssignments(host, {

@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import { agenticDeadlinePassed } from './state-errors.js';
 import { deadlineTime } from './limits.js';
 import { agenticDeadlineAt } from './execution-window.js';
@@ -26,14 +27,15 @@ export async function preflightAgenticPublication(
   snapshot: AgenticRunSnapshot,
   context: AgenticPublicationContext,
   signal: AbortSignal,
-  limits: AgenticStoreLimits
+  limits: AgenticStoreLimits,
+  validation?: AgentAssignmentValidationOptions
 ): Promise<void> {
   if (Date.now() >= deadlineTime(agenticDeadlineAt(snapshot))) {
     throw agenticDeadlinePassed('before publication');
   }
-  validateAgenticReceipt(await session.read(), snapshot, undefined, Date.now(), limits);
+  validateAgenticReceipt(await session.read(), snapshot, undefined, Date.now(), limits, validation);
   await runCancellable(signal, () => publisher.preflight(context, signal));
-  validateAgenticReceipt(await session.read(), snapshot, undefined, Date.now(), limits);
+  validateAgenticReceipt(await session.read(), snapshot, undefined, Date.now(), limits, validation);
   if (Date.now() >= deadlineTime(agenticDeadlineAt(snapshot))) {
     throw agenticDeadlinePassed('before publication');
   }
@@ -51,12 +53,20 @@ export async function publishAgenticRun(
   runSignal: AbortSignal,
   needsPreflight: boolean,
   signal: AbortSignal | undefined,
-  limits: AgenticStoreLimits
+  limits: AgenticStoreLimits,
+  validation?: AgentAssignmentValidationOptions
 ): Promise<AgenticRunSnapshot> {
   // Receipts use the checkpoint floor. Publication uses the store's declared payload bounds.
   const checkpointLimits = agenticCheckpointLimits(limits);
   const assertOwner = async (): Promise<void> => {
-    validateAgenticReceipt(await session.read(), snapshot, undefined, Date.now(), checkpointLimits);
+    validateAgenticReceipt(
+      await session.read(),
+      snapshot,
+      undefined,
+      Date.now(),
+      checkpointLimits,
+      validation
+    );
   };
   const identity = createAgenticPublicationIdentity(snapshot);
   // Saved state is frozen. A publisher receives data of its own.
@@ -74,7 +84,8 @@ export async function publishAgenticRun(
         snapshot,
         context,
         runSignal,
-        checkpointLimits
+        checkpointLimits,
+        validation
       );
     }
     await assertOwner();

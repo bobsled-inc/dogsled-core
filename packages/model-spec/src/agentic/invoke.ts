@@ -1,6 +1,6 @@
 import { isCancellationError, runCancellable } from '@bobsled-inc/connections';
 import {
-  AgentAssignmentSchema,
+  agentAssignmentSchemaFor,
   AgenticUsageSchema,
   parseAgentAssignmentOutcome,
 } from './assignment.js';
@@ -20,7 +20,7 @@ export async function invokeAgenticAssignment(
 ) {
   const lifetime = new AbortController();
   const assignmentSignal = AbortSignal.any([signal, lifetime.signal]);
-  const assignment = AgentAssignmentSchema.parse(
+  const assignment = agentAssignmentSchemaFor(host).parse(
     structuredClone({ ...template, attempt_id: attemptId })
   );
   const label = `step "${assignment.step_id}" assignment ${assignment.shard_id}`;
@@ -61,13 +61,17 @@ export async function invokeAgenticAssignment(
     };
     // Both are retryable failed attempts for this assignment: never accepted, never fatal.
     const failedAttempt = (code: string) =>
-      parseAgentAssignmentOutcome(assignment, {
-        contract_version: 2,
-        attempt_id: assignment.attempt_id,
-        status: 'failed',
-        error: { kind: 'validation', code, retryable: true },
-        usage: reportedUsage(),
-      });
+      parseAgentAssignmentOutcome(
+        assignment,
+        {
+          contract_version: 2,
+          attempt_id: assignment.attempt_id,
+          status: 'failed',
+          error: { kind: 'validation', code, retryable: true },
+          usage: reportedUsage(),
+        },
+        host
+      );
     const denied = access?.denied();
     if (denied) {
       // The request was refused before it ran; output from a denied attempt is not trusted.
@@ -75,7 +79,7 @@ export async function invokeAgenticAssignment(
       outcome = failedAttempt('source_access_denied');
     } else {
       try {
-        outcome = parseAgentAssignmentOutcome(assignment, result);
+        outcome = parseAgentAssignmentOutcome(assignment, result, host);
       } catch (error) {
         invalidOutput = describeZodIssues(error);
         outcome = failedAttempt('invalid_executor_output');

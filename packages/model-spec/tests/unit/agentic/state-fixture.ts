@@ -68,7 +68,7 @@ export function runFixture(count = 20) {
 export class MemoryStateStore implements AgenticStateStore {
   runs = new Map<string, AgenticRunSnapshot>();
   owners = new Set<string>();
-  async acquire(key: AgenticRunKey) {
+  async acquire(key: AgenticRunKey, validation?: Parameters<AgenticStateStore['acquire']>[1]) {
     const id = digestAgenticState(key);
     if (this.owners.has(id)) throw new AgenticStateError('conflict');
     this.owners.add(id);
@@ -91,7 +91,7 @@ export class MemoryStateStore implements AgenticStateStore {
         guard();
         const snapshot = this.runs.get(id);
         if (!snapshot) throw new AgenticStateError('missing');
-        const next = applyAgenticCheckpoint(snapshot, command);
+        const next = applyAgenticCheckpoint(snapshot, command, Date.now(), validation);
         this.runs.set(id, next);
         return structuredClone(next);
       },

@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import { validateAgenticReceipt } from './checkpoint-receipt.js';
 import type { AgenticCheckpointCommand, AgenticRunSnapshot, AgenticStateSession } from './state.js';
 import { AGENTIC_DEFAULT_STORE_LIMITS, type AgenticStoreLimits } from './store-limits.js';
@@ -13,7 +14,8 @@ export async function beginAgenticExecution(
     /** Spend-cap runs only: the caps this invocation applies. */
     caps?: { tokens: number | null; microusd: number | null };
   },
-  limits: AgenticStoreLimits = AGENTIC_DEFAULT_STORE_LIMITS
+  limits: AgenticStoreLimits = AGENTIC_DEFAULT_STORE_LIMITS,
+  validation?: AgentAssignmentValidationOptions
 ): Promise<AgenticRunSnapshot> {
   if (snapshot.execution_windows?.some((window) => window.operation_id === execution.id)) {
     return snapshot;
@@ -35,9 +37,17 @@ export async function beginAgenticExecution(
       snapshot,
       command,
       requestedAt,
-      limits
+      limits,
+      validation
     );
   } catch {
-    return validateAgenticReceipt(await session.read(), snapshot, command, requestedAt, limits);
+    return validateAgenticReceipt(
+      await session.read(),
+      snapshot,
+      command,
+      requestedAt,
+      limits,
+      validation
+    );
   }
 }
