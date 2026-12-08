@@ -225,8 +225,11 @@ export function describeAgenticStoreConformance(adapter: StoreAdapter): void {
         });
 
         const defaultSession = await acquire(handle.reopen(), key);
-        await expect(defaultSession.read()).rejects.toEqual(stateError('corrupt'));
-        await defaultSession.release();
+        try {
+          await expect(defaultSession.read()).rejects.toEqual(stateError('corrupt'));
+        } finally {
+          await defaultSession.release();
+        }
 
         const session = await handle.reopen().acquire(key, { allowNovaMicroClassification: true });
         sessions.push(session);

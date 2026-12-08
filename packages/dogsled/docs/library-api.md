@@ -426,7 +426,7 @@ need them.
 
 An application that embeds Dogsled and runs its own classifier can set
 `allowNovaMicroClassification: true` to use an `ai-gateway` profile with model
-`amazon/nova-micro` for classification. In that application’s executor, validate assignments with
+`amazon/nova-micro` for classification. In that application's executor, validate assignments with
 `agentAssignmentSchemaFor({ allowNovaMicroClassification: true })` and pass the
 same option to `parseAgentAssignmentOutcome`. Choose the option from host
 configuration. A custom state store receives the option as the second argument

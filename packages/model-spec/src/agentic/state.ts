@@ -137,13 +137,15 @@ const SnapshotObject = z
       .optional(),
   })
   .strict();
-const snapshotObjectSchema = (assignment: typeof AgentAssignmentSchema) =>
+const snapshotObjectSchema = (validation?: AgentAssignmentValidationOptions) =>
   SnapshotObject.extend({
-    work: z.array(AgenticWorkStateSchema.extend({ assignment })).max(MAX_RUN_ROWS),
+    work: z
+      .array(AgenticWorkStateSchema.extend({ assignment: agentAssignmentSchemaFor(validation) }))
+      .max(MAX_RUN_ROWS),
   }).superRefine((run, ctx) => {
     const invalid = (): void =>
       ctx.addIssue({ code: 'custom', message: 'Invalid execution checkpoint' });
-    if (!checkpointIsConsistent(run)) invalid();
+    if (!checkpointIsConsistent(run, validation)) invalid();
     if (run.superseded && run.publication !== 'pending') invalid();
     if (run.cursors_committed && (run.publication !== 'confirmed' || !run.cursor_values)) invalid();
     if (run.publication === 'pending') {
@@ -207,14 +209,14 @@ const snapshotObjectSchema = (assignment: typeof AgentAssignmentSchema) =>
     }
     if (run.status === 'execution_complete' && run.work.some((work) => !work.accepted)) invalid();
   });
-const snapshotSchema = (assignment: typeof AgentAssignmentSchema) =>
+const snapshotSchema = (validation?: AgentAssignmentValidationOptions) =>
   z
     .custom<unknown>(
       isBoundedCheckpoint,
       `The run checkpoint exceeds its limits of ${AGENTIC_MAX_STORE_LIMITS.maxCheckpointBytes / 1048576} MiB and ${agenticCheckpointValues(AGENTIC_MAX_STORE_LIMITS).toLocaleString('en-US')} values; process fewer or smaller rows per run`
     )
-    .pipe(snapshotObjectSchema(assignment));
-export const AgenticRunSnapshotSchema = snapshotSchema(AgentAssignmentSchema);
+    .pipe(snapshotObjectSchema(validation));
+export const AgenticRunSnapshotSchema = snapshotSchema();
 export type AgenticRunSnapshot = z.infer<typeof AgenticRunSnapshotSchema>;
 const leadingCommands = [
   z
@@ -331,10 +333,10 @@ const defaultCheckpointSchemas = {
   snapshot: AgenticRunSnapshotSchema,
   command: AgenticCheckpointCommandSchema,
 };
-const novaAssignmentSchema = agentAssignmentSchemaFor({ allowNovaMicroClassification: true });
+const novaValidation = { allowNovaMicroClassification: true };
 const novaCheckpointSchemas = {
-  snapshot: snapshotSchema(novaAssignmentSchema),
-  command: checkpointCommandSchema(novaAssignmentSchema),
+  snapshot: snapshotSchema(novaValidation),
+  command: checkpointCommandSchema(agentAssignmentSchemaFor(novaValidation)),
 };
 
 export function agenticCheckpointSchemasFor(validation?: AgentAssignmentValidationOptions) {
@@ -439,7 +441,8 @@ export function transitionAgenticCheckpoint(
       hasOvercharge: () => state.work.some((item) => item.attempts.some(isOverchargedAttempt)),
       hasAttempt: (attemptId) =>
         state.work.some((item) => item.attempts.some((attempt) => attempt.id === attemptId)),
-    }
+    },
+    validation
   );
 }
 
@@ -449,7 +452,8 @@ export function applyParsedCommand(
   state: AgenticRunSnapshot,
   command: AgenticCheckpointCommand,
   now: number,
-  lookups: AgenticRunLookups
+  lookups: AgenticRunLookups,
+  validation?: AgentAssignmentValidationOptions
 ): boolean {
   const conflict = (): never => {
     throw new AgenticStateError('conflict');
@@ -587,7 +591,7 @@ export function applyParsedCommand(
     }
     let expected;
     try {
-      expected = buildAgenticStepAssignments(state, state.sealed_steps!.length);
+      expected = buildAgenticStepAssignments(state, state.sealed_steps!.length, validation);
     } catch {
       return conflict();
     }

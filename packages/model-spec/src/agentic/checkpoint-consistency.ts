@@ -1,3 +1,4 @@
+import type { AgentAssignmentValidationOptions } from './assignment.js';
 import { assignmentLimits, deadlineTime } from './limits.js';
 import {
   attemptsAreConsistent,
@@ -39,7 +40,10 @@ const DefinitionSchema = z.object({
 });
 
 /** Check the relationships that independent field schemas cannot establish. */
-export function checkpointIsConsistent(run: AgenticRunSnapshot): boolean {
+export function checkpointIsConsistent(
+  run: AgenticRunSnapshot,
+  validation?: AgentAssignmentValidationOptions
+): boolean {
   const parsed = DefinitionSchema.safeParse(run.definition);
   if (!parsed.success) return false;
   const definition = parsed.data;
@@ -182,7 +186,7 @@ export function checkpointIsConsistent(run: AgenticRunSnapshot): boolean {
       }
       revisions.add(sealed.revision);
       try {
-        expected.push(...buildAgenticStepAssignments(run, index));
+        expected.push(...buildAgenticStepAssignments(run, index, validation));
       } catch {
         return false;
       }

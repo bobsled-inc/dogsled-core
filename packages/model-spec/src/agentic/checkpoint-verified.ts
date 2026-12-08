@@ -352,7 +352,7 @@ export function advanceVerifiedCheckpoint(
     items[command.work] = work;
     Object.freeze(items);
     const next = { ...value, work: items };
-    if (!applyParsedCommand(next, command, now, lookups(value, facts))) return value;
+    if (!applyParsedCommand(next, command, now, lookups(value, facts), validation)) return value;
     const proved = proveChange(value, next, command.work, facts, limits);
     if (!proved) return undefined;
     deepFreeze(work);

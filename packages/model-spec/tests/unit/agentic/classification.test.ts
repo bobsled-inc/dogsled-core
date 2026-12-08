@@ -179,3 +179,45 @@ it.each(['jev-latest', 'amazon/nova-micro'])(
     expect(execute).toHaveBeenCalledTimes(1);
   }
 );
+
+it('seals and resumes a two-step plan with Nova Micro only for an opted-in host', async () => {
+  const f = fixture();
+  const classify = f.model.plan.steps[0]!;
+  f.host.platform.models.confirmation = f.host.platform.models.review;
+  f.host.platform.models.review = novaMicro;
+  f.model.plan.steps.push({
+    id: 'confirm',
+    source: { ref: classify.id },
+    map: { over: classify.id, group_by: ['pair_id'] },
+    llm: { profile: 'confirmation' },
+    execution: { mode: 'llm_call' },
+    instructions: 'Confirm the classification.',
+    classification: classify.classification,
+    columns: classify.columns,
+  });
+  f.model.output.from = 'confirm';
+
+  expect(() => f.context()).toThrow('classification requires a TypeSafe profile');
+  f.host.allowNovaMicroClassification = true;
+  const context = f.context();
+  const stateStore = new MemoryStateStore();
+  const run = { id: 'classification-plan', mode: 'start' as const };
+  const execute = vi.spyOn(f.host, 'executeAgent');
+
+  await executeAgenticRun(f.host, context, { run, stateStore });
+  const [snapshot] = stateStore.runs.values();
+  expect(snapshot?.sealed_steps?.map(({ id }) => id)).toEqual([classify.id, 'confirm']);
+  expect(
+    execute.mock.calls.map(([request]) => request.assignment.profile.connection.model)
+  ).toEqual(['amazon/nova-micro', 'jev-latest']);
+
+  const resume = { ...run, mode: 'resume' as const };
+  await expect(
+    executeAgenticRun(f.host, context, { run: resume, stateStore })
+  ).resolves.toMatchObject({ status: 'execution_complete', reusedCompletion: true });
+  f.host.allowNovaMicroClassification = false;
+  await expect(
+    executeAgenticRun(f.host, context, { run: resume, stateStore })
+  ).rejects.toMatchObject({ code: 'corrupt', reason: 'invalid_checkpoint' });
+  expect(execute).toHaveBeenCalledTimes(2);
+});
