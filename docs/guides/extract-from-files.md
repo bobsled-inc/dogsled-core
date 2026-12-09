@@ -541,7 +541,7 @@ A copy needs a loader that reads the extractor's output through a pipe. Run it w
 `dogsled pipeline`, or pipe `dogsled extract run` into `dogsled load run`. The extractor
 refuses to write to a terminal or a file, including with `--output file`, and a run with
 no loader reading its pipe waits until you stop it. Until the loader writes the first
-file, the extractor warns once when the oldest file that it sent waits 5 seconds, or
+file, the extractor warns once when the first file that it sent has waited 5 seconds, or
 longer than that file takes to write at 8 MiB a second. To preview a copy, pipe it into a
 loader that writes to a folder that you can delete. The `--full-refresh` flag reads every
 file again, including files that an earlier run copied:

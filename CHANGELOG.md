@@ -6,7 +6,7 @@ Each section lists the changes that first shipped in that version. A version wit
 
 ## Unreleased
 
-- A copy no longer tells you to stop a run whose loader is writing a large file. The extractor warned that a copy needs a loader whenever the files that it sent waited 5 seconds for the loader, which a working loader can take for one file of 1 GiB. It now warns only before the loader writes its first file, and only after 5 seconds or the time that the oldest waiting file takes to write at 8 MiB a second, whichever is longer. A run without a loader that sends small files still gets the warning after 5 seconds.
+- A copy no longer tells you to stop a run whose loader is writing a large file. The extractor warned that a copy needs a loader whenever the files that it sent waited 5 seconds for the loader, which a working loader can take for one file of 1 GiB. It now warns only before the loader writes its first file, and only once the first file that it sent has waited 5 seconds or the time that file takes to write at 8 MiB a second, whichever is longer. Sending more files no longer restarts that wait. A run without a loader that sends small files still gets the warning after 5 seconds.
 
 - An `s3` destination now writes a file again when S3 answers with a server error, such as `InternalError` (HTTP 500), throttles the request, or the request times out, up to four attempts in all. The AWS SDK doesn't retry an upload whose body is a stream, and the loader retried only a few S3 errors by name, so a single `InternalError` failed a copy or load of many files. A client error, such as `AccessDenied` or a checksum that doesn't match, still fails the write at once.
 

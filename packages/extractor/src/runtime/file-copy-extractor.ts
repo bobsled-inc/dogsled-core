@@ -53,8 +53,8 @@ const DEFAULT_POLL_MS = 100;
 const DEFAULT_PING_MS = 1000;
 
 /**
- * Until the loader has written a file, after this long without progress say that a copy needs a
- * loader; longer when the oldest file waiting needs it at `LOADER_FLOOR_BYTES_PER_SECOND`.
+ * Until the loader has written a file, once the first file sent has waited this long say that a
+ * copy needs a loader; longer when that file needs it at `LOADER_FLOOR_BYTES_PER_SECOND`.
  */
 const STALL_NOTICE_MS = 5000;
 
@@ -316,14 +316,14 @@ export async function extractFileCopyResource({
     let unpinnedTold = false;
 
     const stagedBytes = (): number => [...staged.values()].reduce((a, b) => a + b, 0);
-    let lastProgress = Date.now();
+    // Until the loader writes a file, the wait is timed from the first FILE sent.
+    let firstSentAt: number | undefined;
     // Once the loader has written a file, a slow write is not a missing loader.
     let stallNoticeDue = true;
     const dropDeleted = async (): Promise<void> => {
       for (const tempFile of [...staged.keys()]) {
         if (!(await exists(tempFile))) {
           staged.delete(tempFile);
-          lastProgress = Date.now();
           stallNoticeDue = false;
         }
       }
@@ -332,7 +332,12 @@ export async function extractFileCopyResource({
         STALL_NOTICE_MS,
         (oldestBytes / LOADER_FLOOR_BYTES_PER_SECOND) * 1000
       );
-      if (stallNoticeDue && staged.size > 0 && Date.now() - lastProgress > noticeMs) {
+      if (
+        stallNoticeDue &&
+        firstSentAt !== undefined &&
+        staged.size > 0 &&
+        Date.now() - firstSentAt > noticeMs
+      ) {
         stallNoticeDue = false;
         await logger.warn(
           `Waiting for the loader to write ${staged.size} file(s). A copy needs a loader reading ` +
@@ -428,7 +433,7 @@ export async function extractFileCopyResource({
           );
         }
         staged.set(downloaded.path, bytes);
-        lastProgress = Date.now();
+        firstSentAt ??= Date.now();
         await emitter.emitFile(
           resource.name,
           pathToFileURL(downloaded.path).href,

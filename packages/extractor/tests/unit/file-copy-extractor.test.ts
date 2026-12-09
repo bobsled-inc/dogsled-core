@@ -717,6 +717,34 @@ describe('copy extractor: the notice that a copy needs a loader', () => {
       row.told ? [expect.stringContaining('A copy needs a loader reading this output')] : []
     );
   });
+
+  it('times the notice from the first file sent, however many files follow it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { client } = fakeStore([file('a.csv', 0), file('b.csv', 1)]);
+    let firstTaken!: () => void;
+    const secondMaySend = new Promise<void>((resolve) => {
+      firstTaken = resolve;
+    });
+    const gated: FileStorageClient = {
+      ...client,
+      async download(listed, target) {
+        if (listed.path === 'incoming/b.csv') await secondMaySend;
+        return client.download(listed, target);
+      },
+    };
+    // a.csv is sent at 0 s and b.csv at 4 s; at 6 s the loader has written neither.
+    const loader = new LoaderStandIn(undefined, 1_000, true, (key) => {
+      if (key !== 'a.csv') return 2_000;
+      firstTaken();
+      return 4_000;
+    });
+
+    const { warnings } = await run(gated, { streams: {} }, { loader, budget: 1024 ** 2 });
+
+    expect(warnings).toEqual([
+      expect.stringContaining('Waiting for the loader to write 2 file(s). A copy needs a loader'),
+    ]);
+  });
 });
 
 describe('copy extractor: GCS', () => {
