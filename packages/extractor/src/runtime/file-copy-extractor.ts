@@ -54,7 +54,7 @@ const DEFAULT_PING_MS = 1000;
 
 /**
  * Until the loader has written a file, after this long without progress say that a copy needs a
- * loader; longer when the files waiting need it at `LOADER_FLOOR_BYTES_PER_SECOND`.
+ * loader; longer when the oldest file waiting needs it at `LOADER_FLOOR_BYTES_PER_SECOND`.
  */
 const STALL_NOTICE_MS = 5000;
 
@@ -327,9 +327,10 @@ export async function extractFileCopyResource({
           stallNoticeDue = false;
         }
       }
+      const oldestBytes = staged.values().next().value ?? 0;
       const noticeMs = Math.max(
         STALL_NOTICE_MS,
-        (stagedBytes() / LOADER_FLOOR_BYTES_PER_SECOND) * 1000
+        (oldestBytes / LOADER_FLOOR_BYTES_PER_SECOND) * 1000
       );
       if (stallNoticeDue && staged.size > 0 && Date.now() - lastProgress > noticeMs) {
         stallNoticeDue = false;

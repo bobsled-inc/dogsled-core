@@ -652,7 +652,14 @@ describe('copy extractor: the notice that a copy needs a loader', () => {
     vi.useRealTimers();
   });
 
-  it.each([
+  it.each<{
+    case: string;
+    files: () => StoredFile[];
+    clockMs: Record<string, number>;
+    told: boolean;
+    budget?: number;
+    deleteAfterMs?: number;
+  }>([
     {
       case: 'a small first file is still unwritten after 6 s',
       files: () => [file('a.csv', 0)],
@@ -671,16 +678,39 @@ describe('copy extractor: the notice that a copy needs a loader', () => {
       clockMs: { 'big.bin': 6_000 },
       told: false,
     },
+    {
+      case: 'a 64 MiB first file is still unwritten after 9 s',
+      files: () => [{ ...file('big.bin', 0), body: Buffer.alloc(64 * 1024 ** 2) }],
+      clockMs: { 'big.bin': 9_000 },
+      told: true,
+    },
+    {
+      case: 'a small first file waits 6 s behind which a 64 MiB file is staged',
+      files: () => [
+        file('a.csv', 0),
+        { ...file('big.bin', 1), body: Buffer.alloc(64 * 1024 ** 2) },
+      ],
+      clockMs: { 'big.bin': 6_000 },
+      told: true,
+      budget: 128 * 1024 ** 2,
+      deleteAfterMs: 1_000,
+    },
   ])('tells the run to stop only when nothing shows a loader: $case', async (row) => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const clockMs: Record<string, number> = row.clockMs;
-    const loader = new LoaderStandIn(undefined, 15, true, (key) => clockMs[key] ?? 0);
+    const loader = new LoaderStandIn(
+      undefined,
+      row.deleteAfterMs ?? 15,
+      true,
+      (key) => clockMs[key] ?? 0
+    );
 
-    // One file at a time, so a later file waits only after the loader wrote the one before.
+    // One file at a time unless a row says otherwise, so a later file waits only after the
+    // loader wrote the one before.
     const { warnings } = await run(
       fakeStore(row.files()).client,
       { streams: {} },
-      { loader, budget: 1 }
+      { loader, budget: row.budget ?? 1 }
     );
 
     expect(warnings).toEqual(
