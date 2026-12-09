@@ -241,6 +241,8 @@ Options:
   --ossie-version <version>  Required ontology target: 0.2.0.dev0 (default:
                              "0.1.1")
   --strict                   Reject lossy conversion
+  --vendor <name>            vendor_name for Dogsled extensions (default:
+                             DOGSLED); import reads only DOGSLED
   --out <directory>          Write into a new directory
   -h, --help                 display help for command
 ```
@@ -1915,6 +1917,8 @@ Options:
   --all                      Export every supported source and model
   --ossie-version <version>  Ossie version: 0.1.1 (default) or 0.2.0.dev0
                              (default: "0.1.1")
+  --vendor <name>            vendor_name for Dogsled extensions (default:
+                             DOGSLED); import reads only DOGSLED
   --out <file>               New YAML file; existing paths are never overwritten
   --strict                   Block writes when the conversion loses meaning
   --human                    Readable conversion report

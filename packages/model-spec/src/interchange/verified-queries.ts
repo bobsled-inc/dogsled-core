@@ -114,7 +114,7 @@ export function exportVerifiedQueries(
   return {
     custom_extensions: [
       {
-        vendor_name: OSSIE_VENDOR,
+        vendor_name: request.vendor ?? OSSIE_VENDOR,
         data: JSON.stringify({ extension_version: '2', verified_queries: queries }),
       },
     ],

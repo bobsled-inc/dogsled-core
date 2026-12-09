@@ -27,6 +27,15 @@ import {
   type ConversionResult,
 } from './common.js';
 import { exportVerifiedQueries, VerifiedQueryFailure } from './verified-queries.js';
+import { validateOssieVendorName } from './vendor.js';
+import {
+  dogsledExtension,
+  ExportFailure,
+  fail,
+  objectReference,
+  profileExtensions,
+  warn,
+} from './export-support.js';
 
 export type OssieVersion = '0.1.1' | '0.2.0.dev0';
 
@@ -53,6 +62,13 @@ export interface ExportOssieDocumentRequest {
   selection: OssieExportSelection;
   ossieVersion?: OssieVersion;
   strict?: boolean;
+  /**
+   * The `vendor_name` written on the extensions that hold Dogsled metadata. Defaults to
+   * `DOGSLED`. Import reads only `DOGSLED` entries as Dogsled metadata, so a document
+   * exported with another name does not import back with that metadata. OSI 0.1.1 output
+   * holds no Dogsled extensions, so the name has no effect there.
+   */
+  vendor?: string;
 }
 
 export interface NativeInterchangeInput {
@@ -65,6 +81,8 @@ export interface ExportOssieOptions {
   name?: string;
   ossieVersion?: OssieVersion;
   strict?: boolean;
+  /** The `vendor_name` for Dogsled extensions. See `ExportOssieDocumentRequest.vendor`. */
+  vendor?: string;
 }
 
 interface NativeDataset {
@@ -75,18 +93,6 @@ interface NativeDataset {
   document: Record<string, unknown>;
   outputColumns: readonly unknown[];
   catalogOnlyReason?: 'agentic' | 'flatten_json' | 'derived_columns';
-}
-
-class ExportFailure extends Error {
-  constructor(
-    readonly code: string,
-    readonly diagnosticPath: string,
-    message: string,
-    readonly objectReference: ConversionObjectReference,
-    readonly remedy: string
-  ) {
-    super(message);
-  }
 }
 
 /**
@@ -104,34 +110,7 @@ const unsupportedBuildKeys = [
   'recurse',
 ] as const;
 
-const vendors011 = new Set(['COMMON', 'SNOWFLAKE', 'SALESFORCE', 'DBT', 'DATABRICKS', 'GOODDATA']);
-
 const dialects011 = new Set(['ANSI_SQL', 'SNOWFLAKE', 'MDX', 'TABLEAU', 'DATABRICKS', 'MAQL']);
-
-function objectReference(dataset?: string, field?: string): ConversionObjectReference {
-  return { documentPath: 'project', ...(dataset ? { dataset } : {}), ...(field ? { field } : {}) };
-}
-
-function fail(
-  code: string,
-  path: string,
-  message: string,
-  remedy: string,
-  reference = objectReference()
-): never {
-  throw new ExportFailure(code, path, message, reference, remedy);
-}
-
-function warn(
-  result: ConversionResult,
-  code: string,
-  path: string,
-  message: string,
-  remedy: string,
-  reference = objectReference()
-): void {
-  result.diagnostics.push(diagnostic(code, path, message, 'warning', reference, remedy));
-}
 
 /** Ossie keeps synonyms in ai_context, so native synonyms are merged into it. */
 function ossieAiContext(aiContext: unknown, synonyms: unknown): unknown {
@@ -373,35 +352,6 @@ function datasetExtensionOwnership(dataset: NativeDataset): {
   return { dataset: stored.custom_extensions ?? [], fields };
 }
 
-function profileExtensions(
-  values: readonly OssieCustomExtension[],
-  version: OssieVersion,
-  result: ConversionResult,
-  path: string,
-  reference: ConversionObjectReference
-): OssieCustomExtension[] {
-  const foreign = values.filter((entry) => entry.vendor_name !== OSSIE_VENDOR);
-  if (version === '0.2.0.dev0') return foreign;
-  const kept = foreign.filter((entry) => vendors011.has(entry.vendor_name));
-  for (const entry of foreign) {
-    if (vendors011.has(entry.vendor_name)) continue;
-    warn(
-      result,
-      'native_metadata_not_supported_by_profile',
-      path,
-      `Ossie 0.1.1 does not allow the ${entry.vendor_name} extension.`,
-      'Use Ossie 0.2.0.dev0 to preserve this extension.',
-      reference
-    );
-  }
-  return kept;
-}
-
-function dogsledExtension(data: Record<string, unknown>): OssieCustomExtension {
-  assertBounded(data);
-  return { vendor_name: OSSIE_VENDOR, data: JSON.stringify(data) };
-}
-
 function outputExpression(
   value: unknown,
   fallback: string,
@@ -440,6 +390,7 @@ function outputExpression(
 function outputFields(
   dataset: NativeDataset,
   version: OssieVersion,
+  vendor: string,
   result: ConversionResult
 ): Record<string, unknown>[] {
   const columns = dataset.outputColumns;
@@ -495,12 +446,14 @@ function outputFields(
     const customExtensions = profileExtensions(
       ownership.fields.get(name) ?? [],
       version,
+      vendor,
       result,
       `${path}.custom_extensions`,
-      reference
+      reference,
+      `field ${dataset.name}.${name}`
     );
     if (version === '0.2.0.dev0' && Object.keys(payload).length) {
-      customExtensions.push(dogsledExtension(payload));
+      customExtensions.push(dogsledExtension(vendor, payload));
     } else if (version === '0.1.1' && Object.keys(payload).length) {
       warn(
         result,
@@ -557,17 +510,20 @@ function outputDataset(
   dataset: NativeDataset,
   request: ExportOssieDocumentRequest,
   version: OssieVersion,
+  vendor: string,
   result: ConversionResult
 ): Record<string, unknown> {
   const ownership = datasetExtensionOwnership(dataset);
   const customExtensions = profileExtensions(
     ownership.dataset,
     version,
+    vendor,
     result,
     `${dataset.path}.custom_extensions`,
-    objectReference(dataset.name)
+    objectReference(dataset.name),
+    `dataset ${dataset.name}`
   );
-  const fields = outputFields(dataset, version, result);
+  const fields = outputFields(dataset, version, vendor, result);
   const primaryKey = z
     .array(z.record(z.string(), z.unknown()))
     .parse(dataset.outputColumns)
@@ -588,7 +544,7 @@ function outputDataset(
     } = dataset.document;
     if (version === '0.2.0.dev0') {
       customExtensions.push(
-        dogsledExtension({ extension_version: '2', kind: 'source', ...settings })
+        dogsledExtension(vendor, { extension_version: '2', kind: 'source', ...settings })
       );
     } else {
       warn(
@@ -630,7 +586,7 @@ function outputDataset(
       } = dataset.document;
       if (version === '0.2.0.dev0') {
         customExtensions.push(
-          dogsledExtension({ extension_version: '2', kind: 'derived', grain, build })
+          dogsledExtension(vendor, { extension_version: '2', kind: 'derived', grain, build })
         );
       } else {
         warn(
@@ -719,6 +675,7 @@ function outputMetrics(
   selected: Set<string>,
   byReference: Map<string, NativeDataset>,
   version: OssieVersion,
+  vendor: string,
   result: ConversionResult
 ): Record<string, unknown>[] {
   const output: Record<string, unknown>[] = [];
@@ -733,13 +690,15 @@ function outputMetrics(
     const customExtensions = profileExtensions(
       ownerExtensions(metric),
       version,
+      vendor,
       result,
       `${path}.custom_extensions`,
-      objectReference()
+      objectReference(),
+      `metric ${name}`
     );
     if (version === '0.2.0.dev0') {
       customExtensions.push(
-        dogsledExtension({
+        dogsledExtension(vendor, {
           extension_version: '2',
           datasets: names,
           expression,
@@ -791,6 +750,7 @@ function outputRelationships(
   selected: Set<string>,
   byReference: Map<string, NativeDataset>,
   version: OssieVersion,
+  vendor: string,
   result: ConversionResult
 ): Record<string, unknown>[] {
   const output: Record<string, unknown>[] = [];
@@ -810,9 +770,11 @@ function outputRelationships(
     const customExtensions = profileExtensions(
       ownerExtensions(relationship),
       version,
+      vendor,
       result,
       `${path}.custom_extensions`,
-      objectReference()
+      objectReference(),
+      `relationship ${name}`
     );
     if (relationshipType === 'one_to_one' || relationshipType === 'many_to_many') {
       warn(
@@ -825,7 +787,7 @@ function outputRelationships(
     }
     if (version === '0.2.0.dev0') {
       customExtensions.push(
-        dogsledExtension({
+        dogsledExtension(vendor, {
           extension_version: '2',
           left_side: flip ? 'to' : 'from',
           relationship_type: relationshipType,
@@ -976,6 +938,12 @@ export function exportOssieDocument(request: ExportOssieDocumentRequest): Conver
         'Use Ossie 0.1.1 or 0.2.0.dev0.'
       );
     }
+    // The name is checked for every version, though OSI 0.1.1 output holds no Dogsled extension.
+    const vendor = request.vendor ?? OSSIE_VENDOR;
+    const vendorProblem = validateOssieVendorName(vendor);
+    if (vendorProblem) {
+      fail(vendorProblem.code, 'vendor', vendorProblem.message, vendorProblem.remedy);
+    }
     if (!request.semanticModelName) {
       fail(
         'native_incomplete',
@@ -1033,15 +1001,23 @@ export function exportOssieDocument(request: ExportOssieDocumentRequest): Conver
     const semanticModel = {
       name: request.semanticModelName,
       ...exportVerifiedQueries(request, selectedReferences, result),
-      datasets: selected.map((dataset) => outputDataset(dataset, request, version, result)),
+      datasets: selected.map((dataset) => outputDataset(dataset, request, version, vendor, result)),
       relationships: outputRelationships(
         project.relationships,
         selectedReferences,
         byReference,
         version,
+        vendor,
         result
       ),
-      metrics: outputMetrics(project.metrics, selectedReferences, byReference, version, result),
+      metrics: outputMetrics(
+        project.metrics,
+        selectedReferences,
+        byReference,
+        version,
+        vendor,
+        result
+      ),
     };
     const document =
       version === '0.1.1'
@@ -1144,5 +1120,6 @@ export function exportOssieDocuments(
     selection: { all: true },
     ossieVersion: options.ossieVersion ?? '0.2.0.dev0',
     strict: options.strict,
+    vendor: options.vendor,
   });
 }

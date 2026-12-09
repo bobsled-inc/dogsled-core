@@ -166,3 +166,83 @@ it('keeps dependent model references valid when a scope renames a source', () =>
     ref: 'db.items',
   });
 });
+
+it('writes the chosen vendor on every extension of a scoped export and still rebases references', () => {
+  const inputs = [
+    {
+      path: 'ontology.yml',
+      document: {
+        spec_version: '0.2',
+        type: 'ontology',
+        name: 'sales',
+        ontology: [{ concept: 'Order', type: 'EntityType' }],
+      },
+    },
+    {
+      path: 'mapping.yml',
+      document: {
+        spec_version: '0.2',
+        type: 'ontology_mapping',
+        name: 'mapping',
+        ontology_ref: { name: 'sales' },
+        semantic_model_ref: {
+          name: 'data',
+          bindings: { datasets: { items: 'db.raw', derived: 'derived' } },
+        },
+        concept_mappings: [],
+      },
+    },
+    {
+      path: 'source.yml',
+      document: {
+        spec_version: '0.2',
+        type: 'source',
+        name: 'raw',
+        connection: 'db',
+        source_type: 'warehouse_table',
+        table: 'RAW.ITEMS',
+        schema: { columns: [{ name: 'id', type: 'BIGINT' }] },
+      },
+    },
+    {
+      path: 'model.yml',
+      document: {
+        spec_version: '0.2',
+        type: 'model',
+        name: 'derived',
+        description: 'Derived items',
+        grain: ['id'],
+        source: { ref: 'db.raw' },
+        materialization: { type: 'ephemeral' },
+        columns: [{ name: 'id', type: 'BIGINT', expr: 'id' }],
+      },
+    },
+  ];
+  const vendorNames = (value: unknown, found: string[] = []): string[] => {
+    if (Array.isArray(value)) value.forEach((child) => vendorNames(child, found));
+    else if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) {
+        if (key === 'vendor_name') found.push(String(child));
+        else vendorNames(child, found);
+      }
+    }
+    return found;
+  };
+  const standard = exportOssieDocuments(inputs, { ossieVersion: '0.2.0.dev0' });
+  const custom = exportOssieDocuments(inputs, { ossieVersion: '0.2.0.dev0', vendor: 'ACME_DATA' });
+  expect(custom.ok, JSON.stringify(custom.diagnostics)).toBe(true);
+  // One extension each on the mapping, both datasets and both fields.
+  expect(vendorNames(standard.files.map((f) => f.document))).toEqual(Array(5).fill('DOGSLED'));
+  expect(vendorNames(custom.files.map((f) => f.document))).toEqual(Array(5).fill('ACME_DATA'));
+  // The renamed source is rebased inside the ACME_DATA payload, as it is for DOGSLED.
+  expect(custom.files.map((f) => f.content)).toEqual(
+    standard.files.map((f) =>
+      f.content.replaceAll('vendor_name: DOGSLED', 'vendor_name: ACME_DATA')
+    )
+  );
+  expect(custom.files.map((f) => f.content).join('')).toContain('"source":{"ref":"db.items"}');
+
+  const refused = exportOssieDocuments(inputs, { ossieVersion: '0.2.0.dev0', vendor: 'acme' });
+  expect(refused).toMatchObject({ ok: false, files: [] });
+  expect(refused.diagnostics[0]).toMatchObject({ code: 'invalid_vendor_name' });
+});

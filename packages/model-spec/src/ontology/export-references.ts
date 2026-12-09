@@ -1,25 +1,29 @@
 import { record } from '../interchange/common.js';
 
-/** Rebase structured native build references; opaque expressions need reviewed aliases. */
+/**
+ * Rebase structured native build references; opaque expressions need reviewed aliases.
+ * `vendor` is the name the export wrote on Dogsled extensions; other entries are left alone.
+ */
 export function rebaseNativeExtensions(
   value: unknown,
-  references: ReadonlyMap<string, string>
+  references: ReadonlyMap<string, string>,
+  vendor: string
 ): void {
   if (!value || typeof value !== 'object') return;
   if (Array.isArray(value)) {
-    value.forEach((child) => rebaseNativeExtensions(child, references));
+    value.forEach((child) => rebaseNativeExtensions(child, references, vendor));
     return;
   }
   for (const [key, child] of Object.entries(value)) {
     if (key === 'custom_extensions' && Array.isArray(child)) {
       for (const extension of child) {
         const item = record(extension);
-        if (item['vendor_name'] !== 'DOGSLED' || typeof item['data'] !== 'string') continue;
+        if (item['vendor_name'] !== vendor || typeof item['data'] !== 'string') continue;
         const payload: unknown = JSON.parse(item['data']);
         rebase(payload, references);
         (extension as Record<string, unknown>)['data'] = JSON.stringify(payload);
       }
-    } else rebaseNativeExtensions(child, references);
+    } else rebaseNativeExtensions(child, references, vendor);
   }
 }
 function rebase(value: unknown, references: ReadonlyMap<string, string>): void {

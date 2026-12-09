@@ -8,8 +8,10 @@ import {
   identity,
   omit,
   record,
+  OSSIE_VENDOR,
   type ConversionResult,
 } from '../interchange/common.js';
+import { vendorNameDiagnostic } from '../interchange/vendor.js';
 import {
   ONTOLOGY_OSSIE_VERSION,
   OntologyBindingsSchema,
@@ -27,7 +29,6 @@ const extension = z
     ontology_mapping: z.object({ bindings: OntologyBindingsSchema }).strict(),
   })
   .strict();
-const vendor = 'DOGSLED';
 function failure(error: unknown): ConversionResult {
   return {
     ok: false,
@@ -45,8 +46,12 @@ function failure(error: unknown): ConversionResult {
 
 export function exportOntologyDocuments(
   inputs: readonly OntologyConversionInput[],
-  options: { ossieVersion?: string; strict?: boolean } = {}
+  options: { ossieVersion?: string; strict?: boolean; vendor?: string } = {}
 ): ConversionResult {
+  // The `vendor_name` for the mapping extension. Import still reads only DOGSLED entries.
+  const vendor = options.vendor ?? OSSIE_VENDOR;
+  const vendorProblem = vendorNameDiagnostic(vendor);
+  if (vendorProblem) return { ok: false, ready: false, files: [], diagnostics: [vendorProblem] };
   try {
     if (options.ossieVersion !== ONTOLOGY_OSSIE_VERSION) {
       throw new Error(
@@ -65,8 +70,14 @@ export function exportOntologyDocuments(
           const extensions = z
             .array(z.object({ vendor_name: z.string(), data: z.string() }).strict())
             .parse(native['custom_extensions'] ?? []);
-          if (extensions.some((e) => e.vendor_name === vendor)) {
+          if (extensions.some((e) => e.vendor_name === OSSIE_VENDOR)) {
             throw new Error('Conflicting DOGSLED mapping extension.');
+          }
+          // Two entries with one vendor name on one mapping are ambiguous to readers.
+          if (extensions.some((e) => e.vendor_name === vendor)) {
+            throw new Error(
+              `Mapping ${native.name} already has a ${vendor} extension, so the export cannot also write Dogsled metadata as ${vendor}. Export with another vendor name, or remove the extension.`
+            );
           }
           document['custom_extensions'] = [
             ...extensions,
@@ -142,7 +153,7 @@ export function importOntologyDocuments(
         const extensions = z
           .array(z.object({ vendor_name: z.string(), data: z.string() }).strict())
           .parse(raw['custom_extensions'] ?? []);
-        const own = extensions.filter((e) => e.vendor_name === vendor);
+        const own = extensions.filter((e) => e.vendor_name === OSSIE_VENDOR);
         if (own.length > 1) throw new Error('Duplicate DOGSLED mapping extensions.');
         if (own[0]) {
           const value: unknown = JSON.parse(own[0].data);
@@ -152,7 +163,7 @@ export function importOntologyDocuments(
             ...record(raw['semantic_model_ref']),
             bindings: payload.ontology_mapping.bindings,
           };
-          const foreign = extensions.filter((e) => e.vendor_name !== vendor);
+          const foreign = extensions.filter((e) => e.vendor_name !== OSSIE_VENDOR);
           if (foreign.length) document['custom_extensions'] = foreign;
           else delete document['custom_extensions'];
         }

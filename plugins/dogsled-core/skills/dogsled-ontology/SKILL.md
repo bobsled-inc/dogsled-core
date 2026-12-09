@@ -173,6 +173,16 @@ into separate mapping files, and keeps allowed mapping extensions from other ven
 without acting on them. Native bindings use a versioned `DOGSLED` mapping extension.
 Rules and identities survive conversion, but comments and folder layout might not.
 
+To write the Dogsled extensions of an export with another vendor name, pass `--vendor`,
+such as `--vendor ACME_DATA`. The name applies to the mapping extension and to the
+extensions of the semantic models in the same export. A document that you export with
+another vendor name can't be imported back with its Dogsled metadata, because import
+reads only `DOGSLED` extensions: a mapping imports without its native bindings, and each
+dataset imports as a source. An export fails when the name isn't allowed or when a
+mapping already has an extension with that name. For the rules, see
+[Vendor name of the Dogsled extensions](https://github.com/bobsled-inc/dogsled-core/blob/main/packages/model-spec/docs/ossie-interchange.md#vendor-name-of-the-dogsled-extensions).
+The `ontology_export` tool takes the same name in an optional `vendor` field.
+
 Dogsled bundles the ontology and mapping schemas from Ossie revision
 `0a908aa87ef093588416dbbcde399f8bdeac00cd`, with the semantic model schema that they
 refer to. `dogsled model ossie` uses a different pinned development revision. When its
