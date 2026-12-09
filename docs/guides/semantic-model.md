@@ -171,6 +171,15 @@ rules, see
 [Verified queries](../../packages/model-spec/docs/ossie-interchange.md#verified-queries)
 in the Ossie interchange reference.
 
+A `0.2.0.dev0` export writes the Dogsled fields into extensions with the vendor name
+`DOGSLED`. To write your own name there, pass `--vendor`, such as `--vendor ACME_DATA`.
+The name uses uppercase letters, digits, and underscores, starts with a letter, and has
+at most 64 characters. A document that you export with another vendor name can't be
+imported back with its Dogsled metadata, because import reads only `DOGSLED` extensions:
+each dataset imports as a source, without its build settings or verified queries. For
+the full rules, see
+[Vendor name of the Dogsled extensions](../../packages/model-spec/docs/ossie-interchange.md#vendor-name-of-the-dogsled-extensions).
+
 ## What's next
 
 - [Query data](query-data.md): run verified queries over API-backed sources.

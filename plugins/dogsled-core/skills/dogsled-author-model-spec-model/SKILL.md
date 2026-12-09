@@ -611,8 +611,17 @@ const exported = exportOssieDocument({
   },
   ossieVersion: '0.2.0.dev0',
   strict: false,
+  // Optional. The default is DOGSLED. Import reads only DOGSLED as Dogsled metadata.
+  vendor: 'ACME_DATA',
 });
 ```
+
+A host that stores a vendor name can check it with `validateOssieVendorName(name)` from
+the same module before it exports. The function returns nothing for an allowed name, and
+a `code`, `message`, and `remedy` for a name that export refuses. The reserved names are
+in `OSSIE_RESERVED_VENDOR_NAMES`, and the length limit is `OSSIE_VENDOR_NAME_MAX_LENGTH`.
+For the rules, see
+[Vendor name of the Dogsled extensions](#vendor-name-of-the-dogsled-extensions).
 
 The functions are pure: they don't open files, read environment variables, or connect to
 a warehouse. Hosts supply the import context and the resolved export addresses. Generated

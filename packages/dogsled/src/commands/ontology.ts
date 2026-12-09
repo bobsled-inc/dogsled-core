@@ -23,6 +23,7 @@ interface Options {
   out?: string;
   connection?: string;
   allowWrite?: boolean;
+  vendor?: string;
 }
 function tools(options: Options) {
   return createOntologyTools({
@@ -192,11 +193,19 @@ export function registerOntologyCommand(program: Command): void {
   command('export', 'Preview Ossie ontology documents')
     .option('--ossie-version <version>', 'Required ontology target: 0.2.0.dev0', '0.1.1')
     .option('--strict', 'Reject lossy conversion')
+    .option(
+      '--vendor <name>',
+      'vendor_name for Dogsled extensions (default: DOGSLED); import reads only DOGSLED'
+    )
     .option('--out <directory>', 'Write into a new directory')
     .action(async (opts: Options) =>
       run(
         'ontology_export',
-        { ossieVersion: opts.ossieVersion, strict: opts.strict ?? false },
+        {
+          ossieVersion: opts.ossieVersion,
+          strict: opts.strict ?? false,
+          ...(opts.vendor === undefined ? {} : { vendor: opts.vendor }),
+        },
         opts
       )
     );

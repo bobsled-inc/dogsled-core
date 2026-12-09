@@ -26,7 +26,13 @@ const editInput = z
     apply: z.boolean().optional(),
   })
   .strict();
-const exportInput = z.object({ ossieVersion: z.string(), strict: z.boolean().optional() }).strict();
+const exportInput = z
+  .object({
+    ossieVersion: z.string(),
+    strict: z.boolean().optional(),
+    vendor: z.string().max(200).optional(),
+  })
+  .strict();
 const importInput = z
   .object({
     defaultConnection: z.string().optional(),
@@ -56,7 +62,7 @@ const operations = {
   ontology_export: {
     schema: exportInput,
     description:
-      'Preview Ossie ontology and mapping documents. Supports only 0.2.0.dev0; never writes files.',
+      'Preview Ossie ontology and mapping documents. Supports only 0.2.0.dev0; never writes files. vendor sets the vendor_name of Dogsled extensions (default DOGSLED); an export with another name does not import back with its Dogsled metadata.',
   },
   ontology_import: {
     schema: importInput,
@@ -119,7 +125,11 @@ export function createOntologyTools(options: {
               ].includes(e.kind)
             )
             .map((e) => ({ path: e.path, document: e.document })),
-          exportInput.parse(parsed) as { ossieVersion: '0.1.1' | '0.2.0.dev0'; strict?: boolean }
+          exportInput.parse(parsed) as {
+            ossieVersion: '0.1.1' | '0.2.0.dev0';
+            strict?: boolean;
+            vendor?: string;
+          }
         );
       }
       if (name === 'ontology_validate') {

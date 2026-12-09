@@ -34,6 +34,7 @@ interface Options {
   name?: string;
   all?: boolean;
   ossieVersion?: OssieVersion;
+  vendor?: string;
 }
 function report(
   result: ConversionResult,
@@ -254,6 +255,10 @@ export function registerOssieCommand(program: Command): void {
       ossieVersion,
       '0.1.1'
     )
+    .option(
+      '--vendor <name>',
+      'vendor_name for Dogsled extensions (default: DOGSLED); import reads only DOGSLED'
+    )
     .option('--out <file>', 'New YAML file; existing paths are never overwritten')
     .option('--strict', 'Block writes when the conversion loses meaning')
     .option('--human', 'Readable conversion report')
@@ -303,6 +308,7 @@ export function registerOssieCommand(program: Command): void {
             selection: chosen.selection,
             ossieVersion: options.ossieVersion,
             strict: options.strict,
+            vendor: options.vendor,
           });
         },
         options,

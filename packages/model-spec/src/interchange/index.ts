@@ -30,4 +30,10 @@ export {
   type ConversionObjectReference,
   type ConversionResult,
 } from './common.js';
+export {
+  validateOssieVendorName,
+  OSSIE_RESERVED_VENDOR_NAMES,
+  OSSIE_VENDOR_NAME_MAX_LENGTH,
+  type OssieVendorNameProblem,
+} from './vendor.js';
 export { rebindOssieFieldMetadata } from './ownership.js';

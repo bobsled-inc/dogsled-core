@@ -263,3 +263,105 @@ it('exports and imports verified queries through the CLI', async () => {
   expect(parse(readFileSync(join(destination, queryFile.path), 'utf8'))).toEqual(query);
   expect(indexProjectFiles(result.files).entries.some((entry) => entry.kind === 'vq')).toBe(true);
 });
+
+describe('ossie export --vendor', () => {
+  function project(): string {
+    const root = temp();
+    writeFileSync(
+      join(root, 'warehouse.yml'),
+      stringify({
+        spec_version: '1',
+        type: 'integration',
+        name: 'warehouse',
+        source_type: 'duckdb',
+        connection: { schema: 'main' },
+        auth: { type: 'file', path: './never-opened.duckdb' },
+      })
+    );
+    writeFileSync(
+      join(root, 'source.yml'),
+      stringify({
+        spec_version: '0.2',
+        type: 'source',
+        source_type: 'warehouse_table',
+        name: 'orders',
+        connection: 'warehouse',
+        table: 'PUBLIC.ORDERS',
+        schema: { columns: [{ name: 'id', type: 'INTEGER' }] },
+      })
+    );
+    return root;
+  }
+  async function run(root: string, args: string[]) {
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const command = new Command();
+    registerOssieCommand(command);
+    await command.parseAsync(
+      ['ossie', 'export', '--all', '--project', root, '--name', 'sales', '--json', ...args],
+      { from: 'user' }
+    );
+    const exitCode = process.exitCode ?? 0;
+    const text = stdout.mock.calls.map(([value]) => String(value)).join('');
+    // A test can call this more than once, so each call starts with a clean slate.
+    process.exitCode = undefined;
+    stdout.mockRestore();
+    return { exitCode, text };
+  }
+
+  it('writes the given name on the Dogsled extensions of a 0.2.0.dev0 export', async () => {
+    const root = project();
+    const output = join(root, 'export.yml');
+    const result = await run(root, [
+      '--ossie-version',
+      '0.2.0.dev0',
+      '--vendor',
+      'ACME_DATA',
+      '--out',
+      output,
+    ]);
+    expect(result.exitCode, result.text).toBe(0);
+    const document = parse(readFileSync(output, 'utf8'));
+    expect(document.datasets[0].custom_extensions[0].vendor_name).toBe('ACME_DATA');
+    expect(document.datasets[0].fields[0].custom_extensions[0].vendor_name).toBe('ACME_DATA');
+    expect(readFileSync(output, 'utf8')).not.toContain('DOGSLED');
+  });
+
+  it('leaves a 0.1.1 export as it is', async () => {
+    const root = project();
+    const standard = await run(root, []);
+    const custom = await run(root, ['--vendor', 'ACME_DATA']);
+    expect(standard.exitCode, standard.text).toBe(0);
+    expect(custom.text).toBe(standard.text);
+  });
+
+  it.each([
+    ['acme', 'invalid_vendor_name'],
+    ['Track', 'reserved_vendor_name'],
+  ])('refuses the name %s with exit code 2 and writes no file', async (vendor, code) => {
+    const root = project();
+    const output = join(root, 'export.yml');
+    for (const version of ['0.1.1', '0.2.0.dev0']) {
+      const result = await run(root, [
+        '--ossie-version',
+        version,
+        '--vendor',
+        vendor,
+        '--out',
+        output,
+      ]);
+      expect(result.exitCode).toBe(2);
+      expect(JSON.parse(result.text)).toMatchObject({ ok: false, diagnostics: [{ code }] });
+      expect(existsSync(output)).toBe(false);
+    }
+  });
+
+  it('is not an option of import', async () => {
+    const command = new Command().exitOverride().configureOutput({ writeErr: () => undefined });
+    registerOssieCommand(command);
+    await expect(
+      command.parseAsync(['ossie', 'import', 'unused.yml', '--vendor', 'ACME_DATA'], {
+        from: 'user',
+      })
+    ).rejects.toMatchObject({ code: 'commander.unknownOption' });
+  });
+});

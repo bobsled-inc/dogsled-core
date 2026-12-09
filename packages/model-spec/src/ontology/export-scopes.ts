@@ -5,6 +5,7 @@ import {
   file,
   identity,
   record,
+  OSSIE_VENDOR,
   type ConversionResult,
 } from '../interchange/common.js';
 import type {
@@ -102,6 +103,7 @@ export function exportOntologyScopes(
         selection: { selectors },
         ossieVersion: options.ossieVersion,
         strict: options.strict,
+        vendor: options.vendor,
       });
       if (!converted.ok) return { ...converted, files: [] };
       for (const output of converted.files) {
@@ -127,7 +129,7 @@ export function exportOntologyScopes(
           }
         };
         checkExpressions(document);
-        rebaseNativeExtensions(document, references);
+        rebaseNativeExtensions(document, references, options.vendor ?? OSSIE_VENDOR);
         datasets.forEach((d) => {
           d['name'] = aliases.get(String(d['name'])) ?? d['name'];
         });

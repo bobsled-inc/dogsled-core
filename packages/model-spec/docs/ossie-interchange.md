@@ -203,6 +203,50 @@ Use `--strict` to block a write when a warning identifies lost or incomplete mea
 report still contains the generated preview, with `ok: true` and `ready: false`. Without
 strict mode, a valid document stays ready, and the same warnings explain its limits.
 
+### Vendor name of the Dogsled extensions
+
+In `0.2.0.dev0`, export writes the Dogsled metadata into custom extensions with
+`vendor_name: DOGSLED`. To write another name, pass `--vendor`:
+
+```bash
+dogsled model ossie export --all \
+  --name sales \
+  --project ./sales-project \
+  --ossie-version 0.2.0.dev0 \
+  --vendor ACME_DATA \
+  --out ./sales.ossie.yml
+```
+
+The name replaces `DOGSLED` on every extension that export writes: on datasets, fields,
+metrics, relationships, and the verified queries of the semantic model. The JSON data in
+each extension stays the same.
+
+> [!IMPORTANT]
+> A document that you export with another vendor name can't be imported back with its
+> Dogsled metadata. Import reads only `DOGSLED` extensions as Dogsled metadata, because
+> it can't know the format of another vendor's extension. Import keeps the renamed
+> extensions as opaque metadata, so every dataset imports as a source, and the build
+> settings, exact types, verified queries, and exact metric and relationship data aren't
+> restored. To exchange models between Dogsled projects, keep the default name.
+
+A vendor name must meet the following rules. A name that breaks one fails the export
+with exit code 2, before any file is written:
+
+- The name starts with an uppercase letter, uses only uppercase letters, digits, and
+  underscores, and has at most 64 characters. Export doesn't convert a lowercase name.
+  A name that breaks this rule fails with `invalid_vendor_name`.
+- The name isn't `TRACK`, `COMMON`, `SNOWFLAKE`, `SALESFORCE`, `DBT`, `DATABRICKS`, or
+  `GOODDATA`, in any letter case. These names already have a meaning in Ossie documents.
+  A reserved name fails with `reserved_vendor_name`.
+- No exported dataset, field, metric, or relationship already has a preserved extension
+  with the same vendor name. Two extensions with one vendor name on one object are
+  ambiguous to readers, so the export fails with `vendor_name_collision` and names the
+  object. Choose another name, or remove the preserved extension.
+
+Ossie `0.1.1` output has no Dogsled extensions, so the name doesn't change it. Export
+still checks the name against the first two rules. Native project files always use
+`DOGSLED`, whatever name an export writes.
+
 ### Models that export as catalog entries
 
 Agentic models, models that use `flatten_json`, and models that use `derived_columns`
@@ -418,8 +462,17 @@ const exported = exportOssieDocument({
   },
   ossieVersion: '0.2.0.dev0',
   strict: false,
+  // Optional. The default is DOGSLED. Import reads only DOGSLED as Dogsled metadata.
+  vendor: 'ACME_DATA',
 });
 ```
+
+A host that stores a vendor name can check it with `validateOssieVendorName(name)` from
+the same module before it exports. The function returns nothing for an allowed name, and
+a `code`, `message`, and `remedy` for a name that export refuses. The reserved names are
+in `OSSIE_RESERVED_VENDOR_NAMES`, and the length limit is `OSSIE_VENDOR_NAME_MAX_LENGTH`.
+For the rules, see
+[Vendor name of the Dogsled extensions](#vendor-name-of-the-dogsled-extensions).
 
 The functions are pure: they don't open files, read environment variables, or connect to
 a warehouse. Hosts supply the import context and the resolved export addresses. Generated
