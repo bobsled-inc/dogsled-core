@@ -7,7 +7,11 @@ import {
   AgenticClassificationSchema,
   validClassificationColumns,
 } from './model.js';
-import { AgenticProfileSchema, isNovaMicroClassificationProfile } from './resolve.js';
+import {
+  AgenticProfileSchema,
+  isAdditionalClassificationProfile,
+  isNovaMicroClassificationProfile,
+} from './resolve.js';
 import {
   AGENTIC_MAX_ROWS,
   AgenticEvidenceSchema,
@@ -130,9 +134,10 @@ const AssignmentObject = z
 
 export interface AgentAssignmentValidationOptions {
   readonly allowNovaMicroClassification?: boolean;
+  readonly additionalClassificationModels?: readonly string[];
 }
 
-const assignmentObjectSchema = (allowNovaMicroClassification: boolean) =>
+const assignmentObjectSchema = (options?: AgentAssignmentValidationOptions) =>
   AssignmentObject.superRefine((work, ctx) => {
     const issue = (message: string): void => ctx.addIssue({ code: 'custom', message });
     if (
@@ -152,12 +157,20 @@ const assignmentObjectSchema = (allowNovaMicroClassification: boolean) =>
     }
     const keyNames = Object.keys(work.group_key);
     const connection = work.profile.connection;
-    const novaMicro = allowNovaMicroClassification && isNovaMicroClassificationProfile(connection);
+    const novaMicro =
+      options?.allowNovaMicroClassification === true &&
+      isNovaMicroClassificationProfile(connection);
+    const additional = isAdditionalClassificationProfile(
+      connection,
+      options?.additionalClassificationModels
+    );
     if (novaMicro && !work.classification) {
       issue('Nova Micro classification profiles require a classification step');
-    } else if (work.classification && novaMicro) {
+    } else if (work.classification && (novaMicro || additional)) {
       if (connection.dimension || connection.cost_budget_usd) {
-        issue('Nova Micro classification requires model token limits instead of profile budgets');
+        issue(
+          `${novaMicro ? 'Nova Micro' : 'Gateway'} classification requires model token limits instead of profile budgets`
+        );
       }
     } else if (Boolean(work.classification) !== (connection.provider === 'typesafe')) {
       issue('TypeSafe classification profile mismatch');
@@ -265,12 +278,22 @@ const assignmentObjectSchema = (allowNovaMicroClassification: boolean) =>
     }
   });
 
-export const AgentAssignmentSchema = AgenticJsonSchema.pipe(assignmentObjectSchema(false));
-const NovaMicroAgentAssignmentSchema = AgenticJsonSchema.pipe(assignmentObjectSchema(true));
+export const AgentAssignmentSchema = AgenticJsonSchema.pipe(assignmentObjectSchema());
+const NovaMicroAgentAssignmentSchema = AgenticJsonSchema.pipe(
+  assignmentObjectSchema({ allowNovaMicroClassification: true })
+);
 export type AgentAssignment = z.infer<typeof AgentAssignmentSchema>;
 
 /** Selects assignment validation from trusted host configuration, never the assignment payload. */
 export function agentAssignmentSchemaFor(options?: AgentAssignmentValidationOptions) {
+  if (options?.additionalClassificationModels?.length) {
+    return AgenticJsonSchema.pipe(
+      assignmentObjectSchema({
+        allowNovaMicroClassification: options.allowNovaMicroClassification,
+        additionalClassificationModels: [...options.additionalClassificationModels],
+      })
+    );
+  }
   return options?.allowNovaMicroClassification === true
     ? NovaMicroAgentAssignmentSchema
     : AgentAssignmentSchema;

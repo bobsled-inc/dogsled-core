@@ -34,7 +34,7 @@ type Work = AgenticRunSnapshot['work'][number];
  */
 interface VerifiedFacts extends CheckpointMeasure {
   jsonBytes: number;
-  novaMicroOptIn: boolean;
+  classificationPolicy: string;
   overcharged: boolean;
   /** The newest saved time the schema compares with the clock. */
   latestTime: number;
@@ -47,6 +47,11 @@ interface VerifiedFacts extends CheckpointMeasure {
 }
 
 const verified = new WeakMap<object, VerifiedFacts>();
+const classificationPolicyKey = (options?: AgentAssignmentValidationOptions): string =>
+  JSON.stringify([
+    options?.allowNovaMicroClassification === true,
+    options?.additionalClassificationModels ?? [],
+  ]);
 
 const jsonCopy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
@@ -67,7 +72,7 @@ export function isVerifiedCheckpoint(
   const facts = verified.get(value);
   return (
     facts !== undefined &&
-    facts.novaMicroOptIn === (validation?.allowNovaMicroClassification === true) &&
+    facts.classificationPolicy === classificationPolicyKey(validation) &&
     facts.latestTime <= Date.now()
   );
 }
@@ -194,7 +199,7 @@ function verify(
   verified.set(snapshot, {
     ...size,
     jsonBytes: measured.jsonBytes,
-    novaMicroOptIn: validation?.allowNovaMicroClassification === true,
+    classificationPolicy: classificationPolicyKey(validation),
     overcharged: snapshot.work.some((work) => work.attempts.some(isOverchargedAttempt)),
     latestTime: latestTimeOf(snapshot),
     holders,
@@ -308,7 +313,7 @@ function proveChange(
     values,
     textBytes,
     jsonBytes: bytes,
-    novaMicroOptIn: facts.novaMicroOptIn,
+    classificationPolicy: facts.classificationPolicy,
     overcharged: facts.overcharged || work.attempts.some(isOverchargedAttempt),
     latestTime: finishedAt ? Math.max(facts.latestTime, Date.parse(finishedAt)) : facts.latestTime,
     holders: facts.holders,

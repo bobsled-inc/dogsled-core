@@ -25,6 +25,13 @@ export function isNovaMicroClassificationProfile(
   return connection.provider === 'ai-gateway' && connection.model === 'amazon/nova-micro';
 }
 
+export function isAdditionalClassificationProfile(
+  connection: Pick<AgenticProfile['connection'], 'provider' | 'model'>,
+  models?: readonly string[]
+): boolean {
+  return connection.provider === 'ai-gateway' && models?.includes(connection.model) === true;
+}
+
 export interface ResolvedAgenticStep {
   step: AgenticStep;
   input_columns: AgenticColumn[];
@@ -58,6 +65,8 @@ export function resolveAgenticModel(
     hostManagedModelAuth?: boolean;
     /** Enable classification with Nova Micro when the host executor supports it. */
     allowNovaMicroClassification?: boolean;
+    /** Exact gateway classifier models supported by the host executor. */
+    additionalClassificationModels?: readonly string[];
   }
 ): ResolvedAgenticModel {
   const model = AgenticModelSpecSchema.parse(definition);
@@ -146,8 +155,12 @@ export function resolveAgenticModel(
     if (novaMicro && !step.classification) {
       fail('Nova Micro classification profiles require a classification step');
     }
+    const additional =
+      Boolean(step.classification) &&
+      isAdditionalClassificationProfile(profile.connection, context.additionalClassificationModels);
     if (
       !novaMicro &&
+      !additional &&
       Boolean(step.classification) !== (profile.connection.provider === 'typesafe')
     ) {
       fail(
@@ -159,7 +172,7 @@ export function resolveAgenticModel(
       (profile.connection.dimension || profile.connection.cost_budget_usd)
     ) {
       fail(
-        `${novaMicro ? 'Nova Micro' : 'TypeSafe'} classification does not support dimension or dollar budgets; use model token limits`
+        `${novaMicro ? 'Nova Micro' : additional ? 'Gateway' : 'TypeSafe'} classification does not support dimension or dollar budgets; use model token limits`
       );
     }
     const allowed_sources =

@@ -340,6 +340,12 @@ const novaCheckpointSchemas = {
 };
 
 export function agenticCheckpointSchemasFor(validation?: AgentAssignmentValidationOptions) {
+  if (validation?.additionalClassificationModels?.length) {
+    return {
+      snapshot: snapshotSchema(validation),
+      command: checkpointCommandSchema(agentAssignmentSchemaFor(validation)),
+    };
+  }
   return validation?.allowNovaMicroClassification === true
     ? novaCheckpointSchemas
     : defaultCheckpointSchemas;

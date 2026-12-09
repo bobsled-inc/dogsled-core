@@ -45,6 +45,8 @@ export interface AgenticHostOptions {
   hostManagedModelAuth?: boolean;
   /** Enable classification with Nova Micro when the host executor supports it. */
   allowNovaMicroClassification?: boolean;
+  /** Exact gateway classifier models supported by the host executor. */
+  additionalClassificationModels?: readonly string[];
   runnerOptions?: ResolveRunnerOptions;
   integrationSpecLoader?: AgenticResourceSpecLoader;
   tokensPerAssignment?: number;
@@ -118,6 +120,9 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
     ...(options.hostManagedModelAuth === true ? { hostManagedModelAuth: true } : {}),
     ...(options.allowNovaMicroClassification === true
       ? { allowNovaMicroClassification: true }
+      : {}),
+    ...(options.additionalClassificationModels?.length
+      ? { additionalClassificationModels: [...options.additionalClassificationModels] }
       : {}),
     tokensPerAssignment: options.tokensPerAssignment,
     concurrency: options.concurrency ?? 1,
