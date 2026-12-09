@@ -17,6 +17,7 @@ import {
 
 const S3_TRANSIENT_ERROR_NAMES = new Set([
   'InternalError',
+  'TimeoutError',
   'ThrottlingException',
   'SlowDown',
   'ServiceUnavailable',
@@ -26,14 +27,14 @@ const S3_TRANSIENT_ERROR_NAMES = new Set([
 /**
  * Whether to send a failed PutObject again. The SDK never retries a request whose body is a
  * stream, so this is the only retry. Its errors carry the HTTP status in `$metadata`, not `code`:
- * a server error or throttling is retried, any other client error is not.
+ * a server error, throttling or a timed-out request is retried, any other client error is not.
  */
 function isS3RetryableError(error: unknown): boolean {
   if (isRetryableError(error)) return true;
   if (!(error instanceof Error)) return false;
   if (S3_TRANSIENT_ERROR_NAMES.has(error.name)) return true;
   const status = (error as { $metadata?: { httpStatusCode?: unknown } }).$metadata?.httpStatusCode;
-  return typeof status === 'number' && (status === 429 || status >= 500);
+  return typeof status === 'number' && (status === 429 || (status >= 500 && status <= 599));
 }
 
 export interface S3ClientLike {

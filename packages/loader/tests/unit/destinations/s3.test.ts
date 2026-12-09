@@ -353,6 +353,10 @@ describe('S3Destination', () => {
       ['an S3 internal error', s3Error('InternalError', 500, 'We encountered an internal error.')],
       ['a gateway error without an S3 error body', s3Error('Unknown', 502, 'UnknownError')],
       ['a throttled request', s3Error('Unknown', 429, 'UnknownError')],
+      [
+        'a request that timed out',
+        Object.assign(new Error('Connection timed out after 120000 ms'), { name: 'TimeoutError' }),
+      ],
     ])('sends the whole file again after %s', async (_case, error) => {
       const { uri, sends } = await publishThrough([error]);
 
@@ -361,6 +365,14 @@ describe('S3Destination', () => {
         { key: 'drops/a.pdf', bytes: '' },
         { key: 'drops/a.pdf', bytes: 'test-content' },
       ]);
+    });
+
+    it('fails after four sends when S3 keeps answering with a server error', async () => {
+      const error = s3Error('InternalError', 500, 'We encountered an internal error.');
+      const { error: thrown, sends } = await publishThrough([error, error, error, error, error]);
+
+      expect(thrown).toBe(error);
+      expect(sends).toHaveLength(4);
     });
 
     it.each([
