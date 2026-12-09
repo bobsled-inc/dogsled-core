@@ -105,7 +105,8 @@ function fakeStore(files: StoredFile[], options: { failOn?: string; unlistedSize
 
 /**
  * Stands in for the loader: reads each FILE's temp file, then deletes it after a delay, as the
- * loader does once its write is done.
+ * loader does once its write is done. `clockMs` moves a faked `Date` on by that much for a key
+ * before the delay, as a write that takes that long would.
  */
 class LoaderStandIn extends FakeWritable {
   readonly copies: Array<{ key: string; bytes: Buffer; size: number }> = [];
@@ -116,7 +117,8 @@ class LoaderStandIn extends FakeWritable {
   constructor(
     private readonly onDeleted: (bytes: number) => void = () => {},
     private readonly deleteAfterMs = 15,
-    private readonly consumes = true
+    private readonly consumes = true,
+    private readonly clockMs: (key: string) => number = () => 0
   ) {
     super();
   }
@@ -143,6 +145,8 @@ class LoaderStandIn extends FakeWritable {
       bytes,
       size: message['size'] as number,
     });
+    const moved = this.clockMs(message['relative_key'] as string);
+    if (moved > 0) vi.setSystemTime(Date.now() + moved);
     await sleep(this.deleteAfterMs);
     // A run that failed has already removed its folder.
     await rm(file, { force: true });
@@ -199,10 +203,18 @@ async function run(
     nowMs: options.nowMs ?? (() => Date.UTC(2030, 0, 1)),
   });
   await loader.settled();
-  const metrics = stderr.chunks
-    .map((line) => JSON.parse(line) as { type: string; metrics?: Record<string, number> })
-    .filter((line) => line.type === 'METRIC');
-  return { loader, result, metrics, store };
+  const lines = stderr.chunks.map(
+    (line) =>
+      JSON.parse(line) as {
+        type: string;
+        level?: string;
+        message?: string;
+        metrics?: Record<string, number>;
+      }
+  );
+  const metrics = lines.filter((line) => line.type === 'METRIC');
+  const warnings = lines.filter((line) => line.level === 'warn').map((line) => line.message);
+  return { loader, result, metrics, warnings, store };
 }
 
 const file = (
@@ -632,6 +644,48 @@ describe('copy extractor: names, scope and the reader', () => {
     await expect(
       run(fakeStore([file('a.csv', 0)]).client, { streams: {} }, { loader: gone, pingMs: 5 })
     ).rejects.toThrow('write EPIPE');
+  });
+});
+
+describe('copy extractor: the notice that a copy needs a loader', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    {
+      case: 'a small first file is still unwritten after 6 s',
+      files: () => [file('a.csv', 0)],
+      clockMs: { 'a.csv': 6_000 },
+      told: true,
+    },
+    {
+      case: 'the loader takes 30 s for a file after it wrote another',
+      files: () => [file('a.csv', 0), file('b.csv', 1)],
+      clockMs: { 'b.csv': 30_000 },
+      told: false,
+    },
+    {
+      case: 'the loader takes 6 s for a 64 MiB first file',
+      files: () => [{ ...file('big.bin', 0), body: Buffer.alloc(64 * 1024 ** 2) }],
+      clockMs: { 'big.bin': 6_000 },
+      told: false,
+    },
+  ])('tells the run to stop only when nothing shows a loader: $case', async (row) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const clockMs: Record<string, number> = row.clockMs;
+    const loader = new LoaderStandIn(undefined, 15, true, (key) => clockMs[key] ?? 0);
+
+    // One file at a time, so a later file waits only after the loader wrote the one before.
+    const { warnings } = await run(
+      fakeStore(row.files()).client,
+      { streams: {} },
+      { loader, budget: 1 }
+    );
+
+    expect(warnings).toEqual(
+      row.told ? [expect.stringContaining('A copy needs a loader reading this output')] : []
+    );
   });
 });
 

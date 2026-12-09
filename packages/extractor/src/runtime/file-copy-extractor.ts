@@ -52,8 +52,14 @@ const DEFAULT_POLL_MS = 100;
 /** How often a run that is only waiting writes an empty line to its reader. */
 const DEFAULT_PING_MS = 1000;
 
-/** After this long without progress, say what the run is waiting for. */
+/**
+ * Until the loader has written a file, after this long without progress say that a copy needs a
+ * loader; longer when the files waiting need it at `LOADER_FLOOR_BYTES_PER_SECOND`.
+ */
 const STALL_NOTICE_MS = 5000;
+
+/** The slowest a working loader is taken to write. */
+const LOADER_FLOOR_BYTES_PER_SECOND = 8 * 1024 ** 2;
 
 /** Downloads of one version of a file whose size or checksum does not match, before the run fails. */
 const COPY_ATTEMPTS = 3;
@@ -309,17 +315,24 @@ export async function extractFileCopyResource({
     const outcomes: CopyOutcome[] = [];
     let unpinnedTold = false;
 
+    const stagedBytes = (): number => [...staged.values()].reduce((a, b) => a + b, 0);
     let lastProgress = Date.now();
-    let stallTold = false;
+    // Once the loader has written a file, a slow write is not a missing loader.
+    let stallNoticeDue = true;
     const dropDeleted = async (): Promise<void> => {
       for (const tempFile of [...staged.keys()]) {
         if (!(await exists(tempFile))) {
           staged.delete(tempFile);
           lastProgress = Date.now();
+          stallNoticeDue = false;
         }
       }
-      if (!stallTold && staged.size > 0 && Date.now() - lastProgress > STALL_NOTICE_MS) {
-        stallTold = true;
+      const noticeMs = Math.max(
+        STALL_NOTICE_MS,
+        (stagedBytes() / LOADER_FLOOR_BYTES_PER_SECOND) * 1000
+      );
+      if (stallNoticeDue && staged.size > 0 && Date.now() - lastProgress > noticeMs) {
+        stallNoticeDue = false;
         await logger.warn(
           `Waiting for the loader to write ${staged.size} file(s). A copy needs a loader reading ` +
             'this output; if none is, stop the run and use "dogsled pipeline".'
@@ -333,7 +346,7 @@ export async function extractFileCopyResource({
       lastPing = Date.now();
       await emitter.ping();
     };
-    const heldBytes = (): number => downloading + [...staged.values()].reduce((a, b) => a + b, 0);
+    const heldBytes = (): number => downloading + stagedBytes();
 
     const admit = async (bytes: number): Promise<void> => {
       for (;;) {
