@@ -3,7 +3,7 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { S3Destination } from '../../../src/runtime/destinations/s3.js';
 
@@ -305,6 +305,85 @@ describe('S3Destination', () => {
     await expect(destination.publish(tmpFile, 'issues/issues-0.parquet')).rejects.toThrow(
       'Access Denied'
     );
+  });
+
+  describe('after a failed PutObject', () => {
+    // As AWS SDK v3 throws it: no `code`, the error code as `name`, the HTTP status in `$metadata`.
+    const s3Error = (name: string, status: number, message: string): Error =>
+      Object.assign(new Error(message), {
+        name,
+        $fault: status >= 500 ? 'server' : 'client',
+        $metadata: { httpStatusCode: status },
+      });
+
+    async function publishThrough(failures: Error[]) {
+      const sends: Array<{ key: unknown; bytes: string }> = [];
+      const client = {
+        async send(command: { input: Record<string, unknown> }): Promise<Record<string, never>> {
+          const failure = failures.shift();
+          if (failure) {
+            sends.push({ key: command.input.Key, bytes: '' });
+            throw failure;
+          }
+          const chunks: Buffer[] = [];
+          for await (const chunk of command.input.Body as fs.ReadStream) {
+            chunks.push(chunk as Buffer);
+          }
+          sends.push({ key: command.input.Key, bytes: Buffer.concat(chunks).toString() });
+          return {};
+        },
+      };
+      const destination = new S3Destination({ bucket: 'target-test-bucket', client });
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        const outcome = destination.publish(tmpFile, 'drops/a.pdf', { copy: true }).then(
+          (uri) => ({ uri }),
+          (error: unknown) => ({ error })
+        );
+        await vi.advanceTimersByTimeAsync(30_000);
+        return { ...(await outcome), sends };
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
+    }
+
+    it.each([
+      ['an S3 internal error', s3Error('InternalError', 500, 'We encountered an internal error.')],
+      ['a gateway error without an S3 error body', s3Error('Unknown', 502, 'UnknownError')],
+      ['a throttled request', s3Error('Unknown', 429, 'UnknownError')],
+      [
+        'a request that timed out',
+        Object.assign(new Error('Connection timed out after 120000 ms'), { name: 'TimeoutError' }),
+      ],
+    ])('sends the whole file again after %s', async (_case, error) => {
+      const { uri, sends } = await publishThrough([error]);
+
+      expect(uri).toBe('s3://target-test-bucket/drops/a.pdf');
+      expect(sends).toEqual([
+        { key: 'drops/a.pdf', bytes: '' },
+        { key: 'drops/a.pdf', bytes: 'test-content' },
+      ]);
+    });
+
+    it('fails after four sends when S3 keeps answering with a server error', async () => {
+      const error = s3Error('InternalError', 500, 'We encountered an internal error.');
+      const { error: thrown, sends } = await publishThrough([error, error, error, error, error]);
+
+      expect(thrown).toBe(error);
+      expect(sends).toHaveLength(4);
+    });
+
+    it.each([
+      ['denied access', s3Error('AccessDenied', 403, 'Access Denied')],
+      ['a checksum mismatch', s3Error('BadDigest', 400, 'The SHA256 you specified did not match.')],
+    ])('fails at once after %s', async (_case, error) => {
+      const { error: thrown, sends } = await publishThrough([error, error, error, error]);
+
+      expect(thrown).toBe(error);
+      expect(sends).toHaveLength(1);
+    });
   });
 
   it('destroys the ReadStream on upload failure', async () => {
