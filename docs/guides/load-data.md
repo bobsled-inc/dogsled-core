@@ -161,12 +161,11 @@ To connect with TLS, add `--postgres-ssl` to both commands.
 
 ### Load vector columns into PostgreSQL
 
-A vector column needs the pgvector extension. Before the first table of a run that has
-vector columns in its plan, and whenever it makes or changes a table that has one, the loader
-looks for the extension in the database. If the database has none, the loader runs
-`CREATE EXTENSION vector`. If the role may not, the run stops before it makes any table of that
-run and says what an administrator has to run in that database, and whether the server offers
-the extension.
+A vector column needs the pgvector extension. A run with vector columns in its plan creates the
+extension at the start when the database has none and the role may create it. Without a plan, the
+loader does the same when it first makes or changes a table that has a vector column. If the role
+may not create it, the run stops and says what an administrator has to run in that database, and
+whether the server offers the extension; a run with a plan stops before it makes any table.
 
 Some hosted services install the extension in a schema of its own, such as `extensions`, that the
 role's search path doesn't include. The loader reads that schema from `pg_catalog.pg_extension` and

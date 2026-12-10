@@ -272,6 +272,16 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
               client.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(this.schema)}`)
             );
           } catch (error) {
+            // Two runs that both saw the schema missing: the one that lost the race gets a
+            // duplicate-key or duplicate-schema error. Go on when the schema is there now.
+            const code = (error as { code?: unknown } | null)?.code;
+            if (code === '23505' || code === '42P06') {
+              const again = await client.query(
+                'SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1',
+                [this.schema]
+              );
+              if (again.rows.length > 0) return;
+            }
             if (!isInsufficientPrivilege(error)) throw error;
             throw new CommandError(
               `Schema "${this.schema}" does not exist, and the Postgres role cannot create it. ` +
@@ -639,12 +649,14 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
         } catch (error) {
           // Another run may have created it since the read.
           schema = await read().catch(() => undefined);
-          if (schema === undefined) throw await this.missingVectorExtension(client, error);
+          if (schema === undefined) throw await this.vectorExtensionFailure(client, error);
         }
         schema ??= await read();
       }
       if (schema === undefined) {
-        throw await this.missingVectorExtension(client, new Error('the extension is not listed'));
+        throw new Error(
+          `The pgvector extension was created in database "${this.database}", but the catalog does not list it.`
+        );
       }
       this.vectorSchema = schema;
     } finally {
@@ -652,25 +664,39 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
     }
   }
 
-  private async missingVectorExtension(
+  /**
+   * The error for a failed `CREATE EXTENSION`. Only a role that may not create the extension, or
+   * a server that does not offer it, is told to ask an administrator; any other failure, such as a
+   * lost connection or a lock timeout, goes on as it is.
+   */
+  private async vectorExtensionFailure(
     client: PostgresPoolClientLike,
     error: unknown
-  ): Promise<CommandError> {
-    const detail = error instanceof Error ? error.message : String(error);
-    const offered = await client
-      .query(VECTOR_EXTENSION_AVAILABLE_SQL)
-      .then((result) => result.rows[0]?.['version'])
-      .catch(() => undefined);
-    const availability =
-      typeof offered === 'string'
-        ? `The extension is available on this server (version ${offered}), so an administrator can create it.`
-        : 'The extension is not installed on this server, so an administrator has to install the pgvector package first.';
-    return new CommandError(
+  ): Promise<unknown> {
+    const code = (error as { code?: unknown } | null)?.code;
+    // 42501: the role may not create it. 0A000: the server does not have the extension's files.
+    if (code !== '42501' && code !== '0A000') return error;
+    let availability = '';
+    try {
+      const offered = (await client.query(VECTOR_EXTENSION_AVAILABLE_SQL)).rows[0]?.['version'];
+      availability =
+        typeof offered === 'string'
+          ? ` The extension is available on this server (version ${offered}), so an administrator can create it.`
+          : ' The extension is not installed on this server, so an administrator has to install the pgvector package first.';
+    } catch {
+      // Without an answer, say nothing about the server.
+    }
+    const detail = (error instanceof Error ? error.message : String(error))
+      .split('\n')[0]!
+      .slice(0, 300);
+    const failure = new CommandError(
       `Postgres destination requires the pgvector extension for vector columns, and database "${this.database}" has none. ` +
-        'Ask an administrator to run `CREATE EXTENSION vector;` in that database, and run again. ' +
-        `${availability} No table was made for this run. Original error: ${detail}`,
+        'Ask an administrator to run `CREATE EXTENSION vector;` in that database, and run again.' +
+        `${availability} Original error: ${detail}`,
       2
     );
+    failure.cause = error;
+    return failure;
   }
 
   private async ensureUniqueIndex(

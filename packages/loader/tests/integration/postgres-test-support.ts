@@ -127,15 +127,25 @@ export async function createIsolatedDatabase(
   const schema = `target_${suffix}`;
   const root = await connect();
   await root.query(`CREATE DATABASE "${database}"`);
-  await root.query(`CREATE ROLE "${role}" LOGIN PASSWORD '${password}'`);
-  await root.end();
-  const admin = await connect(database);
-  await admin.query(`GRANT CONNECT ON DATABASE "${database}" TO "${role}"`);
-  await admin.query(`CREATE SCHEMA "${schema}" AUTHORIZATION "${role}"`);
-  if (options.extensionSchema) {
-    await admin.query(`CREATE SCHEMA "${options.extensionSchema}"`);
-    await admin.query(`CREATE EXTENSION vector SCHEMA "${options.extensionSchema}"`);
-    await admin.query(`GRANT USAGE ON SCHEMA "${options.extensionSchema}" TO "${role}"`);
+  let admin: PgClient | undefined;
+  try {
+    await root.query(`CREATE ROLE "${role}" LOGIN PASSWORD '${password}'`);
+    admin = await connect(database);
+    await admin.query(`GRANT CONNECT ON DATABASE "${database}" TO "${role}"`);
+    await admin.query(`CREATE SCHEMA "${schema}" AUTHORIZATION "${role}"`);
+    if (options.extensionSchema) {
+      await admin.query(`CREATE SCHEMA "${options.extensionSchema}"`);
+      await admin.query(`CREATE EXTENSION vector SCHEMA "${options.extensionSchema}"`);
+      await admin.query(`GRANT USAGE ON SCHEMA "${options.extensionSchema}" TO "${role}"`);
+    }
+  } catch (error) {
+    // A step after CREATE DATABASE failed: leave neither the database nor the role behind.
+    await admin?.end().catch(() => undefined);
+    await root.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`).catch(() => undefined);
+    await root.query(`DROP ROLE IF EXISTS "${role}"`).catch(() => undefined);
+    throw error;
+  } finally {
+    await root.end();
   }
   const url = new URL(adminUrl!);
   const config = {
@@ -154,7 +164,7 @@ export async function createIsolatedDatabase(
     database,
     role,
     schema,
-    admin,
+    admin: admin!,
     config,
     run: (lines, vectorPlan, extra = {}) =>
       runDatabaseLoader({ ...config, ...extra } as DatabaseDestConfig, {

@@ -231,6 +231,39 @@ describe('PostgresDestination', () => {
     expect(calls[0]?.[1]).toEqual(['my_schema']);
   });
 
+  it.each(['23505', '42P06'])(
+    'initialize() goes on when another run created the schema first (%s)',
+    async (code) => {
+      let created = false;
+      const client = createMockClient({
+        queryImpl: async (sql) => {
+          if (sql.startsWith('CREATE SCHEMA')) {
+            created = true;
+            throw Object.assign(new Error('duplicate'), { code });
+          }
+          return createMockQueryResult({ rows: created ? [{ '?column?': 1 }] : [] });
+        },
+      });
+      await expect(
+        createDest(createMockPool(client), { schema: 'my_schema' })
+      ).resolves.toBeDefined();
+    }
+  );
+
+  it('initialize() reports a duplicate-key error as it is when the schema is still not there', async () => {
+    const client = createMockClient({
+      queryImpl: async (sql) => {
+        if (sql.startsWith('CREATE SCHEMA')) {
+          throw Object.assign(new Error('duplicate key'), { code: '23505' });
+        }
+        return createMockQueryResult();
+      },
+    });
+    await expect(createDest(createMockPool(client), { schema: 'my_schema' })).rejects.toThrow(
+      /Could not connect to Postgres: duplicate key/
+    );
+  });
+
   it('initialize() says what to ask for when the schema is missing and cannot be created', async () => {
     const client = createMockClient({
       queryImpl: async (sql) => {
@@ -432,27 +465,74 @@ describe('PostgresDestination', () => {
       ).rejects.toThrow(/type conflict on embedding: .*vector\(3\) vs .*vector\(4\)/);
     });
 
-    it('says what an administrator has to do, and whether the server offers the extension', async () => {
-      const deny = (version?: string) =>
-        createMockClient({
-          queryImpl: async (sql) => {
-            if (sql === 'CREATE EXTENSION IF NOT EXISTS vector') {
-              throw new Error('permission denied to create extension "vector"');
-            }
-            if (sql.includes('pg_available_extensions')) {
-              return createMockQueryResult({ rows: version ? [{ version }] : [] });
-            }
-            return createMockQueryResult();
-          },
-        });
-      const offered = await createDest(createMockPool(deny('0.8.1')));
-      await expect(offered.dest.ensureVectorSupport()).rejects.toThrow(
+    const failing = (
+      code: string | undefined,
+      message: string,
+      available: 'offered' | 'none' | 'fails' = 'none'
+    ) =>
+      createMockClient({
+        queryImpl: async (sql) => {
+          if (sql === 'CREATE EXTENSION IF NOT EXISTS vector') {
+            throw Object.assign(new Error(message), code ? { code } : {});
+          }
+          if (sql.includes('pg_available_extensions')) {
+            if (available === 'fails') throw new Error('availability failed');
+            return createMockQueryResult({
+              rows: available === 'offered' ? [{ version: '0.8.1' }] : [],
+            });
+          }
+          return createMockQueryResult();
+        },
+      });
+
+    it('says what an administrator has to do when the role may not create the extension', async () => {
+      const offered = await createDest(
+        createMockPool(
+          failing('42501', 'permission denied to create extension "vector"', 'offered')
+        )
+      );
+      const error = await offered.dest.ensureVectorSupport().catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(
         /CREATE EXTENSION vector;.*in that database.*available on this server \(version 0\.8\.1\)/
       );
-      const missing = await createDest(createMockPool(deny()));
+      expect((error as Error).message).not.toContain('No table was made');
+      expect((error as Error).cause).toBeInstanceOf(Error);
+    });
+
+    it('says the extension is not installed only when the server answered that it is not', async () => {
+      const missing = await createDest(
+        createMockPool(failing('0A000', 'extension "vector" is not available'))
+      );
       await expect(missing.dest.ensureVectorSupport()).rejects.toThrow(
         /not installed on this server.*pgvector package/
       );
+      const unknown = await createDest(
+        createMockPool(failing('42501', 'permission denied', 'fails'))
+      );
+      const error = await unknown.dest.ensureVectorSupport().catch((failure: unknown) => failure);
+      expect((error as Error).message).toContain('CREATE EXTENSION vector;');
+      expect((error as Error).message).not.toMatch(/not installed|available on this server/);
+    });
+
+    it('passes any other failure on as it is, without advice', async () => {
+      const lost = failing('57P01', 'terminating connection due to administrator command');
+      const { dest } = await createDest(createMockPool(lost));
+      const error = await dest.ensureVectorSupport().catch((failure: unknown) => failure);
+      expect((error as Error).message).toBe('terminating connection due to administrator command');
+      expect((error as Error).message).not.toContain('administrator has');
+    });
+
+    it('keeps the first line of the server text, cut to 300 characters', async () => {
+      const long = `${'x'.repeat(400)}\nDETAIL: /usr/share/postgresql/extension/vector.control`;
+      const { dest } = await createDest(createMockPool(failing('42501', long)));
+      const error = (await dest
+        .ensureVectorSupport()
+        .catch((failure: unknown) => failure)) as Error;
+      expect(error.message).toContain(`Original error: ${'x'.repeat(300)}`);
+      expect(error.message).not.toContain('x'.repeat(301));
+      expect(error.message).not.toContain('DETAIL');
+      expect((error.cause as Error).message).toBe(long);
     });
 
     it('accepts an extension that another run created while this one tried', async () => {
@@ -592,7 +672,7 @@ describe('PostgresDestination', () => {
     const client = createMockClient({
       queryImpl: async (sql: string) => {
         if (sql === 'CREATE EXTENSION IF NOT EXISTS vector') {
-          throw new Error('permission denied');
+          throw Object.assign(new Error('permission denied'), { code: '42501' });
         }
         return createMockQueryResult({ rows: [] });
       },

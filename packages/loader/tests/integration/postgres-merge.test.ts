@@ -58,6 +58,27 @@ describe.skipIf(!adminUrl)(
       );
     }, 60_000);
 
+    it('lets two runs create the same missing schema at the same moment', async () => {
+      const rounds = 10;
+      for (let round = 0; round < rounds; round += 1) {
+        const schema = `raced_${round}`;
+        // The role may create schemas only while the round runs.
+        await db.admin.query(`GRANT CREATE ON DATABASE "${db.database}" TO "${db.role}"`);
+        const runs = Array.from({ length: 4 }, (_, index) =>
+          db.run(
+            stream(`raced_${index}`, 'append', [{ id: round }], { vector: false }),
+            undefined,
+            {
+              schema,
+            }
+          )
+        );
+        const results = await Promise.allSettled(runs);
+        await db.admin.query(`REVOKE CREATE ON DATABASE "${db.database}" FROM "${db.role}"`);
+        expect(results.filter((result) => result.status === 'rejected')).toEqual([]);
+      }
+    }, 120_000);
+
     it('inserts new keys, and updates a key only when the new row is not older', async () => {
       await merge('merged', [
         { id: 1, body: 'one', at: at(10) },
