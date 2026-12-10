@@ -38,6 +38,9 @@ Preserve this skill as the stable entry point for adding pipelines. Route all ex
    When selecting a warehouse, use only a declared warehouse-map ID (such as
    `large`), never the provider's configured warehouse name (such as
    `BIG_WH`). Omit `warehouse` for providers without a warehouse-ID map.
+   To run the models after extract pipelines, replace `schedule` with `start_after: '*'` (every
+   scheduled extract pipeline) or a list of pipeline names. Use exactly one of the two. A pipeline
+   that follows others has no cadence of its own and compiles as `manual`.
 4. Validate the full configuration with `dogsled runner validate --strict`.
 5. Review configuration changes and verify environment references. Use a disposable destination for the first authorized local run.
 

@@ -80,6 +80,25 @@ function indexSourceResources(project: DogsledProject): Map<string, SourceFolder
   return indexes;
 }
 
+/**
+ * The folder of the resource file a pipeline names, below `resources/<source>/` and
+ * `/`-separated. `undefined` for a resource at the top of that folder and for one with
+ * no file there (a bundled resource, or a file that belongs to another source).
+ */
+export function resourceFolderOf(
+  project: DogsledProject,
+  source: string,
+  name: string
+): string | undefined {
+  const file = findProjectResource(project, source, name);
+  if (file === undefined) return undefined;
+  const match = RESOURCE_FILE_PATH.exec(file.entry.path);
+  if (!match || match[1] !== file.integration) return undefined;
+  const relative = match[2]!;
+  const slash = relative.lastIndexOf('/');
+  return slash === -1 ? undefined : relative.slice(0, slash);
+}
+
 function matchesForSelector(
   selector: string,
   index: SourceFolderIndex | undefined

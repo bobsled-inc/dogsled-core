@@ -712,6 +712,24 @@ export function pipelineTriggerFor(schedule: string | undefined): PipelineTrigge
 
 const ScheduleSchema = z.string().trim().min(1, 'schedule must be a non-empty string');
 
+/**
+ * `pack_size` on an extract pipeline: the number of resources a runner should group into
+ * one task. The cap keeps a packed task's retry bounded.
+ */
+export const MAX_PACK_SIZE = 100;
+
+/**
+ * `start_after` on a models pipeline: the extract or models pipelines whose completed runs
+ * start it. `'*'` means every enabled extract pipeline that runs on a schedule. The
+ * names are checked against the project's pipelines when the project is validated.
+ */
+const StartAfterSchema = z.union([
+  z.literal('*'),
+  z
+    .array(z.string().trim().min(1, 'start_after: pipeline names must be non-empty'))
+    .min(1, 'start_after: must be a non-empty list of pipeline names or the wildcard "*"'),
+]);
+
 export const ExtractPipelineConfigSchema = z
   .object({
     type: z.literal('extract'),
@@ -736,6 +754,11 @@ export const ExtractPipelineConfigSchema = z
      * timeout (e.g. wide JSON `object` columns).
      */
     buffer_size: z.coerce.number().int().positive().optional(),
+    /**
+     * Number of resources a runner groups into one task, 1 to 100. Leave it out and the
+     * runner chooses. Recorded in the manifest (version 8 and later).
+     */
+    pack_size: z.number().int().min(1).max(MAX_PACK_SIZE).optional(),
     inputs: z.record(z.string(), PipelineInputValueSchema).optional(),
     enabled: z.boolean().default(true),
     runner: PipelineRunnerSchema.default('managed'),
@@ -763,7 +786,13 @@ export const ModelsPipelineConfigSchema = z
     type: z.literal('models'),
     description: PipelineDescriptionSchema.optional(),
     connection: ConnectionNameSchema,
+    /**
+     * Required unless the pipeline sets `start_after`, which starts it when its upstream
+     * pipelines finish. A pipeline with `start_after` has no cadence of its own, so it
+     * resolves to the `manual` schedule and `schedule` may only be left out or be `manual`.
+     */
     schedule: ScheduleSchema,
+    start_after: StartAfterSchema.optional(),
     models: ModelsListSchema,
     enabled: z.boolean().default(true),
     /**
@@ -820,6 +849,15 @@ function injectExtractTypeDefault(input: unknown): unknown {
   if (obj['type'] === undefined) {
     return { ...obj, type: 'extract' };
   }
+  // A models pipeline that starts after others has no schedule of its own. Resolve it to
+  // the `manual` sentinel here so everything downstream keeps a required `schedule`.
+  if (
+    obj['type'] === 'models' &&
+    obj['start_after'] !== undefined &&
+    obj['schedule'] === undefined
+  ) {
+    return { ...obj, schedule: MANUAL_SCHEDULE };
+  }
   return obj;
 }
 
@@ -838,7 +876,16 @@ const _PipelineConfigInner = z
     EntityGraphPipelineConfigSchema,
   ])
   .superRefine((p, ctx) => {
-    // Cross-field validation only applies to extract pipelines — the
+    if (p.type === 'models' && p.start_after !== undefined && !isManualSchedule(p.schedule)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['schedule'],
+        message:
+          '[MODELS_PIPELINE_TRIGGER_CONFLICT] A pipeline with "start_after" starts when its upstream pipelines finish, ' +
+          'so it cannot also have a "schedule". Remove one of them.',
+      });
+    }
+    // Cross-field validation below only applies to extract pipelines — the
     // destination/destinations rules are extract-specific.
     if (p.type !== 'extract') return;
     if (p.destination !== undefined && p.destinations !== undefined) {

@@ -36,7 +36,6 @@ import { normalizeDestinationNames, splitResourceRefs } from './resource-normali
 import {
   isEntityGraphPipelineConfig,
   isExtractPipelineConfig,
-  isModelsPipelineConfig,
   pipelineTriggerFor,
   DogsledConfigSchema,
 } from './schema.js';
@@ -72,6 +71,10 @@ import { validateForEachIteration } from './resolve-for-each.js';
 import { ignoredEmbeddingWarnings, resolveEmbedStreams } from './embed-streams.js';
 import { validateCopyDestinations } from './validate-copy-destinations.js';
 import { validateResourceResolution, validateResourceSourceAlignment } from './resolve-resource.js';
+import { resolveStartAfter, validateStartAfter } from './start-after.js';
+import { resolveModelPipelines, type ResolvedModelPipeline } from './model-pipelines.js';
+
+export { resolveModelPipelines, type ResolvedModelPipeline };
 import { validateViaSelections } from './validate-via.js';
 import {
   validateResourceInputMatrices,
@@ -178,6 +181,8 @@ export interface ResolvedPipeline {
   schemaBehavior?: SchemaBehavior;
   /** Records buffered per load file before the loader flushes/converts a chunk. */
   bufferSize?: number;
+  /** Authored `pack_size`: resources a runner groups into one task. Left unset, the runner chooses. */
+  packSize?: number;
   embed?: EmbedConfig;
 }
 
@@ -398,55 +403,12 @@ export function resolvePipelinesWithSelectors(config: DogsledConfig): ResolvedPi
       loadStrategy: entry.load_strategy,
       schemaBehavior: entry.schema_behavior,
       bufferSize: entry.buffer_size,
+      ...(entry.pack_size !== undefined ? { packSize: entry.pack_size } : {}),
       embed: entry.embed,
     });
   }
 
   return pipelines;
-}
-
-export interface ResolvedModelPipeline {
-  name: string;
-  description?: string;
-  schedule: string;
-  /**
-   * POSIX cron expression for the resolved `schedule`, or `null` when the
-   * pipeline opts out of automatic firing via `schedule: manual`.
-   */
-  cron: string | null;
-  trigger: PipelineTrigger;
-  connection: string;
-  models: '*' | string[];
-  enabled: boolean;
-  /**
-   * Pipeline-level Snowflake warehouse selector. References one of the
-   * `connection`'s declared `warehouses` by stable ID. Validated by
-   * {@link validateModelWarehouseSelections}; runtime plumbing forwards the
-   * resolved warehouse to the Snowflake session via the runner context.
-   *
-   * v5 manifests preserve this as execution metadata for a programmatic host.
-   */
-  warehouse?: string;
-}
-
-export function resolveModelPipelines(config: DogsledConfig): ResolvedModelPipeline[] {
-  const result: ResolvedModelPipeline[] = [];
-  for (const [name, entry] of Object.entries(config.pipelines)) {
-    if (!isModelsPipelineConfig(entry)) continue;
-    const trigger = pipelineTriggerFor(entry.schedule);
-    result.push({
-      name,
-      description: entry.description,
-      schedule: entry.schedule,
-      cron: trigger === 'manual' ? null : parseToCron(entry.schedule),
-      trigger,
-      connection: entry.connection,
-      models: entry.models,
-      enabled: entry.enabled ?? true,
-      warehouse: entry.warehouse,
-    });
-  }
-  return result;
 }
 
 /**
@@ -539,6 +501,12 @@ export interface ExpandedModelPipeline {
   connection: string;
   /** Optional pipeline-level session warehouse selector. */
   warehouse?: string;
+  /**
+   * Names of the pipelines whose completed runs start this one, sorted and unique, with
+   * a wildcard already expanded. Set by {@link resolveAllModelPipelinesFromModels}, which
+   * sees every pipeline of the project; empty or unset means no upstream.
+   */
+  startAfter?: string[];
   /** Resolved model names — never `'*'`, never empty for synthetic pipelines. */
   models: string[];
   /**
@@ -720,7 +688,12 @@ export function resolveAllModelPipelinesFromModels(
   models: Map<string, DiscoveredModel>
 ): ExpandedModelPipeline[] {
   const authored = resolveModelPipelines(config);
-  const expanded = expandAuthoredModelPipelines(authored, models);
+  const expanded = expandAuthoredModelPipelines(authored, models).map((pipeline, position) => {
+    const startAfter = authored[position]?.startAfter;
+    return startAfter === undefined
+      ? pipeline
+      : { ...pipeline, startAfter: resolveStartAfter(config, startAfter) };
+  });
   const synthetic = computeSyntheticModelPipelines(config, expanded, models);
   return [...expanded, ...synthetic];
 }
@@ -1153,6 +1126,10 @@ export async function validateDogsledConfig(
   // 8. Validate model pipeline membership (compile-time check that named
   //    models exist as derived models AND belong to the declared connection).
   validateModelPipelineMembership(modelPipelines, config, project, errors, warnings);
+
+  // 8a. Validate `start_after`: every name is a pipeline the managed runner runs, none
+  //     follows itself, and the models pipelines do not follow each other in a cycle.
+  validateStartAfter(config, errors, warnings);
 
   // 8b. Validate model-pipeline warehouse selectors against their connection's
   //     declared warehouse IDs. A supplied selector cannot be best-effort.

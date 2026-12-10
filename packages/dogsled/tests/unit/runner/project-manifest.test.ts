@@ -221,7 +221,7 @@ ${via ? `    via: ${via}\n` : ''}    resources: [${resources.join(', ')}]
         projectRoot,
         dogsledVersion: 'test-version',
       });
-      expect(manifest.version).toBe(7);
+      expect(manifest.version).toBe(8);
       expect(manifest.pipelines[0]).toMatchObject({
         kind: 'extract',
         integration: source,
@@ -230,7 +230,7 @@ ${via ? `    via: ${via}\n` : ''}    resources: [${resources.join(', ')}]
     }
   );
 
-  it('compiles deterministic v6 manifests with complete effective load metadata', async () => {
+  it('compiles deterministic manifests with complete effective load metadata', async () => {
     writeConfig();
 
     const first = await generateProjectManifest({ projectRoot, dogsledVersion: 'test-version' });
@@ -240,7 +240,7 @@ ${via ? `    via: ${via}\n` : ''}    resources: [${resources.join(', ')}]
     expect(parsePipelineManifest(first)).toEqual(first);
     expect(first).toMatchObject({
       kind: 'dogsled.pipeline.dag',
-      version: 7,
+      version: 8,
       command_contract: {
         command_env: 'DOGSLED_PIPELINE_COMMAND',
         cwd_env: 'DOGSLED_PIPELINE_CWD',
@@ -496,7 +496,7 @@ pipelines:
     expect(parsePipelineManifest(manifest)).toEqual(manifest);
   });
 
-  it('preserves model-pipeline warehouse IDs in a disk-less v7 manifest', () => {
+  it('preserves model-pipeline warehouse IDs in a disk-less manifest', () => {
     const config = DogsledConfigSchema.parse({
       pipelines: {
         silver_models: {
@@ -518,7 +518,7 @@ pipelines:
       ]),
     });
 
-    expect(manifest.version).toBe(7);
+    expect(manifest.version).toBe(8);
     expect(manifest.pipelines[0]).toMatchObject({
       kind: 'models',
       warehouse: 'large',

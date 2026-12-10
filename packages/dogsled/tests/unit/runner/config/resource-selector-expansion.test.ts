@@ -472,7 +472,7 @@ describe('resource selector expansion', () => {
       });
 
       expect(JSON.stringify(withSelectors)).toBe(JSON.stringify(explicit));
-      expect(withSelectors.version).toBe(7);
+      expect(withSelectors.version).toBe(8);
     });
   });
 
