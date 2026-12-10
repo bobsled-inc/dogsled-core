@@ -13,6 +13,11 @@ import {
 } from './database.js';
 import { serializeVectorValue } from './pgvector.js';
 import {
+  readVectorExtensionSchema,
+  VECTOR_EXTENSION_AVAILABLE_SQL,
+  vectorTypeShape,
+} from './postgres-vector.js';
+import {
   createStagingTableSql,
   dropStagingTableSql,
   insertStagingFile,
@@ -78,7 +83,12 @@ export interface PostgresPoolConfig {
 
 type VectorSchemaColumn = Extract<SchemaColumn, { type: 'vector' }>;
 
-export function mapPostgresType(column: ColumnType | SchemaColumn): string {
+/**
+ * The PostgreSQL type of a column. `vectorSchema` is the schema of the pgvector extension, which
+ * a vector column's type is written with; without it the type is written as `vector(N)` and the
+ * search path has to find it.
+ */
+export function mapPostgresType(column: ColumnType | SchemaColumn, vectorSchema?: string): string {
   const type = typeof column === 'string' ? column : column.type;
   switch (type) {
     case 'integer':
@@ -96,11 +106,13 @@ export function mapPostgresType(column: ColumnType | SchemaColumn): string {
     case 'object':
       return 'TEXT';
     case 'vector':
+      const vector =
+        vectorSchema === undefined ? 'vector' : `${quoteIdentifier(vectorSchema)}.vector`;
       // A vector column created without a length keeps that type: its length reads as 0.
       if (typeof column === 'string' || (column as VectorSchemaColumn).dimension === 0) {
-        return 'vector';
+        return vector;
       }
-      return `vector(${(column as VectorSchemaColumn).dimension})`;
+      return `${vector}(${(column as VectorSchemaColumn).dimension})`;
     default: {
       const _exhaustive: never = type;
       throw new Error(`Unsupported column type: ${_exhaustive}`);
@@ -145,6 +157,27 @@ function normalizePostgresType(type: string): string {
   }
 }
 
+/** Whether two column types are one type. A vector type compares by length, not by its schema. */
+function sameColumnType(a: string, b: string): boolean {
+  const vectorA = vectorTypeShape(a);
+  const vectorB = vectorTypeShape(b);
+  if (vectorA !== undefined || vectorB !== undefined) return vectorA === vectorB;
+  return normalizePostgresType(a) === normalizePostgresType(b);
+}
+
+/**
+ * A column type as the destination keeps it for later statements. A vector type stays as the
+ * catalog spells it, with its schema; the others are normalized.
+ */
+function keptColumnType(type: string): string {
+  return vectorTypeShape(type) === undefined ? normalizePostgresType(type) : type;
+}
+
+/** The protocol type of a column type that the table has. */
+function reverseColumnType(type: string): ColumnType {
+  return reverseMapDbType(vectorTypeShape(type) ?? type);
+}
+
 export class PostgresDestination implements DatabaseDestination, StagingDestination {
   private readonly host: string;
   private readonly port: number;
@@ -163,7 +196,8 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
   private tableOwnershipMarkers = new Map<string, string>();
   /** Columns of each staging table this run created, as the target had them then. */
   private readonly stagingColumns = new Map<string, Map<string, string>>();
-  private vectorExtensionEnsured = false;
+  /** The schema of the pgvector extension, once a run needs it. */
+  private vectorSchema?: string;
 
   constructor(options: PostgresDestinationOptions) {
     this.host = options.host;
@@ -227,13 +261,40 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
       this.pool = this.poolFactory(this.buildPoolConfig());
       const client = await this.connectClient();
       try {
-        await withRetry(() =>
-          client.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(this.schema)}`)
+        // Creating a schema needs the CREATE right on the database even when the schema exists,
+        // so a role that was given the schema creates it only when it is missing.
+        const existing = await withRetry(() =>
+          client.query('SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1', [this.schema])
         );
+        if (existing.rows.length === 0) {
+          try {
+            await withRetry(() =>
+              client.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(this.schema)}`)
+            );
+          } catch (error) {
+            // Two runs that both saw the schema missing: the one that lost the race gets a
+            // duplicate-key or duplicate-schema error. Go on when the schema is there now.
+            const code = (error as { code?: unknown } | null)?.code;
+            if (code === '23505' || code === '42P06') {
+              const again = await client.query(
+                'SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1',
+                [this.schema]
+              );
+              if (again.rows.length > 0) return;
+            }
+            if (!isInsufficientPrivilege(error)) throw error;
+            throw new CommandError(
+              `Schema "${this.schema}" does not exist, and the Postgres role cannot create it. ` +
+                'Ask an administrator to create the schema, or to let the role create schemas.',
+              2
+            );
+          }
+        }
       } finally {
         this.releaseClient(client);
       }
     } catch (error) {
+      if (error instanceof CommandError) throw error;
       const message = error instanceof Error ? error.message : String(error);
       const code = (error as { code?: unknown } | null)?.code;
       throw new Error(
@@ -295,7 +356,7 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
     }
 
     if (columns.some((column) => column.type === 'vector')) {
-      await this.ensureVectorExtension();
+      await this.ensureVectorSupport();
     }
 
     const cachedColumns = this.columnCache.get(cacheKey);
@@ -315,16 +376,16 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
 
       for (const col of columns) {
         const existingType = cachedColumns.get(col.name);
-        const expectedType = mapPostgresType(col);
+        const expectedType = mapPostgresType(col, this.vectorSchema);
 
         if (existingType === undefined) {
           newColumns.push(col);
-        } else if (normalizePostgresType(existingType) !== normalizePostgresType(expectedType)) {
+        } else if (!sameColumnType(existingType, expectedType)) {
           typeConflicts.push({
             column: col.name,
             existingType: existingType,
             expectedType: expectedType,
-            existingColumnType: reverseMapDbType(existingType),
+            existingColumnType: reverseColumnType(existingType),
             expectedColumnType: col.type,
           });
         }
@@ -345,7 +406,7 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
 
       if (columnsToAdd.length > 0) {
         const newColumnDefs = columnsToAdd.map(
-          (col) => `${quoteIdentifier(col.name)} ${mapPostgresType(col)}`
+          (col) => `${quoteIdentifier(col.name)} ${mapPostgresType(col, this.vectorSchema)}`
         );
         const ddl = `ALTER TABLE ${qualifiedTable} ${newColumnDefs.map((d) => `ADD COLUMN ${d}`).join(', ')}`;
         const client = await this.connectClient();
@@ -357,7 +418,7 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
       }
 
       for (const conflict of columnsToWiden) {
-        const newSqlType = mapPostgresType(conflict.expectedColumnType);
+        const newSqlType = mapPostgresType(conflict.expectedColumnType, this.vectorSchema);
         const widenDdl = `ALTER TABLE ${qualifiedTable} ALTER COLUMN ${quoteIdentifier(conflict.column)} TYPE ${newSqlType} USING ${quoteIdentifier(conflict.column)}::${newSqlType}`;
         const client = await this.connectClient();
         try {
@@ -369,10 +430,13 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
 
       // Update cache after changes
       for (const col of columnsToAdd) {
-        cachedColumns.set(col.name, mapPostgresType(col));
+        cachedColumns.set(col.name, mapPostgresType(col, this.vectorSchema));
       }
       for (const conflict of columnsToWiden) {
-        cachedColumns.set(conflict.column, mapPostgresType(conflict.expectedColumnType));
+        cachedColumns.set(
+          conflict.column,
+          mapPostgresType(conflict.expectedColumnType, this.vectorSchema)
+        );
       }
 
       if (options?.keyProperties && options.keyProperties.length > 0) {
@@ -391,13 +455,15 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
       const existingMap = new Map(
         result.rows.map((row) => [
           String(row['column_name']),
-          normalizePostgresType(String(row['data_type'])),
+          keptColumnType(String(row['data_type'])),
         ])
       );
 
       if (existingMap.size === 0) {
         const colDefs = [
-          ...columns.map((c) => `${quoteIdentifier(c.name)} ${mapPostgresType(c)}`),
+          ...columns.map(
+            (c) => `${quoteIdentifier(c.name)} ${mapPostgresType(c, this.vectorSchema)}`
+          ),
           `${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} TIMESTAMPTZ`,
           `${quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT)} TIMESTAMPTZ DEFAULT NOW()`,
         ];
@@ -434,28 +500,31 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
         const columnMap =
           actual === null
             ? new Map<string, string>([
-                ...columns.map((c): [string, string] => [c.name, mapPostgresType(c)]),
+                ...columns.map((c): [string, string] => [
+                  c.name,
+                  mapPostgresType(c, this.vectorSchema),
+                ]),
                 [SYSTEM_COLUMNS.TIME_EXTRACTED, 'TIMESTAMPTZ'],
                 [SYSTEM_COLUMNS.LOADED_AT, 'TIMESTAMPTZ'],
               ])
             : new Map<string, string>(
                 actual.rows.map((row) => [
                   String(row['column_name']),
-                  normalizePostgresType(String(row['data_type'])),
+                  keptColumnType(String(row['data_type'])),
                 ])
               );
         if (ownershipMarker !== undefined) {
           const expected = new Map<string, string>([
             ...columns.map((c): [string, string] => [
               c.name,
-              normalizePostgresType(mapPostgresType(c)),
+              mapPostgresType(c, this.vectorSchema),
             ]),
             [SYSTEM_COLUMNS.TIME_EXTRACTED, 'TIMESTAMPTZ'],
             [SYSTEM_COLUMNS.LOADED_AT, 'TIMESTAMPTZ'],
           ]);
           if (
             columnMap.size !== expected.size ||
-            [...expected].some(([name, type]) => columnMap.get(name) !== type)
+            [...expected].some(([name, type]) => !sameColumnType(columnMap.get(name) ?? '', type))
           ) {
             throw new CommandError(
               'Reserved Postgres table schema does not match the requested columns.',
@@ -485,15 +554,15 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
 
       for (const col of columns) {
         const existingType = existingMap.get(col.name);
-        const expectedType = mapPostgresType(col);
+        const expectedType = mapPostgresType(col, this.vectorSchema);
         if (existingType === undefined) {
           newColumns.push(col);
-        } else if (normalizePostgresType(existingType) !== normalizePostgresType(expectedType)) {
+        } else if (!sameColumnType(existingType, expectedType)) {
           typeConflicts.push({
             column: col.name,
             existingType: existingType,
             expectedType: expectedType,
-            existingColumnType: reverseMapDbType(existingType),
+            existingColumnType: reverseColumnType(existingType),
             expectedColumnType: col.type,
           });
         }
@@ -513,7 +582,7 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
       );
 
       const newColumnDefs: string[] = columnsToAdd.map(
-        (col) => `${quoteIdentifier(col.name)} ${mapPostgresType(col)}`
+        (col) => `${quoteIdentifier(col.name)} ${mapPostgresType(col, this.vectorSchema)}`
       );
 
       if (!existingMap.has(SYSTEM_COLUMNS.TIME_EXTRACTED)) {
@@ -532,7 +601,7 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
 
       // Widen columns one at a time
       for (const conflict of columnsToWiden) {
-        const newSqlType = mapPostgresType(conflict.expectedColumnType);
+        const newSqlType = mapPostgresType(conflict.expectedColumnType, this.vectorSchema);
         const widenDdl = `ALTER TABLE ${qualifiedTable} ALTER COLUMN ${quoteIdentifier(conflict.column)} TYPE ${newSqlType} USING ${quoteIdentifier(conflict.column)}::${newSqlType}`;
         await withRetry(() => client.query(widenDdl));
       }
@@ -540,10 +609,13 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
       // Update column cache
       const columnMap = new Map<string, string>(existingMap);
       for (const col of columnsToAdd) {
-        columnMap.set(col.name, mapPostgresType(col));
+        columnMap.set(col.name, mapPostgresType(col, this.vectorSchema));
       }
       for (const conflict of columnsToWiden) {
-        columnMap.set(conflict.column, mapPostgresType(conflict.expectedColumnType));
+        columnMap.set(
+          conflict.column,
+          mapPostgresType(conflict.expectedColumnType, this.vectorSchema)
+        );
       }
       columnMap.set(SYSTEM_COLUMNS.TIME_EXTRACTED, 'TIMESTAMPTZ');
       columnMap.set(SYSTEM_COLUMNS.LOADED_AT, 'TIMESTAMPTZ');
@@ -557,26 +629,74 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
     }
   }
 
-  private async ensureVectorExtension(): Promise<void> {
-    if (this.vectorExtensionEnsured) {
+  /**
+   * Find the schema of the pgvector extension, and create the extension when the database has
+   * none. The run calls it before it makes any table for vector columns.
+   */
+  async ensureVectorSupport(): Promise<void> {
+    if (this.vectorSchema !== undefined) {
       return;
     }
 
     const client = await this.connectClient();
+    const read = async () =>
+      readVectorExtensionSchema(async (sql) => (await withRetry(() => client.query(sql))).rows);
     try {
-      await withRetry(() => client.query('CREATE EXTENSION IF NOT EXISTS vector'));
-      this.vectorExtensionEnsured = true;
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new CommandError(
-        'Postgres destination requires the pgvector extension for vector columns. ' +
-          'Ask your DBA to run `CREATE EXTENSION vector;` before loading embedded data. ' +
-          `Original error: ${detail}`,
-        2
-      );
+      let schema = await read();
+      if (schema === undefined) {
+        try {
+          await withRetry(() => client.query('CREATE EXTENSION IF NOT EXISTS vector'));
+        } catch (error) {
+          // Another run may have created it since the read.
+          schema = await read().catch(() => undefined);
+          if (schema === undefined) throw await this.vectorExtensionFailure(client, error);
+        }
+        schema ??= await read();
+      }
+      if (schema === undefined) {
+        throw new Error(
+          `The pgvector extension was created in database "${this.database}", but the catalog does not list it.`
+        );
+      }
+      this.vectorSchema = schema;
     } finally {
       this.releaseClient(client);
     }
+  }
+
+  /**
+   * The error for a failed `CREATE EXTENSION`. Only a role that may not create the extension, or
+   * a server that does not offer it, is told to ask an administrator; any other failure, such as a
+   * lost connection or a lock timeout, goes on as it is.
+   */
+  private async vectorExtensionFailure(
+    client: PostgresPoolClientLike,
+    error: unknown
+  ): Promise<unknown> {
+    const code = (error as { code?: unknown } | null)?.code;
+    // 42501: the role may not create it. 0A000: the server does not have the extension's files.
+    if (code !== '42501' && code !== '0A000') return error;
+    let availability = '';
+    try {
+      const offered = (await client.query(VECTOR_EXTENSION_AVAILABLE_SQL)).rows[0]?.['version'];
+      availability =
+        typeof offered === 'string'
+          ? ` The extension is available on this server (version ${offered}), so an administrator can create it.`
+          : ' The extension is not installed on this server, so an administrator has to install the pgvector package first.';
+    } catch {
+      // Without an answer, say nothing about the server.
+    }
+    const detail = (error instanceof Error ? error.message : String(error))
+      .split('\n')[0]!
+      .slice(0, 300);
+    const failure = new CommandError(
+      `Postgres destination requires the pgvector extension for vector columns, and database "${this.database}" has none. ` +
+        'Ask an administrator to run `CREATE EXTENSION vector;` in that database, and run again.' +
+        `${availability} Original error: ${detail}`,
+      2
+    );
+    failure.cause = error;
+    return failure;
   }
 
   private async ensureUniqueIndex(
@@ -704,7 +824,9 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
         .map((line) => JSON.parse(line));
 
       const stagingColDefs = [
-        ...columns.map((c) => `${quoteIdentifier(c.name)} ${mapPostgresType(c)}`),
+        ...columns.map(
+          (c) => `${quoteIdentifier(c.name)} ${mapPostgresType(c, this.vectorSchema)}`
+        ),
         `${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} TIMESTAMPTZ`,
       ].join(', ');
 
@@ -749,19 +871,26 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
         quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT),
       ].join(', ');
 
+      // The proposed row is EXCLUDED and the row in the table is T. A key whose new row is older
+      // keeps its row; one with the same time takes the new row. A time that the table's row
+      // lacks is replaced, and a new row without a time replaces only a row without one.
       const updateSet = [
         ...columns
           .filter((c) => !keyColumns.includes(c.name))
-          .map((c) => `${quoteIdentifier(c.name)} = S.${quoteIdentifier(c.name)}`),
-        `${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} = S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}`,
+          .map((c) => `${quoteIdentifier(c.name)} = EXCLUDED.${quoteIdentifier(c.name)}`),
+        `${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} = EXCLUDED.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}`,
         `${quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT)} = NOW()`,
       ].join(', ');
 
-      const timeGuard = `(S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} >= T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} OR T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} IS NULL)`;
+      const timeGuard = `(EXCLUDED.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} >= T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} OR T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} IS NULL)`;
 
       const selectCols = columns.map((c) => `S.${quoteIdentifier(c.name)}`).join(', ');
-      const dedupSubquery = `(SELECT ${dataColList}, ROW_NUMBER() OVER (PARTITION BY ${keyColList} ORDER BY ${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} DESC NULLS LAST) AS _rn FROM ${quotedStaging}) S WHERE S._rn = 1`;
-      const mergeSql = `INSERT INTO ${qualifiedTable} (${allCols}) SELECT ${selectCols}, S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}, NOW() FROM ${dedupSubquery} ON CONFLICT (${keyColList}) DO UPDATE SET ${updateSet} WHERE ${timeGuard}`;
+      // Rows with a complete key keep the latest of each key, so ON CONFLICT never sees one key
+      // twice. A row with a NULL in any key column matches nothing (NULL is never equal to NULL,
+      // and a unique index treats NULLs as distinct), so every such row is inserted.
+      const nullKey = keyColumns.map((k) => `S.${quoteIdentifier(k)} IS NULL`).join(' OR ');
+      const dedupSubquery = `(SELECT ${dataColList}, ROW_NUMBER() OVER (PARTITION BY ${keyColList} ORDER BY ${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} DESC NULLS LAST) AS _rn FROM ${quotedStaging}) S WHERE S._rn = 1 OR ${nullKey}`;
+      const mergeSql = `INSERT INTO ${qualifiedTable} AS T (${allCols}) SELECT ${selectCols}, S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}, NOW() FROM ${dedupSubquery} ON CONFLICT (${keyColList}) DO UPDATE SET ${updateSet} WHERE ${timeGuard}`;
 
       await this.assertOwnedTable(safeSchema, safeTable, client);
       const result = await withRetry(() => client.query(mergeSql));

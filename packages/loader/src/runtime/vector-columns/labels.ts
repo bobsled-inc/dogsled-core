@@ -5,6 +5,7 @@ import {
 } from '@bobsled-inc/protocol';
 
 import { quoteBqIdentifier } from '../destinations/bigquery-identifiers.js';
+import { readVectorExtensionSchema } from '../destinations/postgres-vector.js';
 
 /**
  * Vector column labels in the warehouse: a comment (PostgreSQL, Snowflake) or a description
@@ -338,6 +339,14 @@ export class VectorLabelStore {
 
   get dialect(): VectorColumnDialect {
     return this.sql.dialect;
+  }
+
+  /**
+   * PostgreSQL: the schema of the pgvector extension, which a vector column's type is written
+   * with, or `undefined` when the database has none. Reads only.
+   */
+  async vectorExtensionSchema(): Promise<string | undefined> {
+    return readVectorExtensionSchema((statement) => this.sql.query(statement));
   }
 
   /**

@@ -19,7 +19,7 @@ it('initializes the default pg pool in a real ESM process without a database', (
     const destination = new PostgresDestination({ host: '127.0.0.1', database: 'example', username: 'example', password: 'synthetic-local-only' });
     await destination.initialize();
     await destination.close();
-    assert.deepEqual(queries, ['CREATE SCHEMA IF NOT EXISTS "public"']);
+    assert.deepEqual(queries, ['SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1', 'CREATE SCHEMA IF NOT EXISTS "public"']);
     assert.equal(releases, 1);
   `;
   const result = spawnSync(

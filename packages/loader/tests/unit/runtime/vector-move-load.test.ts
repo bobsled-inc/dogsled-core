@@ -64,6 +64,7 @@ function warehouse(columns: Record<string, FakeColumn>, dialect: VectorColumnDia
     dialect,
     readColumns: vi.fn(async () => new Map([['docs', snapshot()]])),
     readTable: vi.fn(async () => snapshot()),
+    vectorExtensionSchema: vi.fn(async () => undefined),
     holdsVector: vi.fn(async (_schema: string, _table: string, column: string) => {
       return (state.get(column)?.vectors ?? 0) > 0;
     }),

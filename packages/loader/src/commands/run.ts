@@ -660,6 +660,11 @@ export async function runDatabaseLoader(
 
   try {
     await destination.initialize();
+    // A stream's table is made when its SCHEMA arrives, so a database that cannot hold the plan's
+    // vector columns is found out before the first table of the run, not after.
+    if (dependencies.vectorPlan && dependencies.vectorPlan.columns.length > 0) {
+      await destination.ensureVectorSupport?.();
+    }
     await stagedTables?.sweep([targetSchema]);
 
     // Restore truncated tables from checkpoint for full_refresh idempotency on restart

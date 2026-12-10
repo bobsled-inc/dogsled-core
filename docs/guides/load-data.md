@@ -127,7 +127,7 @@ To check the connection and load the extraction, follow these steps:
    export PG_PASSWORD
    ```
 
-1. Check the connection. `load check` connects and creates the schema if it's missing:
+1. Check the connection. `load check` connects and creates the schema only if it's missing, so a role that can't create schemas works when the schema exists:
 
    ```bash
    dogsled load check --dest postgres --postgres-host db.example.com --postgres-port 5432 \
@@ -158,6 +158,27 @@ To check the connection and load the extraction, follow these steps:
    ```
 
 To connect with TLS, add `--postgres-ssl` to both commands.
+
+### Load vector columns into PostgreSQL
+
+A vector column needs the pgvector extension. A run with vector columns in its plan creates the
+extension at the start when the database has none and the role may create it. Without a plan, the
+loader does the same when it first makes or changes a table that has a vector column. If the role
+may not create it, the run stops and says what an administrator has to run in that database, and
+whether the server offers the extension; a run with a plan stops before it makes any table.
+
+Some hosted services install the extension in a schema of its own, such as `extensions`, that the
+role's search path doesn't include. The loader reads that schema from `pg_catalog.pg_extension` and
+writes the type with it, for example `"extensions".vector(1536)`, in every statement that creates,
+adds, rebuilds or casts a vector column, and in staging tables. The role needs `USAGE` on that
+schema. A table that already has a vector column of the same length isn't taken for a type change,
+whichever way the catalog spells its schema.
+
+A load with the `merge` strategy inserts rows with new keys and updates a row with an existing
+key only when the new row's `_time_extracted` isn't older than the table row's: an equal time
+updates the row, a table row without a time is updated, and a new row without a time updates only a
+table row that has none. Of several rows with one key in one load, the one with the latest time
+loads.
 
 ## Load into Snowflake
 

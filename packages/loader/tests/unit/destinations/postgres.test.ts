@@ -29,9 +29,22 @@ function createMockClient(
   options: {
     existingColumns?: Array<{ column_name: string; data_type: string }>;
     queryImpl?: (sql: string, params?: unknown[]) => Promise<PostgresQueryResultLike>;
+    /** The schema of the pgvector extension; `null` for a database without it. Default `public`. */
+    extensionSchema?: string | null;
   } = {}
 ): PostgresPoolClientLike {
+  let extensionSchema = options.extensionSchema === undefined ? 'public' : options.extensionSchema;
   const queryFn = vi.fn().mockImplementation((sql: string, params?: unknown[]) => {
+    if (sql.includes('pg_catalog.pg_extension') && !options.queryImpl) {
+      return Promise.resolve(
+        createMockQueryResult({
+          rows: extensionSchema === null ? [] : [{ schema: extensionSchema }],
+        })
+      );
+    }
+    if (sql === 'CREATE EXTENSION IF NOT EXISTS vector' && !options.queryImpl) {
+      extensionSchema = 'public';
+    }
     if (options.queryImpl) {
       return options.queryImpl(sql, params);
     }
@@ -185,6 +198,16 @@ describe('PostgresDestination', () => {
     );
   });
 
+  it('writes the vector type with the schema of the extension', async () => {
+    const { mapPostgresType } = await import('../../../src/runtime/destinations/postgres.js');
+    const column = { name: 'embedding', type: 'vector', dimension: 3 } as const;
+    expect(mapPostgresType(column, 'extensions')).toBe('"extensions".vector(3)');
+    expect(mapPostgresType({ ...column, dimension: 0 }, 'Ext "Schema"')).toBe(
+      '"Ext ""Schema""".vector'
+    );
+    expect(mapPostgresType('integer', 'extensions')).toBe('BIGINT');
+  });
+
   // ── Initialization ──
 
   it('initialize() creates schema', async () => {
@@ -193,6 +216,68 @@ describe('PostgresDestination', () => {
     await createDest(pool, { schema: 'my_schema' });
     expect(client.query).toHaveBeenCalledWith('CREATE SCHEMA IF NOT EXISTS "my_schema"');
     expect(client.release).toHaveBeenCalled();
+  });
+
+  it('initialize() leaves a schema that exists alone, since creating needs a right on the database', async () => {
+    const client = createMockClient({
+      queryImpl: async (sql) =>
+        sql.includes('pg_catalog.pg_namespace')
+          ? createMockQueryResult({ rows: [{ '?column?': 1 }] })
+          : createMockQueryResult(),
+    });
+    await createDest(createMockPool(client), { schema: 'my_schema' });
+    const calls = vi.mocked(client.query).mock.calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[1]).toEqual(['my_schema']);
+  });
+
+  it.each(['23505', '42P06'])(
+    'initialize() goes on when another run created the schema first (%s)',
+    async (code) => {
+      let created = false;
+      const client = createMockClient({
+        queryImpl: async (sql) => {
+          if (sql.startsWith('CREATE SCHEMA')) {
+            created = true;
+            throw Object.assign(new Error('duplicate'), { code });
+          }
+          return createMockQueryResult({ rows: created ? [{ '?column?': 1 }] : [] });
+        },
+      });
+      await expect(
+        createDest(createMockPool(client), { schema: 'my_schema' })
+      ).resolves.toBeDefined();
+    }
+  );
+
+  it('initialize() reports a duplicate-key error as it is when the schema is still not there', async () => {
+    const client = createMockClient({
+      queryImpl: async (sql) => {
+        if (sql.startsWith('CREATE SCHEMA')) {
+          throw Object.assign(new Error('duplicate key'), { code: '23505' });
+        }
+        return createMockQueryResult();
+      },
+    });
+    await expect(createDest(createMockPool(client), { schema: 'my_schema' })).rejects.toThrow(
+      /Could not connect to Postgres: duplicate key/
+    );
+  });
+
+  it('initialize() says what to ask for when the schema is missing and cannot be created', async () => {
+    const client = createMockClient({
+      queryImpl: async (sql) => {
+        if (sql.startsWith('CREATE SCHEMA')) {
+          throw Object.assign(new Error('permission denied for database testdb'), {
+            code: '42501',
+          });
+        }
+        return createMockQueryResult();
+      },
+    });
+    await expect(createDest(createMockPool(client), { schema: 'my_schema' })).rejects.toThrow(
+      'Schema "my_schema" does not exist, and the Postgres role cannot create it.'
+    );
   });
 
   it('throws if getPool() called before initialize()', async () => {
@@ -296,7 +381,7 @@ describe('PostgresDestination', () => {
       { name: 'id', type: 'integer', primary_key: true },
       { name: 'embedding', type: 'vector', dimension: 1536 },
     ];
-    const client = createMockClient();
+    const client = createMockClient({ extensionSchema: null });
     const pool = createMockPool(client);
     const { dest } = await createDest(pool);
 
@@ -305,7 +390,168 @@ describe('PostgresDestination', () => {
     const queries = client.query.mock.calls.map((c) => (typeof c[0] === 'string' ? c[0] : ''));
     expect(queries).toContain('CREATE EXTENSION IF NOT EXISTS vector');
     const createSql = queries.find((q) => q.startsWith('CREATE TABLE'));
-    expect(createSql).toContain('"embedding" vector(1536)');
+    expect(createSql).toContain('"embedding" "public".vector(1536)');
+  });
+
+  describe('with the pgvector extension in another schema', () => {
+    const vectorColumns = (dimension = 3): SchemaColumn[] => [
+      { name: 'id', type: 'integer', primary_key: true },
+      { name: 'embedding', type: 'vector', dimension },
+    ];
+
+    it('uses the extension where it is, and does not create it', async () => {
+      const client = createMockClient({ extensionSchema: 'extensions' });
+      const { dest } = await createDest(createMockPool(client));
+      await dest.ensureTable('public', 'embeddings', vectorColumns());
+      const queries = vi.mocked(client.query).mock.calls.map(([sql]) => sql);
+      expect(queries).not.toContain('CREATE EXTENSION IF NOT EXISTS vector');
+      expect(queries.find((q) => q.startsWith('CREATE TABLE'))).toContain(
+        '"embedding" "extensions".vector(3)'
+      );
+    });
+
+    it('adds a vector column and a staging table with the extension schema', async () => {
+      const client = createMockClient({ extensionSchema: 'extensions' });
+      const { dest } = await createDest(createMockPool(client));
+      await dest.ensureTable('public', 'embeddings', [vectorColumns()[0]!]);
+      await dest.ensureTable('public', 'embeddings', vectorColumns());
+      mockFileContent([{ id: 1, embedding: [1, 2, 3], _time_extracted: '2026-01-01T00:00:00Z' }]);
+      await dest.loadAndFinalize(
+        'public',
+        'embeddings',
+        '/tmp/data.jsonl',
+        vectorColumns(),
+        'merge',
+        ['id']
+      );
+      const queries = vi.mocked(client.query).mock.calls.map(([sql]) => sql);
+      expect(queries.find((q) => q.startsWith('ALTER TABLE'))).toContain(
+        'ADD COLUMN "embedding" "extensions".vector(3)'
+      );
+      expect(queries.find((q) => q.startsWith('CREATE TEMP TABLE'))).toContain(
+        '"embedding" "extensions".vector(3)'
+      );
+    });
+
+    it.each([
+      ['a schema that the search path does not show', 'extensions.vector(3)'],
+      ['a schema that needs quotes', '"Ext Schema".vector(3)'],
+      ['a schema that the search path shows', 'vector(3)'],
+    ])('does not take %s for a type change', async (_case, existing) => {
+      const client = createMockClient({
+        queryImpl: async (sql) => {
+          if (sql.includes('pg_catalog.pg_extension')) {
+            return createMockQueryResult({ rows: [{ schema: 'extensions' }] });
+          }
+          if (!sql.includes('information_schema.columns')) return createMockQueryResult();
+          return createMockQueryResult({
+            rows: [
+              { column_name: 'id', data_type: 'bigint' },
+              { column_name: 'embedding', data_type: existing },
+              { column_name: '_time_extracted', data_type: 'timestamp with time zone' },
+              { column_name: '_dogsled_loaded_at', data_type: 'timestamp with time zone' },
+            ],
+          });
+        },
+      });
+      const { dest } = await createDest(createMockPool(client));
+      await dest.ensureTable('public', 'embeddings', vectorColumns(), { schemaBehavior: 'strict' });
+      await dest.ensureTable('public', 'embeddings', vectorColumns(), { schemaBehavior: 'strict' });
+      expect(
+        vi.mocked(client.query).mock.calls.filter(([sql]) => sql.startsWith('ALTER TABLE'))
+      ).toEqual([]);
+      await expect(
+        dest.ensureTable('public', 'embeddings', vectorColumns(4), { schemaBehavior: 'strict' })
+      ).rejects.toThrow(/type conflict on embedding: .*vector\(3\) vs .*vector\(4\)/);
+    });
+
+    const failing = (
+      code: string | undefined,
+      message: string,
+      available: 'offered' | 'none' | 'fails' = 'none'
+    ) =>
+      createMockClient({
+        queryImpl: async (sql) => {
+          if (sql === 'CREATE EXTENSION IF NOT EXISTS vector') {
+            throw Object.assign(new Error(message), code ? { code } : {});
+          }
+          if (sql.includes('pg_available_extensions')) {
+            if (available === 'fails') throw new Error('availability failed');
+            return createMockQueryResult({
+              rows: available === 'offered' ? [{ version: '0.8.1' }] : [],
+            });
+          }
+          return createMockQueryResult();
+        },
+      });
+
+    it('says what an administrator has to do when the role may not create the extension', async () => {
+      const offered = await createDest(
+        createMockPool(
+          failing('42501', 'permission denied to create extension "vector"', 'offered')
+        )
+      );
+      const error = await offered.dest.ensureVectorSupport().catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(
+        /CREATE EXTENSION vector;.*in that database.*available on this server \(version 0\.8\.1\)/
+      );
+      expect((error as Error).message).not.toContain('No table was made');
+      expect((error as Error).cause).toBeInstanceOf(Error);
+    });
+
+    it('says the extension is not installed only when the server answered that it is not', async () => {
+      const missing = await createDest(
+        createMockPool(failing('0A000', 'extension "vector" is not available'))
+      );
+      await expect(missing.dest.ensureVectorSupport()).rejects.toThrow(
+        /not installed on this server.*pgvector package/
+      );
+      const unknown = await createDest(
+        createMockPool(failing('42501', 'permission denied', 'fails'))
+      );
+      const error = await unknown.dest.ensureVectorSupport().catch((failure: unknown) => failure);
+      expect((error as Error).message).toContain('CREATE EXTENSION vector;');
+      expect((error as Error).message).not.toMatch(/not installed|available on this server/);
+    });
+
+    it('passes any other failure on as it is, without advice', async () => {
+      const lost = failing('57P01', 'terminating connection due to administrator command');
+      const { dest } = await createDest(createMockPool(lost));
+      const error = await dest.ensureVectorSupport().catch((failure: unknown) => failure);
+      expect((error as Error).message).toBe('terminating connection due to administrator command');
+      expect((error as Error).message).not.toContain('administrator has');
+    });
+
+    it('keeps the first line of the server text, cut to 300 characters', async () => {
+      const long = `${'x'.repeat(400)}\nDETAIL: /usr/share/postgresql/extension/vector.control`;
+      const { dest } = await createDest(createMockPool(failing('42501', long)));
+      const error = (await dest
+        .ensureVectorSupport()
+        .catch((failure: unknown) => failure)) as Error;
+      expect(error.message).toContain(`Original error: ${'x'.repeat(300)}`);
+      expect(error.message).not.toContain('x'.repeat(301));
+      expect(error.message).not.toContain('DETAIL');
+      expect((error.cause as Error).message).toBe(long);
+    });
+
+    it('accepts an extension that another run created while this one tried', async () => {
+      let created = false;
+      const client = createMockClient({
+        queryImpl: async (sql) => {
+          if (sql === 'CREATE EXTENSION IF NOT EXISTS vector') {
+            created = true;
+            throw new Error('tuple concurrently updated');
+          }
+          if (sql.includes('pg_catalog.pg_extension')) {
+            return createMockQueryResult({ rows: created ? [{ schema: 'extensions' }] : [] });
+          }
+          return createMockQueryResult();
+        },
+      });
+      const { dest } = await createDest(createMockPool(client));
+      await expect(dest.ensureVectorSupport()).resolves.toBeUndefined();
+    });
   });
 
   describe('existing pgvector columns', () => {
@@ -319,6 +565,9 @@ describe('PostgresDestination', () => {
       let exists = ownershipMarker === undefined;
       return createMockClient({
         queryImpl: async (sql) => {
+          if (sql.includes('pg_catalog.pg_extension')) {
+            return createMockQueryResult({ rows: [{ schema: 'public' }] });
+          }
           if (sql.startsWith('CREATE TABLE')) exists = true;
           if (sql.startsWith('SELECT to_regclass')) {
             return createMockQueryResult({ rows: [{ table_oid: null }] });
@@ -361,7 +610,7 @@ describe('PostgresDestination', () => {
       const { dest } = await createDest(createMockPool(createVectorTableClient()));
       await expect(dest.ensureTable('public', 'embeddings', vectorColumns(4))).rejects.toThrow(
         'Schema change conflict on "public"."embeddings".embedding: ' +
-          'existing type VECTOR(3) does not match expected vector(4)'
+          'existing type vector(3) does not match expected "public".vector(4)'
       );
     });
 
@@ -423,7 +672,7 @@ describe('PostgresDestination', () => {
     const client = createMockClient({
       queryImpl: async (sql: string) => {
         if (sql === 'CREATE EXTENSION IF NOT EXISTS vector') {
-          throw new Error('permission denied');
+          throw Object.assign(new Error('permission denied'), { code: '42501' });
         }
         return createMockQueryResult({ rows: [] });
       },
@@ -664,8 +913,34 @@ describe('PostgresDestination', () => {
     const queries = client.query.mock.calls.map((c) => (typeof c[0] === 'string' ? c[0] : ''));
     const mergeSql = queries.find((q) => q.includes('ON CONFLICT'));
     expect(mergeSql).toBeDefined();
-    expect(mergeSql).toContain('"_time_extracted" = S."_time_extracted"');
+    expect(mergeSql).toContain('"_time_extracted" = EXCLUDED."_time_extracted"');
     expect(mergeSql).toContain('"_dogsled_loaded_at" = NOW()');
+    // The conflict clause sees the table's row as T and the new row as EXCLUDED, not the S of the
+    // select.
+    expect(mergeSql).toContain('INSERT INTO "public"."issues" AS T (');
+    expect(mergeSql).toContain(
+      'WHERE (EXCLUDED."_time_extracted" >= T."_time_extracted" OR T."_time_extracted" IS NULL)'
+    );
+    expect(mergeSql?.slice(mergeSql.indexOf('ON CONFLICT'))).not.toMatch(/\bS\./);
+    // Only rows with a complete key are deduplicated; each row with a NULL key is inserted.
+    expect(mergeSql).toContain('WHERE S._rn = 1 OR S."id" IS NULL ON CONFLICT');
+  });
+
+  it('loadAndFinalize("merge") treats a NULL in any key column as a row of its own', async () => {
+    const client = createMockClient();
+    client.query.mockResolvedValue(createMockQueryResult({ rowCount: 1 }));
+    const { dest } = await createDest(createMockPool(client));
+    mockFileContent([{ id: 1, title: 'Bug', _time_extracted: '2026-01-01T00:00:00Z' }]);
+    await dest.loadAndFinalize('public', 'issues', '/tmp/data.jsonl', issueColumns, 'merge', [
+      'id',
+      'title',
+    ]);
+    const mergeSql = client.query.mock.calls
+      .map((c) => (typeof c[0] === 'string' ? c[0] : ''))
+      .find((q) => q.includes('ON CONFLICT'));
+    expect(mergeSql).toContain(
+      'WHERE S._rn = 1 OR S."id" IS NULL OR S."title" IS NULL ON CONFLICT'
+    );
   });
 
   // ── Type mapping ──
