@@ -138,7 +138,7 @@ function narrowEmbed(pipeline: ResolvedPipeline): void {
  * A pipeline that authors selectors ends with explicit resources only, sorted by name
  * in code-unit order so the expansion never depends on file-system or index order.
  * A resource listed by name keeps its overrides and replaces the selector's default
- * for it. A selector that matches nothing is `resource_selector_empty`; two enabled
+ * for it, and is then listed by its declared name like the rest. A selector that matches nothing is `resource_selector_empty`; two enabled
  * pipelines of one source whose selectors pick the same resource is
  * `resource_selected_twice`, and a selector that picks a resource another pipeline
  * lists by name is a warning.
@@ -182,6 +182,7 @@ export function expandResourceSelectors(
     );
     const index = indexes.get(pipeline.source);
     const selected = new Map<string, string>();
+    const declaredNames = new Map<string, string>();
     for (const selector of selectors) {
       const matches = matchesForSelector(selector, index);
       if (matches.length === 0) {
@@ -195,9 +196,19 @@ export function expandResourceSelectors(
         continue;
       }
       for (const match of matches) {
+        declaredNames.set(match.path, match.name);
         if (!explicit.has(match.path)) selected.set(match.path, match.name);
       }
     }
+
+    // An entry that replaces a selected resource keeps its settings and takes the declared
+    // name too: the extractor, `for_each` parents and embed streams all use that name.
+    pipeline.resources = pipeline.resources.map((resource) => {
+      const declared = declaredNames.get(resourceKey(project, pipeline.source, resource.name));
+      return declared === undefined || declared === resource.name
+        ? resource
+        : { ...resource, name: declared };
+    });
 
     // An explicit entry listed twice stays listed twice so duplicate validation reports it.
     pipeline.resources = [

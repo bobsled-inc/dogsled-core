@@ -216,7 +216,7 @@ describe('resource selector expansion', () => {
     if (result.status !== 'valid') return;
     expect(result.project.extractPipelines[0]?.resources).toEqual([
       {
-        name: 'billing/invoices',
+        name: 'invoices',
         override: { loadStrategy: 'merge', table: 'invoice_lines' },
       },
       { name: 'plans' },
@@ -228,8 +228,8 @@ describe('resource selector expansion', () => {
     writeResources('orders', ['refunds', 'invoices']);
     writeConfig(pipelineYaml('orders', ["- 'orders/*'", '- orders/refunds', "- 'orders/**'"]));
 
-    // The explicit entry keeps the name it was authored with.
-    expect(await resourcesOf('orders')).toEqual(['invoices', 'orders/refunds']);
+    // The explicit entry written with a path is listed by the declared name too.
+    expect(await resourcesOf('orders')).toEqual(['invoices', 'refunds']);
   });
 
   it('matches an explicit entry written with the declared name to the file a selector picks', async () => {
@@ -393,6 +393,35 @@ describe('resource selector expansion', () => {
     });
   });
 
+  it('lists an overridden resource by its declared name, so for_each parents resolve', async () => {
+    writeResources('orders', ['accounts']);
+    write(
+      'resources/acme_files/orders/contacts.yml',
+      `${resourceYaml('contacts')}`
+        .replace('type: resource', 'type: resource\ninput:\n  account_id: { type: string }')
+        .replace(
+          '  incremental: { strategy: full_refresh }',
+          '  incremental: { strategy: full_refresh }\n  for_each:\n    resource: accounts\n    input: account_id'
+        )
+    );
+    writeConfig(
+      pipelineYaml('orders', [
+        "- 'orders/*'",
+        '- resource: orders/accounts',
+        '  table: account_table',
+      ])
+    );
+
+    const result = await validate();
+    expect(issuesOf(result)).toEqual([]);
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(result.project.extractPipelines[0]?.resources).toEqual([
+      { name: 'accounts', override: { table: 'account_table' } },
+      { name: 'contacts', forEachParent: 'accounts' },
+    ]);
+  });
+
   describe('manifest', () => {
     it('compiles a selector Blueprint to the manifest of the equivalent explicit lists', async () => {
       writeResources('orders', ['refunds', 'invoices', 'customers']);
@@ -410,12 +439,7 @@ describe('resource selector expansion', () => {
 
       writeConfig(
         pipelineYaml('orders', ['- customers', '- invoices', '- refunds']),
-        pipelineYaml('billing', [
-          '- resource: billing/plans',
-          '  table: p',
-          '- old_plans',
-          '- usage',
-        ])
+        pipelineYaml('billing', ['- old_plans', '- resource: plans', '  table: p', '- usage'])
       );
       const explicit = await generateProjectManifest({
         projectRoot: root,
