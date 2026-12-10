@@ -132,7 +132,12 @@ function narrowEmbed(pipeline: ResolvedPipeline, project: DogsledProject): void 
     ])
   );
   const streams = Object.fromEntries(
-    Object.entries(pipeline.embed.streams).filter(([stream]) => running.has(stream))
+    Object.entries(pipeline.embed.streams).filter(
+      ([stream]) =>
+        // An exact chunk-stream key belongs to the document resource it is named for.
+        running.has(stream) ||
+        (stream.endsWith('__chunks') && running.has(stream.slice(0, -'__chunks'.length)))
+    )
   );
   if (Object.keys(streams).length === 0) delete pipeline.embed;
   else pipeline.embed = { ...pipeline.embed, streams };

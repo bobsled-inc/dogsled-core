@@ -60,6 +60,7 @@ import {
   type ModelNode,
 } from './model-discovery.js';
 import {
+  findProjectResource,
   openDogsledProject,
   projectFileIssues,
   projectResourceIssues,
@@ -877,11 +878,18 @@ interface EmbedValidationResult {
 function validateEmbedSelections(
   pipeline: ResolvedPipeline,
   lib: IntegrationsLib,
-  documentKeys: ReadonlySet<string>
+  documentKeys: ReadonlySet<string>,
+  project: DogsledProject
 ): EmbedValidationResult {
   const errors: ValidationIssue[] = [];
   const warnings: string[] = [];
-  const activeResourceNames = new Set(pipeline.resources.map((r) => r.name));
+  // A resource listed by its path still runs, and streams, under its declared name.
+  const activeResourceNames = new Set(
+    pipeline.resources.flatMap((r) => [
+      r.name,
+      findProjectResource(project, pipeline.source, r.name)?.name ?? r.name,
+    ])
+  );
   const resources = lib
     .getResources(pipeline.source)
     .map((entry) => entry.resource)
@@ -1120,7 +1128,8 @@ export async function validateDogsledConfig(
         const embedValidation = validateEmbedSelections(
           pipeline,
           lib,
-          embedStreams?.documentKeys ?? new Set()
+          embedStreams?.documentKeys ?? new Set(),
+          project
         );
         errors.push(...embedValidation.errors);
         warnings.push(...embedValidation.warnings);

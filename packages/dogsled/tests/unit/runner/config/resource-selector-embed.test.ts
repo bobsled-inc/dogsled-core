@@ -118,6 +118,67 @@ describe('a pipeline that selects a folder and embeds its resources', () => {
     ]);
   });
 
+  it('keeps an exact chunk-stream key of a resource the run names', async () => {
+    const root = makeProject();
+    const config = path.join(root, 'dogsled.yml');
+    fs.writeFileSync(
+      config,
+      fs
+        .readFileSync(config, 'utf8')
+        .replace('streams: { handbook:', 'streams: { handbook__chunks:')
+    );
+
+    const result = await validateProjectPipelines({
+      projectRoot: root,
+      resourceSelection: { pipeline: 'documents', resources: ['handbook'] },
+    });
+
+    expect(result.issues).toEqual([]);
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(Object.keys(result.project.extractPipelines[0]?.embed?.streams ?? {})).toEqual([
+      'handbook__chunks',
+    ]);
+  });
+
+  it('validates the embed stream of a non-document resource a run names by its path', async () => {
+    const root = makeProject();
+    fs.writeFileSync(
+      path.join(root, 'resources/files/docs/issues.yml'),
+      `spec_version: '1'
+type: resource
+name: issues
+integration: files
+source:
+  path: issues/*.jsonl
+  format: jsonl
+replication:
+  method: full_refresh
+output:
+  body: { type: string, embedding_candidate: true }
+`
+    );
+    const config = path.join(root, 'dogsled.yml');
+    fs.writeFileSync(
+      config,
+      fs
+        .readFileSync(config, 'utf8')
+        .replace('streams: { handbook:', 'streams: { issues: [{ field: body }], handbook:')
+    );
+
+    const result = await validateProjectPipelines({
+      projectRoot: root,
+      resourceSelection: { pipeline: 'documents', resources: ['docs/issues'] },
+    });
+
+    expect(result.issues).toEqual([]);
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(Object.keys(result.project.extractPipelines[0]?.embed?.streams ?? {})).toEqual([
+      'issues',
+    ]);
+  });
+
   it('embeds nothing for a run whose resources have no embedded stream', async () => {
     const root = makeProject();
     fs.writeFileSync(path.join(root, 'resources/files/docs/notes.yml'), documentResource('notes'));
