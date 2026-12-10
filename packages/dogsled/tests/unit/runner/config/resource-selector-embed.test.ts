@@ -101,6 +101,21 @@ describe('a pipeline that selects a folder and embeds its resources', () => {
     ]);
   });
 
+  it('keeps the stream of a resource a run names by its path', async () => {
+    const result = await validateProjectPipelines({
+      projectRoot: makeProject(),
+      resourceSelection: { pipeline: 'documents', resources: ['docs/handbook'] },
+    });
+
+    expect(result.issues).toEqual([]);
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(result.project.extractPipelines[0]?.resources).toEqual([{ name: 'handbook' }]);
+    expect(Object.keys(result.project.extractPipelines[0]?.embed?.streams ?? {})).toEqual([
+      'handbook',
+    ]);
+  });
+
   it('embeds nothing for a run whose resources have no embedded stream', async () => {
     const root = makeProject();
     fs.writeFileSync(path.join(root, 'resources/files/docs/notes.yml'), documentResource('notes'));

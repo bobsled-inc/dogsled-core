@@ -558,7 +558,7 @@ describe('resource selector expansion', () => {
       expect(result.status).toBe('valid');
       if (result.status !== 'valid') return;
       expect(result.project.extractPipelines[0]?.resources).toEqual([
-        { name: 'orders/refunds', override: { table: 'r' } },
+        { name: 'refunds', override: { table: 'r' } },
         { name: 'invoices' },
       ]);
     });

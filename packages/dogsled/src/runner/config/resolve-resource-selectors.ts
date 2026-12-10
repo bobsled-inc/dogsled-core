@@ -122,9 +122,15 @@ function listNames(names: readonly string[]): string {
  * other streams belong to other tasks, and their resources are not part of this run to
  * validate against. A pipeline left with no stream to embed has nothing to embed here.
  */
-function narrowEmbed(pipeline: ResolvedPipeline): void {
+function narrowEmbed(pipeline: ResolvedPipeline, project: DogsledProject): void {
   if (pipeline.embed === undefined) return;
-  const running = new Set(pipeline.resources.map((resource) => resource.name));
+  // Stream keys are declared names, so a resource run by its path counts by its declared name.
+  const running = new Set(
+    pipeline.resources.flatMap((resource) => [
+      resource.name,
+      findProjectResource(project, pipeline.source, resource.name)?.name ?? resource.name,
+    ])
+  );
   const streams = Object.fromEntries(
     Object.entries(pipeline.embed.streams).filter(([stream]) => running.has(stream))
   );
@@ -160,8 +166,13 @@ export function expandResourceSelectors(
       if (pipeline.resourceSelectors === undefined) continue;
       if (pipeline.name === selection.pipeline) {
         const explicit = new Map(pipeline.resources.map((resource) => [resource.name, resource]));
-        pipeline.resources = selection.resources.map((name) => explicit.get(name) ?? { name });
-        narrowEmbed(pipeline);
+        pipeline.resources = selection.resources.map((name) => {
+          const declared = findProjectResource(project, pipeline.source, name)?.name;
+          const listed = declared === undefined || /[\\/]/.test(declared) ? name : declared;
+          const entry = explicit.get(name) ?? { name };
+          return listed === entry.name ? entry : { ...entry, name: listed };
+        });
+        narrowEmbed(pipeline, project);
       }
       delete pipeline.resourceSelectors;
     }
