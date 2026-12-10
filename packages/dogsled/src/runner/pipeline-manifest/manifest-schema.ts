@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { findCycle } from '../config/find-cycle.js';
 import { parseToCron } from '../schedule/parser.js';
 import { PIPELINE_MANIFEST_COMPAT_VERSIONS } from './template.js';
 
@@ -593,29 +594,6 @@ function commandIssues(
   return issues;
 }
 
-function findStartAfterCycle(graph: ReadonlyMap<string, readonly string[]>): string[] | undefined {
-  const state = new Map<string, 'visiting' | 'done'>();
-  const trail: string[] = [];
-  const visit = (name: string): string[] | undefined => {
-    if (state.get(name) === 'done') return undefined;
-    if (state.get(name) === 'visiting') return [...trail.slice(trail.indexOf(name)), name];
-    state.set(name, 'visiting');
-    trail.push(name);
-    for (const next of graph.get(name) ?? []) {
-      const cycle = visit(next);
-      if (cycle) return cycle;
-    }
-    trail.pop();
-    state.set(name, 'done');
-    return undefined;
-  };
-  for (const name of graph.keys()) {
-    const cycle = visit(name);
-    if (cycle) return cycle;
-  }
-  return undefined;
-}
-
 /**
  * `start_after` is part of manifest version 8. Each named pipeline must be an extract or
  * models pipeline of the same manifest, a pipeline cannot follow itself, the pipelines
@@ -671,7 +649,7 @@ function startAfterIssues(
       )
     );
   }
-  const cycle = findStartAfterCycle(graph);
+  const cycle = findCycle(graph);
   if (cycle) {
     const first = manifest.pipelines.findIndex((p) => p.name === cycle[0]);
     issues.push({

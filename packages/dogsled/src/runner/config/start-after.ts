@@ -1,6 +1,7 @@
+import { findCycle } from './find-cycle.js';
 import { isExtractPipelineConfig, isModelsPipelineConfig, pipelineTriggerFor } from './schema.js';
 
-import type { DogsledConfig } from './schema.js';
+import type { DogsledConfig, PipelineConfig } from './schema.js';
 import type { ValidationIssue } from './loader.js';
 
 /**
@@ -31,8 +32,13 @@ function scheduledExtractPipelines(config: DogsledConfig): string[] {
   );
 }
 
+/** The pipeline `name` of the project, and not an inherited property such as `toString`. */
+function pipelineNamed(config: DogsledConfig, name: string): PipelineConfig | undefined {
+  return Object.hasOwn(config.pipelines, name) ? config.pipelines[name] : undefined;
+}
+
 function isDisabled(config: DogsledConfig, name: string): boolean {
-  const entry = config.pipelines[name];
+  const entry = pipelineNamed(config, name);
   return entry !== undefined && 'enabled' in entry && entry.enabled === false;
 }
 
@@ -45,29 +51,6 @@ function isDisabled(config: DogsledConfig, name: string): boolean {
 export function resolveStartAfter(config: DogsledConfig, authored: '*' | string[]): string[] {
   if (authored === '*') return scheduledExtractPipelines(config);
   return sortedByCodeUnit(new Set(authored.filter((name) => !isDisabled(config, name))));
-}
-
-function findCycle(graph: ReadonlyMap<string, readonly string[]>): string[] | undefined {
-  const state = new Map<string, 'visiting' | 'done'>();
-  const trail: string[] = [];
-  const visit = (name: string): string[] | undefined => {
-    if (state.get(name) === 'done') return undefined;
-    if (state.get(name) === 'visiting') return [...trail.slice(trail.indexOf(name)), name];
-    state.set(name, 'visiting');
-    trail.push(name);
-    for (const next of graph.get(name) ?? []) {
-      const cycle = visit(next);
-      if (cycle) return cycle;
-    }
-    trail.pop();
-    state.set(name, 'done');
-    return undefined;
-  };
-  for (const name of graph.keys()) {
-    const cycle = visit(name);
-    if (cycle) return cycle;
-  }
-  return undefined;
 }
 
 /**
@@ -101,7 +84,7 @@ export function validateStartAfter(
       );
     }
     for (const upstream of upstreams) {
-      const target = config.pipelines[upstream];
+      const target = pipelineNamed(config, upstream);
       if (upstream === name) {
         errors.push({
           path,
@@ -123,7 +106,7 @@ export function validateStartAfter(
       graph.set(
         name,
         upstreams.filter((upstream) => {
-          const target = config.pipelines[upstream];
+          const target = pipelineNamed(config, upstream);
           return upstream !== name && target !== undefined && isModelsPipelineConfig(target);
         })
       );

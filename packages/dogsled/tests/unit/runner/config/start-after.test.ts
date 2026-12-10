@@ -4,7 +4,11 @@ import * as path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { generateProjectManifest } from '../../../../src/manifest.js';
+import {
+  generateManifest,
+  generateProjectManifest,
+  parsePipelineManifest,
+} from '../../../../src/manifest.js';
 import { validateProjectPipelines } from '../../../../src/runner/config/project-resolver.js';
 import { DogsledConfigSchema } from '../../../../src/runner/config/schema.js';
 import { resolveStartAfter } from '../../../../src/runner/config/start-after.js';
@@ -277,5 +281,60 @@ describe('a models pipeline that starts after folder pipelines', () => {
     expect(result.issues.map((issue) => issue.message).join('\n')).toContain(
       'start_after_cycle: Pipelines start after each other in a cycle: first -> second -> first.'
     );
+  });
+});
+
+describe('names that are not plain pipeline names', () => {
+  it('keeps a pipeline name exactly as written, spaces included', () => {
+    const config = DogsledConfigSchema.parse({
+      destinations: { warehouse: { type: 'duckdb', db_path: './d.duckdb' } },
+      pipelines: {
+        ' padded ': {
+          schedule: 'hourly',
+          source: 'files',
+          destination: 'warehouse',
+          resources: ['a'],
+        },
+        revenue: {
+          type: 'models',
+          connection: 'warehouse',
+          models: '*',
+          start_after: [' padded '],
+        },
+      },
+    });
+
+    expect(resolveStartAfter(config, [' padded '])).toEqual([' padded ']);
+    expect(resolveStartAfter(config, '*')).toEqual([' padded ']);
+  });
+
+  it('reports a name that only an object prototype has as an unknown pipeline', async () => {
+    const result = await validate(EXTRACTS + models('    start_after: [toString]\n'));
+
+    expect(result.status).toBe('invalid');
+    expect(result.issues.map((issue) => issue.message).join('\n')).toContain(
+      'start_after_unknown_pipeline'
+    );
+  });
+});
+
+describe('a manifest compiled without the extract pipelines', () => {
+  it('does not name extract pipelines that the manifest leaves out', async () => {
+    const root = project(EXTRACTS + models('    start_after: "*"\n'));
+    const validated = await validateProjectPipelines({
+      projectRoot: root,
+      validationCatalog: catalog,
+    });
+    expect(validated.status).toBe('valid');
+    if (validated.status !== 'valid') return;
+
+    const manifest = generateManifest(
+      { config: validated.project.config, projectRoot: root },
+      { dogsledVersion: 'test' }
+    );
+
+    expect(manifest.pipelines.map((pipeline) => pipeline.name)).toEqual(['revenue']);
+    expect(manifest.pipelines[0]).not.toHaveProperty('start_after');
+    expect(() => parsePipelineManifest(JSON.parse(JSON.stringify(manifest)))).not.toThrow();
   });
 });

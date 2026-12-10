@@ -231,3 +231,29 @@ describe('pipeline manifest start_after validation', () => {
     expect(issues(manifest)).toEqual(['start_after_requires_manual_trigger']);
   });
 });
+
+describe('a long start_after chain', () => {
+  it('is validated without recursion, and its cycle is still found', () => {
+    const length = 10_000;
+    const models = Array.from({ length }, (_, index) =>
+      modelInput(`p${index}`, {
+        models: [`m${index}`],
+        modelNodes: [{ name: `m${index}`, refs: [] }],
+        ...(index > 0 ? { startAfter: [`p${index - 1}`] } : {}),
+      })
+    );
+
+    const chain = JSON.parse(JSON.stringify(build([], models))) as {
+      pipelines: Array<Record<string, unknown>>;
+    };
+    expect(safeParsePipelineManifest(chain).success).toBe(true);
+
+    chain.pipelines[0]!['start_after'] = [`p${length - 1}`];
+    const result = safeParsePipelineManifest(chain);
+
+    expect(result.success).toBe(false);
+    expect(!result.success && result.issues.map((issue) => issue.code)).toEqual([
+      'start_after_cycle',
+    ]);
+  });
+});
