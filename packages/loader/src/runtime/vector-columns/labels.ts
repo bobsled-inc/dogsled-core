@@ -120,6 +120,21 @@ export class VectorMoveConflictError extends Error {
 }
 
 /**
+ * Snowflake or BigQuery dropped a column and couldn't add it again, so the table is without it.
+ * `cause` holds the warehouse's error.
+ */
+export class VectorColumnReAddError extends Error {
+  constructor(
+    readonly column: string,
+    readonly sqlType: string,
+    options: { cause: unknown }
+  ) {
+    super('The vector column was dropped, and adding it again failed.', options);
+    this.name = 'VectorColumnReAddError';
+  }
+}
+
+/**
  * What a move change expects to find, as the run read the table just before: each column the
  * decision read, with its comment (`undefined` when the column is missing), and a column that
  * must hold no vector.
@@ -555,9 +570,13 @@ export class VectorLabelStore {
       return;
     }
     await this.alter(schema, table, `DROP COLUMN ${name}`, expect);
-    await this.execute(
-      `ALTER TABLE ${this.qualified(schema, table)} ADD COLUMN ${name} ${sqlType}`
-    );
+    try {
+      await this.execute(
+        `ALTER TABLE ${this.qualified(schema, table)} ADD COLUMN ${name} ${sqlType}`
+      );
+    } catch (error) {
+      throw new VectorColumnReAddError(column, sqlType, { cause: error });
+    }
   }
 
   /** Rename a column, as `dropColumn` does its work. */

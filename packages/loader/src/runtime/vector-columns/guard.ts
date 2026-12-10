@@ -23,6 +23,7 @@ import {
   columnKey,
   hasText,
   setLoadDescription,
+  VectorColumnReAddError,
   VectorLabelConflictError,
   VectorMoveConflictError,
   warehouseColumnName,
@@ -36,6 +37,17 @@ import { mapBigQueryType } from '../destinations/bigquery-type-mapping.js';
 import { mapPostgresType } from '../destinations/postgres.js';
 import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
 import { mapSnowflakeColumnType } from '../destinations/snowflake-type-mapping.js';
+
+/**
+ * A PostgreSQL error for a drop that other objects depend on: SQLSTATE 2BP01, which the driver's
+ * error carries whatever language the server speaks; the English text is a fallback.
+ */
+function dependsOnColumn(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    if ((error as { code: unknown }).code === '2BP01') return true;
+  }
+  return /other objects depend on it/i.test(error instanceof Error ? error.message : '');
+}
 
 /** A guard refusal. The loader reports it without connection advice. */
 export class VectorColumnGuardError extends CommandError {}
@@ -538,14 +550,22 @@ export class VectorColumnGuard {
           }
         } catch (error) {
           if (error instanceof VectorMoveConflictError) throw this.changed(entry);
-          if (
-            this.store.dialect === 'postgres' &&
-            /other objects depend on it/i.test(error instanceof Error ? error.message : '')
-          ) {
+          if (this.store.dialect === 'postgres' && dependsOnColumn(error)) {
             throw new VectorColumnGuardError(
               `Vector column "${entry.column}" of table "${table}" can't be dropped because ` +
-                'another object depends on it, such as a view. Nothing changed. Drop or change ' +
-                'that object, then run the full refresh again.',
+                'another object depends on it, such as a view, so this column is unchanged. ' +
+                'Other columns of this table may already have been replaced in this run. Drop ' +
+                'or change that object, then run the full refresh again.',
+              1
+            );
+          }
+          if (error instanceof VectorColumnReAddError) {
+            throw new VectorColumnGuardError(
+              `Vector column "${entry.column}" of table "${table}" was dropped, and adding it ` +
+                `again as ${error.sqlType} failed, so the table is without the column and no ` +
+                'row was loaded into it. Add the column with that type yourself, or run once ' +
+                'with schema behavior `evolve`, which adds it, and then run the full refresh ' +
+                'again.',
               1
             );
           }

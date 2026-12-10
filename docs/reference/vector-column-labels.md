@@ -193,11 +193,20 @@ when the stream's SCHEMA arrives, before the first row:
    drop and then an add. The old vectors are gone, and so is everything that hung on the old
    column: its comment, its indexes, and any grants, tags or policies on it. Create those
    again if you need them. If the warehouse refuses to drop the column, for example because a
-   PostgreSQL view uses it, the run stops and nothing changes.
+   PostgreSQL view uses it, the run stops and that column is unchanged. Other columns of the same
+   table may already have been replaced in this run. Dogsled recognises the refusal by its
+   SQLSTATE, `2BP01`.
 1. The load prepares the table. It finds a table that already fits the SCHEMA, under every
    schema behavior (`evolve`, `strict` and `freeze`), because the column is back.
 1. The load writes the label. On BigQuery the load job's schema carries the same label.
 1. The rows load, and the embed stage embeds every one of them with the instructed model.
+
+On Snowflake and BigQuery the drop and the add are two statements. A run that stops between
+them, or whose add fails, leaves the table without the column. With schema behavior `evolve`,
+the next run adds it. With `strict` or `freeze` it can't, so the run says so: the column was
+dropped and couldn't be added again. Add the column yourself with the type of the SCHEMA
+(`VECTOR(FLOAT, n)` on Snowflake, `ARRAY<FLOAT64>` on BigQuery), or run once with `evolve`, and
+then run the full refresh again.
 
 Until the first rows load, the table's old rows are still there, without vectors in this
 column. If the run stops in that time, run the full refresh again: a run that is no full

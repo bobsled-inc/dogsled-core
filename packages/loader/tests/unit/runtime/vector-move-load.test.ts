@@ -23,6 +23,7 @@ import {
   type VectorColumnDialect,
   type VectorColumnSql,
   VectorLabelStore,
+  VectorColumnReAddError,
   VectorMoveConflictError,
 } from '../../../src/runtime/vector-columns/labels.js';
 import { destinationStrategies } from '../../../src/commands/vector-labels.js';
@@ -762,21 +763,70 @@ describe('the statements of a move change', () => {
     }
   );
 
-  it('stops with a plain message when a PostgreSQL object depends on the column', async () => {
-    const w = warehouse({ [COL]: { comment: 'kennel notes' } });
-    w.raw.replaceColumn.mockRejectedValueOnce(
-      new Error('cannot drop column body_embedding because other objects depend on it')
-    );
-    const plan = planFor(w, { move: undefined });
-    const guard = new VectorColumnGuard(plan, w.store);
-    expect(plan.columns[0]!.fullRefresh?.rebuilt).toBe('foreign_comment');
-    guard.checkSchema('docs', [vector(COL, A)], refreshed);
-    await expect(guard.applyMoves('analytics', 'docs')).rejects.toMatchObject({
-      exitCode: 1,
-      message: expect.stringMatching(
-        /another object depends on it, such as a view\. Nothing changed/
-      ),
-    });
+  it.each([
+    ['its SQLSTATE, whatever the language', 'colonne utilisee par une vue', '2BP01'],
+    [
+      'its English text as a fallback',
+      'cannot drop column because other objects depend on it',
+      undefined,
+    ],
+  ])(
+    'stops with a plain message when a PostgreSQL object depends on the column: %s',
+    async (_case, text, code) => {
+      const w = warehouse({ [COL]: { comment: 'kennel notes' } });
+      w.raw.replaceColumn.mockRejectedValueOnce(
+        Object.assign(new Error(text), code ? { code } : {})
+      );
+      const plan = planFor(w, { move: undefined });
+      const guard = new VectorColumnGuard(plan, w.store);
+      expect(plan.columns[0]!.fullRefresh?.rebuilt).toBe('foreign_comment');
+      guard.checkSchema('docs', [vector(COL, A)], refreshed);
+      await expect(guard.applyMoves('analytics', 'docs')).rejects.toMatchObject({
+        exitCode: 1,
+        message: expect.stringMatching(
+          /another object depends on it, such as a view, so this column is unchanged\. Other columns/
+        ),
+      });
+    }
+  );
+
+  it.each(['snowflake', 'bigquery'] as const)(
+    'says what to do when %s dropped the column and could not add it again',
+    async (dialect) => {
+      const w = warehouse({ [COL]: { comment: 'kennel notes' } }, dialect);
+      w.raw.replaceColumn.mockRejectedValueOnce(
+        new VectorColumnReAddError(COL, 'ARRAY<FLOAT64>', { cause: new Error('quota') })
+      );
+      const plan = planFor(w, { move: undefined });
+      const guard = new VectorColumnGuard(plan, w.store);
+      guard.checkSchema('docs', [vector(COL, A)], refreshed);
+      const failure = await guard.applyMoves('analytics', 'docs').catch((error: unknown) => error);
+      expect(failure).toMatchObject({
+        exitCode: 1,
+        message: expect.stringMatching(
+          /was dropped, and adding it again as ARRAY<FLOAT64> failed.*schema behavior `evolve`/s
+        ),
+      });
+      expect(String(failure)).not.toContain('quota');
+    }
+  );
+
+  it('keeps the warehouse error as the cause when the add after a drop fails', async () => {
+    const calls: string[] = [];
+    const sql: VectorColumnSql = {
+      dialect: 'snowflake',
+      async query(statement) {
+        calls.push(statement);
+        if (statement.includes('ADD COLUMN')) throw new Error('add refused');
+        return [];
+      },
+    };
+    const failure = await new VectorLabelStore(sql)
+      .replaceColumn('analytics', 'DOCS', 'BODY_EMBEDDING', 'VECTOR(FLOAT, 4)', { columns: [] })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(VectorColumnReAddError);
+    expect((failure as Error).cause).toMatchObject({ message: 'add refused' });
+    expect(calls).toHaveLength(2);
   });
 
   it('writes a label over the text a rename carried, on PostgreSQL only over that text', async () => {
