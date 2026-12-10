@@ -109,3 +109,30 @@ it('links the resources a folder selector picks to the raw sources that load the
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('resolves a bare resource name by its declared name, not by a file of that name', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bare-name-workspace-'));
+  try {
+    for (const dir of ['sources', 'resources/api/z']) {
+      await mkdir(join(root, dir), { recursive: true });
+    }
+    const files = {
+      'resources/api/refunds.yaml': 'type: resource\nname: other_name\nintegration: api\n',
+      'resources/api/z/refunds.yml': 'type: resource\nname: refunds\nintegration: api\n',
+      'sources/refunds.yml':
+        'type: source\nname: refunds\nconnection: warehouse\ntable: raw.refunds\n',
+      'dogsled.yml':
+        'destinations: {warehouse: {schema: raw}}\npipelines: {p: {source: api, destination: warehouse, table_prefix: "", resources: [refunds]}}\n',
+    };
+    for (const [name, content] of Object.entries(files)) await writeFile(join(root, name), content);
+
+    const edges = (await projectWorkspace(root)).lineage.edges;
+
+    expect(edges).toContainEqual({
+      from: 'resources/api/z/refunds.yml',
+      to: 'sources/refunds.yml',
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

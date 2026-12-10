@@ -67,14 +67,17 @@ function selectedResources(
     const parsed = parseResourceSelector(text);
     if (parsed.status === 'invalid') continue;
     if (parsed.status === 'not_selector') {
+      // As the runner resolves a name: a path-like entry is a file below the source folder,
+      // and a bare name is the declared name.
+      const isPath = /[\\/]/.test(text);
       const resource = add(
         records.find(
           (r) =>
             r.path.startsWith('resources/') &&
             r.value['integration'] === pipeline.source &&
-            (r.value['name'] === text ||
-              r.path === `${prefix}${text}.yml` ||
-              r.path === `${prefix}${text}.yaml`)
+            (isPath
+              ? r.path === `${prefix}${text}.yml` || r.path === `${prefix}${text}.yaml`
+              : r.value['name'] === text)
         )
       );
       const table = (selected as { table?: unknown }).table;
