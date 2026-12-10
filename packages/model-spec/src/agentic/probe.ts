@@ -48,6 +48,8 @@ export interface ExperimentalAgenticProbe {
   hostManagedModelAuth?: boolean;
   /** Enable classification with Nova Micro when the host executor supports it. */
   allowNovaMicroClassification?: boolean;
+  /** Exact gateway classifier models supported by the host executor. */
+  additionalClassificationModels?: readonly string[];
   tokensPerAssignment?: number;
   /** Maximum active assignments in this process. Defaults to 1; range 1–64. */
   concurrency?: number;

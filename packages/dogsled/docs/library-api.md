@@ -434,6 +434,11 @@ to `acquire` and can use it with `agenticCheckpointSchemasFor` and
 `applyAgenticCheckpoint`. A custom store that ignores the option and uses the default
 schemas rejects Nova Micro classification checkpoints.
 
+To use other gateway classifiers, pass `additionalClassificationModels` with
+the exact model IDs that the host executes. The option applies to
+`createAgenticHost`, `resolveAgenticModel`, assignment validation, and custom
+state stores. Use the same list throughout a run and when resuming it.
+
 ### Use host-supplied embeddings
 
 A pipeline whose `embed` block has `provider: host` embeds with a model that your
