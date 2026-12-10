@@ -136,3 +136,39 @@ it('resolves a bare resource name by its declared name, not by a file of that na
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('owns a selected resource by extract.integration and prefixes tables like the loader', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'owner-workspace-'));
+  try {
+    for (const dir of ['sources', 'resources/api/orders']) {
+      await mkdir(join(root, dir), { recursive: true });
+    }
+    const files = {
+      // A three-block resource names its owner under `extract`, and another resource a different one.
+      'resources/api/orders/refunds.yml':
+        'type: resource\nname: refunds\nextract:\n  integration: api\n',
+      'resources/api/orders/foreign.yml': 'type: resource\nname: foreign\nintegration: other\n',
+      'sources/refunds.yml':
+        'type: source\nname: refunds\nconnection: warehouse\ntable: raw.refunds\n',
+      'sources/foreign.yml':
+        'type: source\nname: foreign\nconnection: warehouse\ntable: raw.foreign\n',
+      // The destination's prefix wins over the pipeline default.
+      'dogsled.yml':
+        'destinations: {warehouse: {schema: raw, table_prefix: ""}}\npipelines: {orders: {source: api, destination: warehouse, resources: ["orders/*"]}}\n',
+    };
+    for (const [name, content] of Object.entries(files)) await writeFile(join(root, name), content);
+
+    const edges = (await projectWorkspace(root)).lineage.edges;
+
+    expect(edges).toContainEqual({
+      from: 'resources/api/orders/refunds.yml',
+      to: 'sources/refunds.yml',
+    });
+    expect(edges).not.toContainEqual({
+      from: 'resources/api/orders/foreign.yml',
+      to: 'sources/foreign.yml',
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
