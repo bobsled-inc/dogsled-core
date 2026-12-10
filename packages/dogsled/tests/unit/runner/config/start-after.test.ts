@@ -304,6 +304,8 @@ describe('names that are not plain pipeline names', () => {
       },
     });
 
+    const authored = config.pipelines['revenue'];
+    expect(authored?.type === 'models' && authored.start_after).toEqual([' padded ']);
     expect(resolveStartAfter(config, [' padded '])).toEqual([' padded ']);
     expect(resolveStartAfter(config, '*')).toEqual([' padded ']);
   });
