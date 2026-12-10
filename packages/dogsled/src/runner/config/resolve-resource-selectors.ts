@@ -166,12 +166,11 @@ export function expandResourceSelectors(
       if (pipeline.resourceSelectors === undefined) continue;
       if (pipeline.name === selection.pipeline) {
         // An override belongs to a file, so a run naming the declared name finds one authored by path.
-        const explicit = new Map(
-          pipeline.resources.map((resource) => [
-            resourceKey(project, pipeline.source, resource.name),
-            resource,
-          ])
-        );
+        const explicit = new Map<string, ResolvedResource>();
+        for (const resource of pipeline.resources) {
+          const key = resourceKey(project, pipeline.source, resource.name);
+          if (!explicit.has(key)) explicit.set(key, resource);
+        }
         pipeline.resources = selection.resources.map((name) => {
           const authored = explicit.get(resourceKey(project, pipeline.source, name));
           return authored === undefined ? { name } : { ...authored, name };
