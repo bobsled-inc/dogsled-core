@@ -114,6 +114,8 @@ const planOf = (...columns: VectorColumnPlanEntry[]): VectorColumnPlan => ({
   columns,
 });
 
+const PROBE = 'Dogsled embedding check.';
+
 const BOTH = [{ field: 'body' }, { field: 'title' }];
 
 interface RunOptions {
@@ -747,7 +749,9 @@ describe('a moving vector column in the embed stage', () => {
           embedded_from: { column: 'body', provider: 'acme', model: 'acme/embed-2' },
         },
       ]);
+      // The model is proven with one test text before the load drops the column.
       expect(host.requests.filter((r) => r.inputs.length > 0)).toEqual([
+        { inputs: [{ id: '0', text: PROBE }], purpose: 'document', model: 'acme/embed-2' },
         { inputs: [{ id: '0', text: 'hello' }], purpose: 'document', model: 'acme/embed-2' },
       ]);
       expect(rows(output)).toEqual([
@@ -759,6 +763,7 @@ describe('a moving vector column in the embed stage', () => {
           model: 'acme/embed-2',
           label: 'written',
           rowsEmbedded: 1,
+          charactersEmbedded: 5,
           nullReason: null,
         }),
       ]);
@@ -845,18 +850,24 @@ describe('a moving vector column in the embed stage', () => {
       }),
       ...movePlan('filling').columns
     );
-    const { error } = await run(
+    const { error, output } = await run(
       [
         notes,
         { ...record(1, 'first'), stream: 'notes' },
-        // This SCHEMA sends the notes text first, which the host refuses.
+        // The model went away on the notes text, and the full refresh would drop the column.
         { ...schema, load_strategy: 'full_refresh' },
         record(2, 'second'),
       ],
       plan,
       { host, config: { streams: { notes: [{ field: 'body' }], docs: [{ field: 'body' }] } } }
     );
-    expect(error).toBeUndefined();
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(String(error)).toContain('Vector column "body_embedding" of table "docs"');
+    expect(String(error)).toContain('the host could not embed with that model');
+    expect(String(error)).toContain('nothing in table "docs" changed');
+    // The stream's SCHEMA is never written, so the load changes nothing.
+    expect(output.filter((m) => m['type'] === 'SCHEMA' && m['stream'] === 'docs')).toEqual([]);
+    // No more texts go to the model that the host refused.
     expect(
       host.requests.filter((r) => r.inputs.length > 0 && r.model === 'acme/embed-2')
     ).toHaveLength(1);
@@ -1003,5 +1014,255 @@ describe('embed.model without instructions', () => {
     );
     expect(host.requests.every((request) => !('model' in request))).toBe(true);
     expect(rows(lines(output.text()))[0]!['body_embedding']).toEqual([2, 2]);
+  });
+});
+
+describe('a full refresh rebuilds a vector column in the embed stage', () => {
+  type Rebuilt = 'label_missing' | 'model_mismatch' | 'foreign_comment';
+  /** An instructed column of model 2 that has no label of it, with what a full refresh does. */
+  const rebuildPlan = (
+    rebuilt: Rebuilt | null = 'label_missing',
+    overrides: Partial<VectorColumnPlanEntry> = {}
+  ) =>
+    planOf(
+      entry('body_embedding', {
+        model: 'acme/embed-2',
+        dimensions: 3,
+        label: rebuilt === 'model_mismatch' ? 'mismatch' : rebuilt === null ? 'matched' : 'missing',
+        destinationStrategy: null,
+        fullRefresh: {
+          model: 'acme/embed-2',
+          dimensions: 3,
+          label: rebuilt === null ? 'matched' : 'written',
+          foundLabel: null,
+          foreignComment: false,
+          requestedModel: null,
+          columnDimensions: null,
+          ...(rebuilt ? { rebuilt } : {}),
+        },
+        ...overrides,
+      })
+    );
+  const full = { ...schema, load_strategy: 'full_refresh' };
+
+  it.each([
+    ['label_missing', /had no Dogsled label, so this full refresh dropped it and built it again/],
+    ['model_mismatch', /labelled with another model or length, so this full refresh dropped it/],
+    [
+      'foreign_comment',
+      /comment that Dogsled didn't write, so this full refresh dropped the column/,
+    ],
+  ] as const)(
+    'embeds every row with the instructed model and reports why (%s)',
+    async (reason, words) => {
+      const { output, reports, logs, host, error } = await run(
+        [full, record(1, 'hello'), record(2, 'hi')],
+        rebuildPlan(reason)
+      );
+      expect(error).toBeUndefined();
+      expect(rows(output).map((row) => row['body_embedding'])).toEqual([
+        [5, 5, 5],
+        [2, 2, 2],
+      ]);
+      expect(reports).toEqual([
+        expect.objectContaining({
+          column: 'body_embedding',
+          label: 'written',
+          model: 'acme/embed-2',
+          rebuilt: reason,
+          rowsEmbedded: 2,
+          charactersEmbedded: 7,
+          nullReason: null,
+          level: 'info',
+        }),
+      ]);
+      const line = logs.find((log) => log['event'] === 'embedding.vector_column')!;
+      expect(String(line['message'])).toMatch(words);
+      // One test text, once, which no count includes.
+      expect(
+        host.requests.filter((r) => r.inputs.some((input) => input.text === PROBE))
+      ).toHaveLength(1);
+    }
+  );
+
+  it('is the same run as before when the load is no full refresh', async () => {
+    const { output, reports, host, error } = await run(
+      [schema, record(1, 'hello')],
+      rebuildPlan('label_missing')
+    );
+    expect(error).toBeUndefined();
+    expect(rows(output)[0]!['body_embedding']).toBeNull();
+    expect(reports).toEqual([
+      expect.objectContaining({ label: 'missing', nullReason: 'label_missing', level: 'warn' }),
+    ]);
+    expect(reports[0]!['rebuilt']).toBeUndefined();
+    // The host heard nothing, as it didn't before.
+    expect(host.requests).toEqual([]);
+  });
+
+  it('decides a full refresh as a moving column does: the run sets it, or the source sends no cursor', async () => {
+    const run1 = await run(
+      [schema, record(1, 'hello')],
+      rebuildPlan('label_missing', { destinationStrategy: 'full_refresh' })
+    );
+    expect(rows(run1.output)[0]!['body_embedding']).toEqual([5, 5, 5]);
+    // The stream's own strategy beats the run's.
+    const run2 = await run(
+      [{ ...schema, load_strategy: 'merge' }, record(1, 'hello')],
+      rebuildPlan('label_missing')
+    );
+    expect(rows(run2.output)[0]!['body_embedding']).toBeNull();
+  });
+
+  it('stops before the SCHEMA when the host cannot embed with the model, and changes nothing', async () => {
+    const host = fakeHost((model) => model !== 'acme/embed-2');
+    const { output, error, reports } = await run([full, record(1, 'hello')], rebuildPlan(), {
+      host,
+    });
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(String(error)).toContain('Vector column "body_embedding" of table "docs"');
+    expect(String(error)).toContain('"acme/embed-2"');
+    expect(String(error)).toContain('nothing in table "docs" changed');
+    expect(output).toEqual([]);
+    expect(reports).toEqual([]);
+  });
+
+  it('stops when the host gives the model another length', async () => {
+    const { output, error } = await run(
+      [full, record(1, 'hello')],
+      rebuildPlan('label_missing', {
+        dimensions: 4,
+        fullRefresh: {
+          model: 'acme/embed-2',
+          dimensions: 4,
+          label: 'written',
+          foundLabel: null,
+          foreignComment: false,
+          requestedModel: null,
+          columnDimensions: null,
+          rebuilt: 'label_missing',
+        },
+      })
+    );
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(String(error)).toContain('another length');
+    expect(output).toEqual([]);
+  });
+
+  it('stops for a column whose label matches too, which a full refresh would empty', async () => {
+    const host = fakeHost((model) => model !== 'acme/embed-2');
+    const { output, error } = await run([full, record(1, 'hello')], rebuildPlan(null), { host });
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(output).toEqual([]);
+    // A load that is no full refresh keeps writing null vectors, as before.
+    const same = await run([schema, record(1, 'hello')], rebuildPlan(null), { host });
+    expect(same.error).toBeUndefined();
+    expect(rows(same.output)[0]!['body_embedding']).toBeNull();
+  });
+
+  it('does not test the model of a column that is not dropped', async () => {
+    const { host, error } = await run([full, record(1, 'hello')], rebuildPlan(null));
+    expect(error).toBeUndefined();
+    expect(host.requests.filter((r) => r.inputs.length > 0)).toEqual([
+      { inputs: [{ id: '0', text: 'hello' }], purpose: 'document', model: 'acme/embed-2' },
+    ]);
+  });
+
+  it("keeps today's behaviour for a new column, which has nothing to lose", async () => {
+    const host = fakeHost((model) => model !== 'acme/embed-2');
+    const { error, reports } = await run(
+      [full, record(1, 'hello')],
+      planOf(entry('body_embedding', { model: 'acme/embed-2', dimensions: 3 })),
+      { host }
+    );
+    expect(error).toBeUndefined();
+    expect(reports).toEqual([expect.objectContaining({ nullReason: 'model_unavailable' })]);
+  });
+
+  it('stops when the test text fails after the handshake, and tests each model once', async () => {
+    const failing: ReturnType<typeof fakeHost> = fakeHost(
+      (_model, call) => failing.requests[call - 1]!.inputs.length === 0
+    );
+    const plan = planOf(
+      ...rebuildPlan().columns,
+      ...rebuildPlan('model_mismatch').columns.map((column) => ({
+        ...column,
+        column: 'title_embedding',
+        sourceColumn: 'title',
+      }))
+    );
+    const { error, output } = await run([full, record(1, 'hello', 'hi')], plan, {
+      host: failing,
+      fields: BOTH,
+    });
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(String(error)).toContain('a test text could not be embedded');
+    expect(output).toEqual([]);
+    expect(failing.requests.filter((r) => r.inputs.length > 0)).toHaveLength(1);
+  });
+
+  it('proves a model once for several columns, and counts none of it', async () => {
+    const plan = planOf(
+      ...rebuildPlan().columns,
+      ...rebuildPlan('model_mismatch').columns.map((column) => ({
+        ...column,
+        column: 'title_embedding',
+        sourceColumn: 'title',
+      }))
+    );
+    const { host, reports, error } = await run([full, record(1, 'hello', 'hi')], plan, {
+      fields: BOTH,
+    });
+    expect(error).toBeUndefined();
+    expect(
+      host.requests.filter((r) => r.inputs.some((input) => input.text === PROBE))
+    ).toHaveLength(1);
+    expect(reports.map((report) => report['charactersEmbedded'])).toEqual([5, 2]);
+  });
+
+  it('finishes a move whose column was unlabelled, and says it rebuilt it', async () => {
+    const base = rebuildPlan().columns[0]!;
+    const plan = planOf({
+      ...base,
+      model: 'acme/embed-1',
+      dimensions: 2,
+      move: {
+        kind: 'fill',
+        currentModel: 'acme/embed-1',
+        currentDimensions: 2,
+        targetModel: 'acme/embed-2',
+        targetDimensions: 3,
+        phase: 'conflict',
+        reason: 'label_missing',
+        needsFullRefresh: false,
+        nextColumn: 'body_embedding__next',
+        destinationStrategy: null,
+        actions: [],
+      },
+      fullRefresh: {
+        ...base.fullRefresh!,
+        move: {
+          kind: 'full_refresh',
+          currentModel: 'acme/embed-1',
+          currentDimensions: 2,
+          targetModel: 'acme/embed-2',
+          targetDimensions: 3,
+          phase: 'ready',
+          reason: null,
+          needsFullRefresh: false,
+          nextColumn: 'body_embedding__next',
+          destinationStrategy: null,
+          actions: ['drop_column'],
+        },
+      },
+    });
+    const { reports, host, error } = await run([full, record(1, 'hello')], plan);
+    expect(error).toBeUndefined();
+    expect(reports).toEqual([
+      expect.objectContaining({ label: 'written', rebuilt: 'label_missing', rowsEmbedded: 1 }),
+    ]);
+    expect(
+      host.requests.filter((r) => r.inputs.some((input) => input.text === PROBE))
+    ).toHaveLength(1);
   });
 });

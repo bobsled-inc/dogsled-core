@@ -54,6 +54,8 @@ interface Batch {
   /** The vector length in the SCHEMA; rows then carry null vectors. */
   dimension?: number;
   schemaBehavior?: 'evolve' | 'strict';
+  /** The vector length of the SCHEMA and of every row's vector. */
+  vectors?: number;
 }
 
 function lines(stream: string, model: string | undefined, batch: Batch = {}): string[] {
@@ -68,7 +70,7 @@ function lines(stream: string, model: string | undefined, batch: Batch = {}): st
           {
             name: 'body_embedding',
             type: 'vector',
-            dimension: batch.dimension ?? 3,
+            dimension: batch.vectors ?? batch.dimension ?? 3,
             ...(model ? { embedded_from: { column: 'body', provider: 'acme', model } } : {}),
           },
           ...(batch.extraColumn ? [{ name: 'title', type: 'string' }] : []),
@@ -84,7 +86,11 @@ function lines(stream: string, model: string | undefined, batch: Batch = {}): st
         record: {
           id: index,
           body: `note ${index}`,
-          body_embedding: batch.dimension ? null : [0.1, 0.2, index],
+          body_embedding: batch.vectors
+            ? Array.from({ length: batch.vectors }, (_, position) => position + index)
+            : batch.dimension
+              ? null
+              : [0.1, 0.2, index],
         },
         time_extracted: at,
       })
@@ -164,6 +170,16 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
           ? `ALTER TABLE ${quoteTable(name)} ALTER COLUMN ${column} SET OPTIONS (description = "${text}")`
           : `COMMENT ON COLUMN ${quoteTable(name)}.${column} IS '${text}'`
       );
+    };
+    /** The rows whose vector has this length. */
+    const vectorRows = async (name: string, length: number) => {
+      const column = config.dest === 'snowflake' ? '"BODY_EMBEDDING"' : '"body_embedding"';
+      const rows = await sql(
+        config.dest === 'bigquery'
+          ? `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE ARRAY_LENGTH(\`body_embedding\`) = ${length}`
+          : `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE ${column} IS NOT NULL`
+      );
+      return Number(Object.values(rows[0] ?? {})[0]);
     };
     const rowCount = async (name: string) => {
       const rows = await sql(`SELECT COUNT(*) AS n FROM ${quoteTable(name)}`);
@@ -254,15 +270,69 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       await load('drift', 'acme/embed-1', await plan('drift'));
       const other = await plan('drift', { model: 'acme/embed-2' });
       expect(other.columns[0]).toMatchObject({ label: 'mismatch' });
+      // A load that is no full refresh keeps the label.
+      await load('drift', 'acme/embed-2', other, { extraColumn: true });
+      expect(await labelOf(table('drift'))).toBe(LABEL_1);
+      // A full refresh replaces every row, so it rebuilds the column with the instructed model.
       await load('drift', 'acme/embed-2', other, { strategy: 'full_refresh', extraColumn: true });
-      expect(await labelOf(table('drift'))).toBe(LABEL_1);
-      await load('drift', 'acme/embed-2', other, { strategy: 'full_refresh' });
-      expect(await labelOf(table('drift'))).toBe(LABEL_1);
+      expect(await labelOf(table('drift'))).toBe(LABEL_2);
+      await load('drift', 'acme/embed-2', await plan('drift', { model: 'acme/embed-2' }), {
+        strategy: 'full_refresh',
+      });
+      expect(await labelOf(table('drift'))).toBe(LABEL_2);
       expect(await rowCount(table('drift'))).toBe(2);
       expect((await plan('drift', { model: 'acme/embed-2' })).columns[0]).toMatchObject({
-        label: 'mismatch',
-        foundLabel: { model: 'acme/embed-1', dimensions: 3 },
+        label: 'matched',
       });
+    }, 300_000);
+
+    it.each([
+      ['no label', null],
+      ['a label of another model', LABEL_1],
+      ['a comment that Dogsled did not write', 'kennel notes'],
+    ])(
+      'rebuilds a column with %s in a full refresh, and an ordinary run then embeds only new rows',
+      async (_case, before) => {
+        const stream = `rebuilt_${randomBytes(2).toString('hex')}`;
+        await load(stream, 'acme/old');
+        expect(await rowCount(table(stream))).toBe(2);
+        if (before) {
+          if (before === LABEL_1) await load(stream, 'acme/embed-1', await plan(stream));
+          else await commentOn(table(stream), before);
+        }
+        const target = { model: 'acme/embed-2', dimensions: 4 };
+        const instructed = await plan(stream, target);
+        expect(instructed.columns[0]!.fullRefresh).toMatchObject({ label: 'written' });
+        // A load that is no full refresh still writes no vector into it.
+        const labelBefore = await labelOf(table(stream));
+        await load(stream, 'acme/embed-2', instructed, { dimension: 4 });
+        expect(await labelOf(table(stream))).toBe(labelBefore);
+
+        await load(stream, 'acme/embed-2', instructed, { strategy: 'full_refresh', vectors: 4 });
+        expect(await labelOf(table(stream))).toBe(formatVectorColumnLabel(target));
+        expect(await rowCount(table(stream))).toBe(2);
+        expect(await vectorRows(table(stream), 4)).toBe(2);
+
+        const again = await plan(stream, target);
+        expect(again.columns[0]).toMatchObject({ label: 'matched' });
+        await load(stream, 'acme/embed-2', again, { vectors: 4 });
+        expect(await rowCount(table(stream))).toBe(4);
+        expect(await vectorRows(table(stream), 4)).toBe(4);
+        expect(await labelOf(table(stream))).toBe(formatVectorColumnLabel(target));
+      },
+      300_000
+    );
+
+    it('stops a rebuild before it changes anything when another run labelled the column since the plan', async () => {
+      const stream = `raced_${randomBytes(2).toString('hex')}`;
+      await load(stream, 'acme/old');
+      const instructed = await plan(stream, { model: 'acme/embed-2', dimensions: 4 });
+      await commentOn(table(stream), 'kennel notes');
+      await expect(
+        load(stream, 'acme/embed-2', instructed, { strategy: 'full_refresh', vectors: 4 })
+      ).rejects.toThrow(/changed since the run read their labels/);
+      expect(await labelOf(table(stream))).toBe('kennel notes');
+      expect(await rowCount(table(stream))).toBe(2);
     }, 300_000);
 
     it('keeps the label when a full refresh replaces the table under a SCHEMA it already checked', async () => {

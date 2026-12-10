@@ -216,6 +216,17 @@ isn't usable this run, or because its request was refused, counts in the column'
 instead. The run reports each column in an
 [`embedding.vector_column` event](vector-column-labels.md#reports).
 
+In a load that is a full refresh, a column that the table already has is protected from a
+model that doesn't work. If the host answers 409 `model_unavailable` for its model, or the
+model has another length than the instruction, the run stops with exit code 1 before it
+writes the stream's schema, and nothing in the table changes. Before a full refresh drops a
+column, which a rebuild or a [move](vector-column-moves.md) does, the embed stage also sends
+one request with a single short fixed text (`Dogsled embedding check.`, purpose `document`)
+for each such model, once per run, with the usual retries. Any failure of that request, or a
+response without a vector of the instructed length, stops the run in the same way. The text
+counts in no report. A host that bills or logs requests sees this one extra request. See
+[Full refresh](vector-column-labels.md#full-refresh).
+
 A run without vector column instructions sends no `model` key, and a 409 status fails the run as
 before.
 

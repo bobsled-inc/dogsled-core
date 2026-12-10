@@ -181,6 +181,8 @@ interface ChildLines {
   embed?: string[];
   load?: string[];
   loadExit?: number;
+  embedExit?: number;
+  extractExit?: number;
 }
 
 /**
@@ -209,7 +211,16 @@ function fakeSpawn(
       });
       const child = new EventEmitter() as ChildProcess;
       const [stdin, stdout, stderr] = [new PassThrough(), new PassThrough(), new PassThrough()];
-      Object.assign(child, { stdin, stdout, stderr, kill: () => true });
+      Object.assign(child, {
+        stdin,
+        stdout,
+        stderr,
+        killed: false,
+        kill: () => {
+          Object.assign(child, { killed: true });
+          return true;
+        },
+      });
       const finish = (): void => {
         if (stage === 'vector-labels') {
           stdout.write(`${planOutput}\n`);
@@ -228,7 +239,15 @@ function fakeSpawn(
         stdout.end();
         stderr.end();
         const exit =
-          stage === 'vector-labels' ? planExit : stage === 'load' ? (lines.loadExit ?? 0) : 0;
+          stage === 'vector-labels'
+            ? planExit
+            : stage === 'load'
+              ? (lines.loadExit ?? 0)
+              : stage === 'embed'
+                ? (lines.embedExit ?? 0)
+                : stage === 'extract'
+                  ? (lines.extractExit ?? 0)
+                  : 0;
         setImmediate(() => child.emit('close', exit, null));
       };
       stdin.resume();
@@ -917,6 +936,104 @@ describe('a run with a moving vector column', () => {
     expect(children[0]!.stage).toBe('vector-labels');
     expect(children[0]!.args).toEqual(expect.arrayContaining(['--load-strategy', 'full_refresh']));
     expect(children[0]!.request).not.toHaveProperty('fullRefresh');
+  });
+});
+
+describe('a run whose embed stage stops it', () => {
+  it("returns the embed stage's exit code, not the code of the extractor that it stopped", async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(JSON.stringify(PLAN), 0, '', { embedExit: 1, extractExit: 143, embed: [] })
+    );
+    expect(result).toMatchObject({ exitCode: 1, status: 'failure' });
+  });
+});
+
+describe('a run that rebuilds a vector column in a full refresh', () => {
+  const REBUILD_PLAN = JSON.stringify({
+    formatVersion: 1,
+    columns: [
+      {
+        ...PLAN.columns[0]!,
+        label: 'missing',
+        requestedModel: null,
+        destinationStrategy: null,
+        fullRefresh: {
+          model: 'acme/embed-1',
+          dimensions: 3,
+          label: 'written',
+          foundLabel: null,
+          foreignComment: false,
+          requestedModel: null,
+          columnDimensions: null,
+          rebuilt: 'label_missing',
+        },
+      },
+    ],
+  });
+  const rebuiltReport = { ...REPORT, requestedModel: null, rebuilt: 'label_missing' };
+  const skippedReport = {
+    ...REPORT,
+    requestedModel: null,
+    label: 'missing',
+    rowsEmbedded: 0,
+    rowsWithoutVector: 2,
+    nullReason: 'label_missing',
+    charactersEmbedded: 0,
+  };
+  const confirmed = (fullRefresh: boolean) =>
+    logLine('embedding.vector_column_prepared', {
+      table: 'kb__docs__chunks',
+      column: 'text_embedding',
+      fullRefresh,
+    });
+
+  it('reports the column as written, with why it was rebuilt', async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(REBUILD_PLAN, 0, '', {
+        embed: [logLine('embedding.vector_column', rebuiltReport)],
+        load: [confirmed(true)],
+      })
+    );
+    expect(result).toMatchObject({ exitCode: 0, status: 'success' });
+    expect(result.vectorColumns).toEqual([rebuiltReport]);
+  });
+
+  it('reports a load that is no full refresh as it did before', async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(REBUILD_PLAN, 0, '', {
+        embed: [logLine('embedding.vector_column', skippedReport)],
+        load: [confirmed(false)],
+      })
+    );
+    expect(result).toMatchObject({ exitCode: 0, status: 'success' });
+    expect(result.vectorColumns).toEqual([skippedReport]);
+  });
+
+  it.each([
+    [
+      'the embed stage rebuilt it but the load did not call it a full refresh',
+      rebuiltReport,
+      false,
+    ],
+    ['the embed stage did not rebuild it but the load did', skippedReport, true],
+    ['the report names no rebuild', { ...rebuiltReport, rebuilt: undefined }, true],
+  ] as const)('does not trust a report when %s', async (_case, report, fullRefresh) => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(REBUILD_PLAN, 0, '', {
+        embed: [logLine('embedding.vector_column', report)],
+        load: [confirmed(fullRefresh)],
+      })
+    );
+    expect(result.vectorColumns).toBeUndefined();
+    expect(JSON.stringify(result)).toContain("can't be trusted");
   });
 });
 

@@ -572,7 +572,10 @@ async function runSingleDestPipeline(
 
     emitPipelineSummary(summary, options.integration, logStream);
 
-    if (extractResult.exitCode !== 0) {
+    // A failed embed stage stops the extractor; the embed stage's code is the run's.
+    const stoppedByEmbed =
+      embedResult !== undefined && embedResult.exitCode !== 0 && extractChild.killed;
+    if (extractResult.exitCode !== 0 && !stoppedByEmbed) {
       return extractResult.exitCode;
     }
 
@@ -818,7 +821,10 @@ async function runMultiDestPipeline(
     await captureFinished;
 
     // Checkpoint 1: extraction complete
-    const extractExitCode = extractResult.exitCode;
+    // A failed embed stage stops the extractor; the embed stage's code is the run's.
+    const stoppedByEmbed =
+      embedResult !== undefined && embedResult.exitCode !== 0 && extractChild.killed;
+    const extractExitCode = stoppedByEmbed ? embedResult.exitCode : extractResult.exitCode;
     const producerExitCode = embedResult?.exitCode ?? extractExitCode;
     manifest.extractor_exit_code = producerExitCode;
     writeManifestCheckpoint(manifestPath, manifest, logStream);

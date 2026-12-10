@@ -419,6 +419,12 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
   for await (const message of readMessages(input)) {
     if (message.type === 'SCHEMA') {
       await flushPending();
+      await vectorColumns?.prepareSchema?.({
+        stream: message.stream,
+        key_properties: message.key_properties,
+        load_strategy: message.load_strategy,
+        columns: message.schema.columns,
+      });
       await writeJsonLine(
         output,
         enrichSchema(message, {

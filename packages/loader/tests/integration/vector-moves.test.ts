@@ -352,6 +352,32 @@ describe.skipIf(configs.length === 0)('vector column moves on warehouses', () =>
       expect(await vectorRows(table('refresh'), COL)).toBe(1);
     }, 600_000);
 
+    it('finishes a move of a column that has no label in a full refresh, and reports a rebuild', async () => {
+      await startWithA('unlabelled');
+      await setComment(table('unlabelled'), COL, '');
+      const refresh = await plan('unlabelled');
+      // Without a full refresh the move stays in conflict, as before.
+      expect(refresh.columns[0]).toMatchObject({
+        move: { kind: 'fill', phase: 'conflict', reason: 'label_missing' },
+        fullRefresh: { ...B, label: 'written', rebuilt: 'label_missing' },
+      });
+      expect(
+        await load(
+          'unlabelled',
+          { vectors: { [COL]: B }, filled: [COL], strategy: 'full_refresh', ids: [10] },
+          refresh
+        )
+      ).toEqual([
+        {
+          table: table('unlabelled'),
+          column: COL,
+          move: { kind: 'full_refresh', phase: 'ready', reason: null, needsFullRefresh: false },
+        },
+      ]);
+      expect(await commentsOf(table('unlabelled'))).toEqual({ col: label(B), next: 'absent' });
+      expect(await vectorRows(table('unlabelled'), COL)).toBe(1);
+    }, 600_000);
+
     it("finishes a move in a load that the run's load strategy makes a full refresh", async () => {
       await startWithA('runrefresh');
       const refresh = await plan('runrefresh', undefined, 'full_refresh');

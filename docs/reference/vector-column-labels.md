@@ -120,16 +120,16 @@ A run with instructions goes through the following steps:
 
 Each column gets one of the following label states:
 
-| Label state | Column                                               | Vectors                                  |
-| ----------- | ---------------------------------------------------- | ---------------------------------------- |
-| `written`   | Doesn't exist yet. The run creates it and labels it. | The instructed model.                    |
-| `matched`   | Has a label with the instructed model and length.    | The instructed model.                    |
-| `mismatch`  | Has a label with another model or length.            | None. Rows get null vectors, text loads. |
-| `missing`   | Has no Dogsled label.                                | None. Rows get null vectors, text loads. |
-| `adopted`   | Had no comment, and the instruction adopts it.       | The instructed model. The run labels it. |
+| Label state | Column                                                                                                                               | Vectors                                                                     |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `written`   | Doesn't exist yet, or a full refresh drops it and builds it again ([Full refresh](#full-refresh)). The run creates it and labels it. | The instructed model.                                                       |
+| `matched`   | Has a label with the instructed model and length.                                                                                    | The instructed model.                                                       |
+| `mismatch`  | Has a label with another model or length.                                                                                            | None, unless the load is a full refresh. Rows get null vectors, text loads. |
+| `missing`   | Has no Dogsled label.                                                                                                                | None, unless the load is a full refresh. Rows get null vectors, text loads. |
+| `adopted`   | Had no comment, and the instruction adopts it.                                                                                       | The instructed model. The run labels it.                                    |
 
-A column in the `mismatch` or `missing` state keeps its type and length: the load writes
-null vectors into it and doesn't change the table for it.
+In a load that is no full refresh, a column in the `mismatch` or `missing` state keeps its
+type and length: the load writes null vectors into it and doesn't change the table for it.
 
 The embed block's `model` doesn't change the model a column gets. To give a column another
 model, use a [move](vector-column-moves.md), or load it into a new column or table.
@@ -153,6 +153,68 @@ other text stays `missing`, also with `adopt: true`, and the run reports the nul
 clear its comment first. A blank comment counts as no comment.
 
 ### Full refresh
+
+A full refresh replaces every row of the table, so it can't mix the vectors of two models in
+a column. A load counts as a full refresh in the same cases as for a
+[move](vector-column-moves.md#how-a-move-finishes): the run's `fullRefresh` option, the
+`load_strategy` of the destination or the pipeline, or the resource's own, such as a document
+resource that reads every file each run. The embed and load stages decide it from the same
+stream schema, so they always agree.
+
+In a full refresh, every instructed column that has a vector column in the table ends up with
+the instructed model's vectors and label, whatever it held before:
+
+| Column before the run                                   | In a full refresh                                                                      |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| No column, or a label with the instructed model         | As before: the run creates the column, or keeps it and embeds.                         |
+| No label (`missing`)                                    | Rebuilt: the load drops the column, adds it with the instructed length, and labels it. |
+| A label with another model or length (`mismatch`)       | Rebuilt.                                                                               |
+| A comment that Dogsled didn't write (`foreign_comment`) | Rebuilt. The comment goes with the old column, and the log line says so.               |
+
+A load that is no full refresh behaves as described above, and a run without instructions
+changes nothing. There is no option for this behaviour.
+
+A rebuild changes the table in this order, on PostgreSQL, Snowflake, and BigQuery, so that a
+run that stops part-way never leaves the old vectors under the new label:
+
+1. Just before the drop, the load reads the column's comment again and decides as the plan
+   did. If another run labelled or commented the column since the plan, the load stops
+   before it changes anything. On PostgreSQL the drop also checks this again, under a lock on
+   the table, in the same transaction.
+1. The load drops the column. The old vectors, and the comment with them, are gone.
+1. The load prepares the table, which adds the column with the instructed length.
+1. The load writes the label. On BigQuery the load job's schema carries the same label.
+1. The rows load, and the embed stage embeds every one of them with the instructed model.
+
+A run that stops after step 2 leaves the table without the column, which the next run treats
+as a new column. A run that stops after step 4 leaves a column with the new label and an
+empty table or part of the new rows. A restart of a full refresh doesn't drop the column
+again: its label then matches. The load also refuses to drop a column of a table that the
+restored state of the run says is already replaced. Dropping the column also drops its
+indexes on PostgreSQL; create them again if you need them.
+
+Nothing is deleted for a model that doesn't work. A full refresh of a table that already has
+the column checks the instructed model before the embed stage writes the stream's schema:
+
+- If the host says the model is unavailable, or gives it another length than the
+  instruction, the run stops with exit code 1 and a message that names the column, the table,
+  and the model, and says that nothing in the table changed. This also applies to a column
+  whose label matches, because a full refresh would otherwise replace its rows with null
+  vectors.
+- Before a rebuild, and before a [move](vector-column-moves.md) drops a column, the embed
+  stage embeds one short fixed text with the model, once per model and run, through the
+  normal client and its retries. If that fails, the run stops in the same way. This test text
+  counts in neither `rowsEmbedded` nor `charactersEmbedded`.
+
+A new table, or a new column, has nothing to lose: it behaves as before. A table with a
+[table ownership marker](#tables-with-an-ownership-marker) keeps today's behaviour too.
+
+#### Tables with an ownership marker
+
+A table that has an ownership marker keeps its column as it is in a full refresh: a column in
+the `mismatch` or `missing` state gets null vectors, and the load changes no column.
+
+#### Other warehouse notes
 
 PostgreSQL and Snowflake keep a column's comment through a full refresh that truncates the
 table. When a full refresh recreates the table, the load writes the label again. On
@@ -207,7 +269,10 @@ the option and succeeded. The report says what the warehouse holds after the run
 - Dogsled takes the reports only from the embed stage and the confirmations only from the
   load, checks each against the plan, and fails the run when they don't match.
 
-Every attribute but `move` is always present:
+Every attribute but `move` and `rebuilt` is always present. A rebuilt column reports the label
+state `written`, the number of rows it embedded, and `nullReason: null`; the log line says in
+plain words that the full refresh dropped the column and built it again, and why. The test text
+of a full refresh counts in no attribute.
 
 | Attribute            | Value                                                                                                                                        |
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -225,6 +290,7 @@ Every attribute but `move` is always present:
 | `nullReason`         | Why the column stopped taking vectors, from the following table, also when earlier rows got vectors. `null` when it took vectors throughout. |
 | `charactersEmbedded` | Characters of the texts sent for the column, in JavaScript string units (UTF-16).                                                            |
 | `move`               | Only in `result.vectorColumns`, for a column whose instruction has `move`. See [moves](vector-column-moves.md#reports).                      |
+| `rebuilt`            | Optional. Only when a full refresh dropped the column and built it again: `label_missing`, `model_mismatch`, or `foreign_comment`.           |
 
 | Null reason           | Meaning                                                                                                           |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------- |
@@ -250,7 +316,9 @@ A column that takes no vectors in a `merge` or incremental run gives each row th
 loads a null vector, also a row that had a vector before. That happens when the host refuses
 the model, and for a column in the `mismatch` or `missing` state, including one with the null
 reason `foreign_comment`. Later incremental runs don't load those rows again, so their vectors
-stay null. Once the column takes vectors, run a full refresh to fill them back in. In a
+stay null. Once the column takes vectors, run a full refresh to fill them back in. A full
+refresh also rebuilds a column in the `mismatch` or `missing` state, so it fixes such a column
+in the same run. In a
 `merge` load, loading those rows again also replaces them. In an `append` load, it adds
 duplicate rows and leaves the null vectors, so use a full refresh.
 

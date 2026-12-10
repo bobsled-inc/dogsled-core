@@ -51,11 +51,16 @@ In that run, Dogsled drops the working column if there is one, replaces the colu
 of the target model's length before it loads a row, and embeds every row with the target
 model.
 
-A full refresh replaces the column before it loads a row, whether or not the target model
-works. Run it only after a run that shows the target working: a report whose
-`move.charactersUsed` is above 0, whose `move.targetNullReason` is `null`, and whose
-`move.targetRowsRefused` is 0. A `blocked` run sends nothing to the target model, so it
-shows nothing about it. Otherwise the column comes back with null vectors in every row.
+A full refresh replaces the column before it loads a row. Dogsled proves the target model
+first: if the host says the target model is unavailable or has another length, or if one short
+test text embedded with the target model fails, the run stops with exit code 1 before it
+changes the table (see
+[Full refresh](vector-column-labels.md#full-refresh)). It's still wise to run a full refresh
+only after a run that shows the target working: a report whose `move.charactersUsed` is above
+0, whose `move.targetNullReason` is `null`, and whose `move.targetRowsRefused` is 0. A
+`blocked` run sends nothing to the target model, so it shows nothing about it. A model that
+works for the test text can still refuse some texts later in the run; those rows get null
+vectors.
 
 A run with `fullRefresh: true` doesn't apply a resource's own `load_strategy`, so it
 finishes every move. Without it, a resource's own `load_strategy` decides: for example, a
@@ -112,11 +117,14 @@ column of a move that you cancelled by removing `move`. For a move, remove `move
 the stream without the marker. For a working column left over, drop it yourself, or load the
 stream once without the marker so that the run drops or renames it.
 
-One state needs your help. If a full refresh stops after it adds the column again and
-before it labels it, the column has no label and the working column is gone. The next run
-reports `conflict` (`label_missing`) and changes nothing, because Dogsled never takes over a
-column without a label on its own. To finish, give the target as `model` with
-`adopt: true` and without `move`, and run a full refresh.
+If a full refresh stops after it adds the column again and before it labels it, the column
+has no label and the working column is gone. A load that is no full refresh reports
+`conflict` (`label_missing`) and changes nothing, because Dogsled never takes over a column
+without a label on its own. Run the full refresh again: a full refresh replaces a column that
+has no label, with another comment, or with a third model's label, and the report says
+`rebuilt` with the reason. Without `move`, a full refresh does the same for a column that
+has no label of the instructed model (see
+[Full refresh](vector-column-labels.md#full-refresh)).
 
 On PostgreSQL, each change is one statement that waits at most five seconds for the table's
 lock, takes the lock that label writes use, reads both labels again, checks again that a
@@ -156,23 +164,28 @@ In a load that isn't a full refresh:
 | A     | none or other       | No change. COL takes null vectors.                                                    | `conflict`  |
 | -     | A, C, none or other | No change.                                                                            | `conflict`  |
 
-In a load that is a full refresh, the move finishes or changes nothing:
+In a load that is a full refresh, the move finishes. A full refresh replaces every row, so
+it needs no working column, and it replaces COL whatever it holds. A working column that
+Dogsled labelled goes too, unless the run declares a vector column of that name. Its report
+says `rebuilt` when COL had no Dogsled label, another comment, or a third model's label:
 
-| COL   | NEXT             | This run                                                                           | Phase      |
-| ----- | ---------------- | ---------------------------------------------------------------------------------- | ---------- |
-| -     | -, none or other | Creates COL labelled B and embeds B.                                               | `ready`    |
-| -     | A, B or C        | Drops NEXT, then creates COL labelled B and embeds B.                              | `ready`    |
-| A, B  | -, none or other | Drops COL and adds it again labelled B, then embeds B.                             | `ready`    |
-| A, B  | A, B or C        | Drops NEXT and COL, then adds COL labelled B and embeds B.                         | `ready`    |
-| none  | B                | If COL holds no vector, drops COL and NEXT, then adds COL labelled B and embeds B. | `ready`    |
-| none  | B                | As above, but COL holds vectors: no change. COL is `missing`.                      | `conflict` |
-| none  | anything but B   | No change. COL is `missing`.                                                       | `conflict` |
-| C     | any              | No change. COL is `mismatch`.                                                      | `conflict` |
-| other | any              | No change. COL is `missing`.                                                       | `conflict` |
+| COL               | NEXT             | This run                                                                                               | Phase   |
+| ----------------- | ---------------- | ------------------------------------------------------------------------------------------------------ | ------- |
+| -                 | -, none or other | Creates COL labelled B and embeds B.                                                                   | `ready` |
+| -                 | A, B or C        | Drops NEXT, then creates COL labelled B and embeds B.                                                  | `ready` |
+| A, B              | -, none or other | Drops COL and adds it again labelled B, then embeds B.                                                 | `ready` |
+| A, B              | A, B or C        | Drops NEXT and COL, then adds COL labelled B and embeds B.                                             | `ready` |
+| none, C, or other | any              | As for A or B, and the report says `rebuilt`: `label_missing`, `model_mismatch`, or `foreign_comment`. | `ready` |
+| none (empty swap) | B                | If COL holds no vector, drops COL and NEXT, then adds COL labelled B and embeds B. No `rebuilt`.       | `ready` |
 
-Dogsled never drops a column without a Dogsled label, except a column it checked as holding
-no vector in the rows for a swap that a load interrupted. To take over a column without a
-label, use [`adopt`](vector-column-labels.md#adopt-a-column).
+A full refresh also finishes a move that would be a `working_column_taken` or `name_too_long`
+conflict otherwise. It never drops a column that the run declares as a vector column itself.
+The test text of [Full refresh](vector-column-labels.md#full-refresh) comes first: the
+changes happen only when the target model works.
+
+A load that isn't a full refresh never drops a column without a Dogsled label, except a
+column it checked as holding no vector in the rows for a swap that a load interrupted. To
+take over a column without a label there, use [`adopt`](vector-column-labels.md#adopt-a-column).
 
 A table left with COL unlabelled and holding vectors next to a NEXT labelled B is checked
 again on every run. The check stops at the first vector on PostgreSQL and Snowflake. On
@@ -199,9 +212,10 @@ full refresh finishes it as for any other table.
 
 ### Conflicts
 
-A move in `conflict` changes nothing, and the column behaves as it would without `move`:
+In a load that isn't a full refresh, a move in `conflict` changes nothing, and the column behaves as it would without `move`:
 it takes the current model's vectors when its label names that model, and null vectors
-otherwise. A full refresh doesn't resolve a conflict. `reason` says why:
+otherwise. A full refresh doesn't resolve a conflict in a load that isn't a full refresh, but
+a load that is a full refresh replaces the column and ends `ready`. `reason` says why:
 
 | Reason                 | Meaning                                                                                             |
 | ---------------------- | --------------------------------------------------------------------------------------------------- |
@@ -232,6 +246,7 @@ model was unavailable, had another length, or refused rows. Without `move`, a re
 | `move.targetDimensions`        | The target length.                                                                                                                                          |
 | `move.phase`                   | Where the move stands after the run, from the tables above, or `blocked`.                                                                                   |
 | `move.reason`                  | For `conflict`, why. Otherwise `null`.                                                                                                                      |
+| `rebuilt`                      | Not part of `move`: on the column's report, when the full refresh dropped a column that had no Dogsled label, another comment, or a third model's label.    |
 | `move.needsFullRefresh`        | `true` for every move that isn't `ready` or `conflict`: in this version only a full refresh finishes a move. A conflict needs its labels fixed first.       |
 | `move.charactersUsed`          | Characters sent with the target model this run, in JavaScript string units.                                                                                 |
 | `move.targetNullReason`        | `model_unavailable` or `dimensions_mismatch` when the column that takes the target model this run stopped taking vectors for that reason. Otherwise `null`. |
