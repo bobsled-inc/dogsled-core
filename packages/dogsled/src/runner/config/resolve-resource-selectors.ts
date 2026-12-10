@@ -166,12 +166,7 @@ export function expandResourceSelectors(
       if (pipeline.resourceSelectors === undefined) continue;
       if (pipeline.name === selection.pipeline) {
         const explicit = new Map(pipeline.resources.map((resource) => [resource.name, resource]));
-        pipeline.resources = selection.resources.map((name) => {
-          const declared = findProjectResource(project, pipeline.source, name)?.name;
-          const listed = declared === undefined || /[\\/]/.test(declared) ? name : declared;
-          const entry = explicit.get(name) ?? { name };
-          return listed === entry.name ? entry : { ...entry, name: listed };
-        });
+        pipeline.resources = selection.resources.map((name) => explicit.get(name) ?? { name });
         narrowEmbed(pipeline, project);
       }
       delete pipeline.resourceSelectors;

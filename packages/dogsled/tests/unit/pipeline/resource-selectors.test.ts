@@ -117,6 +117,20 @@ describe('running a node of a pipeline that selects a folder', () => {
     expect(spawned.length).toBeGreaterThan(0);
   });
 
+  it('accepts a resource named by its path below the source folder', async () => {
+    const result = await runProjectPipeline(
+      {
+        projectRoot: makeTaskProject(),
+        pipelineName: 'orders',
+        resources: ['orders/refunds'],
+        quiet: true,
+      },
+      { spawn: (_command, args) => fakeChild(!args.includes('--integration')) }
+    );
+
+    expect(result).toMatchObject({ exitCode: 0 });
+  });
+
   it('does not expand the selector for a task: a name the copy lacks fails as a missing file', async () => {
     await expect(
       runProjectPipeline(

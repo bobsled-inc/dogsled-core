@@ -110,7 +110,9 @@ describe('a pipeline that selects a folder and embeds its resources', () => {
     expect(result.issues).toEqual([]);
     expect(result.status).toBe('valid');
     if (result.status !== 'valid') return;
-    expect(result.project.extractPipelines[0]?.resources).toEqual([{ name: 'handbook' }]);
+    expect(result.project.extractPipelines[0]?.resources.map((r) => r.name)).toEqual([
+      'docs/handbook',
+    ]);
     expect(Object.keys(result.project.extractPipelines[0]?.embed?.streams ?? {})).toEqual([
       'handbook',
     ]);
