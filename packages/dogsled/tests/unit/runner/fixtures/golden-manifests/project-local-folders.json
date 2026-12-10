@@ -1,6 +1,6 @@
 {
   "kind": "dogsled.pipeline.dag",
-  "version": 7,
+  "version": 8,
   "dogsled_cli_version": "golden-version",
   "command_contract": {
     "default_command": "dogsled",
@@ -38,7 +38,8 @@
               }
             },
             "table_prefix": "orders__"
-          }
+          },
+          "folder": "orders"
         },
         "orders/invoices": {
           "load": {
@@ -53,7 +54,8 @@
             },
             "table_prefix": "orders__",
             "load_strategy": "merge"
-          }
+          },
+          "folder": "orders"
         },
         "orders/customers": {
           "load": {
@@ -66,7 +68,8 @@
               }
             },
             "table_prefix": "orders__"
-          }
+          },
+          "folder": "orders"
         },
         "orders/payments": {
           "load": {
@@ -79,7 +82,8 @@
               }
             },
             "table_prefix": "orders__"
-          }
+          },
+          "folder": "orders"
         }
       },
       "nodes": [
@@ -233,7 +237,8 @@
               }
             },
             "table_prefix": "billing__"
-          }
+          },
+          "folder": "billing"
         },
         "billing/invoices": {
           "load": {
@@ -246,7 +251,8 @@
               }
             },
             "table_prefix": "billing__"
-          }
+          },
+          "folder": "billing"
         },
         "billing_usage": {
           "load": {
@@ -259,7 +265,8 @@
               }
             },
             "table_prefix": "billing__"
-          }
+          },
+          "folder": "billing"
         },
         "root_table": {
           "load": {

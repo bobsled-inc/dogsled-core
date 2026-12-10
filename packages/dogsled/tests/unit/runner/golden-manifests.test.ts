@@ -10,9 +10,10 @@ import { generateProjectManifest } from '../../../src/manifest.js';
 import { createValidationCatalog } from '../../../src/validation.js';
 
 /**
- * Golden manifests guard the rollout of resource selectors. A Blueprint that
- * does not use the new syntax must compile to the same manifest bytes, so the
- * same hash, as before. Regenerate a golden only for an intentional change to
+ * Golden manifests guard the manifest contract. A Blueprint must compile to the
+ * same manifest bytes, so the same hash, as before, and a Blueprint that does not
+ * use `pack_size`, `start_after` or folders compiles to the contract's current
+ * version with no field of those added. Regenerate a golden only for an intentional change to
  * the manifest contract: `UPDATE_GOLDEN_MANIFESTS=1 pnpm vitest run <this file>`.
  */
 const goldenDirectory = path.join(
@@ -151,9 +152,75 @@ const cases: GoldenCase[] = [
       );
     },
   },
+  {
+    name: 'folder-fan-in',
+    catalog,
+    build(root) {
+      for (const [folder, name] of [
+        ['orders', 'refunds'],
+        ['orders', 'invoices'],
+        ['billing', 'plans'],
+        ['web_events', 'page_views'],
+        ['web_events/archive', 'old_views'],
+      ] as const) {
+        write(
+          root,
+          `resources/acme_files/${folder}/${name}.yml`,
+          resourceYaml(`${folder.replace('/', '_')}_${name}`, 'acme_files')
+        );
+      }
+      write(
+        root,
+        'models/daily_revenue.yml',
+        [
+          "spec_version: '0.2'",
+          'name: daily_revenue',
+          'type: model',
+          'source:',
+          '  ref: warehouse.raw_invoices',
+          'materialization:',
+          '  type: table',
+          '',
+        ].join('\n')
+      );
+      write(
+        root,
+        'dogsled.yml',
+        [
+          'destinations:',
+          '  warehouse:',
+          '    type: duckdb',
+          '    db_path: ./data.duckdb',
+          'pipelines:',
+          '  orders:',
+          '    schedule: "0 * * * *"',
+          '    source: acme_files',
+          '    destination: warehouse',
+          '    pack_size: 50',
+          '    resources: ["orders/*"]',
+          '  billing:',
+          '    schedule: "15 * * * *"',
+          '    source: acme_files',
+          '    destination: warehouse',
+          '    resources: ["billing/*"]',
+          '  web_events:',
+          '    schedule: daily',
+          '    source: acme_files',
+          '    destination: warehouse',
+          '    resources: ["web_events/**"]',
+          '  revenue:',
+          '    type: models',
+          '    connection: warehouse',
+          '    start_after: "*"',
+          '    models: [daily_revenue]',
+          '',
+        ].join('\n')
+      );
+    },
+  },
 ];
 
-describe('golden manifests for Blueprints without resource selectors', () => {
+describe('golden manifests', () => {
   let root: string;
 
   beforeEach(() => {
@@ -179,7 +246,7 @@ describe('golden manifests for Blueprints without resource selectors', () => {
         fs.writeFileSync(goldenPath, serialized);
       }
       const golden = fs.readFileSync(goldenPath, 'utf-8');
-      expect(manifest.version).toBe(7);
+      expect(manifest.version).toBe(8);
       expect(serialized).toBe(golden);
       expect(createHash('sha256').update(serialized).digest('hex')).toBe(
         createHash('sha256').update(golden).digest('hex')

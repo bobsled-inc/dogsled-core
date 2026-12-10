@@ -161,7 +161,7 @@ linear_sflk:
 
 ### Model pipeline
 
-A pipeline whose job is to **materialize Model Spec models** against a connection — not to extract data. Declared with `type: models`. Fields: `connection` (the warehouse integration to materialize into), `models: '*'` (or a list), and required `schedule` (`manual` for on-demand only). Optional `warehouse` selects a provider-declared warehouse **ID** for the whole pipeline; do not use the provider's underlying warehouse name.
+A pipeline whose job is to **materialize Model Spec models** against a connection — not to extract data. Declared with `type: models`. Fields: `connection` (the warehouse integration to materialize into), `models: '*'` (or a list), and exactly one of `schedule` (required unless `start_after` is set; `manual` for on-demand only) and `start_after` (pipeline names, or `'*'` for every scheduled extract pipeline, so the pipeline starts when they finish and has no cadence of its own). Optional `warehouse` selects a provider-declared warehouse **ID** for the whole pipeline; do not use the provider's underlying warehouse name.
 
 ```yaml
 snowflake_silver:
