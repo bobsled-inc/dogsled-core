@@ -227,13 +227,30 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
       this.pool = this.poolFactory(this.buildPoolConfig());
       const client = await this.connectClient();
       try {
-        await withRetry(() =>
-          client.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(this.schema)}`)
+        // Creating a schema needs the CREATE right on the database even when the schema exists,
+        // so a role that was given the schema creates it only when it is missing.
+        const existing = await withRetry(() =>
+          client.query('SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1', [this.schema])
         );
+        if (existing.rows.length === 0) {
+          try {
+            await withRetry(() =>
+              client.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(this.schema)}`)
+            );
+          } catch (error) {
+            if (!isInsufficientPrivilege(error)) throw error;
+            throw new CommandError(
+              `Schema "${this.schema}" does not exist, and the Postgres role cannot create it. ` +
+                'Ask an administrator to create the schema, or to let the role create schemas.',
+              2
+            );
+          }
+        }
       } finally {
         this.releaseClient(client);
       }
     } catch (error) {
+      if (error instanceof CommandError) throw error;
       const message = error instanceof Error ? error.message : String(error);
       const code = (error as { code?: unknown } | null)?.code;
       throw new Error(
@@ -749,19 +766,22 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
         quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT),
       ].join(', ');
 
+      // The proposed row is EXCLUDED and the row in the table is T. A key whose new row is older
+      // keeps its row; one with the same time takes the new row. A time that the table's row
+      // lacks is replaced, and a new row without a time replaces only a row without one.
       const updateSet = [
         ...columns
           .filter((c) => !keyColumns.includes(c.name))
-          .map((c) => `${quoteIdentifier(c.name)} = S.${quoteIdentifier(c.name)}`),
-        `${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} = S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}`,
+          .map((c) => `${quoteIdentifier(c.name)} = EXCLUDED.${quoteIdentifier(c.name)}`),
+        `${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} = EXCLUDED.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}`,
         `${quoteIdentifier(SYSTEM_COLUMNS.LOADED_AT)} = NOW()`,
       ].join(', ');
 
-      const timeGuard = `(S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} >= T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} OR T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} IS NULL)`;
+      const timeGuard = `(EXCLUDED.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} >= T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} OR T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} IS NULL)`;
 
       const selectCols = columns.map((c) => `S.${quoteIdentifier(c.name)}`).join(', ');
       const dedupSubquery = `(SELECT ${dataColList}, ROW_NUMBER() OVER (PARTITION BY ${keyColList} ORDER BY ${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} DESC NULLS LAST) AS _rn FROM ${quotedStaging}) S WHERE S._rn = 1`;
-      const mergeSql = `INSERT INTO ${qualifiedTable} (${allCols}) SELECT ${selectCols}, S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}, NOW() FROM ${dedupSubquery} ON CONFLICT (${keyColList}) DO UPDATE SET ${updateSet} WHERE ${timeGuard}`;
+      const mergeSql = `INSERT INTO ${qualifiedTable} AS T (${allCols}) SELECT ${selectCols}, S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}, NOW() FROM ${dedupSubquery} ON CONFLICT (${keyColList}) DO UPDATE SET ${updateSet} WHERE ${timeGuard}`;
 
       await this.assertOwnedTable(safeSchema, safeTable, client);
       const result = await withRetry(() => client.query(mergeSql));

@@ -127,7 +127,7 @@ To check the connection and load the extraction, follow these steps:
    export PG_PASSWORD
    ```
 
-1. Check the connection. `load check` connects and creates the schema if it's missing:
+1. Check the connection. `load check` connects and creates the schema only if it's missing, so a role that can't create schemas works when the schema exists:
 
    ```bash
    dogsled load check --dest postgres --postgres-host db.example.com --postgres-port 5432 \
@@ -158,6 +158,14 @@ To check the connection and load the extraction, follow these steps:
    ```
 
 To connect with TLS, add `--postgres-ssl` to both commands.
+
+### Merge loads into PostgreSQL
+
+A load with the `merge` strategy inserts rows with new keys and updates a row with an existing
+key only when the new row's `_time_extracted` isn't older than the table row's: an equal time
+updates the row, a table row without a time is updated, and a new row without a time updates only a
+table row that has none. Of several rows with one key in one load, the one with the latest time
+loads.
 
 ## Load into Snowflake
 

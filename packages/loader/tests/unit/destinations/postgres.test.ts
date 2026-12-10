@@ -195,6 +195,35 @@ describe('PostgresDestination', () => {
     expect(client.release).toHaveBeenCalled();
   });
 
+  it('initialize() leaves a schema that exists alone, since creating needs a right on the database', async () => {
+    const client = createMockClient({
+      queryImpl: async (sql) =>
+        sql.includes('pg_catalog.pg_namespace')
+          ? createMockQueryResult({ rows: [{ '?column?': 1 }] })
+          : createMockQueryResult(),
+    });
+    await createDest(createMockPool(client), { schema: 'my_schema' });
+    const calls = vi.mocked(client.query).mock.calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[1]).toEqual(['my_schema']);
+  });
+
+  it('initialize() says what to ask for when the schema is missing and cannot be created', async () => {
+    const client = createMockClient({
+      queryImpl: async (sql) => {
+        if (sql.startsWith('CREATE SCHEMA')) {
+          throw Object.assign(new Error('permission denied for database testdb'), {
+            code: '42501',
+          });
+        }
+        return createMockQueryResult();
+      },
+    });
+    await expect(createDest(createMockPool(client), { schema: 'my_schema' })).rejects.toThrow(
+      'Schema "my_schema" does not exist, and the Postgres role cannot create it.'
+    );
+  });
+
   it('throws if getPool() called before initialize()', async () => {
     const { PostgresDestination } = await import('../../../src/runtime/destinations/postgres.js');
     const dest = new PostgresDestination({
@@ -664,8 +693,15 @@ describe('PostgresDestination', () => {
     const queries = client.query.mock.calls.map((c) => (typeof c[0] === 'string' ? c[0] : ''));
     const mergeSql = queries.find((q) => q.includes('ON CONFLICT'));
     expect(mergeSql).toBeDefined();
-    expect(mergeSql).toContain('"_time_extracted" = S."_time_extracted"');
+    expect(mergeSql).toContain('"_time_extracted" = EXCLUDED."_time_extracted"');
     expect(mergeSql).toContain('"_dogsled_loaded_at" = NOW()');
+    // The conflict clause sees the table's row as T and the new row as EXCLUDED, not the S of the
+    // select.
+    expect(mergeSql).toContain('INSERT INTO "public"."issues" AS T (');
+    expect(mergeSql).toContain(
+      'WHERE (EXCLUDED."_time_extracted" >= T."_time_extracted" OR T."_time_extracted" IS NULL)'
+    );
+    expect(mergeSql?.slice(mergeSql.indexOf('ON CONFLICT'))).not.toMatch(/\bS\./);
   });
 
   // ── Type mapping ──
