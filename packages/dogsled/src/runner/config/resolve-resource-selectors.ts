@@ -1,3 +1,4 @@
+import { documentResources } from './embed-streams.js';
 import { findProjectResource, projectResources, type DogsledProject } from './project-files.js';
 import { parseResourceSelector } from './resource-selector.js';
 
@@ -131,12 +132,13 @@ function narrowEmbed(pipeline: ResolvedPipeline, project: DogsledProject): void 
       findProjectResource(project, pipeline.source, resource.name)?.name ?? resource.name,
     ])
   );
+  // An exact chunk-stream key belongs to the document resource it is named for, and only that.
+  const documents = new Set(documentResources(pipeline, project).map((document) => document.name));
   const streams = Object.fromEntries(
     Object.entries(pipeline.embed.streams).filter(
       ([stream]) =>
-        // An exact chunk-stream key belongs to the document resource it is named for.
         running.has(stream) ||
-        (stream.endsWith('__chunks') && running.has(stream.slice(0, -'__chunks'.length)))
+        (stream.endsWith('__chunks') && documents.has(stream.slice(0, -'__chunks'.length)))
     )
   );
   if (Object.keys(streams).length === 0) delete pipeline.embed;
@@ -180,8 +182,9 @@ export function expandResourceSelectors(
           const authored = explicit.get(resourceKey(project, pipeline.source, name));
           return authored === undefined ? { name } : { ...authored, name };
         });
-        narrowEmbed(pipeline, project);
       }
+      // Another pipeline's resources are not part of this run, so neither are its streams.
+      narrowEmbed(pipeline, project);
       delete pipeline.resourceSelectors;
     }
     return;

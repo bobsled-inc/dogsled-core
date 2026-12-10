@@ -4,7 +4,10 @@ import * as path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createValidationCatalog } from '../../../../src/validation.js';
+import {
+  createValidationCatalog,
+  type ValidationCatalogSourceSnapshot,
+} from '../../../../src/validation.js';
 import { validateProjectPipelines } from '../../../../src/runner/config/project-resolver.js';
 
 const tempDirs: string[] = [];
@@ -26,6 +29,30 @@ output:
   document_id: { type: string }
 `;
 }
+
+function jsonlResource(name: string): string {
+  return `spec_version: '1'
+type: resource
+name: ${name}
+integration: files
+source:
+  path: ${name}/*.jsonl
+  format: jsonl
+replication:
+  method: full_refresh
+output:
+  body: { type: string, embedding_candidate: true }
+`;
+}
+
+// The validation catalog's view of the `files` source, which holds no resources of its own.
+const filesSource = {
+  name: 'files',
+  auth_setup: [],
+  transports: ['rest'],
+  default_transport: 'rest',
+  resources: [],
+} satisfies ValidationCatalogSourceSnapshot;
 
 function makeProject(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dogsled-selector-embed-'));
@@ -191,6 +218,90 @@ output:
       projectRoot: root,
       validationCatalog,
       resourceSelection: { pipeline: 'documents', resources: ['docs/issues'] },
+    });
+
+    expect(result.issues).toEqual([]);
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(Object.keys(result.project.extractPipelines[0]?.embed?.streams ?? {})).toEqual([
+      'issues',
+    ]);
+  });
+
+  it('does not validate the embeds of another selector pipeline a run does not hold', async () => {
+    const root = makeProject();
+    fs.mkdirSync(path.join(root, 'resources/files/guides'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, 'resources/files/guides/setup.yml'),
+      documentResource('setup')
+    );
+    const config = path.join(root, 'dogsled.yml');
+    fs.appendFileSync(
+      config,
+      `  guides:
+    schedule: manual
+    source: files
+    destination: local
+    resources: ['guides/*']
+    embed:
+      provider: openai
+      model: text-embedding-3-small
+      api_key: $OPENAI_API_KEY
+      streams: { setup: [{ field: text }] }
+`
+    );
+    const validationCatalog = createValidationCatalog([{ ...filesSource, resources: [] }]);
+
+    const whole = await validateProjectPipelines({ projectRoot: root, validationCatalog });
+    expect(whole.issues).toEqual([]);
+
+    const run = await validateProjectPipelines({
+      projectRoot: root,
+      validationCatalog,
+      resourceSelection: { pipeline: 'documents', resources: ['handbook'] },
+    });
+    expect(run.issues).toEqual([]);
+    expect(run.status).toBe('valid');
+    if (run.status !== 'valid') return;
+    const guides = run.project.extractPipelines.find((pipeline) => pipeline.name === 'guides');
+    expect(guides?.embed).toBeUndefined();
+  });
+
+  it('keeps a chunk-stream key only for a document resource, not for an ordinary resource', async () => {
+    const root = makeProject();
+    fs.writeFileSync(path.join(root, 'resources/files/docs/issues.yml'), jsonlResource('issues'));
+    fs.writeFileSync(
+      path.join(root, 'resources/files/docs/issues__chunks.yml'),
+      jsonlResource('issues__chunks')
+    );
+    const config = path.join(root, 'dogsled.yml');
+    fs.writeFileSync(
+      config,
+      fs
+        .readFileSync(config, 'utf8')
+        .replace(
+          'streams: { handbook:',
+          'streams: { issues: [{ field: body }], issues__chunks: [{ field: body }], handbook:'
+        )
+    );
+    const validationCatalog = createValidationCatalog([
+      {
+        ...filesSource,
+        resources: ['issues', 'issues__chunks'].map((name) => ({
+          name,
+          entity: name,
+          input_names: [],
+          output_fields: ['body'],
+          embedding_candidates: ['body'],
+          incremental: false,
+        })),
+      },
+    ]);
+
+    const result = await validateProjectPipelines({
+      projectRoot: root,
+      validationCatalog,
+      resourceSelection: { pipeline: 'documents', resources: ['issues'] },
     });
 
     expect(result.issues).toEqual([]);
