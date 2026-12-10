@@ -23,6 +23,18 @@ const catalog = createValidationCatalog([
     resources: [],
   },
   {
+    // A bundled source: `teams` has two variants, and `charges` is a plain bundled resource.
+    name: 'bundled_acme',
+    auth_setup: [],
+    transports: ['rest', 'mcp'],
+    default_transport: 'rest',
+    resources: [
+      resourceSnapshot('teams_rest', 'teams', 'rest'),
+      resourceSnapshot('teams_mcp', 'teams', 'mcp'),
+      resourceSnapshot('charges', 'charges'),
+    ],
+  },
+  {
     name: 'other_files',
     auth_setup: [],
     transports: ['rest'],
@@ -30,6 +42,18 @@ const catalog = createValidationCatalog([
     resources: [],
   },
 ]);
+
+function resourceSnapshot(name: string, entity: string, via?: string) {
+  return {
+    name,
+    entity,
+    ...(via === undefined ? {} : { via }),
+    input_names: [],
+    output_fields: ['id'],
+    embedding_candidates: [],
+    incremental: false,
+  };
+}
 
 function resourceYaml(name: string, integration = 'acme_files'): string {
   return `spec_version: '1'
@@ -511,7 +535,7 @@ describe('resource selector expansion', () => {
   });
 
   describe('a run that names its resources', () => {
-    // A task's sandbox holds the files of its own resources, not the whole Project.
+    // A task holds the files of its own resources, not the whole Project.
     function writeOnlyNodeFiles(): void {
       writeResources('orders', ['refunds', 'invoices']);
       writeConfig(
@@ -557,8 +581,9 @@ describe('resource selector expansion', () => {
 
       expect(result.status).toBe('valid');
       if (result.status !== 'valid') return;
+      // The extractor selects by declared name, so the path stays only as the requested name.
       expect(result.project.extractPipelines[0]?.resources).toEqual([
-        { name: 'orders/refunds', override: { table: 'r' } },
+        { name: 'refunds', requestedName: 'orders/refunds', override: { table: 'r' } },
         { name: 'invoices' },
       ]);
     });
@@ -592,19 +617,191 @@ describe('resource selector expansion', () => {
       expect(result.status).toBe('valid');
       if (result.status !== 'valid') return;
       expect(result.project.extractPipelines[0]?.resources).toEqual([
-        { name: 'orders/refunds', override: { table: 'r' } },
+        { name: 'refunds', requestedName: 'orders/refunds', override: { table: 'r' } },
         { name: 'invoices' },
       ]);
     });
 
-    it('still resolves each named resource, so a missing file is an error', async () => {
+    it('refuses a name no selector or entry of the pipeline covers, even a missing file', async () => {
       writeOnlyNodeFiles();
 
       const result = await validate({
         resourceSelection: { pipeline: 'orders', resources: ['missing'] },
       });
 
-      expect(issuesOf(result).join('\n')).toMatch(/Resource "missing" not found/);
+      expect(issuesOf(result).join('\n')).toMatch(
+        /resource_not_selected: Resource "missing" is not selected by pipeline "orders"/
+      );
+    });
+
+    it('refuses a resource file in a folder the pipeline does not select', async () => {
+      writeResources('orders', ['refunds']);
+      writeResources('hr', ['salaries']);
+      writeConfig(pipelineYaml('orders', ["- 'orders/*'"]));
+
+      for (const name of ['salaries', 'hr/salaries']) {
+        const result = await validate({
+          resourceSelection: { pipeline: 'orders', resources: [name] },
+        });
+        expect(issuesOf(result).join('\n')).toMatch(
+          new RegExp(
+            `resource_not_selected: Resource "${name}" is not selected by pipeline "orders"`
+          )
+        );
+      }
+    });
+
+    it('refuses an unlisted bundled resource and accepts a listed one', async () => {
+      writeResources('custom', ['widgets'], 'bundled_acme');
+      writeConfig(pipelineYaml('shop', ["- 'custom/*'", '- charges'], [], 'bundled_acme'));
+
+      const refused = await validate({
+        resourceSelection: { pipeline: 'shop', resources: ['teams_mcp'] },
+      });
+      expect(issuesOf(refused).join('\n')).toMatch(
+        /resource_not_selected: Resource "teams_mcp" is not selected by pipeline "shop"/
+      );
+
+      const accepted = await validate({
+        resourceSelection: { pipeline: 'shop', resources: ['charges', 'widgets'] },
+      });
+      expect(issuesOf(accepted)).toEqual([]);
+    });
+
+    it('accepts every folder a selector covers: <folder>/** reaches nested folders', async () => {
+      writeResources('orders/archive', ['old_refunds']);
+      writeConfig(pipelineYaml('orders', ["- 'orders/**'"]));
+
+      const result = await validate({
+        resourceSelection: { pipeline: 'orders', resources: ['old_refunds'] },
+      });
+
+      expect(issuesOf(result)).toEqual([]);
+    });
+
+    it('keeps the overrides of a resource listed by entity name when the run names its variant', async () => {
+      writeResources('custom', ['widgets'], 'bundled_acme');
+      writeConfig(
+        pipelineYaml(
+          'shop',
+          [
+            "- 'custom/*'",
+            '- resource: teams',
+            '  via: mcp',
+            '  table: my_team_table',
+            '  load_strategy: append',
+          ],
+          [],
+          'bundled_acme'
+        )
+      );
+      // The task of the compiled manifest carries the resolved name, not the authored one.
+      const manifest = await generateProjectManifest({
+        projectRoot: root,
+        validationCatalog: catalog,
+        dogsledVersion: 'test-version',
+      });
+      const commands = JSON.stringify(manifest);
+      expect(commands).toContain('"--resource","teams_mcp"');
+
+      const result = await validate({
+        resourceSelection: { pipeline: 'shop', resources: ['teams_mcp'] },
+      });
+
+      expect(issuesOf(result)).toEqual([]);
+      expect(result.status).toBe('valid');
+      if (result.status !== 'valid') return;
+      expect(result.project.extractPipelines[0]?.resources).toEqual([
+        {
+          name: 'teams_mcp',
+          override: { via: 'mcp', table: 'my_team_table', loadStrategy: 'append' },
+        },
+      ]);
+    });
+
+    it('keeps the overrides of a resource listed by entity name when the run names the entity', async () => {
+      writeResources('custom', ['widgets'], 'bundled_acme');
+      writeConfig(
+        pipelineYaml(
+          'shop',
+          ["- 'custom/*'", '- resource: teams', '  via: mcp', '  table: my_team_table'],
+          [],
+          'bundled_acme'
+        )
+      );
+
+      const result = await validate({
+        resourceSelection: { pipeline: 'shop', resources: ['teams'] },
+      });
+
+      expect(issuesOf(result)).toEqual([]);
+      expect(result.status).toBe('valid');
+      if (result.status !== 'valid') return;
+      expect(result.project.extractPipelines[0]?.resources).toEqual([
+        {
+          name: 'teams_mcp',
+          requestedName: 'teams',
+          override: { via: 'mcp', table: 'my_team_table' },
+        },
+      ]);
+    });
+
+    it('refuses a resource of the same entity that no entry or selector covers', async () => {
+      writeResources('custom', ['widgets'], 'bundled_acme');
+      writeConfig(
+        pipelineYaml(
+          'shop',
+          ["- 'custom/*'", '- resource: teams', '  via: mcp'],
+          [],
+          'bundled_acme'
+        )
+      );
+
+      const result = await validate({
+        resourceSelection: { pipeline: 'shop', resources: ['teams_rest'] },
+      });
+
+      expect(issuesOf(result).join('\n')).toMatch(/resource_not_selected: Resource "teams_rest"/);
+    });
+
+    it('asks a run of a for_each child to name its parent, which the folder already selects', async () => {
+      writeResources('orders', ['accounts']);
+      write(
+        'resources/acme_files/orders/contacts.yml',
+        resourceYaml('contacts')
+          .replace('type: resource', 'type: resource\ninput:\n  account_id: { type: string }')
+          .replace(
+            '  incremental: { strategy: full_refresh }',
+            '  incremental: { strategy: full_refresh }\n  for_each:\n    resource: accounts\n    input: account_id'
+          )
+      );
+      writeConfig(pipelineYaml('orders', ["- 'orders/*'"]));
+
+      const result = await validate({
+        resourceSelection: { pipeline: 'orders', resources: ['contacts'] },
+      });
+
+      expect(issuesOf(result).join('\n')).toMatch(
+        /for_each child "contacts" without its required parent "accounts"\. Select both resources/
+      );
+      const both = await validate({
+        resourceSelection: { pipeline: 'orders', resources: ['accounts', 'contacts'] },
+      });
+      expect(issuesOf(both)).toEqual([]);
+    });
+
+    it('reports a name listed twice by its path and its declared name', async () => {
+      writeResources('orders', ['refunds']);
+      writeConfig(pipelineYaml('orders', ["- 'orders/*'"]));
+
+      const result = await validate({
+        resourceSelection: { pipeline: 'orders', resources: ['refunds', 'orders/refunds'] },
+      });
+
+      // Both names resolve to the one declared name, which duplicate validation reports.
+      expect(issuesOf(result).join('\n')).toMatch(
+        /Duplicate resources resolve to the same extractor stream: refunds \/ orders\/refunds/
+      );
     });
 
     it('does not change a pipeline that authors no selector', async () => {

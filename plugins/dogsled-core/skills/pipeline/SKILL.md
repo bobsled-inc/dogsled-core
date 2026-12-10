@@ -460,7 +460,7 @@ pipelines:
 - Dogsled expands each selector into explicit resource names when it validates or compiles the Project, sorted by name in code-unit order, so the compiled manifest lists the same names an explicit list would. Each selected resource is listed by its declared `name`, the name the extractor selects it by, so `orders/*` over `resources/files/orders/refunds.yml` with `name: refunds` lists `refunds`.
 - An object entry for a resource that a selector also picks replaces the selector's default for that resource. It matches by file, so `billing/invoices` and the declared name `invoices` both replace the default. An object entry's `resource` must be one literal name, never a selector.
 - A selector that matches nothing is the error `resource_selector_empty`. Two enabled pipelines of one source that select the same resource is the error `resource_selected_twice`. A selector that picks a resource another pipeline lists by name is a warning.
-- A task that runs with `--resource <names>` runs exactly those names. It does not expand selectors, so a task whose sandbox holds only its own resource files still runs.
+- A task that runs with `--resource <names>` runs exactly those names. It does not expand selectors, so a task that holds only its own resource files still runs. Each name must be a resource the pipeline selects or lists, whether the task names its declared name, its path or its entity name; any other name is `resource_not_selected`, so `resources:` stays the complete allowlist.
 - Pipeline configuration is still never inferred from a folder. A folder gets a pipeline only because the Blueprint names one and selects the folder.
 
 ### Static input matrices

@@ -117,7 +117,9 @@ describe('running a node of a pipeline that selects a folder', () => {
     expect(spawned.length).toBeGreaterThan(0);
   });
 
-  it('accepts a resource named by its path below the source folder', async () => {
+  it('hands the extractor the declared name of a resource named by its path', async () => {
+    const spawned: string[][] = [];
+
     const result = await runProjectPipeline(
       {
         projectRoot: makeTaskProject(),
@@ -125,13 +127,53 @@ describe('running a node of a pipeline that selects a folder', () => {
         resources: ['orders/refunds'],
         quiet: true,
       },
-      { spawn: (_command, args) => fakeChild(!args.includes('--integration')) }
+      {
+        spawn: (_command, args) => {
+          spawned.push([...args]);
+          return fakeChild(!args.includes('--integration'));
+        },
+      }
     );
 
-    expect(result).toMatchObject({ exitCode: 0 });
+    expect(result).toMatchObject({ exitCode: 0, resources: ['refunds'] });
+    const extractorArgs = spawned.find((args) => args.includes('--integration'))!;
+    expect(extractorArgs).toContain('refunds');
+    expect(extractorArgs).not.toContain('orders/refunds');
   });
 
-  it('does not expand the selector for a task: a name the copy lacks fails as a missing file', async () => {
+  it('refuses a resource named twice, by its declared name and by its path', async () => {
+    await expect(
+      runProjectPipeline(
+        {
+          projectRoot: makeTaskProject(),
+          pipelineName: 'orders',
+          resources: ['refunds', 'orders/refunds'],
+          quiet: true,
+        },
+        { spawn: () => fakeChild(true) }
+      )
+    ).rejects.toThrow(/Duplicate resources resolve to the same extractor stream/);
+  });
+
+  it('refuses a resource of another folder, as an explicit list does', async () => {
+    const root = makeTaskProject();
+    fs.mkdirSync(path.join(root, 'resources/files/hr'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'resources/files/hr/salaries.yml'), resourceYaml('salaries'));
+    const spawn = () => fakeChild(true);
+
+    for (const name of ['salaries', 'hr/salaries']) {
+      await expect(
+        runProjectPipeline(
+          { projectRoot: root, pipelineName: 'orders', resources: [name], quiet: true },
+          { spawn }
+        )
+      ).rejects.toThrow(
+        /resource_not_selected: Resource ".*salaries" is not selected by pipeline "orders"/
+      );
+    }
+  });
+
+  it('does not expand the selector for a task: a name no selector covers is refused', async () => {
     await expect(
       runProjectPipeline(
         {
@@ -142,7 +184,9 @@ describe('running a node of a pipeline that selects a folder', () => {
         },
         { spawn: () => fakeChild(true) }
       )
-    ).rejects.toThrow(/Resource "invoices" not found/);
+    ).rejects.toThrow(
+      /resource_not_selected: Resource "invoices" is not selected by pipeline "orders"/
+    );
   });
 
   it('expands the selector for a run that names no resources', async () => {

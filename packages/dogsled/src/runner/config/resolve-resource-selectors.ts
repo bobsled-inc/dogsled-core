@@ -1,13 +1,20 @@
 import { documentResources } from './embed-streams.js';
 import { findProjectResource, projectResources, type DogsledProject } from './project-files.js';
+import { resolveEntityVariant } from './resolve-entity.js';
 import { parseResourceSelector } from './resource-selector.js';
 
-import type { ResolvedPipeline, ResolvedResource, ValidationIssue } from './loader.js';
+import type {
+  IntegrationsLib,
+  ResolvedPipeline,
+  ResolvedResource,
+  ValidationIssue,
+} from './loader.js';
 
 /**
  * The resources a run was asked for by name. A task of a managed run lists its
- * resources explicitly, and its sandbox holds only some of the Project's files,
- * so these names are authoritative: they are never checked against a selector.
+ * resources explicitly and holds only some of the Project's files, so the selectors are
+ * not expanded. Each name is still checked against the pipeline: a run can load only a
+ * resource the pipeline selects or lists.
  */
 export interface ResourceSelection {
   readonly pipeline: string;
@@ -146,6 +153,71 @@ function narrowEmbed(pipeline: ResolvedPipeline, project: DogsledProject): void 
 }
 
 /**
+ * The pipeline's resources for a run that names them. Each name must be a resource the
+ * pipeline selects or lists, and the task holds the file of each resource it names, so
+ * that file's path is what a selector matches. A resource listed by name keeps its
+ * overrides, whether the run names it as authored, by its declared name, by its path or
+ * by the variant an entity name resolves to. The extractor selects by declared name, so a
+ * resource named by its path runs under that name and keeps the path as `requestedName`.
+ */
+function selectNamedResources(
+  pipeline: ResolvedPipeline,
+  project: DogsledProject,
+  lib: IntegrationsLib | undefined,
+  selection: ResourceSelection,
+  errors: ValidationIssue[]
+): void {
+  const resolved: ResolvedPipeline = {
+    ...pipeline,
+    resources: pipeline.resources.map((resource) => ({ ...resource })),
+  };
+  if (lib) {
+    try {
+      resolveEntityVariant(resolved, lib, project, []);
+    } catch {
+      // Validation reports resolution failures; matching falls back to authored names.
+    }
+  }
+  const explicit = new Map<string, ResolvedResource>();
+  pipeline.resources.forEach((resource, position) => {
+    const names = [resource.name, resolved.resources[position]?.name ?? resource.name];
+    for (const name of names) {
+      const key = resourceKey(project, pipeline.source, name);
+      if (!explicit.has(key)) explicit.set(key, resource);
+    }
+  });
+
+  const selectedPaths = new Set<string>();
+  const index = indexSourceResources(project).get(pipeline.source);
+  for (const selector of pipeline.resourceSelectors ?? []) {
+    for (const match of matchesForSelector(selector, index)) selectedPaths.add(match.path);
+  }
+  const resources: ResolvedResource[] = [];
+  for (const name of selection.resources) {
+    const file = findProjectResource(project, pipeline.source, name);
+    const authored = explicit.get(file?.entry.path ?? `name:${name}`);
+    if (authored === undefined && !(file !== undefined && selectedPaths.has(file.entry.path))) {
+      errors.push({
+        path: `dogsled.yml:pipelines.${pipeline.name}.resources`,
+        message:
+          `resource_not_selected: Resource "${name}" is not selected by pipeline "${pipeline.name}". ` +
+          "A run can name only resources the pipeline selects: list it in the pipeline's resources, " +
+          'or select its folder.',
+      });
+      continue;
+    }
+    // A declared name that is itself a path stays the name the run asked for.
+    const declared = file !== undefined && !/[\\/]/.test(file.name) ? file.name : name;
+    resources.push({
+      ...authored,
+      name: declared,
+      ...(declared === name ? {} : { requestedName: name }),
+    });
+  }
+  pipeline.resources = resources;
+}
+
+/**
  * Replace each pipeline's resource selectors with the resources they select.
  *
  * A pipeline that authors selectors ends with explicit resources only, sorted by name
@@ -157,14 +229,16 @@ function narrowEmbed(pipeline: ResolvedPipeline, project: DogsledProject): void 
  * lists by name is a warning.
  *
  * With a `selection`, the run names its resources: the selected pipeline lists exactly
- * those names, and no pipeline's selectors are expanded or checked.
+ * those names, each checked against its selectors and entries, and no pipeline's
+ * selectors are expanded or checked for overlap.
  */
 export function expandResourceSelectors(
   pipelines: ResolvedPipeline[],
   project: DogsledProject,
   errors: ValidationIssue[],
   warnings: string[],
-  selection?: ResourceSelection
+  selection?: ResourceSelection,
+  lib?: IntegrationsLib
 ): void {
   if (!pipelines.some((pipeline) => pipeline.resourceSelectors !== undefined)) return;
 
@@ -172,16 +246,7 @@ export function expandResourceSelectors(
     for (const pipeline of pipelines) {
       if (pipeline.resourceSelectors === undefined) continue;
       if (pipeline.name === selection.pipeline) {
-        // An override belongs to a file, so a run naming the declared name finds one authored by path.
-        const explicit = new Map<string, ResolvedResource>();
-        for (const resource of pipeline.resources) {
-          const key = resourceKey(project, pipeline.source, resource.name);
-          if (!explicit.has(key)) explicit.set(key, resource);
-        }
-        pipeline.resources = selection.resources.map((name) => {
-          const authored = explicit.get(resourceKey(project, pipeline.source, name));
-          return authored === undefined ? { name } : { ...authored, name };
-        });
+        selectNamedResources(pipeline, project, lib, selection, errors);
       }
       // Another pipeline's resources are not part of this run, so neither are its streams.
       narrowEmbed(pipeline, project);

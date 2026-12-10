@@ -999,7 +999,14 @@ export async function validateDogsledConfig(
 
   // 1b. Expand resource selectors into explicit resource names. Every later check
   //     then sees the same explicit list an author could have written by hand.
-  expandResourceSelectors(pipelines, project, errors, warnings, options.resourceSelection);
+  expandResourceSelectors(
+    pipelines,
+    project,
+    errors,
+    warnings,
+    options.resourceSelection,
+    validationCatalog
+  );
 
   // 2. Validate destination references
   errors.push(...validateDatabricksDestinationAuth(config.destinations));
@@ -1157,7 +1164,13 @@ export async function validateDogsledConfig(
   //    child's parent is selected in the same pipeline (so the parent runs
   //    first). Runs after resolveEntityVariant so names compare in spec space.
   for (const pipeline of pipelines) {
-    validateForEachIteration(pipeline, lib, project, errors);
+    validateForEachIteration(
+      pipeline,
+      lib,
+      project,
+      errors,
+      options.resourceSelection?.pipeline === pipeline.name
+    );
   }
 
   // 9b. A copy Resource moves each file once, so its pipeline can have only one destination.

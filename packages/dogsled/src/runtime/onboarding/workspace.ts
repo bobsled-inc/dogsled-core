@@ -1,4 +1,5 @@
 import YAML from 'yaml';
+import { parseResourceSelector } from '../../runner/config/resource-selector.js';
 import { inputFiles, readBounded } from './files.js';
 
 export interface ProjectFile {
@@ -37,6 +38,58 @@ function clean(value: unknown, key = ''): unknown {
     .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/g, '$1[REDACTED]@')
     .replace(/([?&](?:key|token|secret|password)=)[^\s&#]+/gi, '$1[REDACTED]');
 }
+type WorkspaceRecord = { path: string; value: Record<string, unknown> };
+
+/**
+ * The resource files a pipeline's `resources:` list selects: each name or path, and each
+ * folder selector (`*`, `<folder>/*`, `<folder>/**`) by the folder it covers below
+ * `resources/<source>/`. Each is listed once, by the name its file declares.
+ */
+function selectedResources(
+  pipeline: { source?: unknown; resources?: unknown },
+  records: readonly WorkspaceRecord[]
+): { name: string; resource: WorkspaceRecord }[] {
+  const entries = pipeline.resources === '*' ? ['*'] : pipeline.resources;
+  if (!Array.isArray(entries)) return [];
+  const prefix = `resources/${pipeline.source}/`;
+  const found = new Map<string, { name: string; resource: WorkspaceRecord }>();
+  const add = (resource: WorkspaceRecord | undefined) => {
+    const name = resource?.value['name'];
+    if (resource && typeof name === 'string') found.set(resource.path, { name, resource });
+  };
+  for (const selected of entries) {
+    const text =
+      typeof selected === 'string' ? selected : (selected as { resource?: unknown })?.resource;
+    if (typeof text !== 'string') continue;
+    const parsed = parseResourceSelector(text);
+    if (parsed.status === 'invalid') continue;
+    if (parsed.status === 'not_selector') {
+      add(
+        records.find(
+          (r) =>
+            r.path.startsWith('resources/') &&
+            r.value['integration'] === pipeline.source &&
+            (r.value['name'] === text || r.path === `${prefix}${text}.yml`)
+        )
+      );
+      continue;
+    }
+    const { selector } = parsed;
+    for (const r of records) {
+      if (!r.path.startsWith(prefix) || r.value['integration'] !== pipeline.source) continue;
+      const folder = r.path.slice(prefix.length).split('/').slice(0, -1).join('/');
+      if (
+        selector.kind === 'all' ||
+        folder === selector.folder ||
+        (selector.recursive && folder.startsWith(`${selector.folder}/`))
+      ) {
+        add(r);
+      }
+    }
+  }
+  return [...found.values()];
+}
+
 export async function projectWorkspace(
   root: string,
   dataDirectory?: string
@@ -133,24 +186,10 @@ export async function projectWorkspace(
     const pipelines = config.value['pipelines'];
     if (!pipelines || typeof pipelines !== 'object') continue;
     for (const pipeline of Object.values(pipelines)) {
-      if (
-        !pipeline ||
-        !Array.isArray(pipeline.resources) ||
-        typeof pipeline.destination !== 'string'
-      ) {
-        continue;
-      }
+      if (!pipeline || typeof pipeline.destination !== 'string') continue;
       const schema = destinations?.[pipeline.destination]?.schema;
       if (!schema) continue;
-      for (const selected of pipeline.resources) {
-        const name = typeof selected === 'string' ? selected : selected?.resource;
-        const resource = records.find(
-          (r) =>
-            r.path.startsWith('resources/') &&
-            r.value['name'] === name &&
-            r.value['integration'] === pipeline.source
-        );
-        if (!resource || typeof name !== 'string') continue;
+      for (const { name, resource } of selectedResources(pipeline, records)) {
         const table = `${schema}.${pipeline.table_prefix ?? ''}${name}`;
         for (const source of records.filter(
           (r) =>
