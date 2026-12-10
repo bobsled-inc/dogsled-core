@@ -22,7 +22,11 @@ import {
   type ResolveProjectPipelinesOptions,
 } from '../config/project-resolver.js';
 import { BUILT_IN_VALIDATION_CATALOG } from '../../validation.js';
-import { isModelsPipelineConfig, pipelineTriggerFor } from '../config/schema.js';
+import {
+  isExtractPipelineConfig,
+  isModelsPipelineConfig,
+  pipelineTriggerFor,
+} from '../config/schema.js';
 import type { DogsledConfig } from '../config/schema.js';
 import { forEachDependencyFromRaw, forEachParentFromRaw } from '../config/resolve-resource.js';
 import { openProjectForLookup, type DogsledProject } from '../config/project-files.js';
@@ -560,6 +564,25 @@ export async function generateProjectManifest(
   );
 }
 
+/**
+ * A caller that leaves out the extract pipelines (a host that compiles only the models)
+ * emits a manifest without them, so `start_after` cannot name them. Drop an upstream that
+ * is an extract pipeline of the project and is not in this manifest. A name that is no
+ * pipeline stays, so the manifest fails validation instead of hiding the mistake.
+ */
+function withEmittedUpstreams(
+  input: ModelPipelineTemplateInput,
+  config: DogsledConfig,
+  emittedExtracts: ReadonlySet<string>
+): ModelPipelineTemplateInput {
+  if (input.startAfter === undefined) return input;
+  const startAfter = input.startAfter.filter((name) => {
+    const entry = Object.hasOwn(config.pipelines, name) ? config.pipelines[name] : undefined;
+    return entry === undefined || !isExtractPipelineConfig(entry) || emittedExtracts.has(name);
+  });
+  return { ...input, startAfter };
+}
+
 export function generateManifest(
   project: GenerateManifestProjectInput,
   options: GenerateManifestOptions = {}
@@ -588,7 +611,10 @@ export function generateManifest(
   for (const input of extractInputs) {
     seenGraphIds.set(input.graphId, input.pipelineName);
   }
-  const modelInputs = buildModelPipelineInputs(modelPipelines, seenGraphIds);
+  const emittedExtracts = new Set(extractInputs.map((input) => input.pipelineName));
+  const modelInputs = buildModelPipelineInputs(modelPipelines, seenGraphIds).map((input) =>
+    withEmittedUpstreams(input, project.config, emittedExtracts)
+  );
   const entityGraphInputs = buildEntityGraphPipelineInputs(entityGraphPipelines, seenGraphIds);
   const reverseEtlInputs = buildReverseEtlPipelineInputs(reverseEtlSyncs, seenGraphIds);
 

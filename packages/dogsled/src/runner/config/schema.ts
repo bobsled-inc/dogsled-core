@@ -726,7 +726,7 @@ export const MAX_PACK_SIZE = 100;
 const StartAfterSchema = z.union([
   z.literal('*'),
   z
-    .array(z.string().trim().min(1, 'start_after: pipeline names must be non-empty'))
+    .array(z.string().min(1, 'start_after: pipeline names must be non-empty'))
     .min(1, 'start_after: must be a non-empty list of pipeline names or the wildcard "*"'),
 ]);
 
