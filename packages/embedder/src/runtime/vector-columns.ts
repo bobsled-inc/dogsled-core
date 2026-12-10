@@ -34,6 +34,11 @@ export interface VectorColumnState {
  */
 export interface VectorColumns {
   column(stream: string, outputName: string): VectorColumnState | undefined;
+  /**
+   * The batch size for the models the run uses now. A full refresh connects the models of the
+   * columns it rebuilds only once their SCHEMA arrives, so it can differ from the first size.
+   */
+  batchSize?(): number;
   /** The working column of a moving column, when the run adds it. */
   next(stream: string, outputName: string): VectorColumnState | undefined;
   /**

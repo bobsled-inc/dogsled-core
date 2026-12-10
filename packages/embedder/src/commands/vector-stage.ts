@@ -25,7 +25,7 @@ import {
 } from '@bobsled-inc/protocol';
 
 import type { HostEmbedConfig } from '../config.js';
-import type { HostTextRules } from '../runtime/embedding-text.js';
+import { truncateToCharacters, type HostTextRules } from '../runtime/embedding-text.js';
 import { outputColumnName } from '../output-column.js';
 import type { VectorColumns, VectorColumnState } from '../runtime/vector-columns.js';
 import type { EmbedStage } from './host-stage.js';
@@ -190,6 +190,8 @@ export async function prepareVectorStage(
   const entries = planEntries(config, plan);
   const endpoint = requireHostEmbeddingEnv(env);
   const connections = new Map<string, HostEmbeddingConnection | undefined>();
+  /** Models the host refused while rows were embedded: a later column must not trust them. */
+  const refusedModels = new Set<string>();
   const connect = async (model: string): Promise<HostEmbeddingConnection | undefined> => {
     if (connections.has(model)) return connections.get(model);
     let connection: HostEmbeddingConnection | undefined;
@@ -212,7 +214,7 @@ export async function prepareVectorStage(
     let hostText: HostTextRules = {};
     if (labelStateEmbeds(entry.label)) {
       const connection = await connect(entry.model);
-      if (!connection) nullReason = 'model_unavailable';
+      if (!connection || refusedModels.has(entry.model)) nullReason = 'model_unavailable';
       else if (connection.model.dimensions !== entry.dimensions) nullReason = 'dimensions_mismatch';
       else {
         provider = connection.model.provider;
@@ -289,18 +291,25 @@ export async function prepareVectorStage(
   const provedModels = new Set<string>();
 
   // Only the models of columns that take vectors set the batch size. Each column cuts its own
-  // texts to its own model's limit.
-  const usableConnections = [
-    ...new Set(
-      [...states.values(), ...[...alternatives.values()].flatMap((byMode) => Object.values(byMode))]
-        .filter((state) => state.usable)
-        .map((state) => connections.get(state.model))
-    ),
-  ].filter((connection): connection is HostEmbeddingConnection => connection !== undefined);
+  // texts to its own model's limit. The size follows the models the run uses now, because a full
+  // refresh connects the models of the columns it rebuilds only when their SCHEMA arrives.
   const textsPerRecord = Math.max(...Object.values(config.streams).map((fields) => fields.length));
-  const textsInFlight = Math.max(0, ...usableConnections.map((c) => c.textsInFlight));
+  const currentBatchSize = (): number => {
+    const usable = [
+      ...new Set(
+        [
+          ...states.values(),
+          ...[...alternatives.values()].flatMap((byMode) => Object.values(byMode)),
+        ]
+          .filter((state) => state.usable)
+          .map((state) => connections.get(state.model))
+      ),
+    ].filter((connection): connection is HostEmbeddingConnection => connection !== undefined);
+    return Math.max(0, ...usable.map((c) => c.textsInFlight), textsPerRecord);
+  };
 
   const vectorColumns: VectorColumns = {
+    batchSize: currentBatchSize,
     column: (stream, outputName) => {
       const state = states.get(key(stream, outputName));
       return state?.dropped ? undefined : state;
@@ -392,7 +401,9 @@ export async function prepareVectorStage(
         if (!provedModels.has(alternative.model)) {
           const connection = connections.get(alternative.model);
           try {
-            const result = await connection!.embed([PROBE_TEXT]);
+            const result = await connection!.embed([
+              truncateToCharacters(PROBE_TEXT, alternative.hostText.maxCharacters ?? Infinity),
+            ]);
             const vector = result.vectors[0];
             if (!vector || vector.length !== alternative.dimensions) {
               throw new Error('the host returned no vector of the instructed length');
@@ -455,6 +466,8 @@ export async function prepareVectorStage(
           }
         } catch (error) {
           if (!isModelRefusal(error)) throw error;
+          refusedModels.add(model);
+          provedModels.delete(model);
           // Every request sent counts, the refused one included.
           apiCalls += error instanceof HostEmbeddingError ? (error.requests ?? 1) : 1;
           // The model changed or went away during the run: its rows keep null vectors, also in
@@ -523,7 +536,7 @@ export async function prepareVectorStage(
     provider: first?.provider ?? 'host',
     model: first?.model ?? 'host',
     dimensions: first?.dimensions ?? 1,
-    batchSize: Math.max(textsInFlight, textsPerRecord),
+    batchSize: currentBatchSize(),
     hostText: {},
     embedFn: async () => {
       throw new Error('A run with vector column instructions embeds through its columns.');

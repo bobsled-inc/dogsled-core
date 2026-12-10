@@ -987,7 +987,8 @@ function runningStages(exits: Partial<Record<'extract' | 'embed' | 'load', numbe
 describe('a run whose embed stage stops it', () => {
   const start = (
     exits: Parameters<typeof runningStages>[0],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    spawn = runningStages(exits)
   ): Promise<Awaited<ReturnType<typeof runProjectPipeline>>> =>
     runProjectPipeline(
       {
@@ -998,7 +999,7 @@ describe('a run whose embed stage stops it', () => {
         vectorColumns: LABELS,
         ...(signal ? { signal } : {}),
       },
-      { spawn: runningStages(exits) }
+      { spawn }
     );
 
   it("returns the embed stage's exit code, not the code of the extractor that it stopped", async () => {
@@ -1014,8 +1015,12 @@ describe('a run whose embed stage stops it', () => {
 
   it('returns what it always did when the run is cancelled', async () => {
     const controller = new AbortController();
-    const promise = start({}, controller.signal);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    const spawn = runningStages({});
+    const promise = start({}, controller.signal, spawn);
+    // Cancel only once the load stage has started.
+    await vi.waitFor(() =>
+      expect(spawn.mock.calls.map(([command]) => command.replace('-cli', ''))).toContain('load')
+    );
     controller.abort();
     const result = await promise.catch((error: unknown) => error);
     expect(result).not.toMatchObject({ exitCode: 1 });

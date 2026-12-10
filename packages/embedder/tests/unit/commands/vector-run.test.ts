@@ -1342,6 +1342,53 @@ describe('a full refresh rebuilds a vector column in the embed stage', () => {
     });
   });
 
+  it('sends as many texts per request when it rebuilds an unlabelled column as in a normal load', async () => {
+    const many = Array.from({ length: 7 }, (_, index) => record(index + 1, `text ${index}`));
+    const sent = (host: ReturnType<typeof fakeHost>) =>
+      host.requests.filter(
+        (request) => request.inputs.length > 0 && request.inputs[0]!.text !== PROBE
+      ).length;
+    const normal = await run(
+      [schema, ...many],
+      planOf(entry('body_embedding', { model: 'acme/embed-2', dimensions: 3, label: 'matched' })),
+      { host: fakeHost(() => true, { maxInputs: 100 }) }
+    );
+    const rebuilt = await run([full, ...many], rebuildPlan(), {
+      host: fakeHost(() => true, { maxInputs: 100 }),
+    });
+    expect(normal.error).toBeUndefined();
+    expect(rebuilt.error).toBeUndefined();
+    expect(sent(normal.host)).toBe(1);
+    expect(sent(rebuilt.host)).toBe(1);
+  });
+
+  it('stops before the second table when the host refused the model while the first loaded', async () => {
+    // The handshake and the test text pass; the first rows are refused.
+    const host = fakeHost((_model, call) => call <= 2, { maxInputs: 100 });
+    const second = (message: Record<string, unknown>) => ({
+      ...message,
+      stream: 'docs2',
+    });
+    const base = rebuildPlan().columns[0]!;
+    const plan = planOf(base, { ...base, stream: 'docs2', table: 'docs2' });
+    const { error, output } = await run(
+      [full, record(1, 'hello'), second(full), second(record(2, 'hello'))],
+      plan,
+      { host, config: { streams: { docs: [{ field: 'body' }], docs2: [{ field: 'body' }] } } }
+    );
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(String(error)).toContain('nothing in table "docs2" changed');
+    expect(output.filter((m) => m['type'] === 'SCHEMA').map((m) => m['stream'])).toEqual(['docs']);
+  });
+
+  it('cuts the test text to the host character limit', async () => {
+    const host = fakeHost(() => true, { maxInputs: 1, maxInputCharacters: 8 });
+    const { error } = await run([full, record(1, 'hello')], rebuildPlan(), { host });
+    expect(error).toBeUndefined();
+    const probes = host.requests.filter((request) => request.inputs[0]?.text.startsWith('Dogsled'));
+    expect(probes.map((request) => request.inputs[0]!.text)).toEqual([PROBE.slice(0, 8)]);
+  });
+
   it('proves a model once for several columns, and counts none of it', async () => {
     const plan = planOf(
       ...rebuildPlan().columns,

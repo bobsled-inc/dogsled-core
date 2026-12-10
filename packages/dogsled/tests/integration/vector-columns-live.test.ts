@@ -8,7 +8,8 @@
  * - Snowflake (key pair): DOGSLED_VECTOR_E2E_SNOWFLAKE_ACCOUNT, _USER, _ROLE, _WAREHOUSE,
  *   _DATABASE, _SCHEMA and _PRIVATE_KEY_PATH
  * - BigQuery (application default credentials): DOGSLED_VECTOR_E2E_BIGQUERY_PROJECT, _DATASET
- *   and _LOCATION
+ *   and _LOCATION. Without application default credentials, set _ACCESS_TOKEN to an OAuth
+ *   access token; the pipeline and the test's own queries then use it.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -206,7 +207,16 @@ function bigquery(): Warehouse | undefined {
       project: get('PROJECT'),
       dataset,
       location: get('LOCATION'),
+      ...(get('ACCESS_TOKEN')
+        ? {
+            credentials_access_token: '$DOGSLED_VECTOR_E2E_BIGQUERY_ACCESS_TOKEN',
+            auth_env_vars: ['DOGSLED_VECTOR_E2E_BIGQUERY_ACCESS_TOKEN'],
+          }
+        : {}),
     },
+    ...(get('ACCESS_TOKEN')
+      ? { envNames: { DOGSLED_VECTOR_E2E_BIGQUERY_ACCESS_TOKEN: get('ACCESS_TOKEN')! } }
+      : {}),
     ref: (table) => {
       created.push(table);
       return `\`${get('PROJECT')}\`.\`${dataset}\`.\`${table}\``;
@@ -225,7 +235,21 @@ function bigquery(): Warehouse | undefined {
           query(options: { query: string; location?: string }): Promise<[unknown[]]>;
         };
       };
-      const client = new BigQuery({ projectId: get('PROJECT'), location: get('LOCATION') });
+      let authClient: unknown;
+      if (get('ACCESS_TOKEN')) {
+        const { OAuth2Client } = loaderRequire('google-auth-library') as {
+          OAuth2Client: new () => { setCredentials(credentials: { access_token: string }): void };
+        };
+        authClient = new OAuth2Client();
+        (authClient as InstanceType<typeof OAuth2Client>).setCredentials({
+          access_token: get('ACCESS_TOKEN')!,
+        });
+      }
+      const client = new BigQuery({
+        projectId: get('PROJECT'),
+        location: get('LOCATION'),
+        ...(authClient ? { authClient } : {}),
+      });
       const query: Query = async (sql) =>
         (await client.query({ query: sql, location: get('LOCATION') }))[0] as Array<
           Record<string, unknown>
@@ -448,6 +472,8 @@ ${model ? `      model: ${model}\n` : ''}      streams:
         `${prefix}_rebuilt_`,
         `${prefix}_mixed_`,
         `${prefix}_kept_`,
+        `${prefix}_many_`,
+        `${prefix}_manyn_`,
       ]) {
         for (const suffix of ['chunks', 'documents', 'parse_errors', 'acl']) {
           await db
@@ -690,6 +716,52 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       } finally {
         writeResource('full_refresh');
         fs.rmSync(path.join(projectRoot, 'data', 'docs', 'returns.md'), { force: true });
+      }
+    }, 600_000);
+
+    it('a full refresh that rebuilds an unlabelled column of a few hundred rows batches its texts', async () => {
+      const many = `${prefix}_many_`;
+      const manyTable = `${many}docs__chunks`;
+      fs.mkdirSync(path.join(projectRoot, 'data', 'many'), { recursive: true });
+      // One file with many sections, so the extractor sends them in one batch.
+      const sections = Array.from(
+        { length: 300 },
+        (_, index) =>
+          `## Rule ${index}\n\nKennel rule number ${index} applies on weekdays. ${'Staff check the gate twice. '.repeat(100)}\n`
+      );
+      fs.writeFileSync(
+        path.join(projectRoot, 'data', 'many', 'rules.md'),
+        `# Rules\n\n${sections.join('\n')}`
+      );
+      writeResource('full_refresh', 'many/*.md');
+      try {
+        await run(many);
+        expect(await labelOf(manyTable)).toBeNull();
+        const before = await counts(manyTable);
+        expect(before.texts).toBeGreaterThanOrEqual(200);
+
+        const result = await run(many, instruct(manyTable));
+        expect(result.vectorColumns![0]).toMatchObject({
+          label: 'written',
+          rebuilt: 'label_missing',
+        });
+        expect(await labelOf(manyTable)).toBe(LABEL_1);
+        const after = await counts(manyTable);
+        expect(after.embedded).toBe(after.texts);
+        expect(after.texts).toBe(before.texts);
+        const rebuildRequests = host.requests.filter((request) => request.inputs > 0).length;
+        // The same rows into a new column are the reference. The rebuild sends one more
+        // request, for the test text.
+        const fresh = `${prefix}_manyn_`;
+        await run(fresh, instruct(`${fresh}docs__chunks`));
+        const normalRequests = host.requests.filter((request) => request.inputs > 0).length;
+        expect({ rebuildRequests, normalRequests }).toEqual({
+          rebuildRequests: normalRequests + 1,
+          normalRequests,
+        });
+      } finally {
+        writeResource('full_refresh');
+        fs.rmSync(path.join(projectRoot, 'data', 'many'), { recursive: true, force: true });
       }
     }, 600_000);
 

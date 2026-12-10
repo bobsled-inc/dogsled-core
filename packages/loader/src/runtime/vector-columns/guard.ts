@@ -58,10 +58,24 @@ export class VectorColumnGuardError extends CommandError {}
  */
 export function guardFailure(error: unknown, stream: string, destination: string): unknown {
   if (!(error instanceof VectorColumnGuardError)) return error;
-  return new CommandError(
+  const failure = new CommandError(
     `Failed to load stream "${stream}" to ${destination}: ${error.message}`,
     error.exitCode
   );
+  // The warehouse's full error stays with the failure, for the logs.
+  if (error.cause !== undefined) failure.cause = error.cause;
+  return failure;
+}
+
+const REASON_LIMIT = 300;
+
+/** The first line of a warehouse error, cut to a length that fits a message. */
+function shortReason(cause: unknown): string {
+  const text = cause instanceof Error ? cause.message : String(cause);
+  const line = (text.split(/\r?\n/).find((part) => part.trim() !== '') ?? '')
+    .trim()
+    .replace(/[.\s]+$/, '');
+  return line.length > REASON_LIMIT ? `${line.slice(0, REASON_LIMIT - 3)}...` : line;
 }
 
 /** The rows of the stream's earlier SCHEMAs can already be loaded when the load stops. */
@@ -565,7 +579,7 @@ export class VectorColumnGuard {
             );
           }
           if (error instanceof VectorColumnReAddError) {
-            const reason = error.cause instanceof Error ? error.cause.message : String(error.cause);
+            const reason = shortReason(error.cause);
             const failure = new VectorColumnGuardError(
               `Vector column "${entry.column}" of table "${table}" was dropped, and adding it ` +
                 `again as ${error.sqlType} failed: ${reason}. The table is without the column and ` +

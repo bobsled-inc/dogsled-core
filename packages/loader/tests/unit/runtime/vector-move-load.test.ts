@@ -13,6 +13,7 @@ import {
 
 import {
   VectorColumnGuard,
+  guardFailure,
   type VectorStreamShape,
 } from '../../../src/runtime/vector-columns/guard.js';
 import {
@@ -823,6 +824,26 @@ describe('the statements of a move change', () => {
       expect((failure as Error).cause).toMatchObject({ message: 'quota' });
     }
   );
+
+  it('gives the first line of the warehouse error, at most 300 characters, and passes the whole error on', async () => {
+    const w = warehouse({ [COL]: { comment: 'kennel notes' } }, 'bigquery');
+    const long = `${'x'.repeat(400)}\nsecond line with detail`;
+    const cause = new Error(long);
+    w.raw.replaceColumn.mockRejectedValueOnce(
+      new VectorColumnReAddError(COL, 'ARRAY<FLOAT64>', { cause })
+    );
+    const plan = planFor(w, { move: undefined });
+    const guard = new VectorColumnGuard(plan, w.store);
+    guard.checkSchema('docs', [vector(COL, A)], refreshed);
+    const failure = await guard.applyMoves('analytics', 'docs').catch((error: unknown) => error);
+    const message = (failure as Error).message;
+    expect(message).toContain(`${'x'.repeat(297)}...`);
+    expect(message).not.toContain('x'.repeat(298));
+    expect(message).not.toContain('second line');
+    const reported = guardFailure(failure, 'docs', 'bigquery') as Error;
+    expect(reported.message).toContain('Failed to load stream "docs" to bigquery');
+    expect(reported.cause).toBe(cause);
+  });
 
   it('keeps the warehouse error as the cause when the add after a drop fails', async () => {
     const calls: string[] = [];
