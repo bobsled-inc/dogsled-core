@@ -922,6 +922,25 @@ describe('PostgresDestination', () => {
       'WHERE (EXCLUDED."_time_extracted" >= T."_time_extracted" OR T."_time_extracted" IS NULL)'
     );
     expect(mergeSql?.slice(mergeSql.indexOf('ON CONFLICT'))).not.toMatch(/\bS\./);
+    // Only rows with a complete key are deduplicated; each row with a NULL key is inserted.
+    expect(mergeSql).toContain('WHERE S._rn = 1 OR S."id" IS NULL ON CONFLICT');
+  });
+
+  it('loadAndFinalize("merge") treats a NULL in any key column as a row of its own', async () => {
+    const client = createMockClient();
+    client.query.mockResolvedValue(createMockQueryResult({ rowCount: 1 }));
+    const { dest } = await createDest(createMockPool(client));
+    mockFileContent([{ id: 1, title: 'Bug', _time_extracted: '2026-01-01T00:00:00Z' }]);
+    await dest.loadAndFinalize('public', 'issues', '/tmp/data.jsonl', issueColumns, 'merge', [
+      'id',
+      'title',
+    ]);
+    const mergeSql = client.query.mock.calls
+      .map((c) => (typeof c[0] === 'string' ? c[0] : ''))
+      .find((q) => q.includes('ON CONFLICT'));
+    expect(mergeSql).toContain(
+      'WHERE S._rn = 1 OR S."id" IS NULL OR S."title" IS NULL ON CONFLICT'
+    );
   });
 
   // ── Type mapping ──

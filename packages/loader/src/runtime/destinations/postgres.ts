@@ -885,7 +885,11 @@ export class PostgresDestination implements DatabaseDestination, StagingDestinat
       const timeGuard = `(EXCLUDED.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} >= T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} OR T.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} IS NULL)`;
 
       const selectCols = columns.map((c) => `S.${quoteIdentifier(c.name)}`).join(', ');
-      const dedupSubquery = `(SELECT ${dataColList}, ROW_NUMBER() OVER (PARTITION BY ${keyColList} ORDER BY ${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} DESC NULLS LAST) AS _rn FROM ${quotedStaging}) S WHERE S._rn = 1`;
+      // Rows with a complete key keep the latest of each key, so ON CONFLICT never sees one key
+      // twice. A row with a NULL in any key column matches nothing (NULL is never equal to NULL,
+      // and a unique index treats NULLs as distinct), so every such row is inserted.
+      const nullKey = keyColumns.map((k) => `S.${quoteIdentifier(k)} IS NULL`).join(' OR ');
+      const dedupSubquery = `(SELECT ${dataColList}, ROW_NUMBER() OVER (PARTITION BY ${keyColList} ORDER BY ${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)} DESC NULLS LAST) AS _rn FROM ${quotedStaging}) S WHERE S._rn = 1 OR ${nullKey}`;
       const mergeSql = `INSERT INTO ${qualifiedTable} AS T (${allCols}) SELECT ${selectCols}, S.${quoteIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED)}, NOW() FROM ${dedupSubquery} ON CONFLICT (${keyColList}) DO UPDATE SET ${updateSet} WHERE ${timeGuard}`;
 
       await this.assertOwnedTable(safeSchema, safeTable, client);

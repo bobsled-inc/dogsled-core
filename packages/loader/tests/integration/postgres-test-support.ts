@@ -40,7 +40,7 @@ export const line = (message: Record<string, unknown>) =>
 export const at = (minute: number) => `2026-12-01T00:${String(minute).padStart(2, '0')}:00.000Z`;
 
 export interface Row {
-  id: number;
+  id: number | null;
   body?: string;
   vector?: number[] | null;
   at?: string;

@@ -58,6 +58,27 @@ describe.skipIf(!adminUrl)(
       );
     }, 60_000);
 
+    it('inserts every row with a NULL key, and still keeps the newest row of each complete key', async () => {
+      const table = 'null_keys';
+      const bodies = async () =>
+        (
+          await db.admin.query(`SELECT id, body FROM "${db.schema}"."${table}" ORDER BY body`)
+        ).rows.map((row) => `${row['id'] === null ? 'null' : row['id']}:${row['body']}`);
+      await merge(table, [
+        { id: null, body: 'a', at: at(1) },
+        { id: null, body: 'b', at: at(2) },
+        { id: 1, body: 'one early', at: at(1) },
+        { id: 1, body: 'one late', at: at(3) },
+      ]);
+      expect(await bodies()).toEqual(['null:a', 'null:b', '1:one late']);
+      // A NULL key never matches the row of an earlier batch, so it lands again.
+      await merge(table, [
+        { id: null, body: 'a', at: at(5) },
+        { id: 1, body: 'one newer', at: at(6) },
+      ]);
+      expect(await bodies()).toEqual(['null:a', 'null:a', 'null:b', '1:one newer']);
+    }, 60_000);
+
     it('lets two runs create the same missing schema at the same moment', async () => {
       const rounds = 10;
       for (let round = 0; round < rounds; round += 1) {
