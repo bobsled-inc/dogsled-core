@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { createValidationCatalog } from '../../../../src/validation.js';
 import { validateProjectPipelines } from '../../../../src/runner/config/project-resolver.js';
 
 const tempDirs: string[] = [];
@@ -166,8 +167,29 @@ output:
         .replace('streams: { handbook:', 'streams: { issues: [{ field: body }], handbook:')
     );
 
+    // The catalog knows the source and its `issues` resource, as it does a bundled one.
+    const validationCatalog = createValidationCatalog([
+      {
+        name: 'files',
+        auth_setup: [],
+        transports: ['rest'],
+        default_transport: 'rest',
+        resources: [
+          {
+            name: 'issues',
+            entity: 'issues',
+            input_names: [],
+            output_fields: ['body'],
+            embedding_candidates: ['body'],
+            incremental: false,
+          },
+        ],
+      },
+    ]);
+
     const result = await validateProjectPipelines({
       projectRoot: root,
+      validationCatalog,
       resourceSelection: { pipeline: 'documents', resources: ['docs/issues'] },
     });
 
