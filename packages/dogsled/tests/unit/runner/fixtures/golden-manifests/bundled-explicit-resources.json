@@ -1,6 +1,6 @@
 {
   "kind": "dogsled.pipeline.dag",
-  "version": 7,
+  "version": 8,
   "dogsled_cli_version": "golden-version",
   "command_contract": {
     "default_command": "dogsled",

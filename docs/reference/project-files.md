@@ -128,6 +128,7 @@ Extract pipelines take the following fields:
 | `enabled`                          | `true` (default) or `false`.                                                                                                                                               |
 | `load_strategy`, `schema_behavior` | Values that override the destination's.                                                                                                                                    |
 | `table_prefix`                     | The prefix of each table name. The default is the pipeline name followed by `__`. With several destinations, a destination's `table_prefix` takes precedence.              |
+| `pack_size`                        | The number of resources a runner groups into one task, 1 to 100. Leave it out and the runner chooses. The compiled manifest records it.                                    |
 | `buffer_size`                      | Records that the loader buffers before it writes a load file.                                                                                                              |
 | `embed`                            | `provider`, `streams` (the fields to embed, by resource name), and the provider's own fields.                                                                              |
 | `via`                              | The `id` of the transport to use.                                                                                                                                          |
@@ -140,8 +141,15 @@ The per-resource overrides are `load_strategy`, `schema_behavior`, `table`,
 `input_matrix`, `via`, and `for_each_parent`. For more information about `embed`, see
 [Embed in a project pipeline](../guides/embeddings-and-ai.md#embed-in-a-project-pipeline).
 
-`type: models` pipelines take `connection`, `schedule`, `models` (a list or `'*'`), and
-optionally `description`, `enabled`, and `warehouse`.
+`type: models` pipelines take `connection`, `models` (a list or `'*'`), exactly one of
+`schedule` and `start_after`, and optionally `description`, `enabled`, and `warehouse`.
+`start_after` lists the pipelines whose completed runs start this one, or is `'*'` for every
+enabled extract pipeline that has a schedule. A pipeline with `start_after` has no cadence
+of its own: it compiles as a `manual` pipeline, so Dogsled creates no cron for it, and the
+manifest lists the pipelines it follows in `start_after`, sorted. A pipeline can follow
+extract pipelines and other `type: models` pipelines, but not itself or a cycle of models
+pipelines. The orchestrator that runs the manifest decides what a finished run does with
+the list; Dogsled Core only records it.
 
 `type: entity-graph` pipelines take `connection`, `schedule`, `entities` (a list or
 `'*'`), and optionally `phases`, `chunk_sources`, `description`, and `enabled`. `phases`

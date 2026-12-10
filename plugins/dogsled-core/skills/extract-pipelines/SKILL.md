@@ -103,6 +103,7 @@ Rules:
 - Secrets are environment references such as `$PG_PASSWORD`, never literal credentials.
 - Pipeline `inputs` apply to extraction; per-resource `inputs` override or extend them for that resource.
 - `table_prefix` changes destination table naming. `enabled: false` disables scheduled execution.
+- `pack_size` (1 to 100) is the number of resources a runner groups into one task. Leave it out and the runner chooses. Use it on a pipeline that selects a large folder.
 - `buffer_size` bounds loader file chunks for wide/large records. `runner` accepts only `managed` (the default): resource groups become subprocess nodes in the portable task DAG; `for_each` parents and children remain co-located. Other runner spellings are rejected.
 
 ### Select a folder of resources
@@ -135,6 +136,7 @@ pipelines:
 - A selector that matches nothing is the error `resource_selector_empty`. Two enabled pipelines of one source that select the same resource is the error `resource_selected_twice`. A selector that picks a resource another pipeline lists by name is a warning.
 - A task that runs with `--resource <names>` runs exactly those names. It does not expand selectors, so a task that holds only its own resource files still runs. Each name must be a resource the pipeline selects or lists, whether the task names its declared name, its path or its entity name; any other name is `resource_not_selected`, so `resources:` stays the complete allowlist.
 - Pipeline configuration is still never inferred from a folder. A folder gets a pipeline only because the Blueprint names one and selects the folder.
+- A `type: models` pipeline can run after folder pipelines with `start_after: '*'` (or a list of pipeline names) in place of `schedule`. It compiles as a manual pipeline that records the pipelines it follows. `dogsled-add-pipeline` covers that field.
 
 ### Static input matrices
 

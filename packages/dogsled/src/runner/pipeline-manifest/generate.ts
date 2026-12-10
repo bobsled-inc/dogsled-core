@@ -22,9 +22,15 @@ import {
   type ResolveProjectPipelinesOptions,
 } from '../config/project-resolver.js';
 import { BUILT_IN_VALIDATION_CATALOG } from '../../validation.js';
-import { isModelsPipelineConfig, pipelineTriggerFor } from '../config/schema.js';
+import {
+  isExtractPipelineConfig,
+  isModelsPipelineConfig,
+  pipelineTriggerFor,
+} from '../config/schema.js';
 import type { DogsledConfig } from '../config/schema.js';
 import { forEachDependencyFromRaw, forEachParentFromRaw } from '../config/resolve-resource.js';
+import { openProjectForLookup, type DogsledProject } from '../config/project-files.js';
+import { resourceFolderOf } from '../config/resolve-resource-selectors.js';
 import { parseToCron } from '../schedule/parser.js';
 import { listSyncSpecs, type LoadedSyncSpec } from '../../sync/spec.js';
 import {
@@ -128,7 +134,8 @@ function resolveResources(pipeline: ResolvedPipeline, _lib?: IntegrationsLib): s
 function collectResourceMetadata(
   pipeline: ResolvedPipeline,
   lib: IntegrationsLib | undefined,
-  config: DogsledConfig | undefined
+  config: DogsledConfig | undefined,
+  project: DogsledProject | undefined
 ): Record<string, PipelineResourceMetadata> | undefined {
   const metadata: Record<string, PipelineResourceMetadata> = Object.create(null);
   const resourceNames = new Set(pipeline.resources.map((r) => r.name));
@@ -210,6 +217,8 @@ function collectResourceMetadata(
           : {}),
       },
     };
+    const folder = project ? resourceFolderOf(project, pipeline.source, resource.name) : undefined;
+    if (folder !== undefined) metadata[resource.name]!.folder = folder;
     const bundledResource = specs.find(
       ({ resource: spec }) => spec.name === resource.name
     )?.resource;
@@ -271,7 +280,8 @@ function resolveModelSequence(
 export function buildPipelineInputs(
   pipelines: ResolvedPipeline[],
   lib?: IntegrationsLib,
-  config?: DogsledConfig
+  config?: DogsledConfig,
+  project?: DogsledProject
 ): PipelineTemplateInput[] {
   const seenGraphIds = new Map<string, string>();
 
@@ -289,7 +299,7 @@ export function buildPipelineInputs(
       ? resolveModelSequence(config, pipeline)
       : { modelSequence: [], runModels: false };
 
-    const resourceMetadata = collectResourceMetadata(pipeline, lib, config);
+    const resourceMetadata = collectResourceMetadata(pipeline, lib, config, project);
     return {
       cron: pipeline.cron,
       graphId,
@@ -303,6 +313,7 @@ export function buildPipelineInputs(
       description: pipeline.description,
       resources: resolveResources(pipeline, lib),
       ...(resourceMetadata ? { resourceMetadata } : {}),
+      ...(pipeline.packSize !== undefined ? { packSize: pipeline.packSize } : {}),
       runModels,
       schedule: pipeline.schedule,
       trigger: pipeline.trigger,
@@ -344,6 +355,9 @@ export function buildModelPipelineInputs(
         schedule: pipeline.schedule,
         cron: pipeline.cron,
         trigger: pipeline.trigger,
+        ...(pipeline.startAfter !== undefined && pipeline.startAfter.length > 0
+          ? { startAfter: pipeline.startAfter }
+          : {}),
         synthetic: pipeline.synthetic,
       };
     });
@@ -550,6 +564,25 @@ export async function generateProjectManifest(
   );
 }
 
+/**
+ * A caller that leaves out the extract pipelines (a host that compiles only the models)
+ * emits a manifest without them, so `start_after` cannot name them. Drop an upstream that
+ * is an extract pipeline of the project and is not in this manifest. A name that is no
+ * pipeline stays, so the manifest fails validation instead of hiding the mistake.
+ */
+function withEmittedUpstreams(
+  input: ModelPipelineTemplateInput,
+  config: DogsledConfig,
+  emittedExtracts: ReadonlySet<string>
+): ModelPipelineTemplateInput {
+  if (input.startAfter === undefined) return input;
+  const startAfter = input.startAfter.filter((name) => {
+    const entry = Object.hasOwn(config.pipelines, name) ? config.pipelines[name] : undefined;
+    return entry === undefined || !isExtractPipelineConfig(entry) || emittedExtracts.has(name);
+  });
+  return { ...input, startAfter };
+}
+
 export function generateManifest(
   project: GenerateManifestProjectInput,
   options: GenerateManifestOptions = {}
@@ -570,12 +603,18 @@ export function generateManifest(
       (pipeline) => pipeline.runner === 'managed' && pipeline.enabled !== false
     ),
     options.integrations,
-    project.config
+    project.config,
+    project.projectRoot !== undefined
+      ? openProjectForLookup(project.projectRoot, project.index)
+      : undefined
   );
   for (const input of extractInputs) {
     seenGraphIds.set(input.graphId, input.pipelineName);
   }
-  const modelInputs = buildModelPipelineInputs(modelPipelines, seenGraphIds);
+  const emittedExtracts = new Set(extractInputs.map((input) => input.pipelineName));
+  const modelInputs = buildModelPipelineInputs(modelPipelines, seenGraphIds).map((input) =>
+    withEmittedUpstreams(input, project.config, emittedExtracts)
+  );
   const entityGraphInputs = buildEntityGraphPipelineInputs(entityGraphPipelines, seenGraphIds);
   const reverseEtlInputs = buildReverseEtlPipelineInputs(reverseEtlSyncs, seenGraphIds);
 
