@@ -204,7 +204,7 @@ when the stream's SCHEMA arrives, before the first row:
 On Snowflake and BigQuery the drop and the add are two statements. A run that stops between
 them, or whose add fails, leaves the table without the column. With schema behavior `evolve`,
 the next run adds it. With `strict` or `freeze` it can't, so the run says so: the column was
-dropped and couldn't be added again. Add the column yourself with the type of the SCHEMA
+dropped and couldn't be added again, with the warehouse's reason. Add the column yourself with the type of the SCHEMA
 (`VECTOR(FLOAT, n)` on Snowflake, `ARRAY<FLOAT64>` on BigQuery), or run once with `evolve`, and
 then run the full refresh again.
 
@@ -230,7 +230,7 @@ embed stage writes the stream's schema:
   and the model, and says that nothing in the table changed. This also applies to a column
   whose label matches, because a full refresh would otherwise replace its rows with null
   vectors.
-- Before a rebuild, and before a [move](vector-column-moves.md) drops a column, the embed
+- Before a rebuild, and before a [move](vector-column-moves.md) drops any column, the working column or only a leftover next column included, the embed
   stage embeds one short fixed text with the model, once per model and run, through the
   normal client and its retries. With a host's `retryBudgetSeconds` this can take up to that
   long. If it fails, the run stops in the same way, and the message holds the client's error

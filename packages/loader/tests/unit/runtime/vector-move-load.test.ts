@@ -790,6 +790,19 @@ describe('the statements of a move change', () => {
     }
   );
 
+  it('names the leftover next column when a view depends on it and its drop fails', async () => {
+    const w = warehouse({ [COL]: { comment: label(A) }, [NEXT]: { comment: label(C) } });
+    w.raw.dropColumn.mockRejectedValueOnce(
+      Object.assign(new Error('cannot drop column'), { code: '2BP01' })
+    );
+    const guard = new VectorColumnGuard(planFor(w), w.store);
+    guard.checkSchema('docs', [vector(COL, A), vector(NEXT, B)], keyed);
+    await expect(guard.applyMoves('analytics', 'docs')).rejects.toMatchObject({
+      exitCode: 1,
+      message: expect.stringContaining(`Column "${NEXT}" of table "docs" can't be dropped`),
+    });
+  });
+
   it.each(['snowflake', 'bigquery'] as const)(
     'says what to do when %s dropped the column and could not add it again',
     async (dialect) => {
@@ -804,10 +817,10 @@ describe('the statements of a move change', () => {
       expect(failure).toMatchObject({
         exitCode: 1,
         message: expect.stringMatching(
-          /was dropped, and adding it again as ARRAY<FLOAT64> failed.*schema behavior `evolve`/s
+          /was dropped, and adding it again as ARRAY<FLOAT64> failed: quota\..*schema behavior `evolve`/s
         ),
       });
-      expect(String(failure)).not.toContain('quota');
+      expect((failure as Error).cause).toMatchObject({ message: 'quota' });
     }
   );
 

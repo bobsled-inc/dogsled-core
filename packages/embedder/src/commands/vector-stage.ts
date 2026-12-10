@@ -375,15 +375,17 @@ export async function prepareVectorStage(
         // The load drops a column that the table already has: a rebuild always does, a move
         // only when its plan says so. A new column has nothing to lose.
         const actions = entry.fullRefresh?.move?.actions ?? [];
-        if (entry.move && !actions.includes('drop_column')) {
-          // A move that drops no column keeps the target's column when it has its label, and the
-          // full refresh empties the table around it, so its model must work. Anything else
-          // here is a new column, which has nothing to lose.
-          const kept = alternative.entry.label === 'matched';
-          const refused = kept ? refusal(entry, alternative) : undefined;
+        if (entry.move && actions.length === 0) {
+          // The move drops nothing. It keeps the target's column when that has its label, and the
+          // full refresh empties the table around it, so the model must work. Anything else here
+          // is a new column, which has nothing to lose.
+          const refused =
+            alternative.entry.label === 'matched' ? refusal(entry, alternative) : undefined;
           if (refused) throw refused;
           continue;
         }
+        // Any dropped column, the working column included, holds vectors that the new ones must
+        // replace, so prove the model first.
         const stopped = refusal(entry, alternative);
         if (stopped) throw stopped;
         const stop = (why: string): CommandError => stopFullRefresh(entry, alternative, why);

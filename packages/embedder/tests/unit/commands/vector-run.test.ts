@@ -1277,6 +1277,71 @@ describe('a full refresh rebuilds a vector column in the embed stage', () => {
     expect(output).toEqual([]);
   });
 
+  describe('a move that only drops the next column', () => {
+    // The target's column is absent, the working column holds vectors, and the plan drops only
+    // the leftover next column. The load then replaces the working column's vectors.
+    const dropNextPlan = () => {
+      const base = rebuildPlan().columns[0]!;
+      const moveBase = {
+        currentModel: 'acme/embed-1',
+        currentDimensions: 2,
+        targetModel: 'acme/embed-2',
+        targetDimensions: 3,
+        nextColumn: 'body_embedding__next',
+        destinationStrategy: null,
+      };
+      const plan = planOf({
+        ...base,
+        model: 'acme/embed-1',
+        dimensions: 2,
+        label: 'written',
+        move: {
+          ...moveBase,
+          kind: 'fill',
+          phase: 'conflict',
+          reason: 'label_missing',
+          needsFullRefresh: true,
+          actions: ['drop_next'],
+        },
+        fullRefresh: {
+          ...base.fullRefresh!,
+          label: 'written',
+          move: {
+            ...moveBase,
+            kind: 'full_refresh',
+            phase: 'ready',
+            reason: null,
+            needsFullRefresh: false,
+            actions: ['drop_next'],
+          },
+        },
+      });
+      delete (plan.columns[0]!.fullRefresh as { rebuilt?: string }).rebuilt;
+      return plan;
+    };
+
+    it('stops when the host refuses the target, before the table changes', async () => {
+      const { error, output } = await run([full, record(1, 'hello')], dropNextPlan(), {
+        host: fakeHost((model) => model !== 'acme/embed-2'),
+      });
+      expect(error).toMatchObject({ exitCode: 1 });
+      expect(String(error)).toContain('nothing in table');
+      expect(output).toEqual([]);
+    });
+
+    it('stops when the test text fails, before the table changes', async () => {
+      const failing: ReturnType<typeof fakeHost> = fakeHost(
+        (_model, call) => failing.requests[call - 1]!.inputs.length === 0
+      );
+      const { error, output } = await run([full, record(1, 'hello')], dropNextPlan(), {
+        host: failing,
+      });
+      expect(error).toMatchObject({ exitCode: 1 });
+      expect(String(error)).toContain('a test text could not be embedded');
+      expect(output).toEqual([]);
+    });
+  });
+
   it('proves a model once for several columns, and counts none of it', async () => {
     const plan = planOf(
       ...rebuildPlan().columns,

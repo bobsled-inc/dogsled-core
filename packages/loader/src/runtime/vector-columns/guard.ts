@@ -523,6 +523,11 @@ export class VectorColumnGuard {
           ...(actions[index] === 'drop_empty_column' ? { emptyColumn: col!.name } : {}),
         };
         this.altered.add(table);
+        // The column this action changes, for the message when the warehouse refuses.
+        const failed =
+          actions[index] === 'drop_next' || actions[index] === 'finish_rename'
+            ? (next?.name ?? nextColumnName(entry.column))
+            : (col?.name ?? entry.column);
         try {
           switch (actions[index]) {
             case 'drop_next':
@@ -552,7 +557,7 @@ export class VectorColumnGuard {
           if (error instanceof VectorMoveConflictError) throw this.changed(entry);
           if (this.store.dialect === 'postgres' && dependsOnColumn(error)) {
             throw new VectorColumnGuardError(
-              `Vector column "${entry.column}" of table "${table}" can't be dropped because ` +
+              `Column "${failed}" of table "${table}" can't be dropped or renamed because ` +
                 'another object depends on it, such as a view, so this column is unchanged. ' +
                 'Other columns of this table may already have been replaced in this run. Drop ' +
                 'or change that object, then run the full refresh again.',
@@ -560,14 +565,17 @@ export class VectorColumnGuard {
             );
           }
           if (error instanceof VectorColumnReAddError) {
-            throw new VectorColumnGuardError(
+            const reason = error.cause instanceof Error ? error.cause.message : String(error.cause);
+            const failure = new VectorColumnGuardError(
               `Vector column "${entry.column}" of table "${table}" was dropped, and adding it ` +
-                `again as ${error.sqlType} failed, so the table is without the column and no ` +
-                'row was loaded into it. Add the column with that type yourself, or run once ' +
-                'with schema behavior `evolve`, which adds it, and then run the full refresh ' +
-                'again.',
+                `again as ${error.sqlType} failed: ${reason}. The table is without the column and ` +
+                'no row was loaded into it. Fix that, add the column with that type yourself, or ' +
+                'run once with schema behavior `evolve`, which adds it, and then run the full ' +
+                'refresh again.',
               1
             );
+            failure.cause = error.cause;
+            throw failure;
           }
           throw error;
         }
