@@ -43,19 +43,22 @@ type WorkspaceRecord = { path: string; value: Record<string, unknown> };
 /**
  * The resource files a pipeline's `resources:` list selects: each name or path, and each
  * folder selector (`*`, `<folder>/*`, `<folder>/**`) by the folder it covers below
- * `resources/<source>/`. Each is listed once, by the name its file declares.
+ * `resources/<source>/`. Each is listed once, by the name its file declares, with the
+ * `table` override an entry for that file sets, whatever its order beside a selector.
  */
 function selectedResources(
   pipeline: { source?: unknown; resources?: unknown },
   records: readonly WorkspaceRecord[]
-): { name: string; resource: WorkspaceRecord }[] {
+): { name: string; resource: WorkspaceRecord; table?: string }[] {
   const entries = pipeline.resources === '*' ? ['*'] : pipeline.resources;
   if (!Array.isArray(entries)) return [];
   const prefix = `resources/${pipeline.source}/`;
-  const found = new Map<string, { name: string; resource: WorkspaceRecord }>();
+  const found = new Map<string, { name: string; resource: WorkspaceRecord; table?: string }>();
+  const tables = new Map<string, string>();
   const add = (resource: WorkspaceRecord | undefined) => {
     const name = resource?.value['name'];
     if (resource && typeof name === 'string') found.set(resource.path, { name, resource });
+    return resource;
   };
   for (const selected of entries) {
     const text =
@@ -64,14 +67,18 @@ function selectedResources(
     const parsed = parseResourceSelector(text);
     if (parsed.status === 'invalid') continue;
     if (parsed.status === 'not_selector') {
-      add(
+      const resource = add(
         records.find(
           (r) =>
             r.path.startsWith('resources/') &&
             r.value['integration'] === pipeline.source &&
-            (r.value['name'] === text || r.path === `${prefix}${text}.yml`)
+            (r.value['name'] === text ||
+              r.path === `${prefix}${text}.yml` ||
+              r.path === `${prefix}${text}.yaml`)
         )
       );
+      const table = (selected as { table?: unknown }).table;
+      if (resource && typeof table === 'string') tables.set(resource.path, table);
       continue;
     }
     const { selector } = parsed;
@@ -87,7 +94,10 @@ function selectedResources(
       }
     }
   }
-  return [...found.values()];
+  return [...found.values()].map((entry) => {
+    const table = tables.get(entry.resource.path);
+    return table === undefined ? entry : { ...entry, table };
+  });
 }
 
 export async function projectWorkspace(
@@ -185,12 +195,14 @@ export async function projectWorkspace(
       Record<string, { schema?: string }> | undefined;
     const pipelines = config.value['pipelines'];
     if (!pipelines || typeof pipelines !== 'object') continue;
-    for (const pipeline of Object.values(pipelines)) {
+    for (const [pipelineName, pipeline] of Object.entries(pipelines)) {
       if (!pipeline || typeof pipeline.destination !== 'string') continue;
       const schema = destinations?.[pipeline.destination]?.schema;
       if (!schema) continue;
-      for (const { name, resource } of selectedResources(pipeline, records)) {
-        const table = `${schema}.${pipeline.table_prefix ?? ''}${name}`;
+      // The runner prefixes tables with `<pipeline>__` unless the pipeline sets a prefix, even an empty one.
+      const tablePrefix = pipeline.table_prefix ?? `${pipelineName}__`;
+      for (const { name, resource, table: override } of selectedResources(pipeline, records)) {
+        const table = `${schema}.${override ?? `${tablePrefix}${name}`}`;
         for (const source of records.filter(
           (r) =>
             r.path.startsWith('sources/') &&

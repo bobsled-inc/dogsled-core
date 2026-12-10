@@ -25,7 +25,7 @@ it('includes safe working files, descriptions and declared lineage without secre
       '.env': 'TOKEN=ENV_SECRET',
       'resources/api/shows.yml': 'type: resource\nname: shows\nintegration: api\n',
       'dogsled.yml':
-        'destinations: {warehouse: {schema: raw}}\npipelines: {tv: {source: api, destination: warehouse, resources: [shows]}}\n',
+        'destinations: {warehouse: {schema: raw}}\npipelines: {tv: {source: api, destination: warehouse, table_prefix: "", resources: [shows]}}\n',
       'integrations/api.yml': 'type: integration\nname: api\napi_key: literal-secret\n',
       'sources/shows.yml': 'type: source\nname: shows\nconnection: warehouse\ntable: raw.shows\n',
       'models/shows.yml':
@@ -69,29 +69,42 @@ it('links the resources a folder selector picks to the raw sources that load the
     const files = {
       'resources/api/orders/refunds.yml': resource('refunds'),
       'resources/api/orders/archive/old_refunds.yml': resource('old_refunds'),
+      'resources/api/orders/payouts.yaml': resource('payouts'),
       'resources/api/billing/plans.yml': resource('plans'),
-      'sources/refunds.yml': source('refunds'),
-      'sources/old_refunds.yml': source('old_refunds'),
+      // `orders` omits table_prefix, so its tables start with `orders__`; `deep` sets none.
+      'sources/orders__refunds.yml': source('orders__refunds'),
+      'sources/orders__old_refunds.yml': source('orders__old_refunds'),
+      'sources/refunds_v2.yml': source('refunds_v2'),
+      'sources/payouts.yml': source('payouts'),
       'sources/plans.yml': source('plans'),
-      'dogsled.yml':
-        'destinations: {warehouse: {schema: raw}}\npipelines:\n  orders: {source: api, destination: warehouse, resources: ["orders/*"]}\n  deep: {source: api, destination: warehouse, resources: ["orders/**"]}\n',
+      'dogsled.yml': [
+        'destinations: {warehouse: {schema: raw}}',
+        'pipelines:',
+        '  orders: {source: api, destination: warehouse, resources: ["orders/**"]}',
+        '  overridden:',
+        '    source: api',
+        '    destination: warehouse',
+        '    table_prefix: ""',
+        '    resources:',
+        '      - {resource: orders/refunds, table: refunds_v2}',
+        '      - "orders/*"',
+        '',
+      ].join('\n'),
     };
     for (const [name, content] of Object.entries(files)) await writeFile(join(root, name), content);
 
     const edges = (await projectWorkspace(root)).lineage.edges;
 
-    expect(edges).toContainEqual({
-      from: 'resources/api/orders/refunds.yml',
-      to: 'sources/refunds.yml',
+    const link = (from: string, to: string) => ({
+      from: `resources/api/${from}`,
+      to: `sources/${to}`,
     });
-    expect(edges).toContainEqual({
-      from: 'resources/api/orders/archive/old_refunds.yml',
-      to: 'sources/old_refunds.yml',
-    });
-    expect(edges).not.toContainEqual({
-      from: 'resources/api/billing/plans.yml',
-      to: 'sources/plans.yml',
-    });
+    expect(edges).toContainEqual(link('orders/refunds.yml', 'orders__refunds.yml'));
+    expect(edges).toContainEqual(link('orders/archive/old_refunds.yml', 'orders__old_refunds.yml'));
+    // A `.yaml` file is selected like a `.yml` one, and a `table` override wins over the prefix.
+    expect(edges).toContainEqual(link('orders/payouts.yaml', 'payouts.yml'));
+    expect(edges).toContainEqual(link('orders/refunds.yml', 'refunds_v2.yml'));
+    expect(edges).not.toContainEqual(link('billing/plans.yml', 'plans.yml'));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
