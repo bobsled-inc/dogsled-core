@@ -243,7 +243,11 @@ describe('a full refresh with a move rebuilds what the check refused before', ()
 });
 
 /** One table in a warehouse that the store reads and changes, with every statement recorded. */
-function warehouse(comment: Comment, dialect: VectorColumnDialect = 'postgres') {
+function warehouse(
+  comment: Comment,
+  dialect: VectorColumnDialect = 'postgres',
+  extensionSchema?: string
+) {
   const state = new Map<string, string | null>();
   if (comment !== 'absent') state.set(nameFor(dialect, COL), comment);
   const log: string[] = [];
@@ -258,6 +262,7 @@ function warehouse(comment: Comment, dialect: VectorColumnDialect = 'postgres') 
     dialect,
     readColumns: vi.fn(async () => new Map([['docs', snapshot()]])),
     readTable: vi.fn(async () => snapshot()),
+    vectorExtensionSchema: vi.fn(async () => extensionSchema),
     holdsVector: vi.fn(async () => true),
     dropColumn: vi.fn(
       async (_schema: string, _table: string, column: string, _expect: MoveExpectation) => {
@@ -420,6 +425,18 @@ describe.each(DIALECTS)('the load stage of a rebuild on %s', (dialect) => {
       expect(w.state.get(name)).toBe(label(NEW));
     }
   );
+
+  if (dialect === 'postgres') {
+    it('puts the column back with the schema of the extension, when it is not on the search path', async () => {
+      const w = warehouse(label(OLD), dialect, 'extensions');
+      await load(w, planFor(w), refreshed);
+      expect(w.log).toEqual([
+        `replace ${name} "extensions".vector(4)`,
+        'ensureTable',
+        `label ${name} ${NEW.model}`,
+      ]);
+    });
+  }
 
   it('hands the column as it read it to the drop, for PostgreSQL to check again', async () => {
     const w = warehouse('kennel notes', dialect);

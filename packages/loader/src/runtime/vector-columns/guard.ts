@@ -558,7 +558,7 @@ export class VectorColumnGuard {
                 schema,
                 col!.table,
                 col!.name,
-                this.columnSqlType(table, entry),
+                await this.columnSqlType(table, entry),
                 expect
               );
               break;
@@ -598,7 +598,7 @@ export class VectorColumnGuard {
   }
 
   /** The type the destination gives the column's SCHEMA entry, so the column is put back as is. */
-  private columnSqlType(table: string, entry: VectorColumnPlanEntry): string {
+  private async columnSqlType(table: string, entry: VectorColumnPlanEntry): Promise<string> {
     const column = this.schemaColumns
       .get(table)
       ?.find((candidate) => candidate.type === 'vector' && candidate.name === entry.column);
@@ -611,7 +611,8 @@ export class VectorColumnGuard {
     }
     switch (this.store.dialect) {
       case 'postgres':
-        return mapPostgresType(column);
+        // The extension may live in a schema that the role's search path does not include.
+        return mapPostgresType(column, await this.store.vectorExtensionSchema());
       case 'snowflake':
         return mapSnowflakeColumnType(column);
       case 'bigquery':

@@ -119,6 +119,13 @@ export interface DatabaseDestination {
    * BigQuery and Postgres have it; a run with vector column instructions refuses the others.
    */
   vectorColumnSql?(): VectorColumnSql;
+  /**
+   * Make sure the destination can hold vector columns, such as that the database has the
+   * extension they need. A run with vector columns in its plan calls it before it makes the first
+   * table, so that a database that cannot hold them is refused before it has any table of the
+   * run. It is also called when a table with a vector column is made.
+   */
+  ensureVectorSupport?(): Promise<void>;
   close(): Promise<void>;
   /** Return the set of tables that have been truncated during this run (for full_refresh checkpoint). */
   getTruncatedTables(): Set<string>;

@@ -974,6 +974,36 @@ describe('load run with and without a vector plan', () => {
     expect(order).toEqual(['initialize', 'ensureTable']);
   });
 
+  it('checks that the destination can hold vectors before the first table, only with a plan', async () => {
+    const run = async (vectorPlan?: VectorColumnPlan) => {
+      const { dest, order } = destination((sql) => {
+        order.push(sql.split(' ')[0]!);
+        return sql.startsWith('SELECT')
+          ? [{ table_name: 'docs', column_name: 'body_embedding', comment: null }]
+          : [];
+      });
+      (dest as { ensureVectorSupport?: () => Promise<void> }).ensureVectorSupport = async () => {
+        order.push('ensureVectorSupport');
+      };
+      await runDatabaseLoader(config, {
+        createDatabaseDestination: () => dest,
+        input: Readable.from([schemaLine('acme/embed-1')]),
+        stdout: new BufferingWritable(),
+        stderr: new BufferingWritable(),
+        ...(vectorPlan ? { vectorPlan } : {}),
+      });
+      return order;
+    };
+    expect(await run()).toEqual(['initialize', 'ensureTable']);
+    expect(await run(planOf(planEntry()))).toEqual([
+      'initialize',
+      'ensureVectorSupport',
+      'ensureTable',
+      'SELECT',
+      'SET',
+    ]);
+  });
+
   it('labels a new column after its table is prepared', async () => {
     const { dest, fake, order } = destination((sql) => {
       order.push(sql.split(' ')[0]!);

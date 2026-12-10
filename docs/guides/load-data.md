@@ -159,7 +159,21 @@ To check the connection and load the extraction, follow these steps:
 
 To connect with TLS, add `--postgres-ssl` to both commands.
 
-### Merge loads into PostgreSQL
+### Load vector columns into PostgreSQL
+
+A vector column needs the pgvector extension. Before the first table of a run that has
+vector columns in its plan, and whenever it makes or changes a table that has one, the loader
+looks for the extension in the database. If the database has none, the loader runs
+`CREATE EXTENSION vector`. If the role may not, the run stops before it makes any table of that
+run and says what an administrator has to run in that database, and whether the server offers
+the extension.
+
+Some hosted services install the extension in a schema of its own, such as `extensions`, that the
+role's search path doesn't include. The loader reads that schema from `pg_catalog.pg_extension` and
+writes the type with it, for example `"extensions".vector(1536)`, in every statement that creates,
+adds, rebuilds or casts a vector column, and in staging tables. The role needs `USAGE` on that
+schema. A table that already has a vector column of the same length isn't taken for a type change,
+whichever way the catalog spells its schema.
 
 A load with the `merge` strategy inserts rows with new keys and updates a row with an existing
 key only when the new row's `_time_extracted` isn't older than the table row's: an equal time
