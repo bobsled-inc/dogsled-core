@@ -536,6 +536,30 @@ export class VectorLabelStore {
     await this.alter(schema, table, `DROP COLUMN ${this.quoteColumn(column)}`, expect);
   }
 
+  /**
+   * Drop a column and add it again at once, with `sqlType` as the destination maps it, so that
+   * the table has no time without the column in the table's own view of its schema. PostgreSQL
+   * does both in the one checked statement of `dropColumn`; Snowflake and BigQuery drop and then
+   * add. The new column has no comment.
+   */
+  async replaceColumn(
+    schema: string,
+    table: string,
+    column: string,
+    sqlType: string,
+    expect: MoveExpectation
+  ): Promise<void> {
+    const name = this.quoteColumn(column);
+    if (this.dialect === 'postgres') {
+      await this.alter(schema, table, `DROP COLUMN ${name}, ADD COLUMN ${name} ${sqlType}`, expect);
+      return;
+    }
+    await this.alter(schema, table, `DROP COLUMN ${name}`, expect);
+    await this.execute(
+      `ALTER TABLE ${this.qualified(schema, table)} ADD COLUMN ${name} ${sqlType}`
+    );
+  }
+
   /** Rename a column, as `dropColumn` does its work. */
   async renameColumn(
     schema: string,

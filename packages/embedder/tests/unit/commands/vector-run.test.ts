@@ -943,7 +943,7 @@ describe('a moving vector column in the embed stage', () => {
         log['event'] === 'embedding.vector_column' &&
         (log['attributes'] as Record<string, unknown>)['column'] === 'body_embedding'
     )!['message'];
-    expect(message).toContain('A full refresh now would leave the column without vectors');
+    expect(message).toContain('A full refresh now would stop before it changes the table');
   });
 
   it('refuses a moving column in a BATCH message', async () => {
@@ -1199,6 +1199,82 @@ describe('a full refresh rebuilds a vector column in the embed stage', () => {
     expect(String(error)).toContain('a test text could not be embedded');
     expect(output).toEqual([]);
     expect(failing.requests.filter((r) => r.inputs.length > 0)).toHaveLength(1);
+  });
+
+  it('names the full refresh as the way out in a load that is no full refresh, when the column can be rebuilt', async () => {
+    const messages = async (plan: VectorColumnPlan) =>
+      (await run([schema, record(1, 'hello')], plan)).logs
+        .filter((log) => log['event'] === 'embedding.vector_column')
+        .map((log) => String(log['message']));
+    for (const reason of ['label_missing', 'model_mismatch', 'foreign_comment'] as const) {
+      expect((await messages(rebuildPlan(reason)))[0]).toContain(
+        'A full refresh would build the column again with the instructed model'
+      );
+    }
+    // A table with an ownership marker has no rebuild to name.
+    const owned = rebuildPlan();
+    delete owned.columns[0]!.fullRefresh;
+    expect((await messages(owned))[0]).not.toContain('A full refresh would build');
+  });
+
+  it('puts no error text of the test request into the message', async () => {
+    const host = fakeHost();
+    const inner = host.fetch.getMockImplementation()!;
+    host.fetch.mockImplementation(async (url, init) => {
+      const body = JSON.parse(String(init?.body)) as { inputs: unknown[] };
+      if (body.inputs.length > 0) throw new Error('connect ECONNREFUSED internal-host.example:443');
+      return inner(url, init);
+    });
+    const { error } = await run([full, record(1, 'hello')], rebuildPlan(), { host });
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(String(error)).toContain('a test text could not be embedded');
+    expect(String(error)).not.toContain('internal-host');
+    expect(String(error)).not.toContain('ECONNREFUSED');
+  });
+
+  it('stops a move that keeps a column with the target label when the host refuses the target', async () => {
+    const base = rebuildPlan().columns[0]!;
+    const moveBase = {
+      currentModel: 'acme/embed-1',
+      currentDimensions: 2,
+      targetModel: 'acme/embed-2',
+      targetDimensions: 3,
+      nextColumn: 'body_embedding__next',
+      destinationStrategy: null,
+    };
+    const plan = planOf({
+      ...base,
+      model: 'acme/embed-1',
+      dimensions: 2,
+      label: 'matched',
+      move: {
+        ...moveBase,
+        kind: 'fill',
+        phase: 'conflict',
+        reason: 'label_missing',
+        needsFullRefresh: true,
+        actions: [],
+      },
+      fullRefresh: {
+        ...base.fullRefresh!,
+        label: 'matched',
+        move: {
+          ...moveBase,
+          kind: 'full_refresh',
+          phase: 'ready',
+          reason: null,
+          needsFullRefresh: false,
+          actions: [],
+        },
+      },
+    });
+    delete (plan.columns[0]!.fullRefresh as { rebuilt?: string }).rebuilt;
+    const { error, output } = await run([full, record(1, 'hello')], plan, {
+      host: fakeHost((model) => model !== 'acme/embed-2'),
+    });
+    expect(error).toMatchObject({ exitCode: 1 });
+    expect(String(error)).toContain('nothing in table');
+    expect(output).toEqual([]);
   });
 
   it('proves a model once for several columns, and counts none of it', async () => {

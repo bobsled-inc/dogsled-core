@@ -72,6 +72,19 @@ function warehouse(columns: Record<string, FakeColumn>, dialect: VectorColumnDia
         changed();
       }
     ),
+    replaceColumn: vi.fn(
+      async (
+        _schema: string,
+        _table: string,
+        column: string,
+        _sqlType: string,
+        _expect: MoveExpectation
+      ) => {
+        ddl.push(`replace ${column}`);
+        state.set(column, { comment: null });
+        changed();
+      }
+    ),
     renameColumn: vi.fn(
       async (
         _schema: string,
@@ -302,7 +315,7 @@ describe('the load stage of a move', () => {
   it('finishes the move in a load that is a full refresh', async () => {
     const w = warehouse({ [COL]: { comment: label(A) }, [NEXT]: { comment: label(B) } });
     const { prepared } = await load(w, planFor(w), [vector(COL, B)], refreshed);
-    expect(w.ddl).toEqual([`drop ${NEXT}`, `drop ${COL}`]);
+    expect(w.ddl).toEqual([`drop ${NEXT}`, `replace ${COL}`]);
     expect(w.state.get(COL)!.comment).toBe(label(B));
     expect(w.state.has(NEXT)).toBe(false);
     expect(prepared).toEqual([
@@ -311,6 +324,14 @@ describe('the load stage of a move', () => {
         move: { kind: 'full_refresh', phase: 'ready', reason: null, needsFullRefresh: false },
       },
     ]);
+  });
+
+  it('keeps a column that already has the target label on a restart, and drops only the working column', async () => {
+    const w = warehouse({ [COL]: { comment: label(B) }, [NEXT]: { comment: label(C) } });
+    const { prepared } = await load(w, planFor(w), [vector(COL, B)], refreshed);
+    expect(w.ddl).toEqual([`drop ${NEXT}`]);
+    expect(w.state.get(COL)!.comment).toBe(label(B));
+    expect(prepared[0]!.move).toMatchObject({ kind: 'full_refresh', phase: 'ready' });
   });
 
   it.each([
@@ -478,7 +499,7 @@ describe('a move of a keyless table', () => {
       load_strategy: 'full_refresh',
       fullRefresh: true,
     });
-    expect(w.ddl).toEqual([`drop ${NEXT}`, `drop ${COL}`]);
+    expect(w.ddl).toEqual([`drop ${NEXT}`, `replace ${COL}`]);
     expect(prepared[0]!.move).toMatchObject({ kind: 'full_refresh', phase: 'ready' });
   });
 
@@ -700,6 +721,62 @@ describe('the statements of a move change', () => {
       }
     );
     expect(w.calls).toEqual([statement]);
+  });
+
+  it('replaces a column on PostgreSQL in one checked statement that drops and adds it', async () => {
+    const pg = recorder('postgres');
+    await pg.store.replaceColumn('analytics', 'docs', COL, 'vector(4)', { columns: [] });
+    expect(pg.calls).toHaveLength(1);
+    expect(pg.calls[0]).toContain(
+      'ALTER TABLE "analytics"."docs" DROP COLUMN "body_embedding", ADD COLUMN "body_embedding" vector(4); END'
+    );
+    expect(pg.calls[0]).toContain('LOCK TABLE "analytics"."docs" IN ACCESS EXCLUSIVE MODE');
+  });
+
+  it.each([
+    [
+      'snowflake',
+      'VECTOR(FLOAT, 4)',
+      'ALTER TABLE "ANALYTICS"."DOCS" DROP COLUMN "BODY_EMBEDDING"',
+      'ALTER TABLE "ANALYTICS"."DOCS" ADD COLUMN "BODY_EMBEDDING" VECTOR(FLOAT, 4)',
+    ],
+    [
+      'bigquery',
+      'ARRAY<FLOAT64>',
+      'ALTER TABLE `analytics`.`docs` DROP COLUMN `body_embedding`',
+      'ALTER TABLE `analytics`.`docs` ADD COLUMN `body_embedding` ARRAY<FLOAT64>',
+    ],
+  ] as const)(
+    'replaces a column on %s with a drop and then an add',
+    async (dialect, type, drop, add) => {
+      const w = recorder(dialect);
+      const upper = dialect === 'snowflake';
+      await w.store.replaceColumn(
+        'analytics',
+        upper ? 'DOCS' : 'docs',
+        upper ? 'BODY_EMBEDDING' : COL,
+        type,
+        { columns: [] }
+      );
+      expect(w.calls).toEqual([drop, add]);
+    }
+  );
+
+  it('stops with a plain message when a PostgreSQL object depends on the column', async () => {
+    const w = warehouse({ [COL]: { comment: 'kennel notes' } });
+    w.raw.replaceColumn.mockRejectedValueOnce(
+      new Error('cannot drop column body_embedding because other objects depend on it')
+    );
+    const plan = planFor(w, { move: undefined });
+    const guard = new VectorColumnGuard(plan, w.store);
+    expect(plan.columns[0]!.fullRefresh?.rebuilt).toBe('foreign_comment');
+    guard.checkSchema('docs', [vector(COL, A)], refreshed);
+    await expect(guard.applyMoves('analytics', 'docs')).rejects.toMatchObject({
+      exitCode: 1,
+      message: expect.stringMatching(
+        /another object depends on it, such as a view\. Nothing changed/
+      ),
+    });
   });
 
   it('writes a label over the text a rename carried, on PostgreSQL only over that text', async () => {

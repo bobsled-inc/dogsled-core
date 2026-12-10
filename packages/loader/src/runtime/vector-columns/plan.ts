@@ -52,8 +52,8 @@ function emptyKey(table: string, column: string): string {
  *
  * Any other column that exists in the table gets a `fullRefresh` too: a column with no label of
  * the instructed model is dropped and built again with it (`rebuilt`), since a full refresh
- * replaces every row and there is nothing left to mix. A table with an ownership marker keeps
- * today's behaviour and gets none.
+ * replaces every row and there is nothing left to mix. `adopt` has no meaning there. A table
+ * with an ownership marker gets none: its column stays as it is, and the load changes no column.
  */
 export function decideVectorColumns(
   request: VectorColumnRequest,
@@ -185,7 +185,8 @@ export function decideVectorColumns(
       };
       if (!found || ownedTable(table)) return [entry];
       // A full refresh drops the column when the label check would have refused it, and builds
-      // it again with the instructed model. Otherwise it keeps it, and only the model is checked.
+      // it again with the instructed model, whatever `adopt` says. A column with the label keeps
+      // it, and only the model is checked.
       const rebuilt = decideRebuild(instruction, dialect, existing.get(table));
       return [
         {

@@ -130,3 +130,24 @@ export function throwIfPipelineAborted(signal: AbortSignal | undefined): void {
       : new DOMException('Pipeline execution was aborted.', 'AbortError');
   }
 }
+
+/**
+ * Whether an embed stage's exit is what stops the extractor: it failed on its own, while the
+ * extractor still ran, with no cancel and no loader that had already stopped. The run's exit code
+ * is then the embed stage's, not the extractor's SIGTERM.
+ */
+export function embedStoppedExtractor(
+  code: number | null,
+  extractor: ChildProcess,
+  signal?: AbortSignal,
+  loader?: ChildProcess
+): boolean {
+  const running = (child: ChildProcess) => child.exitCode === null && child.signalCode === null;
+  return (
+    code !== null &&
+    code !== 0 &&
+    !signal?.aborted &&
+    running(extractor) &&
+    (loader === undefined || running(loader))
+  );
+}

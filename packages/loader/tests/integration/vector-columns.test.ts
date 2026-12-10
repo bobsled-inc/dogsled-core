@@ -53,13 +53,15 @@ interface Batch {
   extraColumn?: boolean;
   /** The vector length in the SCHEMA; rows then carry null vectors. */
   dimension?: number;
-  schemaBehavior?: 'evolve' | 'strict';
+  schemaBehavior?: 'evolve' | 'strict' | 'freeze';
+  /** Send the SCHEMA only, so the load stops before its first row. */
+  schemaOnly?: boolean;
   /** The vector length of the SCHEMA and of every row's vector. */
   vectors?: number;
 }
 
 function lines(stream: string, model: string | undefined, batch: Batch = {}): string[] {
-  return [
+  const messages = [
     line({
       type: 'SCHEMA',
       stream,
@@ -96,6 +98,7 @@ function lines(stream: string, model: string | undefined, batch: Batch = {}): st
       })
     ),
   ];
+  return batch.schemaOnly ? messages.slice(0, 1) : messages;
 }
 
 const LABEL_1 = formatVectorColumnLabel({ model: 'acme/embed-1', dimensions: 3 });
@@ -322,6 +325,48 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       },
       300_000
     );
+
+    it.each(['evolve', 'strict', 'freeze'] as const)(
+      'rebuilds a column of another length in a full refresh under schema behavior %s',
+      async (schemaBehavior) => {
+        const stream = `rebuilt_${schemaBehavior}`;
+        await load(stream, 'acme/old');
+        const target = { model: 'acme/embed-2', dimensions: 4 };
+        const instructed = await plan(stream, target);
+        await load(stream, 'acme/embed-2', instructed, {
+          strategy: 'full_refresh',
+          vectors: 4,
+          schemaBehavior,
+        });
+        expect(await labelOf(table(stream))).toBe(formatVectorColumnLabel(target));
+        expect(await rowCount(table(stream))).toBe(2);
+        expect(await vectorRows(table(stream), 4)).toBe(2);
+        // The next full refresh finds the column as it should be.
+        await load(stream, 'acme/embed-2', await plan(stream, target), {
+          strategy: 'full_refresh',
+          vectors: 4,
+          schemaBehavior,
+        });
+        expect(await vectorRows(table(stream), 4)).toBe(2);
+      },
+      300_000
+    );
+
+    it('keeps the old rows, without vectors, from the SCHEMA until the first rows load', async () => {
+      const stream = `until_${randomBytes(2).toString('hex')}`;
+      await load(stream, 'acme/embed-1', await plan(stream));
+      expect(await vectorRows(table(stream), 3)).toBe(2);
+      const target = { model: 'acme/embed-2', dimensions: 4 };
+      await load(stream, 'acme/embed-2', await plan(stream, target), {
+        strategy: 'full_refresh',
+        vectors: 4,
+        schemaOnly: true,
+      });
+      // The column is replaced and labelled when the SCHEMA arrives; the table is not replaced.
+      expect(await labelOf(table(stream))).toBe(formatVectorColumnLabel(target));
+      expect(await rowCount(table(stream))).toBe(2);
+      expect(await vectorRows(table(stream), 4)).toBe(0);
+    }, 300_000);
 
     it('stops a rebuild before it changes anything when another run labelled the column since the plan', async () => {
       const stream = `raced_${randomBytes(2).toString('hex')}`;

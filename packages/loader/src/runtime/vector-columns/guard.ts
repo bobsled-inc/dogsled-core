@@ -32,7 +32,10 @@ import {
 } from './labels.js';
 import { decideCleanup, decideMove, decideRebuild, needsEmptinessCheck } from './moves.js';
 import type { EnsureTableOptions } from '../destinations/database.js';
+import { mapBigQueryType } from '../destinations/bigquery-type-mapping.js';
+import { mapPostgresType } from '../destinations/postgres.js';
 import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
+import { mapSnowflakeColumnType } from '../destinations/snowflake-type-mapping.js';
 
 /** A guard refusal. The loader reports it without connection advice. */
 export class VectorColumnGuardError extends CommandError {}
@@ -93,6 +96,8 @@ export class VectorColumnGuard {
   /** Tables whose labels were checked, with the SCHEMA columns they were checked for. */
   private readonly labelled = new Map<string, string>();
   private readonly shapes = new Map<string, string>();
+  /** Each table's SCHEMA columns, which give the type of a column the guard puts back. */
+  private readonly schemaColumns = new Map<string, readonly SchemaColumn[]>();
   private readonly confirmed = new Set<string>();
   /** Tables whose labels this run wrote and hasn't read back before a state save. */
   private readonly unverified = new Set<string>();
@@ -217,6 +222,7 @@ export class VectorColumnGuard {
     // A SCHEMA with other columns can make the destination replace the table, which drops
     // comments, so the labels of such a table are checked again.
     this.shapes.set(table, JSON.stringify(columns.map(({ name, type }) => [name, type])));
+    this.schemaColumns.set(table, columns);
     for (const column of columns) {
       if (column.type !== 'vector') continue;
       const entry = this.entries(table).find((candidate) => candidate.column === column.name);
@@ -473,7 +479,8 @@ export class VectorColumnGuard {
           `Vector column "${entry.column}" of table "${table}" would be dropped, but a full ` +
             'refresh already replaced the rows of this table earlier in this run, so the ' +
             'vectors loaded since would go with it. Nothing from this SCHEMA on was loaded into ' +
-            'this table; run the pipeline again from the start.',
+            "this table. The loader's saved state says so: clear it for this table (delete the " +
+            'loader checkpoint of this run), then run the full refresh again.',
           1
         );
       }
@@ -510,8 +517,19 @@ export class VectorColumnGuard {
               await this.store.dropColumn(schema, next!.table, next!.name, expect);
               break;
             case 'drop_empty_column':
-            case 'drop_column':
               await this.store.dropColumn(schema, col!.table, col!.name, expect);
+              break;
+            case 'drop_column':
+              // The table keeps a column of the SCHEMA's type, so the destination finds a table
+              // that fits under every schema behaviour; the label comes after the table is
+              // prepared.
+              await this.store.replaceColumn(
+                schema,
+                col!.table,
+                col!.name,
+                this.columnSqlType(table, entry),
+                expect
+              );
               break;
             case 'rename_next':
             case 'finish_rename':
@@ -520,9 +538,42 @@ export class VectorColumnGuard {
           }
         } catch (error) {
           if (error instanceof VectorMoveConflictError) throw this.changed(entry);
+          if (
+            this.store.dialect === 'postgres' &&
+            /other objects depend on it/i.test(error instanceof Error ? error.message : '')
+          ) {
+            throw new VectorColumnGuardError(
+              `Vector column "${entry.column}" of table "${table}" can't be dropped because ` +
+                'another object depends on it, such as a view. Nothing changed. Drop or change ' +
+                'that object, then run the full refresh again.',
+              1
+            );
+          }
           throw error;
         }
       }
+    }
+  }
+
+  /** The type the destination gives the column's SCHEMA entry, so the column is put back as is. */
+  private columnSqlType(table: string, entry: VectorColumnPlanEntry): string {
+    const column = this.schemaColumns
+      .get(table)
+      ?.find((candidate) => candidate.type === 'vector' && candidate.name === entry.column);
+    if (!column) {
+      throw new VectorColumnGuardError(
+        `Vector column "${entry.column}" of table "${table}" is not in the stream's SCHEMA, so ` +
+          'nothing from this SCHEMA on was loaded into this table.',
+        2
+      );
+    }
+    switch (this.store.dialect) {
+      case 'postgres':
+        return mapPostgresType(column);
+      case 'snowflake':
+        return mapSnowflakeColumnType(column);
+      case 'bigquery':
+        return mapBigQueryType(column);
     }
   }
 

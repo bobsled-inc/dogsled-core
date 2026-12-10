@@ -117,16 +117,16 @@ describe('the plan of an instructed column that has no move', () => {
     }
   );
 
-  it('keeps a matched or adopted column, and only marks it for the model check', () => {
+  it('keeps a matched column, and only marks it for the model check', () => {
     const matched = decide(label(NEW));
     expect(matched.label).toBe('matched');
     expect(matched.fullRefresh).toMatchObject({ ...NEW, label: 'matched' });
     expect(matched.fullRefresh!.rebuilt).toBeUndefined();
+    // Adopting means nothing in a full refresh: an unlabelled column is always rebuilt, and so
+    // is one with another comment.
     const adopted = decide(null, { overrides: { adopt: true } });
     expect(adopted.label).toBe('adopted');
-    expect(adopted.fullRefresh).toMatchObject({ label: 'adopted' });
-    expect(adopted.fullRefresh!.rebuilt).toBeUndefined();
-    // Adopting never overwrites another comment: that column is rebuilt instead.
+    expect(adopted.fullRefresh).toMatchObject({ label: 'written', rebuilt: 'label_missing' });
     expect(decide('kennel notes', { overrides: { adopt: true } }).fullRefresh!.rebuilt).toBe(
       'foreign_comment'
     );
@@ -265,6 +265,20 @@ function warehouse(comment: Comment, dialect: VectorColumnDialect = 'postgres') 
         state.delete(column);
       }
     ),
+    replaceColumn: vi.fn(
+      async (
+        _schema: string,
+        _table: string,
+        column: string,
+        sqlType: string,
+        _expect: MoveExpectation
+      ) => {
+        // One statement on PostgreSQL, drop and add on the others: either way, the column
+        // is back at once, without a comment.
+        log.push(`replace ${column} ${sqlType}`);
+        state.set(column, null);
+      }
+    ),
     renameColumn: vi.fn(),
     writeLabel: vi.fn(
       async (_schema: string, _table: string, column: string, value: VectorColumnLabel) => {
@@ -279,8 +293,13 @@ function warehouse(comment: Comment, dialect: VectorColumnDialect = 'postgres') 
     raw: store,
     state,
     log,
-    ensureTable(names: string[]) {
-      for (const name of names) if (!state.has(name)) state.set(name, null);
+    ensureTable(names: string[], behavior: 'evolve' | 'strict' | 'freeze' = 'evolve') {
+      for (const name of names) {
+        if (state.has(name)) continue;
+        // `strict` refuses a column that the table lacks, and `freeze` adds none.
+        if (behavior !== 'evolve') throw new Error(`${behavior}: table lacks column ${name}`);
+        state.set(name, null);
+      }
       log.push('ensureTable');
     },
   };
@@ -338,7 +357,7 @@ async function load(
   w: ReturnType<typeof warehouse>,
   plan: VectorColumnPlan,
   shape: VectorStreamShape,
-  extra: { replaced?: boolean } = {}
+  extra: { replaced?: boolean; behavior?: 'evolve' | 'strict' | 'freeze' } = {}
 ) {
   const prepared: Array<{ column: string; fullRefresh?: boolean }> = [];
   const guard = new VectorColumnGuard(
@@ -355,13 +374,23 @@ async function load(
   guard.checkSchema('docs', columns, shape);
   await guard.applyMoves('analytics', 'docs');
   await guard.checkBeforeTableChange('analytics', 'docs');
-  w.ensureTable(columns.map((column) => nameFor(w.store.dialect, column.name)));
+  w.ensureTable(
+    columns.map((column) => nameFor(w.store.dialect, column.name)),
+    extra.behavior
+  );
   await guard.labelColumns('analytics', 'docs');
   return { guard, prepared, columns };
 }
 
+const TYPE_OF: Record<VectorColumnDialect, string> = {
+  postgres: 'vector(4)',
+  snowflake: 'VECTOR(FLOAT, 4)',
+  bigquery: 'ARRAY<FLOAT64>',
+};
+
 describe.each(DIALECTS)('the load stage of a rebuild on %s', (dialect) => {
   const name = nameFor(dialect, COL);
+  const replaced = `replace ${name} ${TYPE_OF[dialect]}`;
 
   it.each([
     [null, 'label_missing'],
@@ -372,7 +401,7 @@ describe.each(DIALECTS)('the load stage of a rebuild on %s', (dialect) => {
     async (comment) => {
       const w = warehouse(comment, dialect);
       const { columns, prepared } = await load(w, planFor(w), refreshed);
-      expect(w.log).toEqual([`drop ${name}`, 'ensureTable', `label ${name} ${NEW.model}`]);
+      expect(w.log).toEqual([replaced, 'ensureTable', `label ${name} ${NEW.model}`]);
       expect(w.state.get(name)).toBe(label(NEW));
       // The column that was added again has the instructed length, and BigQuery's load job keeps
       // the new label on it.
@@ -382,10 +411,20 @@ describe.each(DIALECTS)('the load stage of a rebuild on %s', (dialect) => {
     }
   );
 
+  it.each(['evolve', 'strict', 'freeze'] as const)(
+    'puts the column back before the table is prepared under schema behavior %s, with the new length',
+    async (behavior) => {
+      const w = warehouse(label(OLD), dialect);
+      await load(w, planFor(w), refreshed, { behavior });
+      expect(w.log).toEqual([replaced, 'ensureTable', `label ${name} ${NEW.model}`]);
+      expect(w.state.get(name)).toBe(label(NEW));
+    }
+  );
+
   it('hands the column as it read it to the drop, for PostgreSQL to check again', async () => {
     const w = warehouse('kennel notes', dialect);
     await load(w, planFor(w), refreshed);
-    expect(w.raw.dropColumn.mock.calls[0]![3]).toEqual({
+    expect(w.raw.replaceColumn.mock.calls[0]![4]).toEqual({
       columns: [
         { name, comment: 'kennel notes' },
         { name: `${COL}__next`, comment: undefined },
@@ -443,7 +482,7 @@ describe.each(DIALECTS)('the load stage of a rebuild on %s', (dialect) => {
   it('does not drop a column again when the restart finds the table already replaced', async () => {
     const w = warehouse(null, dialect);
     await expect(load(w, planFor(w), refreshed, { replaced: true })).rejects.toThrow(
-      /already replaced the rows of this table earlier in this run/
+      /already replaced the rows of this table earlier in this run.*clear it for this table/s
     );
     expect(w.log).toEqual([]);
   });
@@ -473,6 +512,15 @@ describe('a restart after a rebuild', () => {
     first.log.length = 0;
     await load(first, again, refreshed, { replaced: true });
     expect(first.log).toEqual(['ensureTable']);
+  });
+
+  it('leaves a working column of an earlier move to the next run, which drops it', async () => {
+    const w = warehouse(label(OLD));
+    w.state.set(`${COL}__next`, label(NEW));
+    await load(w, planFor(w), refreshed);
+    expect(w.state.has(`${COL}__next`)).toBe(true);
+    // The rebuilt column carries the instructed model, so the next run's clean-up drops it.
+    expect(planFor(w).columns[0]!.cleanup).toBe('drop_next');
   });
 
   it('plans a new column when a run stopped between the drop and the label', async () => {

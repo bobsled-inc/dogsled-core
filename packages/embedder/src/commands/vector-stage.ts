@@ -103,6 +103,10 @@ function describe(
   target?: VectorColumnState
 ): string {
   const where = `Vector column "${report.column}" of table "${report.table}"`;
+  // Only a column that a full refresh can rebuild: not one of a table with an ownership marker.
+  const rebuildAdvice = entry.fullRefresh?.rebuilt
+    ? '. A full refresh would build the column again with the instructed model'
+    : '';
   switch (report.nullReason) {
     case null: {
       const embedded =
@@ -123,17 +127,20 @@ function describe(
       return (
         `${where} is labelled with model "${report.foundLabel?.model}" and ` +
         `${report.foundLabel?.dimensions} dimensions, not "${report.model}" and ` +
-        `${report.dimensions}, so ${report.rowsWithoutVector} rows have null vectors`
+        `${report.dimensions}, so ${report.rowsWithoutVector} rows have null vectors` +
+        rebuildAdvice
       );
     case 'label_missing':
       return (
         `${where} has no Dogsled label, so ${report.rowsWithoutVector} rows have null vectors. ` +
-        'Adopt it to label it with the instructed model, only if that model made every vector in it'
+        'Adopt it to label it with the instructed model, only if that model made every vector in it' +
+        rebuildAdvice
       );
     case 'foreign_comment':
       return (
         `${where} has a comment that Dogsled didn't write, so ${report.rowsWithoutVector} rows ` +
-        'have null vectors. Dogsled never overwrites that comment with a label'
+        'have null vectors. Dogsled never overwrites that comment with a label' +
+        rebuildAdvice
       );
     case 'model_unavailable':
       return (
@@ -149,7 +156,7 @@ function describe(
         return (
           `${moving}, but the host ${target.nullReason === 'model_unavailable' ? 'could not embed with that model' : "gave that model's vectors another length"}, ` +
           `so ${target.rowsWithoutVector} rows have null vectors there too. A full refresh now ` +
-          'would leave the column without vectors'
+          'would stop before it changes the table'
         );
       }
       if (target && target.rowsRefused > 0) {
@@ -368,11 +375,13 @@ export async function prepareVectorStage(
         // The load drops a column that the table already has: a rebuild always does, a move
         // only when its plan says so. A new column has nothing to lose.
         const actions = entry.fullRefresh?.move?.actions ?? [];
-        if (
-          entry.move &&
-          !actions.includes('drop_column') &&
-          !actions.includes('drop_empty_column')
-        ) {
+        if (entry.move && !actions.includes('drop_column')) {
+          // A move that drops no column keeps the target's column when it has its label, and the
+          // full refresh empties the table around it, so its model must work. Anything else
+          // here is a new column, which has nothing to lose.
+          const kept = alternative.entry.label === 'matched';
+          const refused = kept ? refusal(entry, alternative) : undefined;
+          if (refused) throw refused;
           continue;
         }
         const stopped = refusal(entry, alternative);
@@ -388,7 +397,7 @@ export async function prepareVectorStage(
             }
           } catch (error) {
             throw stop(
-              `a test text could not be embedded with it (${error instanceof Error ? error.message : 'unknown error'})`
+              `a test text could not be embedded with it${error instanceof HostEmbeddingError ? ` (${error.code})` : ''}`
             );
           }
           provedModels.add(alternative.model);

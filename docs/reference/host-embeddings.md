@@ -237,14 +237,14 @@ load there, so a run with refused inputs continues only with other destinations.
 
 The following table shows how Dogsled handles each kind of failure:
 
-| What happens                                                 | What Dogsled does                                                              |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| Status 408, 429, or 5xx, a timeout, or a network error       | Tries four times or more with `limits.retryBudgetSeconds`, then fails the run. |
-| Status 401 or 403                                            | Fails the run without retrying the token.                                      |
-| Any other status, a redirect, or a response that isn't valid | Fails the run without retrying.                                                |
-| A different model in a later response                        | Fails the run without retrying. With a requested model, writes null vectors.   |
-| Status 409 `model_unavailable` for a requested model         | Writes null vectors for that model's columns, without retrying.                |
-| A model other than the requested one in the first response   | Writes null vectors for that model's columns.                                  |
+| What happens                                                 | What Dogsled does                                                                                                                                                 |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Status 408, 429, or 5xx, a timeout, or a network error       | Tries four times or more with `limits.retryBudgetSeconds`, then fails the run.                                                                                    |
+| Status 401 or 403                                            | Fails the run without retrying the token.                                                                                                                         |
+| Any other status, a redirect, or a response that isn't valid | Fails the run without retrying.                                                                                                                                   |
+| A different model in a later response                        | Fails the run without retrying. With a requested model, writes null vectors.                                                                                      |
+| Status 409 `model_unavailable` for a requested model         | Writes null vectors for that model's columns, without retrying. A full refresh of a table that already has the column stops instead, before it changes the table. |
+| A model other than the requested one in the first response   | Writes null vectors for that model's columns.                                                                                                                     |
 
 Each attempt has 60 seconds, including the time to read the body. Between attempts,
 Dogsled waits with exponential backoff and jitter. It also waits at least as long as a

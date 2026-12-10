@@ -173,7 +173,8 @@ describe('a fill move, by the labels of the column and its working column', () =
       phase: 'conflict',
       reason: 'label_missing',
       actions: [],
-      needsFullRefresh: false,
+      // A full refresh solves a conflict.
+      needsFullRefresh: true,
     });
   });
 
@@ -369,9 +370,10 @@ describe('a full refresh with a move', () => {
     [label(A), 'absent', 'ready', ['drop_column']],
     [label(A), label(B), 'ready', ['drop_next', 'drop_column']],
     [label(A), 'kennel notes', 'ready', ['drop_column']],
-    [label(B), 'absent', 'ready', ['drop_column']],
-    [label(B), label(C), 'ready', ['drop_next', 'drop_column']],
-    [label(B), null, 'ready', ['drop_column']],
+    // A column that already has the target's label is kept: a restart finds it so.
+    [label(B), 'absent', 'ready', []],
+    [label(B), label(C), 'ready', ['drop_next']],
+    [label(B), null, 'ready', []],
     // A column that the label check refuses is rebuilt: a full refresh replaces every row.
     [label(C), label(B), 'ready', ['drop_next', 'drop_column']],
     ['kennel notes', label(B), 'ready', ['drop_next', 'drop_column']],
@@ -383,24 +385,19 @@ describe('a full refresh with a move', () => {
     (col, next, phase, actions) => {
       const full = decideFull(col, next);
       expect(full.move).toMatchObject({ kind: 'full_refresh', phase, actions });
-      expect(full).toMatchObject(phase === 'ready' ? { ...B, label: 'written' } : { ...A });
+      expect(full).toMatchObject({ ...B, label: col === label(B) ? 'matched' : 'written' });
     }
   );
 
-  it('drops the empty column of a stopped swap before its working column', () => {
-    expect(decideFull(null, label(B), { empty: true })).toMatchObject({
-      ...B,
-      label: 'written',
-      move: { phase: 'ready', actions: ['drop_empty_column', 'drop_next'] },
-    });
-    // The column of a stopped swap is no rebuild; any other unlabelled column is one.
-    expect(decideFull(null, label(B), { empty: true }).rebuilt).toBeUndefined();
-    expect(decideFull(null, label(B), { empty: false })).toMatchObject({
-      ...B,
-      label: 'written',
-      rebuilt: 'label_missing',
-      move: { phase: 'ready', actions: ['drop_next', 'drop_column'] },
-    });
+  it('treats the empty column of a stopped swap like any other unlabelled column', () => {
+    for (const empty of [true, false]) {
+      expect(decideFull(null, label(B), { empty })).toMatchObject({
+        ...B,
+        label: 'written',
+        rebuilt: 'label_missing',
+        move: { phase: 'ready', actions: ['drop_next', 'drop_column'] },
+      });
+    }
   });
 
   it('rebuilds a column with a third model or another comment, and says why', () => {
@@ -419,6 +416,10 @@ describe('a full refresh with a move', () => {
     });
     // A column that holds the old or the target model is no rebuild.
     expect(decideFull(label(A), 'absent').rebuilt).toBeUndefined();
+    expect(decideFull(label(B), 'absent')).toMatchObject({
+      label: 'matched',
+      move: { actions: [] },
+    });
     expect(decideFull(label(B), 'absent').rebuilt).toBeUndefined();
   });
 });
@@ -540,8 +541,9 @@ describe('the emptiness check', () => {
     const empty = store('postgres', [null, label(B)], 0);
     const plan = await planVectorColumns(empty.store, 'public', request(), (stream) => stream);
     expect(plan.columns[0]!.move).toMatchObject({ actions: ['drop_empty_column', 'rename_next'] });
+    // A full refresh drops an unlabelled column whatever it holds, so it needs no probe.
     expect(plan.columns[0]!.fullRefresh!.move).toMatchObject({
-      actions: ['drop_empty_column', 'drop_next'],
+      actions: ['drop_next', 'drop_column'],
     });
     expect(empty.calls.filter((call) => call.includes('LIMIT 1'))).toEqual([
       'SELECT 1 AS n FROM "public"."docs" WHERE "body_embedding" IS NOT NULL LIMIT 1',

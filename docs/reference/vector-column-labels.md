@@ -161,8 +161,8 @@ a column. A load counts as a full refresh in the same cases as for a
 resource that reads every file each run. The embed and load stages decide it from the same
 stream schema, so they always agree.
 
-In a full refresh, every instructed column that has a vector column in the table ends up with
-the instructed model's vectors and label, whatever it held before:
+In a full refresh, every instructed column that has a vector column in the table ends up
+with the instructed model's vectors and label, whatever it held before:
 
 | Column before the run                                   | In a full refresh                                                                      |
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -171,30 +171,50 @@ the instructed model's vectors and label, whatever it held before:
 | A label with another model or length (`mismatch`)       | Rebuilt.                                                                               |
 | A comment that Dogsled didn't write (`foreign_comment`) | Rebuilt. The comment goes with the old column, and the log line says so.               |
 
-A load that is no full refresh behaves as described above, and a run without instructions
-changes nothing. There is no option for this behaviour.
+`adopt` has no meaning in a full refresh: a column without a label holds vectors of a model
+that nobody knows, so it is always rebuilt. `adopt` only matters in a load that is no full
+refresh. That load behaves as described above, and a run without instructions changes
+nothing. There is no option for this behaviour.
+
+### What a rebuild does, and when
 
 A rebuild changes the table in this order, on PostgreSQL, Snowflake, and BigQuery, so that a
-run that stops part-way never leaves the old vectors under the new label:
+run that stops part-way never leaves the old vectors under the new label. All of it happens
+when the stream's SCHEMA arrives, before the first row:
 
 1. Just before the drop, the load reads the column's comment again and decides as the plan
    did. If another run labelled or commented the column since the plan, the load stops
    before it changes anything. On PostgreSQL the drop also checks this again, under a lock on
-   the table, in the same transaction.
-1. The load drops the column. The old vectors, and the comment with them, are gone.
-1. The load prepares the table, which adds the column with the instructed length.
+   the table, in the same transaction. Snowflake and BigQuery check again just before the
+   drop too, but without a lock.
+1. The load replaces the column: it drops it and adds it again with the type and the
+   instructed length of the SCHEMA, as the destination maps that type. On PostgreSQL this is
+   one statement, so the table is never without the column. On Snowflake and BigQuery it is a
+   drop and then an add. The old vectors are gone, and so is everything that hung on the old
+   column: its comment, its indexes, and any grants, tags or policies on it. Create those
+   again if you need them. If the warehouse refuses to drop the column, for example because a
+   PostgreSQL view uses it, the run stops and nothing changes.
+1. The load prepares the table. It finds a table that already fits the SCHEMA, under every
+   schema behavior (`evolve`, `strict` and `freeze`), because the column is back.
 1. The load writes the label. On BigQuery the load job's schema carries the same label.
 1. The rows load, and the embed stage embeds every one of them with the instructed model.
 
-A run that stops after step 2 leaves the table without the column, which the next run treats
-as a new column. A run that stops after step 4 leaves a column with the new label and an
-empty table or part of the new rows. A restart of a full refresh doesn't drop the column
-again: its label then matches. The load also refuses to drop a column of a table that the
-restored state of the run says is already replaced. Dropping the column also drops its
-indexes on PostgreSQL; create them again if you need them.
+Until the first rows load, the table's old rows are still there, without vectors in this
+column. If the run stops in that time, run the full refresh again: a run that is no full
+refresh only embeds new rows, so it would not fill the old ones. A run that stops after step 4
+leaves a column with the new label and an empty table or part of the new rows. A restart of a
+full refresh doesn't drop the column again: its label then matches. When the restored state of
+the run says that the table's rows were already replaced and the column still needs a rebuild,
+the load refuses to drop it, because it would drop vectors loaded since. Clear the loader
+checkpoint of the run for that table, and run the full refresh again.
 
-Nothing is deleted for a model that doesn't work. A full refresh of a table that already has
-the column checks the instructed model before the embed stage writes the stream's schema:
+A working column that an earlier move left behind stays in a rebuild. It is a Dogsled column
+that the next run's clean-up drops, as without a rebuild.
+
+### Nothing is deleted for a model that doesn't work
+
+A full refresh of a table that already has the column checks the instructed model before the
+embed stage writes the stream's schema:
 
 - If the host says the model is unavailable, or gives it another length than the
   instruction, the run stops with exit code 1 and a message that names the column, the table,
@@ -203,11 +223,14 @@ the column checks the instructed model before the embed stage writes the stream'
   vectors.
 - Before a rebuild, and before a [move](vector-column-moves.md) drops a column, the embed
   stage embeds one short fixed text with the model, once per model and run, through the
-  normal client and its retries. If that fails, the run stops in the same way. This test text
-  counts in neither `rowsEmbedded` nor `charactersEmbedded`.
+  normal client and its retries. With a host's `retryBudgetSeconds` this can take up to that
+  long. If it fails, the run stops in the same way, and the message holds the client's error
+  code, never the host's text. This test text counts in neither `rowsEmbedded` nor
+  `charactersEmbedded`.
 
 A new table, or a new column, has nothing to lose: it behaves as before. A table with a
-[table ownership marker](#tables-with-an-ownership-marker) keeps today's behaviour too.
+[table ownership marker](#tables-with-an-ownership-marker) behaves as before too, where a
+column in the `mismatch` or `missing` state gets null vectors.
 
 #### Tables with an ownership marker
 

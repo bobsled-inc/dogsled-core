@@ -588,10 +588,15 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       expect((await counts(plainTable)).embedded).toBe(before.embedded);
     }, 300_000);
 
-    it('adopting a column without a label labels it and embeds', async () => {
+    it('adopt means nothing in a full refresh: a column without a label is rebuilt and embedded', async () => {
       const result = await run(plain, instruct(plainTable, 'acme/embed-1', { adopt: true }));
       expect(result.vectorColumns).toEqual([
-        expect.objectContaining({ table: plainTable, label: 'adopted', nullReason: null }),
+        expect.objectContaining({
+          table: plainTable,
+          label: 'written',
+          rebuilt: 'label_missing',
+          nullReason: null,
+        }),
       ]);
       expect(host.requests.every((request) => request.model === 'acme/embed-1')).toBe(true);
       expect(await labelOf(plainTable)).toBe(LABEL_1);
