@@ -119,11 +119,7 @@ describe('resource selector expansion', () => {
     writeResources('billing', ['plans']);
     writeConfig(pipelineYaml('orders', ["- 'orders/*'"]));
 
-    expect(await resourcesOf('orders')).toEqual([
-      'orders/customers',
-      'orders/invoices',
-      'orders/refunds',
-    ]);
+    expect(await resourcesOf('orders')).toEqual(['customers', 'invoices', 'refunds']);
   });
 
   it('expands <folder>/** to the folder and every folder below it', async () => {
@@ -133,12 +129,7 @@ describe('resource selector expansion', () => {
     writeResources('orders', ['refunds']);
     writeConfig(pipelineYaml('billing', ["- 'billing/**'"]));
 
-    expect(await resourcesOf('billing')).toEqual([
-      'billing/archive/2023/q4',
-      'billing/archive/old_plans',
-      'billing/plans',
-      'billing/usage',
-    ]);
+    expect(await resourcesOf('billing')).toEqual(['old_plans', 'plans', 'q4', 'usage']);
   });
 
   it('does not let a folder name match another folder with the same prefix', async () => {
@@ -146,7 +137,7 @@ describe('resource selector expansion', () => {
     writeResources('orders_archive', ['b']);
     writeConfig(pipelineYaml('orders', ["- 'orders/**'"]));
 
-    expect(await resourcesOf('orders')).toEqual(['orders/a']);
+    expect(await resourcesOf('orders')).toEqual(['a']);
   });
 
   it("expands '*' to every resource of the source, naming a top-level file by its declared name", async () => {
@@ -155,11 +146,7 @@ describe('resource selector expansion', () => {
     write('resources/acme_files/root_table.yml', resourceYaml('root_table'));
     writeConfig(pipelineYaml('everything', ['- "*"']));
 
-    expect(await resourcesOf('everything')).toEqual([
-      'billing/archive/old_plans',
-      'orders/refunds',
-      'root_table',
-    ]);
+    expect(await resourcesOf('everything')).toEqual(['old_plans', 'refunds', 'root_table']);
   });
 
   it("accepts resources: '*' as shorthand", async () => {
@@ -179,7 +166,7 @@ describe('resource selector expansion', () => {
       ].join('\n')
     );
 
-    expect(await resourcesOf('everything')).toEqual(['orders/refunds']);
+    expect(await resourcesOf('everything')).toEqual(['refunds']);
   });
 
   it('orders names by code unit, not by locale', async () => {
@@ -187,12 +174,12 @@ describe('resource selector expansion', () => {
     writeConfig(pipelineYaml('orders', ["- 'orders/*'"]));
 
     expect(await resourcesOf('orders')).toEqual([
-      'orders/B_upper',
-      'orders/_under',
-      'orders/a_lower',
-      'orders/b_lower',
-      'orders/n10',
-      'orders/n9',
+      'B_upper',
+      '_under',
+      'a_lower',
+      'b_lower',
+      'n10',
+      'n9',
     ]);
   });
 
@@ -202,7 +189,15 @@ describe('resource selector expansion', () => {
     writeResources('orders', ['elsewhere'], 'other_files');
     writeConfig(pipelineYaml('orders', ["- 'orders/*'"]));
 
-    expect(await resourcesOf('orders')).toEqual(['orders/refunds']);
+    expect(await resourcesOf('orders')).toEqual(['refunds']);
+  });
+
+  it('lists a resource by its declared name, which the extractor selects it by, not by its file', async () => {
+    write('resources/acme_files/orders/q1_refunds.yml', resourceYaml('refunds_q1'));
+    write('resources/acme_files/orders/shouting.YML', resourceYaml('shouting'));
+    writeConfig(pipelineYaml('orders', ["- 'orders/*'"]));
+
+    expect(await resourcesOf('orders')).toEqual(['refunds_q1', 'shouting']);
   });
 
   it('lets an explicit entry replace the selector default for that resource', async () => {
@@ -224,8 +219,8 @@ describe('resource selector expansion', () => {
         name: 'billing/invoices',
         override: { loadStrategy: 'merge', table: 'invoice_lines' },
       },
-      { name: 'billing/plans' },
-      { name: 'billing/usage' },
+      { name: 'plans' },
+      { name: 'usage' },
     ]);
   });
 
@@ -233,7 +228,21 @@ describe('resource selector expansion', () => {
     writeResources('orders', ['refunds', 'invoices']);
     writeConfig(pipelineYaml('orders', ["- 'orders/*'", '- orders/refunds', "- 'orders/**'"]));
 
-    expect(await resourcesOf('orders')).toEqual(['orders/invoices', 'orders/refunds']);
+    // The explicit entry keeps the name it was authored with.
+    expect(await resourcesOf('orders')).toEqual(['invoices', 'orders/refunds']);
+  });
+
+  it('matches an explicit entry written with the declared name to the file a selector picks', async () => {
+    writeResources('orders', ['refunds', 'invoices']);
+    writeConfig(pipelineYaml('orders', ["- 'orders/*'", '- resource: refunds', '  table: r']));
+
+    const result = await validate();
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(result.project.extractPipelines[0]?.resources).toEqual([
+      { name: 'invoices' },
+      { name: 'refunds', override: { table: 'r' } },
+    ]);
   });
 
   it('still reports an explicit resource that is listed twice', async () => {
@@ -307,7 +316,7 @@ describe('resource selector expansion', () => {
       expect(issues[0]).toMatch(
         /^resource_selected_twice: Pipelines "orders_a" and "orders_b" of source "acme_files" both select 2 resource\(s\)/
       );
-      expect(issues[0]).toContain('orders/invoices, orders/refunds');
+      expect(issues[0]).toContain('invoices, refunds');
     });
 
     it('accepts selectors that pick disjoint resources', async () => {
@@ -333,7 +342,7 @@ describe('resource selector expansion', () => {
       const result = await validate();
       expect(result.status).toBe('valid');
       expect(result.warnings).toContainEqual(
-        'Pipeline "orders" selects 1 resource(s) that pipeline "refunds_only" lists by name, so both load them: orders/refunds.'
+        'Pipeline "orders" selects 1 resource(s) that pipeline "refunds_only" lists by name, so both load them: refunds.'
       );
     });
 
@@ -345,9 +354,9 @@ describe('resource selector expansion', () => {
       );
 
       const result = await validate();
-      // orders/invoices is selected by both; orders/refunds is listed by orders_a.
+      // invoices is selected by both; refunds is listed by orders_a.
       expect(issuesOf(result).join('\n')).toMatch(
-        /both select 1 resource\(s\) with a selector: orders\/invoices\./
+        /both select 1 resource\(s\) with a selector: invoices\./
       );
     });
 
@@ -400,12 +409,12 @@ describe('resource selector expansion', () => {
       });
 
       writeConfig(
-        pipelineYaml('orders', ['- orders/customers', '- orders/invoices', '- orders/refunds']),
+        pipelineYaml('orders', ['- customers', '- invoices', '- refunds']),
         pipelineYaml('billing', [
-          '- billing/archive/old_plans',
           '- resource: billing/plans',
           '  table: p',
-          '- billing/usage',
+          '- old_plans',
+          '- usage',
         ])
       );
       const explicit = await generateProjectManifest({
@@ -500,13 +509,13 @@ describe('resource selector expansion', () => {
       writeOnlyNodeFiles();
 
       const result = await validate({
-        resourceSelection: { pipeline: 'orders', resources: ['orders/invoices'] },
+        resourceSelection: { pipeline: 'orders', resources: ['invoices'] },
       });
 
       expect(result.status).toBe('valid');
       if (result.status !== 'valid') return;
       const byName = new Map(result.project.extractPipelines.map((p) => [p.name, p]));
-      expect(byName.get('orders')?.resources).toEqual([{ name: 'orders/invoices' }]);
+      expect(byName.get('orders')?.resources).toEqual([{ name: 'invoices' }]);
       expect(byName.get('billing')?.resources).toEqual([]);
       expect(byName.get('everything')?.resources).toEqual([]);
       expect(byName.get('orders')).not.toHaveProperty('resourceSelectors');
@@ -519,14 +528,14 @@ describe('resource selector expansion', () => {
       );
 
       const result = await validate({
-        resourceSelection: { pipeline: 'orders', resources: ['orders/refunds', 'orders/invoices'] },
+        resourceSelection: { pipeline: 'orders', resources: ['orders/refunds', 'invoices'] },
       });
 
       expect(result.status).toBe('valid');
       if (result.status !== 'valid') return;
       expect(result.project.extractPipelines[0]?.resources).toEqual([
         { name: 'orders/refunds', override: { table: 'r' } },
-        { name: 'orders/invoices' },
+        { name: 'invoices' },
       ]);
     });
 
@@ -534,10 +543,10 @@ describe('resource selector expansion', () => {
       writeOnlyNodeFiles();
 
       const result = await validate({
-        resourceSelection: { pipeline: 'orders', resources: ['orders/missing'] },
+        resourceSelection: { pipeline: 'orders', resources: ['missing'] },
       });
 
-      expect(issuesOf(result).join('\n')).toMatch(/Resource "orders\/missing" not found/);
+      expect(issuesOf(result).join('\n')).toMatch(/Resource "missing" not found/);
     });
 
     it('does not change a pipeline that authors no selector', async () => {
@@ -567,10 +576,10 @@ describe('resource selector expansion', () => {
       const { project } = await resolveDefaultPipelineRunProject({
         projectRoot: root,
         pipelineName: 'orders',
-        resources: ['orders/refunds'],
+        resources: ['refunds'],
       });
 
-      expect(project.pipeline.resources).toEqual([{ name: 'orders/refunds' }]);
+      expect(project.pipeline.resources).toEqual([{ name: 'refunds' }]);
     });
   });
 });

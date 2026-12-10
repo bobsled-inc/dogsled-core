@@ -1,0 +1,118 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { validateProjectPipelines } from '../../../../src/runner/config/project-resolver.js';
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function documentResource(name: string): string {
+  return `spec_version: '1'
+type: resource
+name: ${name}
+integration: files
+source:
+  path: ${name}/*.md
+  format: document
+replication:
+  method: full_refresh
+output:
+  document_id: { type: string }
+`;
+}
+
+function makeProject(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dogsled-selector-embed-'));
+  tempDirs.push(root);
+  const write = (file: string, body: string): void => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), body);
+  };
+  write(
+    'integrations/files.yml',
+    `spec_version: '1'
+type: integration
+name: files
+source_type: local
+connection:
+  base_directory: data
+auth:
+  type: none
+`
+  );
+  write('resources/files/docs/handbook.yml', documentResource('handbook'));
+  write('resources/files/docs/faq.yml', documentResource('faq'));
+  write(
+    'dogsled.yml',
+    `destinations:
+  local:
+    type: duckdb
+    db_path: ./out.duckdb
+pipelines:
+  documents:
+    schedule: manual
+    source: files
+    destination: local
+    resources: ['docs/*']
+    embed:
+      provider: openai
+      model: text-embedding-3-small
+      api_key: $OPENAI_API_KEY
+      streams: { handbook: [{ field: text }], faq: [{ field: text }] }
+`
+  );
+  return root;
+}
+
+describe('a pipeline that selects a folder and embeds its resources', () => {
+  it('validates every embedded stream when the whole Project is validated', async () => {
+    const result = await validateProjectPipelines({ projectRoot: makeProject() });
+
+    expect(result.issues).toEqual([]);
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(result.project.extractPipelines[0]?.resources.map((r) => r.name)).toEqual([
+      'faq',
+      'handbook',
+    ]);
+    expect(Object.keys(result.project.extractPipelines[0]?.embed?.streams ?? {})).toEqual([
+      'handbook',
+      'faq',
+    ]);
+  });
+
+  it('embeds only the streams of the resources a run names', async () => {
+    const result = await validateProjectPipelines({
+      projectRoot: makeProject(),
+      resourceSelection: { pipeline: 'documents', resources: ['handbook'] },
+    });
+
+    expect(result.issues).toEqual([]);
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(result.project.extractPipelines[0]?.resources).toEqual([{ name: 'handbook' }]);
+    expect(Object.keys(result.project.extractPipelines[0]?.embed?.streams ?? {})).toEqual([
+      'handbook',
+    ]);
+  });
+
+  it('embeds nothing for a run whose resources have no embedded stream', async () => {
+    const root = makeProject();
+    fs.writeFileSync(path.join(root, 'resources/files/docs/notes.yml'), documentResource('notes'));
+
+    const result = await validateProjectPipelines({
+      projectRoot: root,
+      resourceSelection: { pipeline: 'documents', resources: ['notes'] },
+    });
+
+    expect(result.issues).toEqual([]);
+    expect(result.status).toBe('valid');
+    if (result.status !== 'valid') return;
+    expect(result.project.extractPipelines[0]?.embed).toBeUndefined();
+  });
+});

@@ -1,4 +1,4 @@
-import { projectResources, type DogsledProject } from './project-files.js';
+import { findProjectResource, projectResources, type DogsledProject } from './project-files.js';
 import { parseResourceSelector } from './resource-selector.js';
 
 import type { ResolvedPipeline, ResolvedResource, ValidationIssue } from './loader.js';
@@ -18,6 +18,8 @@ const SELECTED_NAMES_SHOWN = 5;
 interface SourceResource {
   /** The name a pipeline lists for the resource. */
   readonly name: string;
+  /** The resource file's project-relative path, which identifies the resource. */
+  readonly path: string;
   /** The resource file's folder below `resources/<source>/`, `''` at the top. */
   readonly folder: string;
 }
@@ -34,9 +36,12 @@ const RESOURCE_FILE_PATH = /^resources\/([^/]+)\/(.+)\.ya?ml$/i;
  * `resources/<source>/` that declare that source, listed by folder. A file under
  * another source's folder that declares a different integration belongs to neither.
  *
- * The name for a file in a folder is its path below `resources/<source>/` without the
- * extension, the same path-like name a pipeline can list by hand. A file at the top of
- * the source folder has no folder to put in a path, so it keeps its declared name.
+ * A selected resource is listed by its declared name, the name the extractor selects
+ * it by and the name `for_each`, embed streams and overrides use. A pipeline that
+ * listed the resource by hand would write the same name. The declared name is unique
+ * per source, so it resolves to exactly the file the selector matched. A declared name
+ * that itself contains a path separator would be read as a path, so such a resource is
+ * listed by its path below `resources/<source>/` instead.
  */
 function indexSourceResources(project: DogsledProject): Map<string, SourceFolderIndex> {
   const bySource = new Map<string, SourceResource[]>();
@@ -45,10 +50,11 @@ function indexSourceResources(project: DogsledProject): Map<string, SourceFolder
     if (!match || match[1] !== resource.integration) continue;
     const relative = match[2]!;
     const slash = relative.lastIndexOf('/');
-    const entry: SourceResource =
-      slash === -1
-        ? { name: resource.name, folder: '' }
-        : { name: relative, folder: relative.slice(0, slash) };
+    const entry: SourceResource = {
+      name: /[\\/]/.test(resource.name) ? relative : resource.name,
+      path: resource.entry.path,
+      folder: slash === -1 ? '' : relative.slice(0, slash),
+    };
     const list = bySource.get(resource.integration);
     if (list) list.push(entry);
     else bySource.set(resource.integration, [entry]);
@@ -66,19 +72,30 @@ function indexSourceResources(project: DogsledProject): Map<string, SourceFolder
   return indexes;
 }
 
-function namesForSelector(selector: string, index: SourceFolderIndex | undefined): string[] {
+function matchesForSelector(
+  selector: string,
+  index: SourceFolderIndex | undefined
+): readonly SourceResource[] {
   const parsed = parseResourceSelector(selector);
   if (parsed.status !== 'selector' || index === undefined) return [];
   const { selector: shape } = parsed;
-  if (shape.kind === 'all') return index.all.map((entry) => entry.name);
-  const direct = index.byFolder.get(shape.folder)?.map((entry) => entry.name) ?? [];
+  if (shape.kind === 'all') return index.all;
+  const direct = index.byFolder.get(shape.folder) ?? [];
   if (!shape.recursive) return direct;
   const below = `${shape.folder}/`;
-  const names = [...direct];
+  const matches = [...direct];
   for (const [folder, entries] of index.byFolder) {
-    if (folder.startsWith(below)) names.push(...entries.map((entry) => entry.name));
+    if (folder.startsWith(below)) matches.push(...entries);
   }
-  return names;
+  return matches;
+}
+
+/**
+ * What identifies the resource a pipeline lists: its file, whether the pipeline names it
+ * by its declared name or by its path, or else the name itself (a bundled resource).
+ */
+function resourceKey(project: DogsledProject, source: string, name: string): string {
+  return findProjectResource(project, source, name)?.entry.path ?? `name:${name}`;
 }
 
 function describeSelectorScope(selector: string, source: string): string {
@@ -98,6 +115,21 @@ function listNames(names: readonly string[]): string {
   return names.length > SELECTED_NAMES_SHOWN
     ? `${shown}, and ${names.length - SELECTED_NAMES_SHOWN} more`
     : shown;
+}
+
+/**
+ * A run that holds only some of a pipeline's resources embeds only their streams. The
+ * other streams belong to other tasks, and their resources are not part of this run to
+ * validate against. A pipeline left with no stream to embed has nothing to embed here.
+ */
+function narrowEmbed(pipeline: ResolvedPipeline): void {
+  if (pipeline.embed === undefined) return;
+  const running = new Set(pipeline.resources.map((resource) => resource.name));
+  const streams = Object.fromEntries(
+    Object.entries(pipeline.embed.streams).filter(([stream]) => running.has(stream))
+  );
+  if (Object.keys(streams).length === 0) delete pipeline.embed;
+  else pipeline.embed = { ...pipeline.embed, streams };
 }
 
 /**
@@ -129,6 +161,7 @@ export function expandResourceSelectors(
       if (pipeline.name === selection.pipeline) {
         const explicit = new Map(pipeline.resources.map((resource) => [resource.name, resource]));
         pipeline.resources = selection.resources.map((name) => explicit.get(name) ?? { name });
+        narrowEmbed(pipeline);
       }
       delete pipeline.resourceSelectors;
     }
@@ -136,21 +169,21 @@ export function expandResourceSelectors(
   }
 
   const indexes = indexSourceResources(project);
-  const selectedByPipeline = new Map<string, Set<string>>();
+  const selectedByPipeline = new Map<string, Map<string, string>>();
 
   for (const pipeline of pipelines) {
     const selectors = pipeline.resourceSelectors;
     if (selectors === undefined) continue;
     delete pipeline.resourceSelectors;
 
-    const explicit = new Map<string, ResolvedResource>();
-    for (const resource of pipeline.resources) {
-      if (!explicit.has(resource.name)) explicit.set(resource.name, resource);
-    }
+    // A resource listed by name, by its declared name or its path, keeps the entry as authored.
+    const explicit = new Set(
+      pipeline.resources.map((resource) => resourceKey(project, pipeline.source, resource.name))
+    );
     const index = indexes.get(pipeline.source);
-    const selected = new Set<string>();
+    const selected = new Map<string, string>();
     for (const selector of selectors) {
-      const matches = namesForSelector(selector, index);
+      const matches = matchesForSelector(selector, index);
       if (matches.length === 0) {
         errors.push({
           path: `dogsled.yml:pipelines.${pipeline.name}.resources`,
@@ -161,18 +194,20 @@ export function expandResourceSelectors(
         });
         continue;
       }
-      for (const name of matches) if (!explicit.has(name)) selected.add(name);
+      for (const match of matches) {
+        if (!explicit.has(match.path)) selected.set(match.path, match.name);
+      }
     }
 
     // An explicit entry listed twice stays listed twice so duplicate validation reports it.
     pipeline.resources = [
       ...pipeline.resources,
-      ...[...selected].map((name): ResolvedResource => ({ name })),
+      ...[...selected.values()].map((name): ResolvedResource => ({ name })),
     ].sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     selectedByPipeline.set(pipeline.name, selected);
   }
 
-  reportOverlaps(pipelines, selectedByPipeline, errors, warnings);
+  reportOverlaps(pipelines, project, selectedByPipeline, errors, warnings);
 }
 
 /**
@@ -182,7 +217,8 @@ export function expandResourceSelectors(
  */
 function reportOverlaps(
   pipelines: readonly ResolvedPipeline[],
-  selectedByPipeline: ReadonlyMap<string, ReadonlySet<string>>,
+  project: DogsledProject,
+  selectedByPipeline: ReadonlyMap<string, ReadonlyMap<string, string>>,
   errors: ValidationIssue[],
   warnings: string[]
 ): void {
@@ -197,43 +233,51 @@ function reportOverlaps(
   for (const [source, group] of bySource) {
     if (!group.some((pipeline) => selectedByPipeline.has(pipeline.name))) continue;
 
-    // Group the resources by the set of pipelines that pick them, so one message
+    // Resources are compared by file. Group them by the pipelines involved, so one message
     // names every resource two pipelines share instead of one message per resource.
+    const selecting = new Map<string, { name: string; pipelines: string[] }>();
+    const listing = new Map<string, string[]>();
+    for (const pipeline of group) {
+      const selected = selectedByPipeline.get(pipeline.name);
+      for (const [key, name] of selected ?? []) {
+        const entry = selecting.get(key);
+        if (entry) entry.pipelines.push(pipeline.name);
+        else selecting.set(key, { name, pipelines: [pipeline.name] });
+      }
+      const listed = new Set(
+        pipeline.resources.map((resource) => resourceKey(project, source, resource.name))
+      );
+      for (const key of listed) {
+        if (selected?.has(key)) continue;
+        const list = listing.get(key);
+        if (list) list.push(pipeline.name);
+        else listing.set(key, [pipeline.name]);
+      }
+    }
+
     const selectedTwice = new Map<string, { pipelines: string[]; names: string[] }>();
     const selectedAndListed = new Map<
       string,
       { selecting: string; listing: string; names: string[] }
     >();
-    const selectors = new Map<string, string[]>();
-    const listers = new Map<string, string[]>();
-    for (const pipeline of group) {
-      for (const name of selectedByPipeline.get(pipeline.name) ?? []) {
-        const list = selectors.get(name);
-        if (list) list.push(pipeline.name);
-        else selectors.set(name, [pipeline.name]);
-      }
-      const selected = selectedByPipeline.get(pipeline.name);
-      for (const name of new Set(pipeline.resources.map((resource) => resource.name))) {
-        if (selected?.has(name)) continue;
-        const list = listers.get(name);
-        if (list) list.push(pipeline.name);
-        else listers.set(name, [pipeline.name]);
-      }
-    }
-    for (const [name, selecting] of selectors) {
-      if (selecting.length > 1) {
-        const key = selecting.join('\u0000');
-        const entry = selectedTwice.get(key) ?? { pipelines: selecting, names: [] };
+    for (const [key, { name, pipelines: selectors }] of selecting) {
+      if (selectors.length > 1) {
+        const groupKey = selectors.join('\u0000');
+        const entry = selectedTwice.get(groupKey) ?? { pipelines: selectors, names: [] };
         entry.names.push(name);
-        selectedTwice.set(key, entry);
+        selectedTwice.set(groupKey, entry);
       }
-      for (const listing of listers.get(name) ?? []) {
-        for (const selector of selecting) {
-          if (selector === listing) continue;
-          const key = `${selector}\u0000${listing}`;
-          const entry = selectedAndListed.get(key) ?? { selecting: selector, listing, names: [] };
+      for (const lister of listing.get(key) ?? []) {
+        for (const selector of selectors) {
+          if (selector === lister) continue;
+          const pair = `${selector}\u0000${lister}`;
+          const entry = selectedAndListed.get(pair) ?? {
+            selecting: selector,
+            listing: lister,
+            names: [],
+          };
           entry.names.push(name);
-          selectedAndListed.set(key, entry);
+          selectedAndListed.set(pair, entry);
         }
       }
     }
@@ -247,9 +291,9 @@ function reportOverlaps(
           `${listNames(sortedByCodeUnit(shared))}. Narrow a selector so each resource belongs to one pipeline.`,
       });
     }
-    for (const { selecting, listing, names } of selectedAndListed.values()) {
+    for (const { selecting: selector, listing: lister, names } of selectedAndListed.values()) {
       warnings.push(
-        `Pipeline "${selecting}" selects ${names.length} resource(s) that pipeline "${listing}" ` +
+        `Pipeline "${selector}" selects ${names.length} resource(s) that pipeline "${lister}" ` +
           `lists by name, so both load them: ${listNames(sortedByCodeUnit(names))}.`
       );
     }

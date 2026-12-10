@@ -102,7 +102,7 @@ describe('running a node of a pipeline that selects a folder', () => {
       {
         projectRoot: makeTaskProject(),
         pipelineName: 'orders',
-        resources: ['orders/refunds'],
+        resources: ['refunds'],
         quiet: true,
       },
       {
@@ -113,7 +113,7 @@ describe('running a node of a pipeline that selects a folder', () => {
       }
     );
 
-    expect(result).toMatchObject({ exitCode: 0, resources: ['orders/refunds'] });
+    expect(result).toMatchObject({ exitCode: 0, resources: ['refunds'] });
     expect(spawned.length).toBeGreaterThan(0);
   });
 
@@ -123,12 +123,12 @@ describe('running a node of a pipeline that selects a folder', () => {
         {
           projectRoot: makeTaskProject(),
           pipelineName: 'orders',
-          resources: ['orders/invoices'],
+          resources: ['invoices'],
           quiet: true,
         },
         { spawn: () => fakeChild(true) }
       )
-    ).rejects.toThrow(/Resource "orders\/invoices" not found/);
+    ).rejects.toThrow(/Resource "invoices" not found/);
   });
 
   it('expands the selector for a run that names no resources', async () => {

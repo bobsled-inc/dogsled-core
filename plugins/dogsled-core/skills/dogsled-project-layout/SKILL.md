@@ -69,7 +69,7 @@ golf/
 
 The folders organize the Project; pipeline names and model names remain explicit semantic identifiers.
 
-When a source's resource files are grouped in folders, name one extract pipeline per folder and have it select the folder with `resources: ['<folder>/*']` (or `'<folder>/**'` to include the folders below it). A new resource file then joins its folder's pipeline without a pipeline edit. A folder never creates a pipeline: every pipeline stays named in a `pipeline_config`. Two pipelines of one source must not select the same resource (`resource_selected_twice`).
+When a source's resource files are grouped in folders below `resources/<source>/`, name one extract pipeline per folder and have it select the folder with `resources: ['<folder>/*']` (or `'<folder>/**'` to include the folders below it), where `<folder>` is relative to `resources/<source>/`. Resources kept elsewhere, such as in data-first folders, stay listed by name. A new resource file then joins its folder's pipeline without a pipeline edit. A folder never creates a pipeline: every pipeline stays named in a `pipeline_config`. Two pipelines of one source must not select the same resource (`resource_selected_twice`).
 
 ## Default starting layout
 
