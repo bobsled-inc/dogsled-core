@@ -120,6 +120,21 @@ export class VectorMoveConflictError extends Error {
 }
 
 /**
+ * Snowflake or BigQuery dropped a column and couldn't add it again, so the table is without it.
+ * `cause` holds the warehouse's error.
+ */
+export class VectorColumnReAddError extends Error {
+  constructor(
+    readonly column: string,
+    readonly sqlType: string,
+    options: { cause: unknown }
+  ) {
+    super('The vector column was dropped, and adding it again failed.', options);
+    this.name = 'VectorColumnReAddError';
+  }
+}
+
+/**
  * What a move change expects to find, as the run read the table just before: each column the
  * decision read, with its comment (`undefined` when the column is missing), and a column that
  * must hold no vector.
@@ -534,6 +549,34 @@ export class VectorLabelStore {
     expect: MoveExpectation
   ): Promise<void> {
     await this.alter(schema, table, `DROP COLUMN ${this.quoteColumn(column)}`, expect);
+  }
+
+  /**
+   * Drop a column and add it again at once, with `sqlType` as the destination maps it, so that
+   * the table has no time without the column in the table's own view of its schema. PostgreSQL
+   * does both in the one checked statement of `dropColumn`; Snowflake and BigQuery drop and then
+   * add. The new column has no comment.
+   */
+  async replaceColumn(
+    schema: string,
+    table: string,
+    column: string,
+    sqlType: string,
+    expect: MoveExpectation
+  ): Promise<void> {
+    const name = this.quoteColumn(column);
+    if (this.dialect === 'postgres') {
+      await this.alter(schema, table, `DROP COLUMN ${name}, ADD COLUMN ${name} ${sqlType}`, expect);
+      return;
+    }
+    await this.alter(schema, table, `DROP COLUMN ${name}`, expect);
+    try {
+      await this.execute(
+        `ALTER TABLE ${this.qualified(schema, table)} ADD COLUMN ${name} ${sqlType}`
+      );
+    } catch (error) {
+      throw new VectorColumnReAddError(column, sqlType, { cause: error });
+    }
   }
 
   /** Rename a column, as `dropColumn` does its work. */

@@ -181,6 +181,8 @@ interface ChildLines {
   embed?: string[];
   load?: string[];
   loadExit?: number;
+  embedExit?: number;
+  extractExit?: number;
 }
 
 /**
@@ -209,7 +211,16 @@ function fakeSpawn(
       });
       const child = new EventEmitter() as ChildProcess;
       const [stdin, stdout, stderr] = [new PassThrough(), new PassThrough(), new PassThrough()];
-      Object.assign(child, { stdin, stdout, stderr, kill: () => true });
+      Object.assign(child, {
+        stdin,
+        stdout,
+        stderr,
+        killed: false,
+        kill: () => {
+          Object.assign(child, { killed: true });
+          return true;
+        },
+      });
       const finish = (): void => {
         if (stage === 'vector-labels') {
           stdout.write(`${planOutput}\n`);
@@ -228,7 +239,15 @@ function fakeSpawn(
         stdout.end();
         stderr.end();
         const exit =
-          stage === 'vector-labels' ? planExit : stage === 'load' ? (lines.loadExit ?? 0) : 0;
+          stage === 'vector-labels'
+            ? planExit
+            : stage === 'load'
+              ? (lines.loadExit ?? 0)
+              : stage === 'embed'
+                ? (lines.embedExit ?? 0)
+                : stage === 'extract'
+                  ? (lines.extractExit ?? 0)
+                  : 0;
         setImmediate(() => child.emit('close', exit, null));
       };
       stdin.resume();
@@ -917,6 +936,181 @@ describe('a run with a moving vector column', () => {
     expect(children[0]!.stage).toBe('vector-labels');
     expect(children[0]!.args).toEqual(expect.arrayContaining(['--load-strategy', 'full_refresh']));
     expect(children[0]!.request).not.toHaveProperty('fullRefresh');
+  });
+});
+
+/**
+ * Stages that run until they are killed, like a real extractor blocked on its output. A stage
+ * with `exit` ends on its own, after a short while, with that code.
+ */
+function runningStages(exits: Partial<Record<'extract' | 'embed' | 'load', number>>) {
+  return vi.fn((command: string, args: readonly string[]): ChildProcess => {
+    const stage = args[0] === 'vector-labels' ? 'vector-labels' : command.replace('-cli', '');
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    Object.assign(child, {
+      stdin,
+      stdout,
+      stderr,
+      exitCode: null,
+      signalCode: null,
+      killed: false,
+      kill: (signal: NodeJS.Signals) => {
+        Object.assign(child, { killed: true, signalCode: signal });
+        setImmediate(() => child.emit('close', null, signal));
+        return true;
+      },
+    });
+    stdin.resume();
+    if (stage === 'vector-labels') {
+      setImmediate(() => {
+        stdout.write(`${JSON.stringify(PLAN)}\n`);
+        stdout.end();
+        stderr.end();
+        child.emit('close', 0, null);
+      });
+    } else if (stage !== 'extract' || exits.extract !== undefined) {
+      const code = exits[stage as 'extract' | 'embed' | 'load'];
+      if (code !== undefined) {
+        setTimeout(() => {
+          Object.assign(child, { exitCode: code });
+          child.emit('close', code, null);
+        }, 30);
+      }
+    }
+    return child;
+  });
+}
+
+describe('a run whose embed stage stops it', () => {
+  const start = (
+    exits: Parameters<typeof runningStages>[0],
+    signal?: AbortSignal,
+    spawn = runningStages(exits)
+  ): Promise<Awaited<ReturnType<typeof runProjectPipeline>>> =>
+    runProjectPipeline(
+      {
+        projectRoot: makeProject('provider: host'),
+        pipelineName: 'documents',
+        quiet: true,
+        env: HOST_ENV,
+        vectorColumns: LABELS,
+        ...(signal ? { signal } : {}),
+      },
+      { spawn }
+    );
+
+  it("returns the embed stage's exit code, not the code of the extractor that it stopped", async () => {
+    await expect(start({ embed: 1 })).resolves.toMatchObject({ exitCode: 1, status: 'failure' });
+  });
+
+  it('returns what it always did when the loader stops the stages', async () => {
+    const result = await start({ load: 1 });
+    expect(result.exitCode).not.toBe(0);
+    // The embed stage was stopped by the loader's exit, so its stop is not the run's reason.
+    expect(result.exitCode).toBe(143);
+  });
+
+  it('returns what it always did when the run is cancelled', async () => {
+    const controller = new AbortController();
+    const spawn = runningStages({});
+    const promise = start({}, controller.signal, spawn);
+    // Cancel only once the load stage has started.
+    await vi.waitFor(() =>
+      expect(spawn.mock.calls.map(([command]) => command.replace('-cli', ''))).toContain('load')
+    );
+    controller.abort();
+    const result = await promise.catch((error: unknown) => error);
+    expect(result).not.toMatchObject({ exitCode: 1 });
+  });
+});
+
+describe('a run that rebuilds a vector column in a full refresh', () => {
+  const REBUILD_PLAN = JSON.stringify({
+    formatVersion: 1,
+    columns: [
+      {
+        ...PLAN.columns[0]!,
+        label: 'missing',
+        requestedModel: null,
+        destinationStrategy: null,
+        fullRefresh: {
+          model: 'acme/embed-1',
+          dimensions: 3,
+          label: 'written',
+          foundLabel: null,
+          foreignComment: false,
+          requestedModel: null,
+          columnDimensions: null,
+          rebuilt: 'label_missing',
+        },
+      },
+    ],
+  });
+  const rebuiltReport = { ...REPORT, requestedModel: null, rebuilt: 'label_missing' };
+  const skippedReport = {
+    ...REPORT,
+    requestedModel: null,
+    label: 'missing',
+    rowsEmbedded: 0,
+    rowsWithoutVector: 2,
+    nullReason: 'label_missing',
+    charactersEmbedded: 0,
+  };
+  const confirmed = (fullRefresh: boolean) =>
+    logLine('embedding.vector_column_prepared', {
+      table: 'kb__docs__chunks',
+      column: 'text_embedding',
+      fullRefresh,
+    });
+
+  it('reports the column as written, with why it was rebuilt', async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(REBUILD_PLAN, 0, '', {
+        embed: [logLine('embedding.vector_column', rebuiltReport)],
+        load: [confirmed(true)],
+      })
+    );
+    expect(result).toMatchObject({ exitCode: 0, status: 'success' });
+    expect(result.vectorColumns).toEqual([rebuiltReport]);
+  });
+
+  it('reports a load that is no full refresh as it did before', async () => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(REBUILD_PLAN, 0, '', {
+        embed: [logLine('embedding.vector_column', skippedReport)],
+        load: [confirmed(false)],
+      })
+    );
+    expect(result).toMatchObject({ exitCode: 0, status: 'success' });
+    expect(result.vectorColumns).toEqual([skippedReport]);
+  });
+
+  it.each([
+    [
+      'the embed stage rebuilt it but the load did not call it a full refresh',
+      rebuiltReport,
+      false,
+    ],
+    ['the embed stage did not rebuild it but the load did', skippedReport, true],
+    ['the report names no rebuild', { ...rebuiltReport, rebuilt: undefined }, true],
+  ] as const)('does not trust a report when %s', async (_case, report, fullRefresh) => {
+    const { result } = await run(
+      makeProject('provider: host'),
+      { vectorColumns: LABELS },
+      fakeSpawn(REBUILD_PLAN, 0, '', {
+        embed: [logLine('embedding.vector_column', report)],
+        load: [confirmed(fullRefresh)],
+      })
+    );
+    expect(result.vectorColumns).toBeUndefined();
+    expect(JSON.stringify(result)).toContain("can't be trusted");
   });
 });
 

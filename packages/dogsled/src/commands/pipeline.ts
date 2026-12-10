@@ -52,6 +52,7 @@ import {
 } from './pipeline-summary.js';
 import {
   setupPipelineSignalForwarding,
+  embedStoppedExtractor,
   stopStagesAfterLoaderExit,
   terminateAndSettlePipelineChildren,
   throwIfPipelineAborted,
@@ -531,9 +532,8 @@ async function runSingleDestPipeline(
     if (err.code !== 'EPIPE') throw err;
   });
 
-  // When extract exits, its stdout closes which signals EOF to the loader's
-  // stdin via the pipe. The loader will finish processing and exit on its own.
-  // Only kill extract if the loader exits early (e.g. an error).
+  // When extract exits, its stdout closes, which signals EOF to the loader's stdin. The loader
+  // finishes and exits on its own; kill extract only if the loader exits early (an error).
   loadChild.on('close', () => {
     stopStagesAfterLoaderExit(embedChild ? [extractChild, embedChild] : [extractChild]);
   });
@@ -543,7 +543,9 @@ async function runSingleDestPipeline(
       if (!loadChild.killed) loadChild.kill('SIGTERM');
     }
   });
+  let embedStopped = false;
   embedChild?.on('close', (code) => {
+    embedStopped = embedStoppedExtractor(code, extractChild, dependencies.signal, loadChild);
     if ((code ?? 0) !== 0) {
       if (!extractChild.killed) extractChild.kill('SIGTERM');
       if (!loadChild.killed) loadChild.kill('SIGTERM');
@@ -572,10 +574,10 @@ async function runSingleDestPipeline(
 
     emitPipelineSummary(summary, options.integration, logStream);
 
-    if (extractResult.exitCode !== 0) {
+    // A failed embed stage stops the extractor; the embed stage's code is the run's.
+    if (extractResult.exitCode !== 0 && !(embedStopped && !dependencies.signal?.aborted)) {
       return extractResult.exitCode;
     }
-
     if (embedResult && embedResult.exitCode !== 0) {
       return embedResult.exitCode;
     }
@@ -801,7 +803,9 @@ async function runMultiDestPipeline(
         embedChild.kill('SIGTERM');
       }
     });
+    let embedStopped = false;
     embedChild?.on('close', (code) => {
+      embedStopped = embedStoppedExtractor(code, extractChild, dependencies.signal);
       if ((code ?? 0) !== 0 && !extractChild.killed) {
         extractChild.kill('SIGTERM');
       }
@@ -817,8 +821,10 @@ async function runMultiDestPipeline(
     dependencies.onSummary?.(embedChild ? 'embed' : 'extract', summary);
     await captureFinished;
 
-    // Checkpoint 1: extraction complete
-    const extractExitCode = extractResult.exitCode;
+    // Checkpoint 1: extraction complete; a failed embed stage's code is the run's.
+    const stoppedByEmbed = embedStopped && !dependencies.signal?.aborted;
+    const extractExitCode =
+      stoppedByEmbed && embedResult ? embedResult.exitCode : extractResult.exitCode;
     const producerExitCode = embedResult?.exitCode ?? extractExitCode;
     manifest.extractor_exit_code = producerExitCode;
     writeManifestCheckpoint(manifestPath, manifest, logStream);

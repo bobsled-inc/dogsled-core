@@ -34,7 +34,10 @@ import {
 import { handleRunError } from './run-errors.js';
 import { addLoadOptions } from './run-options.js';
 import { resolveRunConfig, resolveRunOptions } from './run-reconciliation.js';
-import { resolveStreamStrategyOverrides } from './stream-overrides.js';
+import {
+  resolveStreamStrategyOverrides,
+  resolveStreamTableOwnershipMarkerOverrides,
+} from './stream-overrides.js';
 
 /** The destinations that keep vector column labels. */
 export const VECTOR_LABEL_DESTINATIONS = ['snowflake', 'bigquery', 'postgres'] as const;
@@ -89,6 +92,22 @@ export function destinationStrategies(
   return (table) => destinationLoadStrategy(overrides.get(table), config.loadStrategy);
 }
 
+/**
+ * Whether a table has an ownership marker, as `load run` resolves it from the same options. A
+ * full refresh makes no column change to such a table.
+ */
+export function ownedTables(
+  config: Pick<DatabaseDestConfig, 'tablePrefix' | 'streamTables'> & {
+    streamTableOwnershipMarkers?: Record<string, string> | undefined;
+  }
+): (table: string) => boolean {
+  const markers = resolveStreamTableOwnershipMarkerOverrides(
+    config.streamTableOwnershipMarkers,
+    destinationTableNamer(config)
+  );
+  return (table) => markers.has(table);
+}
+
 /** The label store of a destination that keeps labels. */
 export function vectorLabelStore(
   config: DatabaseDestConfig,
@@ -137,7 +156,8 @@ export async function runVectorLabels(
       schema,
       request,
       destinationTableNamer(config),
-      destinationStrategies(config)
+      destinationStrategies(config),
+      ownedTables(config)
     );
     (dependencies.stdout ?? process.stdout).write(`${JSON.stringify(plan)}\n`);
     return plan;
@@ -200,7 +220,8 @@ export function registerVectorLabelsCommand(program: Command): void {
 export function writeVectorColumnPrepared(
   stderr: Writable,
   entry: VectorColumnPlanEntry,
-  move?: VectorColumnPrepared['move']
+  move?: VectorColumnPrepared['move'],
+  fullRefresh?: boolean
 ): void {
   const message: LogMessage = {
     _v: PROTOCOL_VERSION,
@@ -209,7 +230,12 @@ export function writeVectorColumnPrepared(
     message: `Vector column "${entry.column}" of table "${entry.table}" is ready (label ${entry.label})`,
     time: new Date().toISOString(),
     event: VECTOR_COLUMN_PREPARED_EVENT,
-    attributes: { table: entry.table, column: entry.column, ...(move ? { move } : {}) },
+    attributes: {
+      table: entry.table,
+      column: entry.column,
+      ...(move ? { move } : {}),
+      ...(fullRefresh === undefined ? {} : { fullRefresh }),
+    },
   };
   stderr.write(`${JSON.stringify(message)}\n`);
 }

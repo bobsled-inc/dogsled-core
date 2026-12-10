@@ -34,6 +34,11 @@ export interface VectorColumnState {
  */
 export interface VectorColumns {
   column(stream: string, outputName: string): VectorColumnState | undefined;
+  /**
+   * The batch size for the models the run uses now. A full refresh connects the models of the
+   * columns it rebuilds only once their SCHEMA arrives, so it can differ from the first size.
+   */
+  batchSize?(): number;
   /** The working column of a moving column, when the run adds it. */
   next(stream: string, outputName: string): VectorColumnState | undefined;
   /**
@@ -48,6 +53,18 @@ export interface VectorColumns {
     load_strategy?: LoadStrategy | undefined;
     columns: ReadonlyArray<{ name: string }>;
   }): void;
+  /**
+   * Before a stream's SCHEMA is written: pick each column's mode (`chooseMoves`), and for a
+   * column of a full refresh whose table already has it, prove the model works before the load
+   * drops or replaces anything. Stops the run, writing nothing, when the model is unavailable
+   * or has another length, or when a column the load will drop can't take one test text.
+   */
+  prepareSchema?(schema: {
+    stream: string;
+    key_properties?: readonly string[] | undefined;
+    load_strategy?: LoadStrategy | undefined;
+    columns: ReadonlyArray<{ name: string }>;
+  }): Promise<void>;
   /** Embed texts of one stream. `outputNames[i]` is the column of `texts[i]`. */
   embed(stream: string, texts: string[], outputNames: string[]): Promise<EmbedBatchResult>;
   /** One LOG message per column, for the end of the run. */

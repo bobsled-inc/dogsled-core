@@ -212,7 +212,8 @@ export async function runDatabaseLoader(
     ? new VectorColumnGuard(
         dependencies.vectorPlan,
         vectorLabelStore(rawConfig, destination),
-        (entry, move) => writeVectorColumnPrepared(stderr, entry, move)
+        (entry, move, fullRefresh) => writeVectorColumnPrepared(stderr, entry, move, fullRefresh),
+        (schema, table) => destination.getTruncatedTables().has(`${schema}.${table}`)
       )
     : undefined;
 

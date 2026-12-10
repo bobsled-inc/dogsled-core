@@ -23,6 +23,7 @@ import {
   columnKey,
   hasText,
   setLoadDescription,
+  VectorColumnReAddError,
   VectorLabelConflictError,
   VectorMoveConflictError,
   warehouseColumnName,
@@ -30,9 +31,23 @@ import {
   type MoveExpectation,
   type VectorLabelStore,
 } from './labels.js';
-import { decideCleanup, decideMove, needsEmptinessCheck } from './moves.js';
+import { decideCleanup, decideMove, decideRebuild, needsEmptinessCheck } from './moves.js';
 import type { EnsureTableOptions } from '../destinations/database.js';
+import { mapBigQueryType } from '../destinations/bigquery-type-mapping.js';
+import { mapPostgresType } from '../destinations/postgres.js';
 import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
+import { mapSnowflakeColumnType } from '../destinations/snowflake-type-mapping.js';
+
+/**
+ * A PostgreSQL error for a drop that other objects depend on: SQLSTATE 2BP01, which the driver's
+ * error carries whatever language the server speaks; the English text is a fallback.
+ */
+function dependsOnColumn(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    if ((error as { code: unknown }).code === '2BP01') return true;
+  }
+  return /other objects depend on it/i.test(error instanceof Error ? error.message : '');
+}
 
 /** A guard refusal. The loader reports it without connection advice. */
 export class VectorColumnGuardError extends CommandError {}
@@ -43,10 +58,24 @@ export class VectorColumnGuardError extends CommandError {}
  */
 export function guardFailure(error: unknown, stream: string, destination: string): unknown {
   if (!(error instanceof VectorColumnGuardError)) return error;
-  return new CommandError(
+  const failure = new CommandError(
     `Failed to load stream "${stream}" to ${destination}: ${error.message}`,
     error.exitCode
   );
+  // The warehouse's full error stays with the failure, for the logs.
+  if (error.cause !== undefined) failure.cause = error.cause;
+  return failure;
+}
+
+const REASON_LIMIT = 300;
+
+/** The first line of a warehouse error, cut to a length that fits a message. */
+function shortReason(cause: unknown): string {
+  const text = cause instanceof Error ? cause.message : String(cause);
+  const line = (text.split(/\r?\n/).find((part) => part.trim() !== '') ?? '')
+    .trim()
+    .replace(/[.\s]+$/, '');
+  return line.length > REASON_LIMIT ? `${line.slice(0, REASON_LIMIT - 3)}...` : line;
 }
 
 /** The rows of the stream's earlier SCHEMAs can already be loaded when the load stops. */
@@ -93,6 +122,8 @@ export class VectorColumnGuard {
   /** Tables whose labels were checked, with the SCHEMA columns they were checked for. */
   private readonly labelled = new Map<string, string>();
   private readonly shapes = new Map<string, string>();
+  /** Each table's SCHEMA columns, which give the type of a column the guard puts back. */
+  private readonly schemaColumns = new Map<string, readonly SchemaColumn[]>();
   private readonly confirmed = new Set<string>();
   /** Tables whose labels this run wrote and hasn't read back before a state save. */
   private readonly unverified = new Set<string>();
@@ -116,14 +147,20 @@ export class VectorColumnGuard {
     private readonly store: VectorLabelStore,
     private readonly onPrepared?: (
       entry: VectorColumnPlanEntry,
-      move?: VectorColumnPrepared['move']
-    ) => void
+      move?: VectorColumnPrepared['move'],
+      fullRefresh?: boolean
+    ) => void,
+    /**
+     * Whether the destination's restored state says a full refresh already replaced the
+     * table's rows earlier in this run, as a restart finds it.
+     */
+    private readonly replaced?: (schema: string, table: string) => boolean
   ) {}
 
   /**
-   * How the load moves the column an entry belongs to, as the embed stage decided from the
-   * same SCHEMA: a full refresh finishes the move; a keyless table keeps no working column, so
-   * its move is `blocked` and the load makes no change for it.
+   * How the load treats the column an entry belongs to, as the embed stage decided from the
+   * same SCHEMA: a full refresh finishes the move or rebuilds the column; a keyless table keeps
+   * no working column, so its move is `blocked` and the load makes no change for it.
    */
   private mode(entry: VectorColumnPlanEntry): VectorMoveMode {
     const column = entry.role === 'next' ? (entry.baseColumn ?? '') : entry.column;
@@ -198,7 +235,7 @@ export class VectorColumnGuard {
     // A move or a clean-up changes the table before it is prepared, so the SCHEMA must carry
     // every column that the change is for.
     for (const entry of this.entries(table)) {
-      if (!entry.move && !entry.cleanup && entry.role !== 'next') continue;
+      if (!entry.move && !entry.cleanup && !entry.rebuilt && entry.role !== 'next') continue;
       if (!columns.some((column) => column.type === 'vector' && column.name === entry.column)) {
         throw new VectorColumnGuardError(
           `Vector column "${entry.column}" of table "${table}" has planned changes, but the ` +
@@ -211,6 +248,7 @@ export class VectorColumnGuard {
     // A SCHEMA with other columns can make the destination replace the table, which drops
     // comments, so the labels of such a table are checked again.
     this.shapes.set(table, JSON.stringify(columns.map(({ name, type }) => [name, type])));
+    this.schemaColumns.set(table, columns);
     for (const column of columns) {
       if (column.type !== 'vector') continue;
       const entry = this.entries(table).find((candidate) => candidate.column === column.name);
@@ -251,13 +289,23 @@ export class VectorColumnGuard {
    */
   private refuseOwnedTableChanges(table: string): void {
     const entry = this.plan.columns.find(
-      (candidate) => candidate.table === table && (candidate.move || candidate.cleanup)
+      (candidate) =>
+        candidate.table === table &&
+        (candidate.move || candidate.cleanup || candidate.fullRefresh?.rebuilt)
     );
     if (!entry) return;
     const column = entry.role === 'next' ? (entry.baseColumn ?? entry.column) : entry.column;
     const unsupported =
       "this table has an ownership marker, and moves aren't supported yet on a table with an " +
       'ownership marker, so nothing was loaded into this table.';
+    if (!entry.move && !entry.cleanup) {
+      throw new VectorColumnGuardError(
+        `Vector column "${column}" of table "${table}" was planned without knowing that the ` +
+          'table has an ownership marker, so a full refresh could change its column; nothing ' +
+          'was loaded into this table. Plan the run with the same ownership marker options.',
+        2
+      );
+    }
     throw new VectorColumnGuardError(
       entry.cleanup
         ? `Vector column "${column}" of table "${table}" has a working column ` +
@@ -343,7 +391,14 @@ export class VectorColumnGuard {
       if (this.confirmed.has(key)) continue;
       this.confirmed.add(key);
       if (!entry.move) {
-        this.onPrepared?.(entry);
+        const original = this.plan.columns.find(
+          (candidate) => candidate.table === entry.table && candidate.column === entry.column
+        );
+        this.onPrepared?.(
+          entry,
+          undefined,
+          original?.fullRefresh?.rebuilt ? this.mode(entry) === 'full_refresh' : undefined
+        );
         continue;
       }
       this.onPrepared?.(
@@ -361,9 +416,10 @@ export class VectorColumnGuard {
   }
 
   /**
-   * For a table with moving columns, pick each one's mode from the SCHEMA, as the embed stage
-   * does (`vectorMoveMode`): a load that is a full refresh finishes the move, and otherwise the
-   * stream's key decides whether the table can keep a working column. The plan must have been
+   * For a table with moving columns, or columns that a full refresh can rebuild, pick each
+   * one's mode from the SCHEMA, as the embed stage does (`vectorMoveMode`): a load that is a full
+   * refresh finishes the move or rebuilds the column, and otherwise the stream's key decides
+   * whether the table can keep a working column. The plan must have been
    * made with this load's own load options, and every SCHEMA of the run must give the same
    * mode. The SCHEMA's vector columns must then fit the mode, which `checkSchema` checks.
    */
@@ -372,7 +428,9 @@ export class VectorColumnGuard {
     columns: readonly SchemaColumn[],
     shape: VectorStreamShape | undefined
   ): void {
-    const moving = this.plan.columns.filter((entry) => entry.table === table && entry.move);
+    const moving = this.plan.columns.filter(
+      (entry) => entry.table === table && (entry.move || entry.fullRefresh?.rebuilt)
+    );
     if (moving.length === 0) return;
     if (!shape) {
       throw new VectorColumnGuardError(
@@ -382,7 +440,9 @@ export class VectorColumnGuard {
       );
     }
     for (const entry of moving) {
-      const planned = entry.move!.destinationStrategy;
+      const planned = entry.move
+        ? entry.move.destinationStrategy
+        : (entry.destinationStrategy ?? null);
       if (planned !== (shape.destinationStrategy ?? null)) {
         throw new VectorColumnGuardError(
           `Vector column "${entry.column}" of table "${table}" was planned for load strategy ` +
@@ -433,11 +493,23 @@ export class VectorColumnGuard {
         ? this.blocked(entry)
           ? []
           : entry.move.actions
-        : entry.cleanup === 'drop_next'
-          ? ['drop_next']
-          : entry.cleanup === 'finish_rename'
-            ? ['finish_rename']
-            : [];
+        : entry.rebuilt
+          ? ['drop_column']
+          : entry.cleanup === 'drop_next'
+            ? ['drop_next']
+            : entry.cleanup === 'finish_rename'
+              ? ['finish_rename']
+              : [];
+      if (actions.some((action) => action === 'drop_column') && this.replaced?.(schema, table)) {
+        throw new VectorColumnGuardError(
+          `Vector column "${entry.column}" of table "${table}" would be dropped, but a full ` +
+            'refresh already replaced the rows of this table earlier in this run, so the ' +
+            'vectors loaded since would go with it. Nothing from this SCHEMA on was loaded into ' +
+            "this table. The loader's saved state says so: clear it for this table (delete the " +
+            'loader checkpoint of this run), then run the full refresh again.',
+          1
+        );
+      }
       for (let index = 0; index < actions.length; index += 1) {
         const columns = await this.store.readTable(schema, table);
         const remaining = actions.slice(index);
@@ -465,14 +537,30 @@ export class VectorColumnGuard {
           ...(actions[index] === 'drop_empty_column' ? { emptyColumn: col!.name } : {}),
         };
         this.altered.add(table);
+        // The column this action changes, for the message when the warehouse refuses.
+        const failed =
+          actions[index] === 'drop_next' || actions[index] === 'finish_rename'
+            ? (next?.name ?? nextColumnName(entry.column))
+            : (col?.name ?? entry.column);
         try {
           switch (actions[index]) {
             case 'drop_next':
               await this.store.dropColumn(schema, next!.table, next!.name, expect);
               break;
             case 'drop_empty_column':
-            case 'drop_column':
               await this.store.dropColumn(schema, col!.table, col!.name, expect);
+              break;
+            case 'drop_column':
+              // The table keeps a column of the SCHEMA's type, so the destination finds a table
+              // that fits under every schema behaviour; the label comes after the table is
+              // prepared.
+              await this.store.replaceColumn(
+                schema,
+                col!.table,
+                col!.name,
+                this.columnSqlType(table, entry),
+                expect
+              );
               break;
             case 'rename_next':
             case 'finish_rename':
@@ -481,9 +569,53 @@ export class VectorColumnGuard {
           }
         } catch (error) {
           if (error instanceof VectorMoveConflictError) throw this.changed(entry);
+          if (this.store.dialect === 'postgres' && dependsOnColumn(error)) {
+            throw new VectorColumnGuardError(
+              `Column "${failed}" of table "${table}" can't be dropped or renamed because ` +
+                'another object depends on it, such as a view, so this column is unchanged. ' +
+                'Other columns of this table may already have been replaced in this run. Drop ' +
+                'or change that object, then run the full refresh again.',
+              1
+            );
+          }
+          if (error instanceof VectorColumnReAddError) {
+            const reason = shortReason(error.cause);
+            const failure = new VectorColumnGuardError(
+              `Vector column "${entry.column}" of table "${table}" was dropped, and adding it ` +
+                `again as ${error.sqlType} failed: ${reason}. The table is without the column and ` +
+                'no row was loaded into it. Fix that, add the column with that type yourself, or ' +
+                'run once with schema behavior `evolve`, which adds it, and then run the full ' +
+                'refresh again.',
+              1
+            );
+            failure.cause = error.cause;
+            throw failure;
+          }
           throw error;
         }
       }
+    }
+  }
+
+  /** The type the destination gives the column's SCHEMA entry, so the column is put back as is. */
+  private columnSqlType(table: string, entry: VectorColumnPlanEntry): string {
+    const column = this.schemaColumns
+      .get(table)
+      ?.find((candidate) => candidate.type === 'vector' && candidate.name === entry.column);
+    if (!column) {
+      throw new VectorColumnGuardError(
+        `Vector column "${entry.column}" of table "${table}" is not in the stream's SCHEMA, so ` +
+          'nothing from this SCHEMA on was loaded into this table.',
+        2
+      );
+    }
+    switch (this.store.dialect) {
+      case 'postgres':
+        return mapPostgresType(column);
+      case 'snowflake':
+        return mapSnowflakeColumnType(column);
+      case 'bigquery':
+        return mapBigQueryType(column);
     }
   }
 
@@ -538,6 +670,14 @@ export class VectorColumnGuard {
         model: entry.model,
         dimensions: entry.dimensions,
       } satisfies VectorColumnInstruction;
+      if (entry.rebuilt) {
+        // Only the decision the plan made drops the column: the same label, or lack of one.
+        return (
+          remaining.length === 1 &&
+          remaining[0] === 'drop_column' &&
+          decideRebuild(instruction, dialect, columns) === entry.rebuilt
+        );
+      }
       return (
         remaining.length === 1 &&
         decideCleanup(instruction, dialect, columns, nextDeclared) === remaining[0]

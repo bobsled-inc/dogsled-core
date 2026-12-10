@@ -9,6 +9,7 @@ import {
   type VectorColumnLabelState,
   type VectorColumnPlanEntry,
   type VectorMoveAction,
+  type VectorRebuildReason,
   type VectorMovePlan,
 } from '@bobsled-inc/protocol';
 
@@ -75,6 +76,8 @@ export interface MoveDecision {
   foundLabel: VectorColumnLabel | null;
   foreignComment: boolean;
   move: VectorMovePlan;
+  /** A full refresh drops COL, which the label check would have refused, for this reason. */
+  rebuilt?: VectorRebuildReason;
   /** NEXT takes the target model's vectors this run. */
   next: { label: 'written' | 'matched'; nextLabel: string | null } | null;
 }
@@ -104,13 +107,14 @@ export function nextNameFits(dialect: VectorColumnDialect, column: string): bool
 
 /**
  * Whether `columns` needs one probe of COL's vectors to decide: COL unlabelled and NEXT
- * labelled with the target, the state of a swap that a load interrupted. The same in a full
- * refresh.
+ * labelled with the target, the state of a swap that a load interrupted. Not in a full refresh.
  */
 export function needsEmptinessCheck(
-  input: Pick<MoveInput, 'instruction' | 'dialect' | 'columns'>
+  input: Pick<MoveInput, 'instruction' | 'dialect' | 'columns'> & { fullRefresh?: boolean }
 ): boolean {
   const { instruction, dialect, columns } = input;
+  // A full refresh drops an unlabelled column whatever it holds.
+  if (input.fullRefresh) return false;
   const a = { model: instruction.model, dimensions: instruction.dimensions };
   const b = { model: instruction.move.model, dimensions: instruction.move.dimensions };
   const col = columns?.get(columnKey(dialect, instruction.column));
@@ -141,9 +145,9 @@ export function decideMove(input: MoveInput): MoveDecision {
     targetDimensions: b.dimensions,
     phase,
     reason,
-    // In this version only a full refresh finishes a move. A conflict changes nothing, and a
-    // full refresh doesn't resolve it either.
-    needsFullRefresh: phase !== 'ready' && phase !== 'conflict',
+    // In this version only a full refresh finishes a move, and a full refresh also solves a
+    // conflict: it drops the column and builds it again with the target model.
+    needsFullRefresh: phase !== 'ready',
     nextColumn,
     destinationStrategy: input.destinationStrategy ?? null,
     actions,
@@ -165,13 +169,15 @@ export function decideMove(input: MoveInput): MoveDecision {
   const asTarget = (
     phase: VectorMovePlan['phase'],
     actions: VectorMoveAction[],
-    label: VectorColumnLabelState
+    label: VectorColumnLabelState,
+    rebuilt?: VectorRebuildReason
   ): MoveDecision => ({
     ...b,
     label,
     foundLabel: null,
     foreignComment: false,
     move: plan(phase, actions),
+    ...(rebuilt ? { rebuilt } : {}),
     next: null,
   });
   /** COL keeps A and takes null; NEXT takes B. */
@@ -188,27 +194,45 @@ export function decideMove(input: MoveInput): MoveDecision {
     next: { label: nextState, nextLabel: nextState === 'matched' ? nextFound!.comment : null },
   });
 
-  if (col === 'foreign') return conflict('foreign_comment');
-  if (col === 'other') return conflict('model_mismatch');
-  if (!nextNameFits(dialect, instruction.column)) return conflict('name_too_long');
-  if (input.nextNameTaken) return conflict('working_column_taken');
+  if (!input.fullRefresh) {
+    if (!nextNameFits(dialect, instruction.column) && col !== 'foreign' && col !== 'other') {
+      return conflict('name_too_long');
+    }
+    if (input.nextNameTaken && col !== 'foreign' && col !== 'other') {
+      return conflict('working_column_taken');
+    }
+  }
 
   if (input.fullRefresh) {
     // The move finishes in this run: drop a working column with a Dogsled label, and replace
-    // COL with the target model before any row loads. COL goes only with a Dogsled label, or
-    // as the empty column of a swap that a load interrupted, dropped before NEXT so that each
-    // step decides the next one again.
-    const dropNext: VectorMoveAction[] = isDogsledLabel(next) ? ['drop_next'] : [];
+    // COL with the target model before any row loads. A full refresh replaces every row, so it
+    // keeps no working column, and a long name or a taken one is no obstacle; a working column
+    // that the run declares itself is never dropped. COL goes whatever it holds, except a column
+    // that already has the target's label, which a restarted run keeps: a column the label
+    // check would refuse, or one without a label, is rebuilt (`rebuilt`).
+    const dropNext: VectorMoveAction[] =
+      isDogsledLabel(next) && !input.nextNameTaken ? ['drop_next'] : [];
     if (col === 'absent') return asTarget('ready', dropNext, 'written');
-    if (col === 'empty') {
-      return next === 'B' && input.columnIsEmpty
-        ? asTarget('ready', ['drop_empty_column', 'drop_next'], 'written')
-        : conflict('label_missing');
-    }
-    return asTarget('ready', [...dropNext, 'drop_column'], 'written');
+    if (col === 'B') return asTarget('ready', dropNext, 'matched');
+    return asTarget(
+      'ready',
+      [...dropNext, 'drop_column'],
+      'written',
+      col === 'foreign'
+        ? 'foreign_comment'
+        : col === 'other'
+          ? 'model_mismatch'
+          : col === 'empty'
+            ? 'label_missing'
+            : undefined
+    );
   }
 
   switch (col) {
+    case 'foreign':
+      return conflict('foreign_comment');
+    case 'other':
+      return conflict('model_mismatch');
     case 'absent':
       if (next === 'absent') return asTarget('ready', [], 'written');
       if (next === 'B') return asTarget('swapped', ['rename_next'], 'matched');
@@ -251,4 +275,23 @@ export function decideCleanup(
   if (!nextLabel) return undefined;
   if (!colFound) return sameLabel(nextLabel, model) ? 'finish_rename' : undefined;
   return sameLabel(parseVectorColumnLabel(colFound.comment), model) ? 'drop_next' : undefined;
+}
+
+/**
+ * Why a full refresh rebuilds a column that has no move: its comment is no label of the
+ * instructed model. `adopt` has no meaning here: an unlabelled column holds vectors of a model
+ * that nobody knows, so it is always rebuilt. `undefined` when the column is absent or
+ * matches. The plan and the load's re-check decide with this one function.
+ */
+export function decideRebuild(
+  instruction: Pick<VectorColumnInstruction, 'column' | 'model' | 'dimensions'>,
+  dialect: VectorColumnDialect,
+  columns: ReadonlyMap<string, ExistingColumn> | undefined
+): VectorRebuildReason | undefined {
+  const found = columns?.get(columnKey(dialect, instruction.column));
+  if (!found) return undefined;
+  const label = parseVectorColumnLabel(found.comment);
+  if (label) return sameLabel(label, instruction) ? undefined : 'model_mismatch';
+  if (hasText(found.comment)) return 'foreign_comment';
+  return 'label_missing';
 }

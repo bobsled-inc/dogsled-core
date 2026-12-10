@@ -302,9 +302,13 @@ export function finalizeVectorColumns(summary: PipelineSummary | undefined): {
     prepared.set(keyOf(confirmation), confirmation);
   }
   const planned = new Map(plan.columns.map((entry) => [keyOf(entry), entry]));
-  /** The mode the load confirmed for a moving column. */
+  /** The mode the load confirmed for a column that has a move or a full-refresh alternative. */
   const modeOf = (entry: VectorColumnPlanEntry): VectorMoveMode | undefined => {
-    const move = prepared.get(keyOf(entry))?.move;
+    const confirmation = prepared.get(keyOf(entry));
+    if (!entry.move) {
+      return entry.fullRefresh && confirmation?.fullRefresh ? 'full_refresh' : undefined;
+    }
+    const move = confirmation?.move;
     if (!move) return undefined;
     return move.phase === 'blocked'
       ? 'blocked'
@@ -322,7 +326,7 @@ export function finalizeVectorColumns(summary: PipelineSummary | undefined): {
         : undefined;
     // A working column is added only by a move that keeps one.
     const skipped = base !== undefined && (modeOf(base) ?? 'fill') !== 'fill';
-    const mode = planEntry.move ? modeOf(planEntry) : undefined;
+    const mode = planEntry.move || planEntry.fullRefresh ? modeOf(planEntry) : undefined;
     const entry = mode ? vectorMoveEntry(planEntry, mode) : planEntry;
     const report = reports.get(keyOf(entry));
     if (!report) {
@@ -334,7 +338,8 @@ export function finalizeVectorColumns(summary: PipelineSummary | undefined): {
       report.stream !== entry.stream ||
       report.model !== entry.model ||
       report.dimensions !== entry.dimensions ||
-      report.label !== entry.label
+      report.label !== entry.label ||
+      report.rebuilt !== entry.rebuilt
     ) {
       return fail(`the report of ${where} differs from its plan`);
     }

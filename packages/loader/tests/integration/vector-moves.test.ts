@@ -150,16 +150,23 @@ describe.skipIf(configs.length === 0)('vector column moves on warehouses', () =>
       stream: string,
       batch: Batch,
       vectorPlan?: VectorColumnPlan,
-      loadStrategy?: 'full_refresh'
+      loadStrategy?: 'full_refresh',
+      schemaBehavior?: 'strict' | 'freeze'
     ) => {
       created.add(table(stream));
       const stderr = new BufferingWritable();
-      await runDatabaseLoader(options(loadStrategy), {
-        input: Readable.from(lines(stream, batch)),
-        stdout: new BufferingWritable(),
-        stderr,
-        ...(vectorPlan ? { vectorPlan } : {}),
-      });
+      await runDatabaseLoader(
+        {
+          ...options(loadStrategy),
+          ...(schemaBehavior ? { schemaBehavior } : {}),
+        } as typeof config,
+        {
+          input: Readable.from(lines(stream, batch)),
+          stdout: new BufferingWritable(),
+          stderr,
+          ...(vectorPlan ? { vectorPlan } : {}),
+        }
+      );
       return stderr
         .toString()
         .split('\n')
@@ -350,6 +357,73 @@ describe.skipIf(configs.length === 0)('vector column moves on warehouses', () =>
       ]);
       expect(await commentsOf(table('refresh'))).toEqual({ col: label(B), next: 'absent' });
       expect(await vectorRows(table('refresh'), COL)).toBe(1);
+    }, 600_000);
+
+    it.each(['strict', 'freeze'] as const)(
+      'finishes a move to another length in a full refresh under schema behavior %s',
+      async (behavior) => {
+        const stream = `behave_${behavior}`;
+        await startWithA(stream);
+        const refresh = await plan(stream);
+        await load(
+          stream,
+          { vectors: { [COL]: B }, filled: [COL], strategy: 'full_refresh', ids: [10] },
+          refresh,
+          undefined,
+          behavior
+        );
+        expect(await commentsOf(table(stream))).toEqual({ col: label(B), next: 'absent' });
+        expect(await vectorRows(table(stream), COL)).toBe(1);
+      },
+      600_000
+    );
+
+    it('keeps a column that has the target label when a full refresh runs again', async () => {
+      await startWithA('again');
+      const first = await plan('again');
+      await load(
+        'again',
+        { vectors: { [COL]: B }, filled: [COL], strategy: 'full_refresh', ids: [10] },
+        first
+      );
+      const second = await plan('again');
+      expect(second.columns[0]).toMatchObject({
+        ...B,
+        fullRefresh: { move: { actions: [] } },
+      });
+      await load(
+        'again',
+        { vectors: { [COL]: B }, filled: [COL], strategy: 'full_refresh', ids: [11] },
+        second
+      );
+      expect(await commentsOf(table('again'))).toEqual({ col: label(B), next: 'absent' });
+      expect(await vectorRows(table('again'), COL)).toBe(1);
+    }, 600_000);
+
+    it('finishes a move of a column that has no label in a full refresh, and reports a rebuild', async () => {
+      await startWithA('unlabelled');
+      await setComment(table('unlabelled'), COL, '');
+      const refresh = await plan('unlabelled');
+      // Without a full refresh the move stays in conflict, as before.
+      expect(refresh.columns[0]).toMatchObject({
+        move: { kind: 'fill', phase: 'conflict', reason: 'label_missing' },
+        fullRefresh: { ...B, label: 'written', rebuilt: 'label_missing' },
+      });
+      expect(
+        await load(
+          'unlabelled',
+          { vectors: { [COL]: B }, filled: [COL], strategy: 'full_refresh', ids: [10] },
+          refresh
+        )
+      ).toEqual([
+        {
+          table: table('unlabelled'),
+          column: COL,
+          move: { kind: 'full_refresh', phase: 'ready', reason: null, needsFullRefresh: false },
+        },
+      ]);
+      expect(await commentsOf(table('unlabelled'))).toEqual({ col: label(B), next: 'absent' });
+      expect(await vectorRows(table('unlabelled'), COL)).toBe(1);
     }, 600_000);
 
     it("finishes a move in a load that the run's load strategy makes a full refresh", async () => {
