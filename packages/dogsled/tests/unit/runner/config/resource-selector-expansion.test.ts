@@ -563,6 +563,24 @@ describe('resource selector expansion', () => {
       ]);
     });
 
+    it('finds the override of a resource authored by path when the run names its declared name', async () => {
+      writeResources('orders', ['refunds', 'invoices']);
+      writeConfig(
+        pipelineYaml('orders', ["- 'orders/*'", '- resource: orders/refunds', '  table: r'])
+      );
+
+      const result = await validate({
+        resourceSelection: { pipeline: 'orders', resources: ['refunds', 'invoices'] },
+      });
+
+      expect(result.status).toBe('valid');
+      if (result.status !== 'valid') return;
+      expect(result.project.extractPipelines[0]?.resources).toEqual([
+        { name: 'refunds', override: { table: 'r' } },
+        { name: 'invoices' },
+      ]);
+    });
+
     it('still resolves each named resource, so a missing file is an error', async () => {
       writeOnlyNodeFiles();
 
