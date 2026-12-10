@@ -425,11 +425,43 @@ Rules:
 - `destinations:` is the top-level named map. A pipeline uses exactly one of `destination:` or `destinations:`.
 - `resources:` is required, non-empty, and is the complete allowlist. Never use `only:` or `exclude:`.
 - Resource entries are a bare resource/entity name or an object with `resource` plus optional `via`, `inputs`, `input_matrix`, `load_strategy`, `table`, and `for_each_parent` overrides. `for_each_parent` declares the parent edge the runner must co-schedule for a child resource.
+- A string entry that contains `*` is a selector for project resource files. See "Select a folder of resources" below.
 - `schedule` is required. Use `manual` for an on-demand pipeline with no cron trigger. Supported scheduled forms include `hourly`, `daily`, `weekly`, `monthly`, `every 2h`, `every 15m`, `30 past hourly`, and `daily at 14:30`; five-field cron is accepted.
 - Secrets are environment references such as `$PG_PASSWORD`, never literal credentials.
 - Pipeline `inputs` apply to extraction; per-resource `inputs` override or extend them for that resource.
 - `table_prefix` changes destination table naming. `enabled: false` disables scheduled execution.
 - `buffer_size` bounds loader file chunks for wide/large records. `runner` accepts only `managed` (the default): resource groups become subprocess nodes in the portable task DAG; `for_each` parents and children remain co-located. Other runner spellings are rejected.
+
+### Select a folder of resources
+
+A pipeline that loads a whole folder of project resource files can select the folder instead
+of listing every file. A selector is a string entry in `resources:`:
+
+```yaml
+pipelines:
+  orders:
+    source: files
+    destination: warehouse
+    schedule: hourly
+    resources:
+      - 'orders/*' # the resource files directly in resources/files/orders/
+  billing:
+    source: files
+    destination: warehouse
+    schedule: hourly
+    resources:
+      - 'billing/**' # the billing folder and every folder below it
+      - resource: billing/invoices # an object entry wins over the selector for this resource
+        load_strategy: merge
+```
+
+- `<folder>/*` selects the files directly in `resources/<source>/<folder>/`. `<folder>/**` selects that folder and every folder below it. `*` (or `resources: '*'`) selects every file below `resources/<source>/`. No other glob characters are supported, and `<folder>` is a literal path: `..`, `.`, empty segments, and backslashes are refused.
+- A selector picks only project resource files that declare the pipeline's own source. It never picks a bundled resource.
+- Dogsled expands each selector into explicit resource names when it validates or compiles the Project, sorted by name in code-unit order, so the compiled manifest lists the same names an explicit list would. A resource inside a folder is named by its path below `resources/<source>/`, such as `orders/refunds`. A file at the top of `resources/<source>/` keeps its declared name.
+- An object entry for a resource that a selector also picks replaces the selector's default for that resource. An object entry's `resource` must be one literal name, never a selector.
+- A selector that matches nothing is the error `resource_selector_empty`. Two enabled pipelines of one source that select the same resource is the error `resource_selected_twice`. A selector that picks a resource another pipeline lists by name is a warning.
+- A task that runs with `--resource <names>` runs exactly those names. It does not expand selectors, so a task whose sandbox holds only its own resource files still runs.
+- Pipeline configuration is still never inferred from a folder. A folder gets a pipeline only because the Blueprint names one and selects the folder.
 
 ### Static input matrices
 

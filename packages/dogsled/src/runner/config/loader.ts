@@ -32,7 +32,7 @@ import { legacyBlueprintWarnings, normalizePipelineBlueprint } from './legacy-bl
 import { declareHostConfigEnvironment, parseHostDeclaredEnvNames } from './host-environment.js';
 import type { LoadProjectPipelineConfigOptions } from './project-resolver.js';
 import { validateDatabricksDestinationAuth } from './destination-auth.js';
-import { normalizeDestinationNames, normalizeResources } from './resource-normalization.js';
+import { normalizeDestinationNames, splitResourceRefs } from './resource-normalization.js';
 import {
   isEntityGraphPipelineConfig,
   isExtractPipelineConfig,
@@ -66,6 +66,7 @@ import {
   type DogsledProject,
 } from './project-files.js';
 import { resolveEntityVariant } from './resolve-entity.js';
+import { expandResourceSelectors, type ResourceSelection } from './resolve-resource-selectors.js';
 import { validateForEachIteration } from './resolve-for-each.js';
 import { ignoredEmbeddingWarnings, resolveEmbedStreams } from './embed-streams.js';
 import { validateCopyDestinations } from './validate-copy-destinations.js';
@@ -148,6 +149,8 @@ export interface ResolvedPipeline {
   source: string;
   destinationNames: string[];
   resources: ResolvedResource[];
+  /** Selectors authored in `resources`, until {@link validateDogsledConfig} expands them into names. */
+  resourceSelectors?: string[];
   tablePrefix: string;
   enabled: boolean;
   runner: PipelineRunner;
@@ -354,11 +357,26 @@ export function filterPipelinesByRunner(
 }
 
 export function resolvePipelines(config: DogsledConfig): ResolvedPipeline[] {
+  const pipelines = resolvePipelinesWithSelectors(config);
+  const selecting = pipelines.find((pipeline) => pipeline.resourceSelectors !== undefined);
+  if (selecting) {
+    throw new CommandError(
+      `Pipeline "${selecting.name}" uses resource selectors (${selecting.resourceSelectors!.join(', ')}), ` +
+        'which expand against the Project files. Use resolveProjectPipelines or validateDogsledConfig.',
+      2
+    );
+  }
+  return pipelines;
+}
+
+/** Like {@link resolvePipelines}, but selectors stay on `resourceSelectors` until validation expands them. */
+export function resolvePipelinesWithSelectors(config: DogsledConfig): ResolvedPipeline[] {
   const pipelines: ResolvedPipeline[] = [];
 
   for (const [name, entry] of Object.entries(config.pipelines)) {
     if (!isExtractPipelineConfig(entry)) continue;
     const trigger = pipelineTriggerFor(entry.schedule);
+    const { resources, selectors } = splitResourceRefs(entry.resources);
     pipelines.push({
       name,
       description: entry.description,
@@ -367,7 +385,8 @@ export function resolvePipelines(config: DogsledConfig): ResolvedPipeline[] {
       trigger,
       source: entry.source,
       destinationNames: normalizeDestinationNames(entry),
-      resources: normalizeResources(entry.resources),
+      resources,
+      ...(selectors.length > 0 ? { resourceSelectors: selectors } : {}),
       tablePrefix: entry.table_prefix ?? `${name}__`,
       enabled: entry.enabled ?? true,
       runner: entry.runner ?? 'managed',
@@ -932,7 +951,9 @@ export async function validateDogsledConfig(
   config: DogsledConfig,
   projectRoot: string,
   validationCatalog: ValidationCatalog = BUILT_IN_VALIDATION_CATALOG,
-  index?: ProjectIndex
+  index?: ProjectIndex,
+  // A run's named resources are authoritative: selectors are not expanded (ResourceSelection).
+  options: { resourceSelection?: ResourceSelection } = {}
 ): Promise<ValidationResult> {
   const errors: ValidationIssue[] = [];
   const warnings: string[] = [];
@@ -960,13 +981,17 @@ export async function validateDogsledConfig(
 
   // 1. Resolve pipelines (validates schedules)
   try {
-    pipelines = resolvePipelines(config);
+    pipelines = resolvePipelinesWithSelectors(config);
     modelPipelines = resolveModelPipelines(config);
     entityGraphPipelines = resolveEntityGraphPipelines(config);
   } catch (e) {
     errors.push({ path: 'dogsled.yml', message: (e as Error).message });
     return invalid();
   }
+
+  // 1b. Expand resource selectors into explicit resource names. Every later check
+  //     then sees the same explicit list an author could have written by hand.
+  expandResourceSelectors(pipelines, project, errors, warnings, options.resourceSelection);
 
   // 2. Validate destination references
   errors.push(...validateDatabricksDestinationAuth(config.destinations));
