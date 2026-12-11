@@ -66,9 +66,9 @@ export const defaultAgenticPriceUsage: NonNullable<AgenticHost['priceUsage']> = 
     outputTokens: usage.output_tokens,
   });
 
-/** A declared VECTOR column (any case, with or without parameters). */
+/** A declared vector column: VECTOR, pgvector's halfvec and sparsevec, any case, optionally schema-qualified or quoted. */
 function isVectorType(type: string): boolean {
-  return /^vector(?![A-Za-z0-9_])/i.test(type.trim());
+  return /^(?:"?\w+"?\.)?"?(?:vector|halfvec|sparsevec)"?(?![A-Za-z0-9_])/i.test(type.trim());
 }
 
 function formatBytes(bytes: number): string {
@@ -88,6 +88,7 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
     if ('columns' in entry && entry.columns?.length) {
       // Embedding vectors are not useful to a model and cost tokens, so AI steps never read them.
       const readable = entry.columns.filter((column) => !isVectorType(column.sqlType));
+      if (readable.length === 0) continue;
       inputs[ref] = readable.map((column) => ({
         name: column.name,
         type: column.sqlType.toLowerCase() === 'date' ? 'date' : column.type,
@@ -98,17 +99,17 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
   for (const node of project.models) {
     const columns = getModelOutputColumns(node.parsedSpec);
     if (columns.every((column) => column.type)) {
-      inputs[node.name] = columns
-        .filter((column) => !isVectorType(column.type!))
-        .map((column) => ({
-          name: column.name,
-          type: column.type!.toLowerCase() === 'date' ? 'date' : bucketColumnType(column.type!),
-          nullable:
-            'nullable' in column
-              ? column.nullable
-              : !('not_null' in column && column.not_null) &&
-                !('primary_key' in column && column.primary_key),
-        }));
+      const readable = columns.filter((column) => !isVectorType(column.type!));
+      if (readable.length === 0) continue;
+      inputs[node.name] = readable.map((column) => ({
+        name: column.name,
+        type: column.type!.toLowerCase() === 'date' ? 'date' : bucketColumnType(column.type!),
+        nullable:
+          'nullable' in column
+            ? column.nullable
+            : !('not_null' in column && column.not_null) &&
+              !('primary_key' in column && column.primary_key),
+      }));
     }
   }
   return {
@@ -209,7 +210,7 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
           if (!checked.success) {
             // Issue text keeps field names and drops quoted values, so no row data is exposed.
             throw new CommandError(
-              `Agentic input "${context.inputRef}" row ${rowNumber} does not match its declared column types: ${describeZodIssues(checked.error)}`,
+              `Agentic input "${context.inputRef}" row ${rowNumber} of this read does not match its declared column types: ${describeZodIssues(checked.error)}`,
               2
             );
           }

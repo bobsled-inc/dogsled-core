@@ -194,6 +194,20 @@ describe('vector columns are left out of agent input', () => {
       project: {
         sourceEntries: new Map([
           [
+            'embeddings_only',
+            { kind: 'warehouse_table', columns: [column('e', 'VECTOR', 'string')] },
+          ],
+          [
+            'prepared',
+            {
+              kind: 'warehouse_table',
+              columns: [
+                { ...column('note_id', 'STRING', 'string'), primary_key: true },
+                column('note_embedding', 'VECTOR', 'string'),
+              ],
+            },
+          ],
+          [
             'companies',
             {
               kind: 'warehouse_table',
@@ -207,6 +221,13 @@ describe('vector columns are left out of agent input', () => {
           ],
         ]),
         models: [
+          {
+            name: 'vectors_model',
+            parsedSpec: {
+              model_kind: 'select',
+              columns: [{ name: 'v', type: 'vector(3)' }],
+            },
+          },
           {
             name: 'scored',
             parsedSpec: {
@@ -255,15 +276,17 @@ describe('vector columns are left out of agent input', () => {
     expect(mocks.query.mock.calls[0]![0]).toContain('SELECT "note_id", "note_text" FROM');
     expect(mocks.query.mock.calls[0]![0]).not.toContain('embedding');
   });
-  it('refuses a vector named as a group key because the step cannot read it', () => {
-    const instance = vectorHost();
-    const spec = {
+  const platformModels = {
+    models: { review: { provider: 'openai', model: 'm', api_key: '$K', auth_env_vars: ['K'] } },
+  };
+  function agenticSpec(overrides: Record<string, unknown> = {}, key = 'note_embedding') {
+    return {
       spec_version: '0.2',
       type: 'model',
       model_kind: 'agentic',
       name: 'keyed_by_vector',
       description: 'Assess notes.',
-      grain: ['note_embedding'],
+      grain: [key],
       sources: { notes: { ref: 'companies' } },
       llm: { profile: 'review' },
       limits: { tokens: 1000, timeout_seconds: 60 },
@@ -272,30 +295,101 @@ describe('vector columns are left out of agent input', () => {
           {
             id: 'assess',
             source: { ref: 'notes' },
-            map: { over: 'notes', group_by: ['note_embedding'] },
+            map: { over: 'notes', group_by: [key] },
             execution: { mode: 'llm_call' },
             instructions: 'Assess.',
-            columns: [{ name: 'note_embedding', type: 'string', nullable: false }],
+            columns: [{ name: key, type: 'string', nullable: false }],
           },
         ],
       },
       output: { from: 'assess' },
-      materialization: {
-        type: 'table',
-        strategy: 'replace_processed_keys',
-        keys: ['note_embedding'],
-      },
+      materialization: { type: 'table', strategy: 'replace_processed_keys', keys: [key] },
+      ...overrides,
     };
-    expect(() =>
-      resolveAgenticModel(spec, {
-        inputs: instance.inputs,
-        platform: {
-          models: {
-            review: { provider: 'openai', model: 'm', api_key: '$K', auth_env_vars: ['K'] },
-          },
-        },
-      })
-    ).toThrow('Input key "note_embedding" must be a non-null scalar column');
+  }
+  const resolveWith = (spec: unknown, inputs: Record<string, unknown>) =>
+    resolveAgenticModel(spec, { inputs, platform: platformModels });
+  it('refuses a vector named as a group key and says it is not in the input', () => {
+    expect(() => resolveWith(agenticSpec(), vectorHost().inputs)).toThrow(
+      /Input key "note_embedding" is not in the prepared input "notes".*VECTOR columns/
+    );
+  });
+  it('refuses a vector named as an incremental cursor and says it is not in the input', () => {
+    const spec = agenticSpec(
+      { sources: { notes: { ref: 'companies', incremental: { cursor_field: 'note_embedding' } } } },
+      'note_id'
+    );
+    expect(() => resolveWith(spec, vectorHost().inputs)).toThrow(
+      /Incremental cursor column "note_embedding" is not in the prepared input "notes".*VECTOR columns/
+    );
+  });
+  it('leaves a vector out of the input schemas of a map step and a later reduce step', () => {
+    const spec = agenticSpec({}, 'note_id');
+    const [first] = spec.plan.steps as unknown as Record<string, unknown>[];
+    spec.plan.steps.push({
+      ...first,
+      id: 'compare',
+      source: { ref: 'assess' },
+      map: undefined,
+      reduce: { over: 'assess', group_by: ['note_id'] },
+    } as never);
+    delete (spec.plan.steps[1] as { map?: unknown }).map;
+    spec.output.from = 'compare';
+    const steps = resolveWith(spec, vectorHost().inputs).steps;
+    for (const step of steps) {
+      for (const columns of [step.input_columns, ...Object.values(step.input_schemas ?? {})]) {
+        expect(columns.map((c) => c.name)).not.toContain('note_embedding');
+      }
+    }
+    expect(Object.keys(steps[1]!.input_schemas ?? {})).toEqual(['assess']);
+  });
+  it('gives no input to a source or model whose columns are all vectors', () => {
+    const instance = vectorHost();
+    expect(instance.inputs).not.toHaveProperty('embeddings_only');
+    expect(instance.inputs).not.toHaveProperty('vectors_model');
+    const spec = agenticSpec({ sources: { notes: { ref: 'embeddings_only' } } });
+    expect(() => resolveWith(spec, instance.inputs)).toThrow(
+      /No prepared input schema for "notes".*VECTOR columns/
+    );
+  });
+  it.each([
+    ['VECTOR', true],
+    ['vector(1024)', true],
+    ['Vector(3)', true],
+    ['public.vector(1024)', true],
+    ['extensions.vector(1024)', true],
+    ['"public"."vector"(3)', true],
+    ['halfvec(3)', true],
+    ['sparsevec(3)', true],
+    ['VECTOR(FLOAT, 1024)', true],
+    ['vector_id', false],
+    ['vectors', false],
+    ['vector2', false],
+    ['STRING', false],
+    ['ARRAY<FLOAT64>', false],
+  ])('declared type %s is left out of input: %s', (sqlType, left) => {
+    const instance = createAgenticHost({
+      project: {
+        sourceEntries: new Map([
+          [
+            'companies',
+            {
+              kind: 'warehouse_table',
+              columns: [
+                { name: 'id', sqlType: 'STRING', type: 'string' },
+                { name: 'probe', sqlType, type: 'string' },
+              ],
+            },
+          ],
+        ]),
+        models: [],
+      },
+      executeAgent: vi.fn(),
+      secretResolver: {},
+      platform: {},
+    } as unknown as Parameters<typeof createAgenticHost>[0]);
+    const names = (instance.inputs['companies'] as { name: string }[]).map((c) => c.name);
+    expect(names).toEqual(left ? ['id'] : ['id', 'probe']);
   });
   it('names the input, row, and column of a value that does not fit, without the value', async () => {
     mocks.query.mockResolvedValue([
@@ -305,7 +399,7 @@ describe('vector columns are left out of agent input', () => {
     const instance = vectorHost();
     const failure = await instance.prepare!(stepContext(instance, 'companies')).catch((e) => e);
     expect(failure).toMatchObject({ exitCode: 2 });
-    expect(failure.message).toContain('Agentic input "companies" row 2');
+    expect(failure.message).toContain('Agentic input "companies" row 2 of this read');
     expect(failure.message).toContain('note_text: Invalid input: expected string, received array');
     expect(failure.message).not.toContain('top-secret-value');
     const wrapped = new AgenticHostError('Agentic input preparation failed', { cause: failure });
