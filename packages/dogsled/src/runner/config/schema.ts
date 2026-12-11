@@ -2,6 +2,7 @@ import { AuthEnvVarsSchema } from '@bobsled-inc/protocol';
 import { z } from 'zod';
 
 import { normalizeDestinationBlueprint } from './legacy-blueprint.js';
+import { isResourceSelectorText, resourceSelectorProblem } from './resource-selector.js';
 
 import {
   EnvPlaceholderSchema,
@@ -501,9 +502,23 @@ const ResourceTableNameSchema = z
     message: 'table uses the reserved loader staging prefix "_dogsled_stg_"',
   });
 
+// A name written with `*` is a selector, which expands to many resources. A per-resource
+// override applies to exactly one, so its `resource` stays a literal name.
+const SELECTOR_IN_OVERRIDE_MESSAGE =
+  'resource must name one resource. Use a plain resource name here; a "*" selector belongs in the resources list as a string entry, and an object entry overrides one resource.';
+const LiteralResourceNameSchema = ResourceNameSchema.refine(
+  (value) => !isResourceSelectorText(value),
+  { message: SELECTOR_IN_OVERRIDE_MESSAGE }
+);
+
+const ResourceSelectorEntrySchema = ResourceNameSchema.superRefine((value, ctx) => {
+  const problem = resourceSelectorProblem(value);
+  if (problem !== undefined) ctx.addIssue({ code: 'custom', message: problem });
+});
+
 const ResourceOverrideSchema = z
   .object({
-    resource: ResourceNameSchema,
+    resource: LiteralResourceNameSchema,
     load_strategy: LoadStrategySchema.optional(),
     schema_behavior: SchemaBehaviorSchema.optional(),
     // This is a destination table identifier, not a qualified table path. The
@@ -540,9 +555,19 @@ const ResourceOverrideSchema = z
     }
   });
 
-export const ResourceRefSchema = z.union([ResourceNameSchema, ResourceOverrideSchema], {
+export const ResourceRefSchema = z.union([ResourceSelectorEntrySchema, ResourceOverrideSchema], {
   error: (issue) => {
     const input = issue.input;
+    if (typeof input === 'string') return resourceSelectorProblem(input);
+    if (
+      typeof input === 'object' &&
+      input !== null &&
+      'resource' in input &&
+      typeof input.resource === 'string' &&
+      isResourceSelectorText(input.resource)
+    ) {
+      return SELECTOR_IN_OVERRIDE_MESSAGE;
+    }
     if (
       typeof input === 'object' &&
       input !== null &&
@@ -695,7 +720,11 @@ export const ExtractPipelineConfigSchema = z
     source: SourceHandleSchema,
     destination: DestinationNameSchema.optional(),
     destinations: z.array(DestinationNameSchema).min(1).optional(),
-    resources: z.array(ResourceRefSchema).min(1),
+    // `resources: '*'` is shorthand for the one-entry list `['*']`.
+    resources: z.preprocess(
+      (value) => (value === '*' ? ['*'] : value),
+      z.array(ResourceRefSchema).min(1)
+    ),
     load_strategy: LoadStrategySchema.optional(),
     schema_behavior: SchemaBehaviorSchema.optional(),
     table_prefix: z.string().optional(),

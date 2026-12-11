@@ -117,23 +117,23 @@ names that start with `_` are reserved for pipelines that Dogsled generates.
 
 Extract pipelines take the following fields:
 
-| Field                              | Description                                                                                                                                                   |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schedule`                         | Required. When the pipeline runs, or `manual`.                                                                                                                |
-| `source`                           | Required. The integration to extract from.                                                                                                                    |
-| `destination` or `destinations`    | Required, and exactly one of them: a destination name, or a list of names.                                                                                    |
-| `resources`                        | Required. Each entry is a resource name or an object with `resource` and per-resource overrides.                                                              |
-| `description`                      | Up to 2,000 characters.                                                                                                                                       |
-| `inputs`                           | Input values for the resources.                                                                                                                               |
-| `enabled`                          | `true` (default) or `false`.                                                                                                                                  |
-| `load_strategy`, `schema_behavior` | Values that override the destination's.                                                                                                                       |
-| `table_prefix`                     | The prefix of each table name. The default is the pipeline name followed by `__`. With several destinations, a destination's `table_prefix` takes precedence. |
-| `buffer_size`                      | Records that the loader buffers before it writes a load file.                                                                                                 |
-| `embed`                            | `provider`, `streams` (the fields to embed, by resource name), and the provider's own fields.                                                                 |
-| `via`                              | The `id` of the transport to use.                                                                                                                             |
-| `runner`                           | `managed`, the default and only value.                                                                                                                        |
-| `warehouse`                        | A Snowflake warehouse ID from the source connection's `warehouses`.                                                                                           |
-| `destination_warehouse`            | A warehouse ID for load compute that a managed orchestrator resolves. Requires `destination`, not `destinations`.                                             |
+| Field                              | Description                                                                                                                                                                |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schedule`                         | Required. When the pipeline runs, or `manual`.                                                                                                                             |
+| `source`                           | Required. The integration to extract from.                                                                                                                                 |
+| `destination` or `destinations`    | Required, and exactly one of them: a destination name, or a list of names.                                                                                                 |
+| `resources`                        | Required. Each entry is a resource name, a selector such as `orders/*` that picks the resource files in a folder, or an object with `resource` and per-resource overrides. |
+| `description`                      | Up to 2,000 characters.                                                                                                                                                    |
+| `inputs`                           | Input values for the resources.                                                                                                                                            |
+| `enabled`                          | `true` (default) or `false`.                                                                                                                                               |
+| `load_strategy`, `schema_behavior` | Values that override the destination's.                                                                                                                                    |
+| `table_prefix`                     | The prefix of each table name. The default is the pipeline name followed by `__`. With several destinations, a destination's `table_prefix` takes precedence.              |
+| `buffer_size`                      | Records that the loader buffers before it writes a load file.                                                                                                              |
+| `embed`                            | `provider`, `streams` (the fields to embed, by resource name), and the provider's own fields.                                                                              |
+| `via`                              | The `id` of the transport to use.                                                                                                                                          |
+| `runner`                           | `managed`, the default and only value.                                                                                                                                     |
+| `warehouse`                        | A Snowflake warehouse ID from the source connection's `warehouses`.                                                                                                        |
+| `destination_warehouse`            | A warehouse ID for load compute that a managed orchestrator resolves. Requires `destination`, not `destinations`.                                                          |
 
 The per-resource overrides are `load_strategy`, `schema_behavior`, `table`,
 `table_ownership_marker` (for an exact Snowflake table; requires `table`), `inputs`,

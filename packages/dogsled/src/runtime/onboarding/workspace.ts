@@ -1,4 +1,5 @@
 import YAML from 'yaml';
+import { parseResourceSelector } from '../../runner/config/resource-selector.js';
 import { inputFiles, readBounded } from './files.js';
 
 export interface ProjectFile {
@@ -37,6 +38,81 @@ function clean(value: unknown, key = ''): unknown {
     .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/g, '$1[REDACTED]@')
     .replace(/([?&](?:key|token|secret|password)=)[^\s&#]+/gi, '$1[REDACTED]');
 }
+type WorkspaceRecord = { path: string; value: Record<string, unknown> };
+
+/** The integration a resource belongs to: as `resourceIntegration` in project-index resolves it. */
+function resourceOwner(record: WorkspaceRecord): string | undefined {
+  const { integration, extract } = record.value;
+  if (typeof integration === 'string') return integration;
+  const nested = (extract as { integration?: unknown } | null | undefined)?.integration;
+  if (typeof nested === 'string') return nested;
+  const [root, owner, ...rest] = record.path.split('/');
+  return root === 'resources' && rest.length > 0 ? owner : undefined;
+}
+
+/**
+ * The resource files a pipeline's `resources:` list selects: each name or path, and each
+ * folder selector (`*`, `<folder>/*`, `<folder>/**`) by the folder it covers below
+ * `resources/<source>/`. Each is listed once, by the name its file declares, with the
+ * `table` override an entry for that file sets, whatever its order beside a selector.
+ */
+function selectedResources(
+  pipeline: { source?: unknown; resources?: unknown },
+  records: readonly WorkspaceRecord[]
+): { name: string; resource: WorkspaceRecord; table?: string }[] {
+  const entries = pipeline.resources === '*' ? ['*'] : pipeline.resources;
+  if (!Array.isArray(entries)) return [];
+  const prefix = `resources/${pipeline.source}/`;
+  const found = new Map<string, { name: string; resource: WorkspaceRecord; table?: string }>();
+  const tables = new Map<string, string>();
+  const add = (resource: WorkspaceRecord | undefined) => {
+    const name = resource?.value['name'];
+    if (resource && typeof name === 'string') found.set(resource.path, { name, resource });
+    return resource;
+  };
+  for (const selected of entries) {
+    const text =
+      typeof selected === 'string' ? selected : (selected as { resource?: unknown })?.resource;
+    if (typeof text !== 'string') continue;
+    const parsed = parseResourceSelector(text);
+    if (parsed.status === 'invalid') continue;
+    if (parsed.status === 'not_selector') {
+      // As the runner resolves a name: a path-like entry is a file below the source folder,
+      // and a bare name is the declared name.
+      const isPath = /[\\/]/.test(text);
+      const resource = add(
+        records.find(
+          (r) =>
+            r.path.startsWith('resources/') &&
+            resourceOwner(r) === pipeline.source &&
+            (isPath
+              ? r.path === `${prefix}${text}.yml` || r.path === `${prefix}${text}.yaml`
+              : r.value['name'] === text)
+        )
+      );
+      const table = (selected as { table?: unknown }).table;
+      if (resource && typeof table === 'string') tables.set(resource.path, table);
+      continue;
+    }
+    const { selector } = parsed;
+    for (const r of records) {
+      if (!r.path.startsWith(prefix) || resourceOwner(r) !== pipeline.source) continue;
+      const folder = r.path.slice(prefix.length).split('/').slice(0, -1).join('/');
+      if (
+        selector.kind === 'all' ||
+        folder === selector.folder ||
+        (selector.recursive && folder.startsWith(`${selector.folder}/`))
+      ) {
+        add(r);
+      }
+    }
+  }
+  return [...found.values()].map((entry) => {
+    const table = tables.get(entry.resource.path);
+    return table === undefined ? entry : { ...entry, table };
+  });
+}
+
 export async function projectWorkspace(
   root: string,
   dataDirectory?: string
@@ -129,29 +205,21 @@ export async function projectWorkspace(
   // Connect API resources to raw sources only when an explicit ETL destination and table agree.
   for (const config of records.filter((r) => /^dogsled\.ya?ml$/.test(r.path))) {
     const destinations = config.value['destinations'] as
-      Record<string, { schema?: string }> | undefined;
+      Record<string, { schema?: string; table_prefix?: string }> | undefined;
     const pipelines = config.value['pipelines'];
     if (!pipelines || typeof pipelines !== 'object') continue;
-    for (const pipeline of Object.values(pipelines)) {
-      if (
-        !pipeline ||
-        !Array.isArray(pipeline.resources) ||
-        typeof pipeline.destination !== 'string'
-      ) {
-        continue;
-      }
+    for (const [pipelineName, pipeline] of Object.entries(pipelines)) {
+      if (!pipeline || typeof pipeline.destination !== 'string') continue;
       const schema = destinations?.[pipeline.destination]?.schema;
       if (!schema) continue;
-      for (const selected of pipeline.resources) {
-        const name = typeof selected === 'string' ? selected : selected?.resource;
-        const resource = records.find(
-          (r) =>
-            r.path.startsWith('resources/') &&
-            r.value['name'] === name &&
-            r.value['integration'] === pipeline.source
-        );
-        if (!resource || typeof name !== 'string') continue;
-        const table = `${schema}.${pipeline.table_prefix ?? ''}${name}`;
+      // As the runner names tables: the destination's prefix, else the pipeline's, else
+      // `<pipeline>__`. An empty prefix is a prefix.
+      const tablePrefix =
+        destinations?.[pipeline.destination]?.table_prefix ??
+        pipeline.table_prefix ??
+        `${pipelineName}__`;
+      for (const { name, resource, table: override } of selectedResources(pipeline, records)) {
+        const table = `${schema}.${override ?? `${tablePrefix}${name}`}`;
         for (const source of records.filter(
           (r) =>
             r.path.startsWith('sources/') &&
