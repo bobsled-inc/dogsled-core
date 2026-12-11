@@ -1,5 +1,5 @@
 import type { ColumnType, SchemaColumn } from '@bobsled-inc/protocol';
-import { loadDescriptionOf } from '../vector-columns/labels.js';
+import { loadDescriptionOf } from '../vector-columns/label-text.js';
 
 /** Normalize BigQuery type aliases to canonical forms for comparison. */
 export function normalizeBqType(t: string): string {
