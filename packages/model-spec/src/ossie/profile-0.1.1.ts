@@ -48,7 +48,14 @@ function markOwnExtensions(
       : entry
   );
   for (const key of keys) {
-    if (key === chosen || !found.some((entry) => entry?.key === key)) continue;
+    const count = found.filter((entry) => entry?.key === key).length;
+    if (key === chosen || count === 0) continue;
+    if (count > 1) {
+      throw new CommandError(
+        `${where}: This object has ${count} Dogsled extensions under ${key}. An object can have only one. Remove the duplicate.`,
+        2
+      );
+    }
     notes.push({
       code: 'extension_key_not_read',
       path: where,

@@ -363,6 +363,21 @@ describe('which COMMON entries an import reads', () => {
     expect(errorCodes(back)).toEqual(['invalid_dogsled_extension']);
   });
 
+  it('fails the import when the entries the caller does not read are duplicates', () => {
+    const back = imported(
+      documentWithFieldExtensions([
+        { vendor_name: 'COMMON', data: '{"ACME_DATA":{"sql_type":"BIGINT"}}' },
+        { vendor_name: 'COMMON', data: '{"BOBSLED":{"sql_type":"BIGINT"}}' },
+        { vendor_name: 'COMMON', data: '{"BOBSLED":{"sql_type":"VARCHAR"}}' },
+      ]),
+      'ACME_DATA'
+    );
+    expect(back.ok).toBe(false);
+    expect(back.files).toEqual([]);
+    expect(errorCodes(back)).toEqual(['invalid_ossie_document']);
+    expect(back.diagnostics[0]?.message).toContain('2 Dogsled extensions under BOBSLED');
+  });
+
   it('keeps a foreign COMMON entry next to ours across import and export', () => {
     const foreign = { vendor_name: 'COMMON', data: '{"OTHER_TOOL":{"owner":"finance"}}' };
     const back = imported(
