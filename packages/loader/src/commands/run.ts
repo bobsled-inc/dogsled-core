@@ -79,6 +79,7 @@ import {
 } from '../runtime/vector-columns/guard.js';
 import {
   readVectorPlanFile,
+  VECTOR_LABEL_DESTINATION_LIST,
   vectorLabelStore,
   writeVectorColumnPrepared,
 } from './vector-labels.js';
@@ -212,7 +213,8 @@ export async function runDatabaseLoader(
     ? new VectorColumnGuard(
         dependencies.vectorPlan,
         vectorLabelStore(rawConfig, destination),
-        (entry, move) => writeVectorColumnPrepared(stderr, entry, move)
+        (entry, move, fullRefresh) => writeVectorColumnPrepared(stderr, entry, move, fullRefresh),
+        (schema, table) => destination.getTruncatedTables().has(`${schema}.${table}`)
       )
     : undefined;
 
@@ -659,6 +661,11 @@ export async function runDatabaseLoader(
 
   try {
     await destination.initialize();
+    // A stream's table is made when its SCHEMA arrives, so a database that cannot hold the plan's
+    // vector columns is found out before the first table of the run, not after.
+    if (dependencies.vectorPlan && dependencies.vectorPlan.columns.length > 0) {
+      await destination.ensureVectorSupport?.();
+    }
     await stagedTables?.sweep([targetSchema]);
 
     // Restore truncated tables from checkpoint for full_refresh idempotency on restart
@@ -980,7 +987,9 @@ export function registerRunCommand(program: Command, runHandler: RunHandler = ru
     .option('--dry-run', 'Read protocol and print strategy table without loading')
     .option(
       '--vector-plan <path>',
-      'Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (snowflake, bigquery, postgres)'
+      'Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (' +
+        VECTOR_LABEL_DESTINATION_LIST +
+        ')'
     )
     .action(async (options, command: Command) => {
       try {

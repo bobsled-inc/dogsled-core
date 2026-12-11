@@ -353,29 +353,32 @@ assert(ossieManifest.pipelines[0]?.nodes.length === 1, 'Ossie model node was not
 const ontologyApi = await import('@bobsled-inc/dogsled/ontology');
 const nativeOntology = {spec_version: '0.2', type: 'ontology', name: 'sales', ontology: [{concept: 'Order', type: 'EntityType'}]};
 assert(ontologyApi.parseOntologyDocument(nativeOntology).name === 'sales', 'Packed ontology parser failed');
-const ontologyExport = ontologyApi.exportOntologyDocuments([{path: 'sales.yml', document: nativeOntology}], {ossieVersion: '0.2.0.dev0'});
-assert(ontologyExport.ok && ontologyApi.importOntologyDocuments(ontologyExport.files).ok, 'Packed ontology round trip failed');
 
-const { importOssieDocuments, exportOssieDocument } = await import('@bobsled-inc/dogsled/model-spec/interchange');
-const exchangeDocument = JSON.parse(JSON.stringify(ossieDocument));
-const converted = importOssieDocuments({
-  documents: [{ path: 'sales.yml', content: JSON.stringify(exchangeDocument) }],
-});
-assert(converted.ready, 'Packed Ossie import failed: ' + JSON.stringify(converted.diagnostics));
+const { exportOssieDocument, importOssieDocuments } = await import('@bobsled-inc/dogsled/model-spec/interchange');
+const nativeSource = {
+  spec_version: '0.2', type: 'source', source_type: 'warehouse_table',
+  name: 'raw_orders', connection: 'warehouse', table: 'ANALYTICS.RAW.ORDERS',
+  schema: { columns: [{ name: 'id', type: 'BIGINT' }] },
+};
 const exchanged = exportOssieDocument({
   project: {
-    sources: converted.files.filter((file) => file.document.type === 'source').map((file) => file.document),
-    models: converted.files.filter((file) => file.document.type === 'model').map((file) => file.document),
-    metrics: converted.files.filter((file) => file.document.type === 'metric').map((file) => file.document),
-    relationships: converted.files.filter((file) => file.document.type === 'relationship').map((file) => file.document),
-    addresses: { orders: exchangeDocument.datasets[0].source },
+    sources: [nativeSource],
+    models: [],
+    metrics: [],
+    relationships: [],
+    addresses: { 'warehouse.raw_orders': 'ANALYTICS.RAW.ORDERS' },
   },
   semanticModelName: 'sales',
   selection: { all: true },
-  ossieVersion: '0.2.0.dev0',
+  extensionKey: 'BOBSLED',
 });
 assert(exchanged.ready, 'Packed Ossie export failed: ' + JSON.stringify(exchanged.diagnostics));
-assert(exchanged.files[0]?.document.version === '0.2.0.dev0', 'Packed Ossie export used the wrong profile');
+assert(exchanged.files[0]?.document.version === '0.1.1', 'Packed Ossie export used the wrong profile');
+const reimported = importOssieDocuments({
+  documents: exchanged.files.map((f) => ({ path: f.path, content: JSON.stringify(f.document) })),
+  options: { extensionKey: 'BOBSLED' },
+});
+assert(reimported.ok, 'Packed Ossie reimport failed: ' + JSON.stringify(reimported.diagnostics));
 
 
 ossieDocument.datasets[0].custom_extensions[0].data = '{}';

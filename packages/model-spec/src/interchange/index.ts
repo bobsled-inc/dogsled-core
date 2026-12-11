@@ -13,8 +13,8 @@ export {
   type ExportOssieDocumentRequest,
   type ExportOssieOptions,
   type NativeInterchangeInput,
+  OSSIE_VERSION,
   type OssieExportSelection,
-  type OssieVersion,
 } from './export.js';
 export {
   InterchangeSchema,
@@ -24,16 +24,16 @@ export {
 export {
   parseInterchangeInput,
   parseOssieYaml,
-  OSSIE_VENDOR,
+  OSSIE_DEFAULT_EXTENSION_KEY,
+  OSSIE_EXTENSION_VENDOR,
   type ConversionDiagnostic,
   type ConversionFile,
   type ConversionObjectReference,
   type ConversionResult,
 } from './common.js';
 export {
-  validateOssieVendorName,
-  OSSIE_RESERVED_VENDOR_NAMES,
-  OSSIE_VENDOR_NAME_MAX_LENGTH,
-  type OssieVendorNameProblem,
-} from './vendor.js';
+  validateOssieExtensionKey,
+  OSSIE_EXTENSION_KEY_MAX_LENGTH,
+  type OssieExtensionKeyProblem,
+} from './extension-key.js';
 export { rebindOssieFieldMetadata } from './ownership.js';

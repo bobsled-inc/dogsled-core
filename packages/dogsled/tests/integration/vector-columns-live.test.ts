@@ -8,7 +8,8 @@
  * - Snowflake (key pair): DOGSLED_VECTOR_E2E_SNOWFLAKE_ACCOUNT, _USER, _ROLE, _WAREHOUSE,
  *   _DATABASE, _SCHEMA and _PRIVATE_KEY_PATH
  * - BigQuery (application default credentials): DOGSLED_VECTOR_E2E_BIGQUERY_PROJECT, _DATASET
- *   and _LOCATION
+ *   and _LOCATION. Without application default credentials, set _ACCESS_TOKEN to an OAuth
+ *   access token; the pipeline and the test's own queries then use it.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -34,6 +35,7 @@ const TOKEN = 'synthetic-host-token';
 const MODELS: Record<string, { provider: string; dimensions: number }> = {
   'acme/embed-1': { provider: 'acme', dimensions: 4 },
   'acme/embed-2': { provider: 'acme', dimensions: 4 },
+  'acme/embed-3': { provider: 'acme', dimensions: 6 },
 };
 const HOST_DEFAULT = 'acme/embed-1';
 
@@ -54,6 +56,8 @@ interface Warehouse {
   col(name: string): string;
   /** SQL that is true when a vector column holds a vector. */
   hasVector(column: string): string;
+  /** SQL that is true when a vector column holds a vector of this length. */
+  hasLength(column: string, length: number): string;
   /** SQL that selects a column's comment or description as `label`. */
   labelOf(table: string, column: string): string;
   /** SQL that sets a column's comment or description to `text`. */
@@ -88,6 +92,7 @@ function postgres(): Warehouse | undefined {
     ref: (table) => `"${schema}"."${table}"`,
     col: (name) => `"${name}"`,
     hasVector: (column) => `"${column}" IS NOT NULL`,
+    hasLength: (column, length) => `vector_dims("${column}") = ${length}`,
     labelOf: (table, column) =>
       `SELECT col_description(a.attrelid, a.attnum) AS label FROM pg_attribute a ` +
       `WHERE a.attrelid = '"${schema}"."${table}"'::regclass AND a.attname = '${column}'`,
@@ -137,6 +142,7 @@ function snowflake(): Warehouse | undefined {
     },
     col: (name) => `"${name.toUpperCase()}"`,
     hasVector: (column) => `"${column.toUpperCase()}" IS NOT NULL`,
+    hasLength: (column, length) => `ARRAY_SIZE("${column.toUpperCase()}"::ARRAY) = ${length}`,
     labelOf: (table, column) =>
       `SELECT COMMENT AS "label" FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '${schema.toUpperCase()}' ` +
       `AND TABLE_NAME = '${table.toUpperCase()}' AND COLUMN_NAME = '${column.toUpperCase()}'`,
@@ -201,13 +207,23 @@ function bigquery(): Warehouse | undefined {
       project: get('PROJECT'),
       dataset,
       location: get('LOCATION'),
+      ...(get('ACCESS_TOKEN')
+        ? {
+            credentials_access_token: '$DOGSLED_VECTOR_E2E_BIGQUERY_ACCESS_TOKEN',
+            auth_env_vars: ['DOGSLED_VECTOR_E2E_BIGQUERY_ACCESS_TOKEN'],
+          }
+        : {}),
     },
+    ...(get('ACCESS_TOKEN')
+      ? { envNames: { DOGSLED_VECTOR_E2E_BIGQUERY_ACCESS_TOKEN: get('ACCESS_TOKEN')! } }
+      : {}),
     ref: (table) => {
       created.push(table);
       return `\`${get('PROJECT')}\`.\`${dataset}\`.\`${table}\``;
     },
     col: (name) => `\`${name}\``,
     hasVector: (column) => `ARRAY_LENGTH(\`${column}\`) > 0`,
+    hasLength: (column, length) => `ARRAY_LENGTH(\`${column}\`) = ${length}`,
     labelOf: (table, column) =>
       `SELECT description AS label FROM \`${get('PROJECT')}\`.\`${dataset}\`.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS ` +
       `WHERE table_name = '${table}' AND field_path = '${column}'`,
@@ -219,7 +235,21 @@ function bigquery(): Warehouse | undefined {
           query(options: { query: string; location?: string }): Promise<[unknown[]]>;
         };
       };
-      const client = new BigQuery({ projectId: get('PROJECT'), location: get('LOCATION') });
+      let authClient: unknown;
+      if (get('ACCESS_TOKEN')) {
+        const { OAuth2Client } = loaderRequire('google-auth-library') as {
+          OAuth2Client: new () => { setCredentials(credentials: { access_token: string }): void };
+        };
+        authClient = new OAuth2Client();
+        (authClient as InstanceType<typeof OAuth2Client>).setCredentials({
+          access_token: get('ACCESS_TOKEN')!,
+        });
+      }
+      const client = new BigQuery({
+        projectId: get('PROJECT'),
+        location: get('LOCATION'),
+        ...(authClient ? { authClient } : {}),
+      });
       const query: Query = async (sql) =>
         (await client.query({ query: sql, location: get('LOCATION') }))[0] as Array<
           Record<string, unknown>
@@ -331,14 +361,15 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       );
     };
 
-    const run = async (
+    /** Run the pipeline and return its result, whatever it was. */
+    const attempt = async (
       tablePrefix: string,
       options: Partial<RunProjectPipelineOptions> = {},
       model?: string
     ) => {
       writeProject(tablePrefix, model);
       host.requests.length = 0;
-      const result = await runProjectPipeline({
+      return runProjectPipeline({
         projectRoot,
         pipelineName: 'docs',
         quiet: true,
@@ -350,9 +381,30 @@ ${model ? `      model: ${model}\n` : ''}      streams:
         },
         ...options,
       });
+    };
+
+    const run = async (
+      tablePrefix: string,
+      options: Partial<RunProjectPipelineOptions> = {},
+      model?: string
+    ) => {
+      const result = await attempt(tablePrefix, options, model);
       expect(result.errors).toEqual([]);
       expect(result.status).toBe('success');
       return result;
+    };
+
+    /** A run whose load is no full refresh: the resource appends what it reads. */
+    const runAppending = async (
+      tablePrefix: string,
+      options: Partial<RunProjectPipelineOptions> = {}
+    ) => {
+      writeResource('incremental_append');
+      try {
+        return await run(tablePrefix, options);
+      } finally {
+        writeResource('full_refresh');
+      }
     };
 
     const labelOf = async (table: string, column = 'text_embedding'): Promise<string | null> => {
@@ -373,14 +425,17 @@ ${model ? `      model: ${model}\n` : ''}      streams:
     };
 
     /** The document resource; `incremental_append` reads only new or changed files. */
-    const writeResource = (method: 'full_refresh' | 'incremental_append'): void => {
+    const writeResource = (
+      method: 'full_refresh' | 'incremental_append',
+      glob = 'docs/*.md'
+    ): void => {
       const replication =
         method === 'full_refresh'
           ? '  method: full_refresh\n'
           : '  method: incremental_append\n  cursor: { field: last_modified }\n';
       fs.writeFileSync(
         path.join(projectRoot, 'resources', 'files', 'docs.yml'),
-        `spec_version: '1'\ntype: resource\nname: docs\nintegration: files\nsource:\n  path: docs/*.md\n  format: document\nreplication:\n${replication}output:\n  document_id: { type: string }\n`
+        `spec_version: '1'\ntype: resource\nname: docs\nintegration: files\nsource:\n  path: ${glob}\n  format: document\nreplication:\n${replication}output:\n  document_id: { type: string }\n`
       );
     };
 
@@ -414,6 +469,11 @@ ${model ? `      model: ${model}\n` : ''}      streams:
         `${prefix}_`,
         `${prefix}_noted_`,
         `${prefix}_moved_`,
+        `${prefix}_rebuilt_`,
+        `${prefix}_mixed_`,
+        `${prefix}_kept_`,
+        `${prefix}_many_`,
+        `${prefix}_manyn_`,
       ]) {
         for (const suffix of ['chunks', 'documents', 'parse_errors', 'acl']) {
           await db
@@ -433,10 +493,11 @@ ${model ? `      model: ${model}\n` : ''}      streams:
     const instruct = (
       target: string,
       model = 'acme/embed-1',
-      extra: { adopt?: boolean } = {}
+      extra: { adopt?: boolean } = {},
+      dimensions = 4
     ): Partial<RunProjectPipelineOptions> => ({
       vectorColumns: {
-        columns: [{ table: target, column: 'text_embedding', model, dimensions: 4, ...extra }],
+        columns: [{ table: target, column: 'text_embedding', model, dimensions, ...extra }],
       },
     });
     const LABEL_1 = 'dogsled-embed v1: model=acme/embed-1, dims=4';
@@ -492,8 +553,8 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       expect(loaded.embedded).toBe(loaded.texts);
     }, 300_000);
 
-    it('an instruction for another model leaves nulls and the label alone', async () => {
-      const result = await run(labelled, instruct(table, 'acme/embed-2'));
+    it('in a load that is no full refresh, an instruction for another model leaves nulls and the label alone', async () => {
+      const result = await runAppending(labelled, instruct(table, 'acme/embed-2'));
       expect(result.vectorColumns).toEqual([
         expect.objectContaining({
           model: 'acme/embed-2',
@@ -512,10 +573,10 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       expect(loaded.embedded).toBe(0);
     }, 300_000);
 
-    it('when the host refuses the model, rows get nulls, never another model', async () => {
+    it('in a load that is no full refresh, when the host refuses the model, rows get nulls, never another model', async () => {
       host.available.delete('acme/embed-1');
       try {
-        const result = await run(labelled, instruct(table));
+        const result = await runAppending(labelled, instruct(table));
         expect(result.vectorColumns).toEqual([
           expect.objectContaining({
             model: 'acme/embed-1',
@@ -535,8 +596,9 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       }
     }, 300_000);
 
-    it('a column without a label is reported missing and gets no vectors', async () => {
-      const result = await run(plain, instruct(plainTable));
+    it('in a load that is no full refresh, a column without a label is reported missing and gets no vectors', async () => {
+      const before = await counts(plainTable);
+      const result = await runAppending(plain, instruct(plainTable));
       expect(result.vectorColumns).toEqual([
         expect.objectContaining({
           table: plainTable,
@@ -548,13 +610,19 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       ]);
       expect(host.requests).toEqual([]);
       expect(await labelOf(plainTable)).toBeNull();
-      expect((await counts(plainTable)).embedded).toBe(0);
+      // Nothing is written into the column; the vectors it already holds stay.
+      expect((await counts(plainTable)).embedded).toBe(before.embedded);
     }, 300_000);
 
-    it('adopting a column without a label labels it and embeds', async () => {
+    it('adopt means nothing in a full refresh: a column without a label is rebuilt and embedded', async () => {
       const result = await run(plain, instruct(plainTable, 'acme/embed-1', { adopt: true }));
       expect(result.vectorColumns).toEqual([
-        expect.objectContaining({ table: plainTable, label: 'adopted', nullReason: null }),
+        expect.objectContaining({
+          table: plainTable,
+          label: 'written',
+          rebuilt: 'label_missing',
+          nullReason: null,
+        }),
       ]);
       expect(host.requests.every((request) => request.model === 'acme/embed-1')).toBe(true);
       expect(await labelOf(plainTable)).toBe(LABEL_1);
@@ -569,7 +637,10 @@ ${model ? `      model: ${model}\n` : ''}      streams:
       const notedTable = `${noted}docs__chunks`;
       await run(noted);
       await db.query(warehouse.commentOn(notedTable, 'text_embedding', 'Written by the data team'));
-      const result = await run(noted, instruct(notedTable, 'acme/embed-1', { adopt: true }));
+      const result = await runAppending(
+        noted,
+        instruct(notedTable, 'acme/embed-1', { adopt: true })
+      );
       expect(result.vectorColumns).toEqual([
         expect.objectContaining({
           table: notedTable,
@@ -579,15 +650,189 @@ ${model ? `      model: ${model}\n` : ''}      streams:
         }),
       ]);
       expect(host.requests).toEqual([]);
-      // The label write leaves the comment alone. A BigQuery full refresh load replaces the
-      // table schema, which drops descriptions other than labels, so the comment is gone there.
-      expect(await labelOf(notedTable)).toBe(
-        warehouse.name === 'bigquery' ? null : 'Written by the data team'
-      );
+      expect(await labelOf(notedTable)).toBe('Written by the data team');
       const loaded = await counts(notedTable);
       expect(loaded.texts).toBeGreaterThan(0);
       expect(loaded.embedded).toBe(0);
     }, 300_000);
+
+    it('a full refresh rebuilds an unlabelled column of another length, and an ordinary run then embeds only new rows', async () => {
+      const rebuilt = `${prefix}_rebuilt_`;
+      const rebuiltTable = `${rebuilt}docs__chunks`;
+      const LABEL_3 = 'dogsled-embed v1: model=acme/embed-3, dims=6';
+      // The old column: vectors of length 4, from before labels existed.
+      await run(rebuilt);
+      expect(await labelOf(rebuiltTable)).toBeNull();
+      const before = await counts(rebuiltTable);
+      expect(before.embedded).toBe(before.texts);
+      const [oldLength] = await db.query(
+        `SELECT COUNT(*) AS n FROM ${warehouse.ref(rebuiltTable)} WHERE ${warehouse.hasLength('text_embedding', 4)}`
+      );
+      expect(Number(Object.values(oldLength!)[0])).toBe(before.texts);
+
+      // The resource is a full refresh, so the instructed model replaces the old vectors.
+      const result = await run(rebuilt, instruct(rebuiltTable, 'acme/embed-3', {}, 6));
+      expect(result.vectorColumns).toEqual([
+        expect.objectContaining({
+          table: rebuiltTable,
+          model: 'acme/embed-3',
+          dimensions: 6,
+          label: 'written',
+          nullReason: null,
+          rebuilt: 'label_missing',
+          rowsWithoutVector: 0,
+        }),
+      ]);
+      expect(result.vectorColumns![0]!.rowsEmbedded).toBe(before.texts);
+      expect(await labelOf(rebuiltTable)).toBe(LABEL_3);
+      const after = await counts(rebuiltTable);
+      expect(after).toEqual(before);
+      const [newLength] = await db.query(
+        `SELECT COUNT(*) AS n FROM ${warehouse.ref(rebuiltTable)} WHERE ${warehouse.hasLength('text_embedding', 6)}`
+      );
+      expect(Number(Object.values(newLength!)[0])).toBe(before.texts);
+
+      // An ordinary second run finds the label, rebuilds nothing, and embeds only the rows it
+      // reads: here the one new file, appended to the table.
+      fs.writeFileSync(
+        path.join(projectRoot, 'data', 'docs', 'returns.md'),
+        '# Returns\n\nReturns are accepted within thirty days.\n'
+      );
+      writeResource('incremental_append', 'docs/returns.md');
+      try {
+        const next = await run(rebuilt, instruct(rebuiltTable, 'acme/embed-3', {}, 6));
+        const [report] = next.vectorColumns!;
+        expect(report).toMatchObject({ label: 'matched', nullReason: null, rowsWithoutVector: 0 });
+        expect(report!.rebuilt).toBeUndefined();
+        expect(report!.rowsEmbedded).toBeGreaterThan(0);
+        expect(await labelOf(rebuiltTable)).toBe(LABEL_3);
+        const grown = await counts(rebuiltTable);
+        expect(grown.total).toBe(before.total + report!.rowsEmbedded);
+        expect(grown.embedded).toBe(grown.texts);
+        const [oldVectors] = await db.query(
+          `SELECT COUNT(*) AS n FROM ${warehouse.ref(rebuiltTable)} WHERE ${warehouse.hasLength('text_embedding', 6)}`
+        );
+        expect(Number(Object.values(oldVectors!)[0])).toBe(grown.total);
+      } finally {
+        writeResource('full_refresh');
+        fs.rmSync(path.join(projectRoot, 'data', 'docs', 'returns.md'), { force: true });
+      }
+    }, 600_000);
+
+    it('a full refresh that rebuilds an unlabelled column of a few hundred rows batches its texts', async () => {
+      const many = `${prefix}_many_`;
+      const manyTable = `${many}docs__chunks`;
+      fs.mkdirSync(path.join(projectRoot, 'data', 'many'), { recursive: true });
+      // One file with many sections, so the extractor sends them in one batch.
+      const sections = Array.from(
+        { length: 300 },
+        (_, index) =>
+          `## Rule ${index}\n\nKennel rule number ${index} applies on weekdays. ${'Staff check the gate twice. '.repeat(100)}\n`
+      );
+      fs.writeFileSync(
+        path.join(projectRoot, 'data', 'many', 'rules.md'),
+        `# Rules\n\n${sections.join('\n')}`
+      );
+      writeResource('full_refresh', 'many/*.md');
+      try {
+        await run(many);
+        expect(await labelOf(manyTable)).toBeNull();
+        const before = await counts(manyTable);
+        expect(before.texts).toBeGreaterThanOrEqual(200);
+
+        const result = await run(many, instruct(manyTable));
+        expect(result.vectorColumns![0]).toMatchObject({
+          label: 'written',
+          rebuilt: 'label_missing',
+        });
+        expect(await labelOf(manyTable)).toBe(LABEL_1);
+        const after = await counts(manyTable);
+        expect(after.embedded).toBe(after.texts);
+        expect(after.texts).toBe(before.texts);
+        const rebuildRequests = host.requests.filter((request) => request.inputs > 0).length;
+        // The same rows into a new column are the reference. The rebuild sends one more
+        // request, for the test text.
+        const fresh = `${prefix}_manyn_`;
+        await run(fresh, instruct(`${fresh}docs__chunks`));
+        const normalRequests = host.requests.filter((request) => request.inputs > 0).length;
+        expect({ rebuildRequests, normalRequests }).toEqual({
+          rebuildRequests: normalRequests + 1,
+          normalRequests,
+        });
+      } finally {
+        writeResource('full_refresh');
+        fs.rmSync(path.join(projectRoot, 'data', 'many'), { recursive: true, force: true });
+      }
+    }, 600_000);
+
+    it('a full refresh rebuilds a column labelled with another model, and drops a comment people wrote', async () => {
+      const mixed = `${prefix}_mixed_`;
+      const mixedTable = `${mixed}docs__chunks`;
+      await run(mixed, instruct(mixedTable));
+      expect(await labelOf(mixedTable)).toBe(LABEL_1);
+      const swapped = await run(mixed, instruct(mixedTable, 'acme/embed-2'));
+      expect(swapped.vectorColumns).toEqual([
+        expect.objectContaining({
+          model: 'acme/embed-2',
+          label: 'written',
+          nullReason: null,
+          rebuilt: 'model_mismatch',
+        }),
+      ]);
+      expect(await labelOf(mixedTable)).toBe('dogsled-embed v1: model=acme/embed-2, dims=4');
+      expect(
+        host.requests
+          .filter((request) => request.inputs > 0)
+          .every((r) => r.model === 'acme/embed-2')
+      ).toBe(true);
+
+      await db.query(warehouse.commentOn(mixedTable, 'text_embedding', 'Written by the data team'));
+      const noted = await run(mixed, instruct(mixedTable, 'acme/embed-2'));
+      expect(noted.vectorColumns).toEqual([
+        expect.objectContaining({ label: 'written', nullReason: null, rebuilt: 'foreign_comment' }),
+      ]);
+      expect(await labelOf(mixedTable)).toBe('dogsled-embed v1: model=acme/embed-2, dims=4');
+      const loaded = await counts(mixedTable);
+      expect(loaded.embedded).toBe(loaded.texts);
+    }, 600_000);
+
+    it('a full refresh with a model the host cannot use stops and leaves the table untouched', async () => {
+      const kept = `${prefix}_kept_`;
+      const keptTable = `${kept}docs__chunks`;
+      // A column from before labels, with vectors, and one that has a label.
+      await run(kept);
+      const before = await counts(keptTable);
+      expect(before.embedded).toBeGreaterThan(0);
+      host.available.delete('acme/embed-3');
+      try {
+        const refused = await attempt(kept, instruct(keptTable, 'acme/embed-3', {}, 6));
+        // The embed stage stops with exit code 1, before it writes the stream's SCHEMA.
+        expect(refused.status).toBe('failure');
+        expect(refused.exitCode).toBe(1);
+        expect(await labelOf(keptTable)).toBeNull();
+        expect(await counts(keptTable)).toEqual(before);
+        const [length] = await db.query(
+          `SELECT COUNT(*) AS n FROM ${warehouse.ref(keptTable)} WHERE ${warehouse.hasLength('text_embedding', 4)}`
+        );
+        expect(Number(Object.values(length!)[0])).toBe(before.texts);
+      } finally {
+        host.available.add('acme/embed-3');
+      }
+
+      // The same for a column whose label matches: a full refresh would empty its table.
+      await run(kept, instruct(keptTable));
+      expect(await labelOf(keptTable)).toBe(LABEL_1);
+      host.available.delete('acme/embed-1');
+      try {
+        const refused = await attempt(kept, instruct(keptTable));
+        expect(refused.status).toBe('failure');
+        expect(refused.exitCode).toBe(1);
+        expect(await labelOf(keptTable)).toBe(LABEL_1);
+        expect(await counts(keptTable)).toEqual(before);
+      } finally {
+        host.available.add('acme/embed-1');
+      }
+    }, 600_000);
 
     it('moves a column through its working column, and the next full refresh load finishes it', async () => {
       const moved = `${prefix}_moved_`;

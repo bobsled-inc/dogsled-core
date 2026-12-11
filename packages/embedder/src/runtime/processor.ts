@@ -103,6 +103,11 @@ function createStreamMetrics(): StreamMetrics {
   };
 }
 
+/** The batch size now: a run with vector columns can learn its models after it starts. */
+function currentBatchSize(options: RunEmbedderOptions): number {
+  return options.vectorColumns?.batchSize?.() ?? options.batchSize;
+}
+
 function assertRecordFitsBatchSize(batchSize: number, requestCount: number, stream: string): void {
   if (requestCount <= batchSize) {
     return;
@@ -419,6 +424,12 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
   for await (const message of readMessages(input)) {
     if (message.type === 'SCHEMA') {
       await flushPending();
+      await vectorColumns?.prepareSchema?.({
+        stream: message.stream,
+        key_properties: message.key_properties,
+        load_strategy: message.load_strategy,
+        columns: message.schema.columns,
+      });
       await writeJsonLine(
         output,
         enrichSchema(message, {
@@ -451,7 +462,7 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
       const rewrittenBatch = await rewriteBatch({
         message: message as BatchMessage,
         fields,
-        batchSize: options.batchSize,
+        batchSize: currentBatchSize(options),
         model,
         dimensions: options.dimensions,
         hostText: options.hostText,
@@ -532,9 +543,12 @@ export async function runEmbedder(options: RunEmbedderOptions): Promise<void> {
         });
       }
 
-      assertRecordFitsBatchSize(options.batchSize, requests.length, message.stream);
+      assertRecordFitsBatchSize(currentBatchSize(options), requests.length, message.stream);
 
-      if (pendingTexts.length > 0 && pendingTexts.length + requests.length > options.batchSize) {
+      if (
+        pendingTexts.length > 0 &&
+        pendingTexts.length + requests.length > currentBatchSize(options)
+      ) {
         await flushPending();
       }
 

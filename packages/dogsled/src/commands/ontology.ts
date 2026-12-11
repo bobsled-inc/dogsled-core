@@ -2,12 +2,7 @@ import { Command } from 'commander';
 import { boundedLines } from '../lib/bounded-lines.js';
 import { resolve } from 'node:path';
 import { stringify } from 'yaml';
-import {
-  createOntologyTools,
-  readConversionInput,
-  writeConversionFiles,
-} from '@bobsled-inc/model-spec/ontology';
-import type { ConversionResult } from '@bobsled-inc/model-spec/interchange';
+import { createOntologyTools, readConversionInput } from '@bobsled-inc/model-spec/ontology';
 import * as fmt from '../lib/output/formatter.js';
 
 interface Options {
@@ -19,11 +14,7 @@ interface Options {
   delete?: boolean;
   concept?: string;
   limit?: string;
-  ossieVersion?: string;
-  out?: string;
-  connection?: string;
   allowWrite?: boolean;
-  vendor?: string;
 }
 function tools(options: Options) {
   return createOntologyTools({
@@ -48,9 +39,6 @@ async function run(name: string, input: unknown, options: Options) {
   const result = await tools(options).call(name, input);
   if (result && typeof result === 'object' && 'ok' in result && result.ok === false) {
     process.exitCode = 2;
-  }
-  if (options.out && name === 'ontology_export') {
-    writeConversionFiles(result as ConversionResult, options.out);
   }
   print(result, options);
 }
@@ -115,9 +103,7 @@ export async function serveOntologyMcp(options: Options): Promise<void> {
   }
 }
 export function registerOntologyCommand(program: Command): void {
-  const group = program
-    .command('ontology')
-    .description('Author, validate, and exchange customer ontologies');
+  const group = program.command('ontology').description('Author and validate customer ontologies');
   const command = (name: string, description: string) =>
     group
       .command(name)
@@ -177,37 +163,6 @@ export function registerOntologyCommand(program: Command): void {
     .option('--apply', 'Delete the file')
     .action(async (path: string, opts: Options) =>
       run('ontology_edit', { path, delete: true, apply: opts.apply ?? false }, opts)
-    );
-  command('import <inputs...>', 'Preview native files from Ossie documents')
-    .option('--connection <name>', 'Explicit connection for imported sources')
-    .action(async (inputs: string[], opts: Options) =>
-      run(
-        'ontology_import',
-        {
-          documents: inputs.map((path) => ({ path, document: readConversionInput(path) })),
-          ...(opts.connection ? { defaultConnection: opts.connection } : {}),
-        },
-        opts
-      )
-    );
-  command('export', 'Preview Ossie ontology documents')
-    .option('--ossie-version <version>', 'Required ontology target: 0.2.0.dev0', '0.1.1')
-    .option('--strict', 'Reject lossy conversion')
-    .option(
-      '--vendor <name>',
-      'vendor_name for Dogsled extensions (default: DOGSLED); import reads only DOGSLED'
-    )
-    .option('--out <directory>', 'Write into a new directory')
-    .action(async (opts: Options) =>
-      run(
-        'ontology_export',
-        {
-          ossieVersion: opts.ossieVersion,
-          strict: opts.strict ?? false,
-          ...(opts.vendor === undefined ? {} : { vendor: opts.vendor }),
-        },
-        opts
-      )
     );
   command('serve', 'Serve config-only ontology MCP tools over local stdio')
     .option('--allow-write', 'Permit file changes through MCP; previews are always available')

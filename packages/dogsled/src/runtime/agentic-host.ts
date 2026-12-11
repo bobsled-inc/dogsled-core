@@ -25,6 +25,7 @@ import {
   selectIntegrationContexts,
 } from '@bobsled-inc/model-spec/project';
 import { CommandError } from '@bobsled-inc/protocol';
+import type { ZodIssue } from 'zod';
 import { knownModelCostUsd } from '@bobsled-inc/ai';
 import { normalizeAgenticInputValue } from './agentic-input.js';
 export { normalizeAgenticInputValue } from './agentic-input.js';
@@ -45,6 +46,8 @@ export interface AgenticHostOptions {
   hostManagedModelAuth?: boolean;
   /** Enable classification with Nova Micro when the host executor supports it. */
   allowNovaMicroClassification?: boolean;
+  /** Exact gateway classifier models supported by the host executor. */
+  additionalClassificationModels?: readonly string[];
   runnerOptions?: ResolveRunnerOptions;
   integrationSpecLoader?: AgenticResourceSpecLoader;
   tokensPerAssignment?: number;
@@ -63,6 +66,57 @@ export const defaultAgenticPriceUsage: NonNullable<AgenticHost['priceUsage']> = 
     outputTokens: usage.output_tokens,
   });
 
+/**
+ * A declared vector column: VECTOR, pgvector's halfvec and sparsevec, any case, optionally
+ * schema-qualified or quoted. Unquoted names follow PostgreSQL's identifier rule: a letter or
+ * underscore first, then letters, digits, underscores or dollar signs, and any non-ASCII
+ * character counts as an identifier character.
+ */
+function isVectorType(type: string): boolean {
+  return /^(?:(?:"(?:[^"]|"")+"|[A-Za-z_\P{ASCII}][\w$\P{ASCII}]*)\s*\.\s*)*(?:"(?:vector|halfvec|sparsevec)"|(?:vector|halfvec|sparsevec))(?![\w$\P{ASCII}])(?!\s*\.)/iu.test(
+    type.trim()
+  );
+}
+
+/**
+ * Describe row schema failures without any row data. Only issue codes, schema type names, the
+ * first path segment when it is a declared column, and the type name of a value are used;
+ * Zod's own messages, deeper path segments and unexpected key names are never included.
+ */
+function describeRowIssues(
+  error: { issues: readonly ZodIssue[] },
+  columnNames: ReadonlySet<string>,
+  row: Record<string, unknown>
+): string {
+  const typeName = (value: unknown) =>
+    value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+  const lines = error.issues.slice(0, 5).map((issue) => {
+    const head = issue.path[0];
+    const column = typeof head === 'string' && columnNames.has(head) ? head : undefined;
+    const subject = column === undefined ? 'a value' : JSON.stringify(column);
+    const nested = issue.path.length > 1 ? ' (nested value)' : '';
+    switch (issue.code) {
+      case 'invalid_type':
+        return `${subject}${nested} expected ${issue.expected}${
+          column && issue.path.length === 1 ? `, got ${typeName(row[column])}` : ''
+        }`;
+      case 'invalid_format':
+        return `${subject}${nested} is not a valid ${issue.format}`;
+      case 'too_big':
+      case 'too_small':
+        return `${subject}${nested} is ${issue.code === 'too_big' ? 'above' : 'below'} the allowed ${issue.origin} range`;
+      case 'unrecognized_keys':
+        return `${subject}${nested} has fields that are not declared`;
+      case 'custom':
+        return `${subject}${nested} is not bounded JSON data`;
+      default:
+        return `${subject}${nested} is not valid (${issue.code})`;
+    }
+  });
+  const more = error.issues.length > 5 ? `; and ${error.issues.length - 5} more` : '';
+  return `${lines.join('; ')}${more}`;
+}
+
 function formatBytes(bytes: number): string {
   return bytes >= 1048576 ? `${Math.floor(bytes / 1048576)} MiB` : `${bytes} bytes`;
 }
@@ -78,7 +132,10 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
   const inputs: Record<string, unknown> = Object.create(null);
   for (const [ref, entry] of project.sourceEntries) {
     if ('columns' in entry && entry.columns?.length) {
-      inputs[ref] = entry.columns.map((column) => ({
+      // Embedding vectors are not useful to a model and cost tokens, so AI steps never read them.
+      const readable = entry.columns.filter((column) => !isVectorType(column.sqlType));
+      if (readable.length === 0) continue;
+      inputs[ref] = readable.map((column) => ({
         name: column.name,
         type: column.sqlType.toLowerCase() === 'date' ? 'date' : column.type,
         nullable: !column.primary_key,
@@ -88,7 +145,9 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
   for (const node of project.models) {
     const columns = getModelOutputColumns(node.parsedSpec);
     if (columns.every((column) => column.type)) {
-      inputs[node.name] = columns.map((column) => ({
+      const readable = columns.filter((column) => !isVectorType(column.type!));
+      if (readable.length === 0) continue;
+      inputs[node.name] = readable.map((column) => ({
         name: column.name,
         type: column.type!.toLowerCase() === 'date' ? 'date' : bucketColumnType(column.type!),
         nullable:
@@ -118,6 +177,9 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
     ...(options.hostManagedModelAuth === true ? { hostManagedModelAuth: true } : {}),
     ...(options.allowNovaMicroClassification === true
       ? { allowNovaMicroClassification: true }
+      : {}),
+    ...(options.additionalClassificationModels?.length
+      ? { additionalClassificationModels: [...options.additionalClassificationModels] }
       : {}),
     tokensPerAssignment: options.tokensPerAssignment,
     concurrency: options.concurrency ?? 1,
@@ -171,7 +233,9 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
           );
         }
         const schema = createAgenticRowSchema(columns);
+        const columnNames = new Set(columns.map((column) => column.name));
         let bytes = 2;
+        let rowNumber = 0;
         const normalizedRows: unknown[] = [];
         for (const row of rows) {
           const normalized: Record<string, unknown> = Object.create(null);
@@ -188,7 +252,16 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
             }
             normalized[column.name] = normalizeAgenticInputValue(value, column.type);
           }
-          const parsed = schema.parse(normalized);
+          rowNumber += 1;
+          const checked = schema.safeParse(normalized);
+          if (!checked.success) {
+            // Built from issue codes and column names only, so no row data is exposed.
+            throw new CommandError(
+              `Agentic input "${context.inputRef}" row ${rowNumber} of this read does not match its declared column types: ${describeRowIssues(checked.error, columnNames, normalized)}`,
+              2
+            );
+          }
+          const parsed = checked.data;
           bytes += Buffer.byteLength(JSON.stringify(parsed)) + 1;
           normalizedRows.push(parsed);
           // In batch mode one row past the byte limit tells Dogsled more rows remain.

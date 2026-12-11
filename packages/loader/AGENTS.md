@@ -66,6 +66,7 @@ Condensed checklist:
 - **Snowflake vectors**: `vector` columns require schema-aware mapping to `VECTOR(FLOAT, N)`
 - **Postgres / pgvector**: `vector` columns map to `vector(N)`; standard Postgres destinations must ensure the `pgvector` extension before loading
 - **ClickHouse**: vectors map to `Array(Float32)`; merge uses a staging table plus a winners table (`LIMIT 1 BY` deduplication and a `>=` time guard) and synchronous mutations
+- **Databricks vectors**: `vector` columns map to `ARRAY<FLOAT>`, read back from `full_data_type`. Labels need Unity Catalog (`system.information_schema.columns` of the catalog). Dogsled never turns on Delta column mapping, so a drop or rename of a column is refused, also on a table that has it. Text values use backslash escapes only. Not verified on a live workspace
 - **Turbopuffer**: document IDs are strings derived from key columns, merge is an upsert, and `full_refresh` calls `deleteAll()` once per namespace
 - **Elasticsearch**: vector mappings must include explicit `dims`, preferably from `SchemaColumn.dimension`
 - **Chroma**: expects an `embedding` or `vector` column and treats the rest of the record as metadata/document fields
@@ -80,7 +81,6 @@ These destinations should fail fast with user-facing validation errors when `vec
 - MySQL
 - SQLite
 - MSSQL
-- Databricks
 
 ## File Destination Notes
 

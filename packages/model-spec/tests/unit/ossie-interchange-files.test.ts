@@ -19,14 +19,18 @@ const temp = () => {
   return p;
 };
 const input = {
-  version: '0.2.0.dev0',
-  name: 'plain',
-  datasets: [
+  version: '0.1.1',
+  semantic_model: [
     {
-      name: 'orders',
-      source: 'main.orders',
-      fields: [
-        { name: 'id', expression: { dialects: [{ dialect: 'ANSI_SQL', expression: 'id' }] } },
+      name: 'plain',
+      datasets: [
+        {
+          name: 'orders',
+          source: 'main.orders',
+          fields: [
+            { name: 'id', expression: { dialects: [{ dialect: 'ANSI_SQL', expression: 'id' }] } },
+          ],
+        },
       ],
     },
   ],
@@ -119,15 +123,20 @@ describe('Ossie file boundary', () => {
       source,
       stringify({
         ...input,
-        datasets: [
-          ...input.datasets,
+        semantic_model: [
           {
-            name: 'customers',
-            source: 'main.customers',
-            fields: [
+            ...input.semantic_model[0],
+            datasets: [
+              ...input.semantic_model[0]!.datasets,
               {
-                name: 'id',
-                expression: { dialects: [{ dialect: 'ANSI_SQL', expression: 'id' }] },
+                name: 'customers',
+                source: 'main.customers',
+                fields: [
+                  {
+                    name: 'id',
+                    expression: { dialects: [{ dialect: 'ANSI_SQL', expression: 'id' }] },
+                  },
+                ],
               },
             ],
           },
@@ -158,20 +167,27 @@ describe('Ossie file boundary', () => {
       source,
       stringify({
         ...input,
-        datasets: input.datasets.map((dataset) => ({
-          ...dataset,
-          custom_extensions: [
-            {
-              vendor_name: 'DOGSLED',
-              data: JSON.stringify({
-                extension_version: '2',
-                kind: 'source',
-                source_type: 'warehouse_table',
-                connection: 'legacy',
-              }),
-            },
-          ],
-        })),
+        semantic_model: [
+          {
+            ...input.semantic_model[0],
+            datasets: input.semantic_model[0]!.datasets.map((dataset) => ({
+              ...dataset,
+              custom_extensions: [
+                {
+                  vendor_name: 'COMMON',
+                  data: JSON.stringify({
+                    BOBSLED: {
+                      extension_version: '2',
+                      kind: 'source',
+                      source_type: 'warehouse_table',
+                      connection: 'legacy',
+                    },
+                  }),
+                },
+              ],
+            })),
+          },
+        ],
       })
     );
     const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
@@ -233,24 +249,13 @@ it('exports and imports verified queries through the CLI', async () => {
   registerOssieCommand(exportCommand);
   const output = join(root, 'export.yml');
   await exportCommand.parseAsync(
-    [
-      'ossie',
-      'export',
-      '--all',
-      '--project',
-      root,
-      '--name',
-      'sales',
-      '--ossie-version',
-      '0.2.0.dev0',
-      '--out',
-      output,
-    ],
+    ['ossie', 'export', '--all', '--project', root, '--name', 'sales', '--out', output],
     { from: 'user' }
   );
   expect(process.exitCode ?? 0, stdout.mock.calls.map(([value]) => String(value)).join('')).toBe(0);
   const document = parse(readFileSync(output, 'utf8'));
-  expect(JSON.parse(document.custom_extensions[0].data).verified_queries).toEqual([query]);
+  const extData = JSON.parse(document.semantic_model[0].custom_extensions[0].data);
+  expect(extData.BOBSLED.verified_queries).toEqual([query]);
   const importCommand = new Command();
   registerOssieCommand(importCommand);
   const destination = join(root, 'restored');
@@ -264,7 +269,7 @@ it('exports and imports verified queries through the CLI', async () => {
   expect(indexProjectFiles(result.files).entries.some((entry) => entry.kind === 'vq')).toBe(true);
 });
 
-describe('ossie export --vendor', () => {
+describe('ossie export --extension-key', () => {
   function project(): string {
     const root = temp();
     writeFileSync(
@@ -302,66 +307,62 @@ describe('ossie export --vendor', () => {
     );
     const exitCode = process.exitCode ?? 0;
     const text = stdout.mock.calls.map(([value]) => String(value)).join('');
-    // A test can call this more than once, so each call starts with a clean slate.
     process.exitCode = undefined;
     stdout.mockRestore();
     return { exitCode, text };
   }
 
-  it('writes the given name on the Dogsled extensions of a 0.2.0.dev0 export', async () => {
+  it('writes the extension key inside COMMON entries', async () => {
     const root = project();
     const output = join(root, 'export.yml');
-    const result = await run(root, [
-      '--ossie-version',
-      '0.2.0.dev0',
-      '--vendor',
-      'ACME_DATA',
-      '--out',
-      output,
-    ]);
+    const result = await run(root, ['--extension-key', 'ACME_DATA', '--out', output]);
     expect(result.exitCode, result.text).toBe(0);
     const document = parse(readFileSync(output, 'utf8'));
-    expect(document.datasets[0].custom_extensions[0].vendor_name).toBe('ACME_DATA');
-    expect(document.datasets[0].fields[0].custom_extensions[0].vendor_name).toBe('ACME_DATA');
+    const datasetExt = document.semantic_model[0].datasets[0].custom_extensions[0];
+    expect(datasetExt.vendor_name).toBe('COMMON');
+    expect(JSON.parse(datasetExt.data)).toHaveProperty('ACME_DATA');
     expect(readFileSync(output, 'utf8')).not.toContain('DOGSLED');
   });
 
-  it('leaves a 0.1.1 export as it is', async () => {
+  it('exits with code 2 for an invalid extension key', async () => {
     const root = project();
-    const standard = await run(root, []);
-    const custom = await run(root, ['--vendor', 'ACME_DATA']);
-    expect(standard.exitCode, standard.text).toBe(0);
-    expect(custom.text).toBe(standard.text);
+    const result = await run(root, ['--extension-key', 'acme_data']);
+    expect(result.exitCode).toBe(2);
+    expect(JSON.parse(result.text)).toMatchObject({
+      ok: false,
+      diagnostics: [{ code: 'invalid_extension_key' }],
+    });
   });
 
-  it.each([
-    ['acme', 'invalid_vendor_name'],
-    ['Track', 'reserved_vendor_name'],
-  ])('refuses the name %s with exit code 2 and writes no file', async (vendor, code) => {
-    const root = project();
-    const output = join(root, 'export.yml');
-    for (const version of ['0.1.1', '0.2.0.dev0']) {
-      const result = await run(root, [
-        '--ossie-version',
-        version,
-        '--vendor',
-        vendor,
-        '--out',
-        output,
-      ]);
-      expect(result.exitCode).toBe(2);
-      expect(JSON.parse(result.text)).toMatchObject({ ok: false, diagnostics: [{ code }] });
-      expect(existsSync(output)).toBe(false);
+  it('rejects --ossie-version and --vendor as unknown options', async () => {
+    for (const opt of ['--ossie-version', '--vendor']) {
+      const command = new Command().exitOverride().configureOutput({ writeErr: () => undefined });
+      registerOssieCommand(command);
+      await expect(
+        command.parseAsync(
+          ['ossie', 'export', '--all', '--project', 'unused', '--name', 'x', opt, 'value'],
+          { from: 'user' }
+        )
+      ).rejects.toMatchObject({ code: 'commander.unknownOption' });
     }
   });
 
-  it('is not an option of import', async () => {
-    const command = new Command().exitOverride().configureOutput({ writeErr: () => undefined });
-    registerOssieCommand(command);
-    await expect(
-      command.parseAsync(['ossie', 'import', 'unused.yml', '--vendor', 'ACME_DATA'], {
-        from: 'user',
-      })
-    ).rejects.toMatchObject({ code: 'commander.unknownOption' });
+  it('reads own metadata with --extension-key but keeps entry as foreign without it', async () => {
+    const root = project();
+    const output = join(root, 'export.yml');
+    const exportResult = await run(root, ['--extension-key', 'ACME_DATA', '--out', output]);
+    expect(exportResult.exitCode, exportResult.text).toBe(0);
+    const document = parse(readFileSync(output, 'utf8'));
+
+    // With the key: extension treated as own metadata, source fully resolved
+    const withKey = importOssieDocument(document, {
+      sourcePath: output,
+      extensionKey: 'ACME_DATA',
+    });
+    expect(withKey.diagnostics.some((d) => d.code === 'connection_required')).toBe(false);
+
+    // Without the key: ACME_DATA extension is foreign, connection_required warning raised
+    const withoutKey = importOssieDocument(document, { sourcePath: output });
+    expect(withoutKey.diagnostics.some((d) => d.code === 'connection_required')).toBe(true);
   });
 });

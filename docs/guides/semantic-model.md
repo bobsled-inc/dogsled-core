@@ -127,14 +127,14 @@ typed parameters. Agents use verified queries as worked examples, and
 
 [Apache Ossie](https://ossie.apache.org/) is a vendor-neutral format for exchanging
 semantic models. Dogsled exports sources, models, metrics, and relationships to one
-Ossie YAML document, and imports Ossie documents into Dogsled files. With Ossie version
-`0.2.0.dev0`, the export also carries verified queries.
+Ossie `0.1.1` YAML document, and imports Ossie documents into Dogsled files. The export
+carries verified queries in a `COMMON` extension.
 
 To export the `shop` project and import the result into a new folder, run the following
 commands in the project folder:
 
 ```bash
-dogsled model ossie export --all --name shop --ossie-version 0.2.0.dev0 \
+dogsled model ossie export --all --name shop \
   --out ../shop.ossie.yaml --human
 dogsled model ossie import ../shop.ossie.yaml --project . --out ../imported --human
 grep "ai_context: Revenue" ../shop.ossie.yaml
@@ -154,31 +154,23 @@ Keep exported documents and imported files outside the project folder until you 
 them. `dogsled model validate` reads every file in the project, so an exported Ossie
 document or a second copy of a model in the project makes validation fail.
 
-The default Ossie version, `0.1.1`, is the released standard. It can't carry
-everything that a Dogsled model needs, so the export lists what it drops. Version
-`0.2.0.dev0` keeps the extra Dogsled fields, so a round trip produces equivalent
-models. Import never overwrites files: `--out` must name a new directory, and without
-`--out` the command only previews the files. To fail instead of dropping information,
-pass `--strict`. To attach imported datasets to your integrations, pass
+Export uses Ossie `0.1.1`, the released standard. The export lists what it drops from
+the native model. Import never overwrites files: `--out` must name a new directory, and
+without `--out` the command only previews the files. To fail instead of dropping
+information, pass `--strict`. To attach imported datasets to your integrations, pass
 `--connection`, `--bind`, or `--map-connection`.
 
-With `0.2.0.dev0`, the export carries the project's verified queries in a `DOGSLED`
-extension, and import writes them back as `type: vq` files in a `verified_queries/`
-folder. The export includes a query only when it also exports every model and source
-that the query refers to. A query that refers to none of them goes in only with
-`--all`. Version `0.1.1` leaves verified queries out and prints a warning. For the full
-rules, see
+The export carries the project's verified queries in a `COMMON` extension using the
+default key `BOBSLED`, and import writes them back as `type: vq` files in a
+`verified_queries/` folder. The export includes a query only when it also exports every
+model and source that the query refers to. A query that refers to none of them goes in
+only with `--all`. To use a different extension key, pass `--extension-key`. A document
+exported with a key other than `BOBSLED` imports without build settings or verified
+queries unless you pass the matching `--extension-key`. For the full rules, see
 [Verified queries](../../packages/model-spec/docs/ossie-interchange.md#verified-queries)
+and
+[Extension key](../../packages/model-spec/docs/ossie-interchange.md#extension-key)
 in the Ossie interchange reference.
-
-A `0.2.0.dev0` export writes the Dogsled fields into extensions with the vendor name
-`DOGSLED`. To write your own name there, pass `--vendor`, such as `--vendor ACME_DATA`.
-The name uses uppercase letters, digits, and underscores, starts with a letter, and has
-at most 64 characters. A document that you export with another vendor name can't be
-imported back with its Dogsled metadata, because import reads only `DOGSLED` extensions:
-each dataset imports as a source, without its build settings or verified queries. For
-the full rules, see
-[Vendor name of the Dogsled extensions](../../packages/model-spec/docs/ossie-interchange.md#vendor-name-of-the-dogsled-extensions).
 
 ## What's next
 

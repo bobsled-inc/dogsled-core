@@ -116,9 +116,16 @@ export interface DatabaseDestination {
   cancel?(): Promise<void>;
   /**
    * Statements on the destination's own connection for vector column labels. Only Snowflake,
-   * BigQuery and Postgres have it; a run with vector column instructions refuses the others.
+   * BigQuery, Postgres, ClickHouse and Databricks have it; a run with vector column instructions refuses the others.
    */
   vectorColumnSql?(): VectorColumnSql;
+  /**
+   * Make sure the destination can hold vector columns, such as that the database has the
+   * extension they need. A run with vector columns in its plan calls it before it makes the first
+   * table, so that a database that cannot hold them is refused before it has any table of the
+   * run. It is also called when a table with a vector column is made.
+   */
+  ensureVectorSupport?(): Promise<void>;
   close(): Promise<void>;
   /** Return the set of tables that have been truncated during this run (for full_refresh checkpoint). */
   getTruncatedTables(): Set<string>;
@@ -387,7 +394,7 @@ export function reverseMapDbType(dbType: string): ColumnType {
   const trimmed = dbType.trim();
   const upperTrimmed = trimmed.toUpperCase();
 
-  if (upperTrimmed === 'ARRAY<FLOAT64>') return 'vector';
+  if (upperTrimmed === 'ARRAY<FLOAT64>' || upperTrimmed === 'ARRAY<FLOAT>') return 'vector';
   if (/^ARRAY\((FLOAT32|FLOAT64|BFLOAT16)\)$/.test(upperTrimmed)) return 'vector';
   if (/^(FLOAT|DOUBLE)\[\d*\]$/i.test(trimmed)) return 'vector';
   if (/^VECTOR(?:\s*\(\s*(?:(?:FLOAT|INT)\s*,\s*)?\d+\s*\))?$/i.test(trimmed)) return 'vector';

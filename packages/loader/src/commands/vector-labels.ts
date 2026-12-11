@@ -23,6 +23,11 @@ import {
 import { sanitizeSchemaName, sanitizeTableName } from '../runtime/destinations/database.js';
 import type { DatabaseDestination } from '../runtime/destinations/database.js';
 import { createLogger } from '../runtime/logger.js';
+import {
+  VECTOR_COLUMN_DIALECTS,
+  VECTOR_COLUMN_RULES,
+  type VectorColumnDialect,
+} from '../runtime/vector-columns/dialects.js';
 import { VectorLabelStore } from '../runtime/vector-columns/labels.js';
 import { planVectorColumns } from '../runtime/vector-columns/plan.js';
 import type { LoaderConfig } from '../schemas/config.js';
@@ -32,30 +37,34 @@ import {
   type DatabaseDestConfig,
 } from './run-database-destination.js';
 import { handleRunError } from './run-errors.js';
+import { refuseColumnChanges } from '../runtime/vector-columns/column-changes.js';
 import { addLoadOptions } from './run-options.js';
 import { resolveRunConfig, resolveRunOptions } from './run-reconciliation.js';
-import { resolveStreamStrategyOverrides } from './stream-overrides.js';
+import {
+  resolveStreamStrategyOverrides,
+  resolveStreamTableOwnershipMarkerOverrides,
+} from './stream-overrides.js';
 
 /** The destinations that keep vector column labels. */
-export const VECTOR_LABEL_DESTINATIONS = ['snowflake', 'bigquery', 'postgres'] as const;
+export const VECTOR_LABEL_DESTINATIONS: readonly VectorColumnDialect[] = VECTOR_COLUMN_DIALECTS;
+
+/** The destination names as a list for a message, such as `snowflake, bigquery, postgres`. */
+export const VECTOR_LABEL_DESTINATION_LIST = VECTOR_LABEL_DESTINATIONS.join(', ');
 
 /** The schema or dataset that holds a database destination's tables. */
 export function databaseTargetSchema(config: DatabaseDestConfig): string {
-  switch (config.dest) {
-    case 'bigquery':
-      return sanitizeSchemaName(config.datasetId);
-    case 'snowflake':
-      return sanitizeSchemaName(config.targetSchema);
-    case 'postgres':
-      return sanitizeSchemaName(config.schema);
-    default:
-      throw notSupported(config.dest);
-  }
+  if (!isVectorLabelDestination(config.dest)) throw notSupported(config.dest);
+  const option = VECTOR_COLUMN_RULES[config.dest].schemaOption;
+  return sanitizeSchemaName((config as unknown as Record<string, string>)[option]!);
+}
+
+function isVectorLabelDestination(dest: string): dest is VectorColumnDialect {
+  return (VECTOR_LABEL_DESTINATIONS as readonly string[]).includes(dest);
 }
 
 function notSupported(dest: string): CommandError {
   return new CommandError(
-    `Vector column labels need a ${VECTOR_LABEL_DESTINATIONS.join(', ')} destination, not ${dest}.`,
+    `Vector column labels need a ${VECTOR_LABEL_DESTINATION_LIST} destination, not ${dest}.`,
     2
   );
 }
@@ -89,12 +98,28 @@ export function destinationStrategies(
   return (table) => destinationLoadStrategy(overrides.get(table), config.loadStrategy);
 }
 
+/**
+ * Whether a table has an ownership marker, as `load run` resolves it from the same options. A
+ * full refresh makes no column change to such a table.
+ */
+export function ownedTables(
+  config: Pick<DatabaseDestConfig, 'tablePrefix' | 'streamTables'> & {
+    streamTableOwnershipMarkers?: Record<string, string> | undefined;
+  }
+): (table: string) => boolean {
+  const markers = resolveStreamTableOwnershipMarkerOverrides(
+    config.streamTableOwnershipMarkers,
+    destinationTableNamer(config)
+  );
+  return (table) => markers.has(table);
+}
+
 /** The label store of a destination that keeps labels. */
 export function vectorLabelStore(
   config: DatabaseDestConfig,
   destination: DatabaseDestination
 ): VectorLabelStore {
-  if (!(VECTOR_LABEL_DESTINATIONS as readonly string[]).includes(config.dest)) {
+  if (!isVectorLabelDestination(config.dest)) {
     throw notSupported(config.dest);
   }
   const sql = destination.vectorColumnSql?.();
@@ -137,8 +162,10 @@ export async function runVectorLabels(
       schema,
       request,
       destinationTableNamer(config),
-      destinationStrategies(config)
+      destinationStrategies(config),
+      ownedTables(config)
     );
+    await refuseColumnChanges(store, schema, plan);
     (dependencies.stdout ?? process.stdout).write(`${JSON.stringify(plan)}\n`);
     return plan;
   } finally {
@@ -170,7 +197,9 @@ export function registerVectorLabelsCommand(program: Command): void {
     program
       .command('vector-labels')
       .description(
-        'Internal step of a pipeline run with vector column instructions: read the labels of its vector columns and print which take vectors (snowflake, bigquery, postgres)'
+        'Internal step of a pipeline run with vector column instructions: read the labels of its vector columns and print which take vectors (' +
+          VECTOR_LABEL_DESTINATION_LIST +
+          ')'
       )
   )
     .requiredOption(
@@ -200,7 +229,8 @@ export function registerVectorLabelsCommand(program: Command): void {
 export function writeVectorColumnPrepared(
   stderr: Writable,
   entry: VectorColumnPlanEntry,
-  move?: VectorColumnPrepared['move']
+  move?: VectorColumnPrepared['move'],
+  fullRefresh?: boolean
 ): void {
   const message: LogMessage = {
     _v: PROTOCOL_VERSION,
@@ -209,7 +239,12 @@ export function writeVectorColumnPrepared(
     message: `Vector column "${entry.column}" of table "${entry.table}" is ready (label ${entry.label})`,
     time: new Date().toISOString(),
     event: VECTOR_COLUMN_PREPARED_EVENT,
-    attributes: { table: entry.table, column: entry.column, ...(move ? { move } : {}) },
+    attributes: {
+      table: entry.table,
+      column: entry.column,
+      ...(move ? { move } : {}),
+      ...(fullRefresh === undefined ? {} : { fullRefresh }),
+    },
   };
   stderr.write(`${JSON.stringify(message)}\n`);
 }

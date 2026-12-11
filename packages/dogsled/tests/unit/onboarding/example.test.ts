@@ -1,10 +1,5 @@
 import { indexProjectFiles, scanProject } from '@bobsled-inc/project-index';
-import {
-  loadOntologyCatalog,
-  getOntologyContext,
-  importOntologyDocuments,
-} from '@bobsled-inc/model-spec/ontology';
-import { exportOssieDocuments } from '@bobsled-inc/model-spec/interchange';
+import { loadOntologyCatalog, getOntologyContext } from '@bobsled-inc/model-spec/ontology';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
@@ -97,21 +92,6 @@ it('validates the TV ontology templates and round trips their source mappings of
         description: expect.stringContaining('does not prove'),
       }),
     ])
-  );
-  const exported = exportOssieDocuments(index.entries, {
-    ossieVersion: '0.2.0.dev0',
-    strict: true,
-  });
-  expect(exported.ready, JSON.stringify(exported.diagnostics)).toBe(true);
-  const imported = importOntologyDocuments(exported.files);
-  expect(imported.ready, JSON.stringify(imported.diagnostics)).toBe(true);
-  const reloaded = loadOntologyCatalog(indexProjectFiles(imported.files));
-  expect(reloaded.diagnostics).toEqual([]);
-  expect(
-    getOntologyContext(reloaded, { ontology: 'tv_night', concept: 'Episode' }).concepts
-  ).toEqual(context.concepts);
-  expect(reloaded.entries.find((e) => e.document.type === 'ontology_mapping')?.document).toEqual(
-    catalog.entries.find((e) => e.document.type === 'ontology_mapping')?.document
   );
   expect(loadOntologyCatalog(scanProject(fileURLToPath(base))).entries).toEqual([]);
 });

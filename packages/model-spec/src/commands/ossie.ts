@@ -6,7 +6,6 @@ import {
   exportOssieDocument,
   parseOssieYaml,
   type OssieExportSelection,
-  type OssieVersion,
   type ImportOssieDocumentsRequest,
 } from '../interchange/index.js';
 import {
@@ -33,8 +32,7 @@ interface Options {
   project?: string;
   name?: string;
   all?: boolean;
-  ossieVersion?: OssieVersion;
-  vendor?: string;
+  extensionKey?: string;
 }
 function report(
   result: ConversionResult,
@@ -91,10 +89,10 @@ async function handle(
   }
 }
 
-function ossieVersion(value: string): OssieVersion {
-  if (value === '0.1.1' || value === '0.2.0.dev0') return value;
-  throw new CommandError('--ossie-version must be 0.1.1 or 0.2.0.dev0', 2);
-}
+const extensionKeyOption = [
+  '--extension-key <name>',
+  'Key that Dogsled metadata sits under inside COMMON extensions (default: BOBSLED)',
+] as const;
 
 interface ExportDatasetEntry {
   kind: 'source' | 'model';
@@ -218,14 +216,17 @@ async function importRequest(
         ...(Object.keys(connectionAliases).length ? { connectionAliases } : {}),
       },
     },
-    options: { strict: options.strict },
+    options: {
+      strict: options.strict,
+      ...(options.extensionKey !== undefined ? { extensionKey: options.extensionKey } : {}),
+    },
   };
 }
 
 export function registerOssieCommand(program: Command): void {
   const command = program
     .command('ossie')
-    .description('Import/export Ossie using native Dogsled files and DOGSLED extensions');
+    .description('Import/export Ossie 0.1.1 using native Dogsled files and COMMON extensions');
   command
     .command('import <files...>')
     .description(
@@ -235,6 +236,7 @@ export function registerOssieCommand(program: Command): void {
     .option('--bind <dataset=handle>', 'Bind one dataset to a connection', collect, [])
     .option('--map-connection <old=new>', 'Map an imported connection handle', collect, [])
     .option('--project <directory>', 'Validate connection handles against a Dogsled project')
+    .option(...extensionKeyOption)
     .option('--out <directory>', 'New output directory; existing paths are never overwritten')
     .option('--strict', 'Block readiness and writes when the conversion loses meaning')
     .option('--human', 'Readable conversion report')
@@ -249,16 +251,7 @@ export function registerOssieCommand(program: Command): void {
     .option('--project <directory>', 'Native Dogsled project directory', '.')
     .requiredOption('--name <name>', 'Ossie semantic model name')
     .option('--all', 'Export every supported source and model')
-    .option(
-      '--ossie-version <version>',
-      'Ossie version: 0.1.1 (default) or 0.2.0.dev0',
-      ossieVersion,
-      '0.1.1'
-    )
-    .option(
-      '--vendor <name>',
-      'vendor_name for Dogsled extensions (default: DOGSLED); import reads only DOGSLED'
-    )
+    .option(...extensionKeyOption)
     .option('--out <file>', 'New YAML file; existing paths are never overwritten')
     .option('--strict', 'Block writes when the conversion loses meaning')
     .option('--human', 'Readable conversion report')
@@ -306,9 +299,8 @@ export function registerOssieCommand(program: Command): void {
             },
             semanticModelName: options.name!,
             selection: chosen.selection,
-            ossieVersion: options.ossieVersion,
             strict: options.strict,
-            vendor: options.vendor,
+            extensionKey: options.extensionKey,
           });
         },
         options,

@@ -25,13 +25,16 @@ import {
 } from '@bobsled-inc/protocol';
 
 import type { HostEmbedConfig } from '../config.js';
-import type { HostTextRules } from '../runtime/embedding-text.js';
+import { truncateToCharacters, type HostTextRules } from '../runtime/embedding-text.js';
 import { outputColumnName } from '../output-column.js';
 import type { VectorColumns, VectorColumnState } from '../runtime/vector-columns.js';
 import type { EmbedStage } from './host-stage.js';
 
 /** The code that counts a text whose vector is null because its column's model was refused. */
 export const MODEL_UNAVAILABLE_REJECTION = 'model_unavailable';
+
+/** The text that proves a model before a full refresh drops a column. */
+const PROBE_TEXT = 'Dogsled embedding check.';
 
 /** Errors that mean the host would not embed with the requested model. */
 const MODEL_REFUSALS = new Set(['model_unavailable', 'model_mismatch', 'model_changed']);
@@ -100,27 +103,44 @@ function describe(
   target?: VectorColumnState
 ): string {
   const where = `Vector column "${report.column}" of table "${report.table}"`;
+  // Only a column that a full refresh can rebuild: not one of a table with an ownership marker.
+  const rebuildAdvice = entry.fullRefresh?.rebuilt
+    ? '. A full refresh would build the column again with the instructed model'
+    : '';
   switch (report.nullReason) {
-    case null:
-      return (
+    case null: {
+      const embedded =
         `${where} uses model "${report.model}" (label ${report.label}): ` +
-        `${report.rowsEmbedded} rows embedded`
-      );
+        `${report.rowsEmbedded} rows embedded`;
+      switch (report.rebuilt) {
+        case undefined:
+          return embedded;
+        case 'label_missing':
+          return `${embedded}. The column had no Dogsled label, so this full refresh dropped it and built it again with this model`;
+        case 'model_mismatch':
+          return `${embedded}. The column was labelled with another model or length, so this full refresh dropped it and built it again with this model`;
+        case 'foreign_comment':
+          return `${embedded}. The column had a comment that Dogsled didn't write, so this full refresh dropped the column with that comment and built it again with this model`;
+      }
+    }
     case 'model_mismatch':
       return (
         `${where} is labelled with model "${report.foundLabel?.model}" and ` +
         `${report.foundLabel?.dimensions} dimensions, not "${report.model}" and ` +
-        `${report.dimensions}, so ${report.rowsWithoutVector} rows have null vectors`
+        `${report.dimensions}, so ${report.rowsWithoutVector} rows have null vectors` +
+        rebuildAdvice
       );
     case 'label_missing':
       return (
         `${where} has no Dogsled label, so ${report.rowsWithoutVector} rows have null vectors. ` +
-        'Adopt it to label it with the instructed model, only if that model made every vector in it'
+        'Adopt it to label it with the instructed model, only if that model made every vector in it' +
+        rebuildAdvice
       );
     case 'foreign_comment':
       return (
         `${where} has a comment that Dogsled didn't write, so ${report.rowsWithoutVector} rows ` +
-        'have null vectors. Dogsled never overwrites that comment with a label'
+        'have null vectors. Dogsled never overwrites that comment with a label' +
+        rebuildAdvice
       );
     case 'model_unavailable':
       return (
@@ -136,7 +156,7 @@ function describe(
         return (
           `${moving}, but the host ${target.nullReason === 'model_unavailable' ? 'could not embed with that model' : "gave that model's vectors another length"}, ` +
           `so ${target.rowsWithoutVector} rows have null vectors there too. A full refresh now ` +
-          'would leave the column without vectors'
+          'would stop before it changes the table'
         );
       }
       if (target && target.rowsRefused > 0) {
@@ -170,6 +190,8 @@ export async function prepareVectorStage(
   const entries = planEntries(config, plan);
   const endpoint = requireHostEmbeddingEnv(env);
   const connections = new Map<string, HostEmbeddingConnection | undefined>();
+  /** Models the host refused while rows were embedded: a later column must not trust them. */
+  const refusedModels = new Set<string>();
   const connect = async (model: string): Promise<HostEmbeddingConnection | undefined> => {
     if (connections.has(model)) return connections.get(model);
     let connection: HostEmbeddingConnection | undefined;
@@ -192,7 +214,7 @@ export async function prepareVectorStage(
     let hostText: HostTextRules = {};
     if (labelStateEmbeds(entry.label)) {
       const connection = await connect(entry.model);
-      if (!connection) nullReason = 'model_unavailable';
+      if (!connection || refusedModels.has(entry.model)) nullReason = 'model_unavailable';
       else if (connection.model.dimensions !== entry.dimensions) nullReason = 'dimensions_mismatch';
       else {
         provider = connection.model.provider;
@@ -217,8 +239,41 @@ export async function prepareVectorStage(
   const hasNext = (entry: VectorColumnPlanEntry): boolean =>
     entries.get(key(entry.stream, nextColumnName(entry.column)))?.role === 'next';
 
+  /** The error that stops a full refresh before the table changes. */
+  const stopFullRefresh = (
+    entry: VectorColumnPlanEntry,
+    state: VectorColumnState,
+    why: string
+  ): CommandError =>
+    new CommandError(
+      `Vector column "${entry.column}" of table "${entry.table}" can't take vectors of ` +
+        `model "${state.model}" in this full refresh: ${why}. A full refresh replaces every ` +
+        'row, so the run stopped before it changed anything: nothing in table ' +
+        `"${entry.table}" changed.`,
+      1
+    );
+  /** The stop for a column whose model the host refuses or gives another length. */
+  const refusal = (entry: VectorColumnPlanEntry, state: VectorColumnState) => {
+    if (state.nullReason === 'model_unavailable') {
+      return stopFullRefresh(entry, state, 'the host could not embed with that model');
+    }
+    if (state.nullReason === 'dimensions_mismatch') {
+      return stopFullRefresh(
+        entry,
+        state,
+        `the host's model has another length than the ${state.dimensions} dimensions the instruction names`
+      );
+    }
+    return undefined;
+  };
+
   const states = new Map<string, VectorColumnState>();
-  /** How a moving column embeds in each mode but `fill`, which `states` holds at first. */
+  /**
+   * How a column embeds in each mode but `fill`, which `states` holds at first. A moving
+   * column's are built up front; another column's full-refresh state is built only once its
+   * stream's SCHEMA says the load is a full refresh, so a run that is no full refresh asks the
+   * host for nothing new.
+   */
   const alternatives = new Map<string, Partial<Record<VectorMoveMode, VectorColumnState>>>();
   for (const [entryKey, entry] of entries) {
     const moving = entry.role !== 'next' && hasNext(entry);
@@ -231,20 +286,30 @@ export async function prepareVectorStage(
   }
   /** How each moving column loads (`vectorMoveLoadShape`), once its stream's SCHEMA arrived. */
   const shapes = new Map<string, string>();
+  /** Full-refresh columns whose model was checked, and the models a test text proved. */
+  const proved = new Set<string>();
+  const provedModels = new Set<string>();
 
   // Only the models of columns that take vectors set the batch size. Each column cuts its own
-  // texts to its own model's limit.
-  const usableConnections = [
-    ...new Set(
-      [...states.values(), ...[...alternatives.values()].flatMap((byMode) => Object.values(byMode))]
-        .filter((state) => state.usable)
-        .map((state) => connections.get(state.model))
-    ),
-  ].filter((connection): connection is HostEmbeddingConnection => connection !== undefined);
+  // texts to its own model's limit. The size follows the models the run uses now, because a full
+  // refresh connects the models of the columns it rebuilds only when their SCHEMA arrives.
   const textsPerRecord = Math.max(...Object.values(config.streams).map((fields) => fields.length));
-  const textsInFlight = Math.max(0, ...usableConnections.map((c) => c.textsInFlight));
+  const currentBatchSize = (): number => {
+    const usable = [
+      ...new Set(
+        [
+          ...states.values(),
+          ...[...alternatives.values()].flatMap((byMode) => Object.values(byMode)),
+        ]
+          .filter((state) => state.usable)
+          .map((state) => connections.get(state.model))
+      ),
+    ].filter((connection): connection is HostEmbeddingConnection => connection !== undefined);
+    return Math.max(0, ...usable.map((c) => c.textsInFlight), textsPerRecord);
+  };
 
   const vectorColumns: VectorColumns = {
+    batchSize: currentBatchSize,
     column: (stream, outputName) => {
       const state = states.get(key(stream, outputName));
       return state?.dropped ? undefined : state;
@@ -255,7 +320,10 @@ export async function prepareVectorStage(
     },
     chooseMoves(schema) {
       for (const [entryKey, entry] of entries) {
-        if (entry.stream !== schema.stream || !entry.move) continue;
+        // A column that a full refresh keeps as it is has no mode to track.
+        if (entry.stream !== schema.stream || (!entry.move && !entry.fullRefresh?.rebuilt)) {
+          continue;
+        }
         const mode = vectorMoveMode(entry, schema);
         const shape = vectorMoveLoadShape(entry, schema);
         const known = shapes.get(entryKey);
@@ -273,9 +341,81 @@ export async function prepareVectorStage(
         shapes.set(entryKey, shape);
         if (mode === 'fill') continue;
         const alternative = alternatives.get(entryKey)?.[mode];
+        if (!alternative && !entry.move) {
+          // Only `prepareSchema` proves the model before a full refresh; never go on without it.
+          throw new CommandError(
+            `Vector column "${entry.column}" of table "${entry.table}" is in a full refresh, but ` +
+              "its model wasn't checked first. Nothing was embedded.",
+            1
+          );
+        }
         if (alternative) states.set(entryKey, alternative);
         const next = states.get(key(entry.stream, nextColumnName(entry.column)));
         if (next?.entry.role === 'next') next.dropped = true;
+      }
+    },
+    async prepareSchema(schema) {
+      for (const [entryKey, entry] of entries) {
+        if (entry.stream !== schema.stream || entry.move || !entry.fullRefresh) continue;
+        if (vectorMoveMode(entry, schema) !== 'full_refresh') continue;
+        if (!entry.fullRefresh.rebuilt) {
+          // A full refresh keeps this column, but empties the table: its model must work.
+          const state = states.get(entryKey)!;
+          const stopped = refusal(entry, state);
+          if (stopped) throw stopped;
+          continue;
+        }
+        if (alternatives.has(entryKey)) continue;
+        alternatives.set(entryKey, {
+          full_refresh: await stateFor(vectorMoveEntry(entry, 'full_refresh')),
+        });
+      }
+      vectorColumns.chooseMoves(schema);
+      for (const [entryKey, entry] of entries) {
+        const alternative = alternatives.get(entryKey)?.full_refresh;
+        if (
+          entry.stream !== schema.stream ||
+          !alternative ||
+          states.get(entryKey) !== alternative
+        ) {
+          continue;
+        }
+        if (proved.has(entryKey)) continue;
+        // The load drops a column that the table already has: a rebuild always does, a move
+        // only when its plan says so. A new column has nothing to lose.
+        const actions = entry.fullRefresh?.move?.actions ?? [];
+        if (entry.move && actions.length === 0) {
+          // The move drops nothing. It keeps the target's column when that has its label, and the
+          // full refresh empties the table around it, so the model must work. Anything else here
+          // is a new column, which has nothing to lose.
+          const refused =
+            alternative.entry.label === 'matched' ? refusal(entry, alternative) : undefined;
+          if (refused) throw refused;
+          continue;
+        }
+        // Any dropped column, the working column included, holds vectors that the new ones must
+        // replace, so prove the model first.
+        const stopped = refusal(entry, alternative);
+        if (stopped) throw stopped;
+        const stop = (why: string): CommandError => stopFullRefresh(entry, alternative, why);
+        if (!provedModels.has(alternative.model)) {
+          const connection = connections.get(alternative.model);
+          try {
+            const result = await connection!.embed([
+              truncateToCharacters(PROBE_TEXT, alternative.hostText.maxCharacters ?? Infinity),
+            ]);
+            const vector = result.vectors[0];
+            if (!vector || vector.length !== alternative.dimensions) {
+              throw new Error('the host returned no vector of the instructed length');
+            }
+          } catch (error) {
+            throw stop(
+              `a test text could not be embedded with it${error instanceof HostEmbeddingError ? ` (${error.code})` : ''}`
+            );
+          }
+          provedModels.add(alternative.model);
+        }
+        proved.add(entryKey);
       }
     },
     async embed(stream, texts, outputNames) {
@@ -326,6 +466,8 @@ export async function prepareVectorStage(
           }
         } catch (error) {
           if (!isModelRefusal(error)) throw error;
+          refusedModels.add(model);
+          provedModels.delete(model);
           // Every request sent counts, the refused one included.
           apiCalls += error instanceof HostEmbeddingError ? (error.requests ?? 1) : 1;
           // The model changed or went away during the run: its rows keep null vectors, also in
@@ -364,6 +506,7 @@ export async function prepareVectorStage(
             rowsWithoutVector: state.rowsWithoutVector,
             nullReason: state.nullReason,
             charactersEmbedded: state.charactersEmbedded,
+            ...(state.entry.rebuilt ? { rebuilt: state.entry.rebuilt } : {}),
           };
           // A moving column's nulls are planned while its working column takes the vectors.
           const target =
@@ -393,7 +536,7 @@ export async function prepareVectorStage(
     provider: first?.provider ?? 'host',
     model: first?.model ?? 'host',
     dimensions: first?.dimensions ?? 1,
-    batchSize: Math.max(textsInFlight, textsPerRecord),
+    batchSize: currentBatchSize(),
     hostText: {},
     embedFn: async () => {
       throw new Error('A run with vector column instructions embeds through its columns.');

@@ -216,6 +216,17 @@ isn't usable this run, or because its request was refused, counts in the column'
 instead. The run reports each column in an
 [`embedding.vector_column` event](vector-column-labels.md#reports).
 
+In a load that is a full refresh, a column that the table already has is protected from a
+model that doesn't work. If the host answers 409 `model_unavailable` for its model, or the
+model has another length than the instruction, the run stops with exit code 1 before it
+writes the stream's schema, and nothing in the table changes. Before a full refresh drops a
+column, which a rebuild or a [move](vector-column-moves.md) does, the embed stage also sends
+one request with a single short fixed text (`Dogsled embedding check.`, purpose `document`)
+for each such model, once per run, with the usual retries. Any failure of that request, or a
+response without a vector of the instructed length, stops the run in the same way. The text
+counts in no report. A host that bills or logs requests sees this one extra request. See
+[Full refresh](vector-column-labels.md#full-refresh).
+
 A run without vector column instructions sends no `model` key, and a 409 status fails the run as
 before.
 
@@ -226,14 +237,14 @@ load there, so a run with refused inputs continues only with other destinations.
 
 The following table shows how Dogsled handles each kind of failure:
 
-| What happens                                                 | What Dogsled does                                                              |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| Status 408, 429, or 5xx, a timeout, or a network error       | Tries four times or more with `limits.retryBudgetSeconds`, then fails the run. |
-| Status 401 or 403                                            | Fails the run without retrying the token.                                      |
-| Any other status, a redirect, or a response that isn't valid | Fails the run without retrying.                                                |
-| A different model in a later response                        | Fails the run without retrying. With a requested model, writes null vectors.   |
-| Status 409 `model_unavailable` for a requested model         | Writes null vectors for that model's columns, without retrying.                |
-| A model other than the requested one in the first response   | Writes null vectors for that model's columns.                                  |
+| What happens                                                 | What Dogsled does                                                                                                                                                 |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Status 408, 429, or 5xx, a timeout, or a network error       | Tries four times or more with `limits.retryBudgetSeconds`, then fails the run.                                                                                    |
+| Status 401 or 403                                            | Fails the run without retrying the token.                                                                                                                         |
+| Any other status, a redirect, or a response that isn't valid | Fails the run without retrying.                                                                                                                                   |
+| A different model in a later response                        | Fails the run without retrying. With a requested model, writes null vectors.                                                                                      |
+| Status 409 `model_unavailable` for a requested model         | Writes null vectors for that model's columns, without retrying. A full refresh of a table that already has the column stops instead, before it changes the table. |
+| A model other than the requested one in the first response   | Writes null vectors for that model's columns.                                                                                                                     |
 
 Each attempt has 60 seconds, including the time to read the body. Between attempts,
 Dogsled waits with exponential backoff and jitter. It also waits at least as long as a

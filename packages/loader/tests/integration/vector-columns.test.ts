@@ -53,11 +53,15 @@ interface Batch {
   extraColumn?: boolean;
   /** The vector length in the SCHEMA; rows then carry null vectors. */
   dimension?: number;
-  schemaBehavior?: 'evolve' | 'strict';
+  schemaBehavior?: 'evolve' | 'strict' | 'freeze';
+  /** Send the SCHEMA only, so the load stops before its first row. */
+  schemaOnly?: boolean;
+  /** The vector length of the SCHEMA and of every row's vector. */
+  vectors?: number;
 }
 
 function lines(stream: string, model: string | undefined, batch: Batch = {}): string[] {
-  return [
+  const messages = [
     line({
       type: 'SCHEMA',
       stream,
@@ -68,7 +72,7 @@ function lines(stream: string, model: string | undefined, batch: Batch = {}): st
           {
             name: 'body_embedding',
             type: 'vector',
-            dimension: batch.dimension ?? 3,
+            dimension: batch.vectors ?? batch.dimension ?? 3,
             ...(model ? { embedded_from: { column: 'body', provider: 'acme', model } } : {}),
           },
           ...(batch.extraColumn ? [{ name: 'title', type: 'string' }] : []),
@@ -84,12 +88,17 @@ function lines(stream: string, model: string | undefined, batch: Batch = {}): st
         record: {
           id: index,
           body: `note ${index}`,
-          body_embedding: batch.dimension ? null : [0.1, 0.2, index],
+          body_embedding: batch.vectors
+            ? Array.from({ length: batch.vectors }, (_, position) => position + index)
+            : batch.dimension
+              ? null
+              : [0.1, 0.2, index],
         },
         time_extracted: at,
       })
     ),
   ];
+  return batch.schemaOnly ? messages.slice(0, 1) : messages;
 }
 
 const LABEL_1 = formatVectorColumnLabel({ model: 'acme/embed-1', dimensions: 3 });
@@ -104,8 +113,9 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
     const created = new Set<string>();
     const sql = (statement: string, params?: string[]) =>
       destination.vectorColumnSql!().query(statement, params);
+    const ticks = config.dest === 'bigquery' || config.dest === 'clickhouse';
     const quoteTable = (name: string) =>
-      config.dest === 'bigquery'
+      ticks
         ? `\`${schema}\`.\`${name}\``
         : config.dest === 'snowflake'
           ? `"${schema.toUpperCase()}"."${name.toUpperCase()}"`
@@ -151,19 +161,32 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
     const columnsOf = async (name: string) =>
       (await store.readColumns(schema, [name])).get(name) ?? new Map();
     const labelOf = async (name: string) =>
-      (await columnsOf(name)).get('body_embedding')?.comment ?? null;
+      (await columnsOf(name)).get('body_embedding')?.comment || null;
     const commentOn = async (name: string, text: string) => {
-      const column =
-        config.dest === 'bigquery'
-          ? '`body_embedding`'
-          : config.dest === 'snowflake'
-            ? '"BODY_EMBEDDING"'
-            : '"body_embedding"';
+      const column = ticks
+        ? '`body_embedding`'
+        : config.dest === 'snowflake'
+          ? '"BODY_EMBEDDING"'
+          : '"body_embedding"';
       await sql(
         config.dest === 'bigquery'
           ? `ALTER TABLE ${quoteTable(name)} ALTER COLUMN ${column} SET OPTIONS (description = "${text}")`
-          : `COMMENT ON COLUMN ${quoteTable(name)}.${column} IS '${text}'`
+          : config.dest === 'clickhouse'
+            ? `ALTER TABLE ${quoteTable(name)} COMMENT COLUMN ${column} '${text}'`
+            : `COMMENT ON COLUMN ${quoteTable(name)}.${column} IS '${text}'`
       );
+    };
+    /** The rows whose vector has this length. */
+    const vectorRows = async (name: string, length: number) => {
+      const column = config.dest === 'snowflake' ? '"BODY_EMBEDDING"' : '"body_embedding"';
+      const rows = await sql(
+        config.dest === 'bigquery'
+          ? `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE ARRAY_LENGTH(\`body_embedding\`) = ${length}`
+          : config.dest === 'clickhouse'
+            ? `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE length(\`body_embedding\`) = ${length}`
+            : `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE ${column} IS NOT NULL`
+      );
+      return Number(Object.values(rows[0] ?? {})[0]);
     };
     const rowCount = async (name: string) => {
       const rows = await sql(`SELECT COUNT(*) AS n FROM ${quoteTable(name)}`);
@@ -254,15 +277,111 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       await load('drift', 'acme/embed-1', await plan('drift'));
       const other = await plan('drift', { model: 'acme/embed-2' });
       expect(other.columns[0]).toMatchObject({ label: 'mismatch' });
+      // A load that is no full refresh keeps the label.
+      await load('drift', 'acme/embed-2', other, { extraColumn: true });
+      expect(await labelOf(table('drift'))).toBe(LABEL_1);
+      // A full refresh replaces every row, so it rebuilds the column with the instructed model.
       await load('drift', 'acme/embed-2', other, { strategy: 'full_refresh', extraColumn: true });
-      expect(await labelOf(table('drift'))).toBe(LABEL_1);
-      await load('drift', 'acme/embed-2', other, { strategy: 'full_refresh' });
-      expect(await labelOf(table('drift'))).toBe(LABEL_1);
+      expect(await labelOf(table('drift'))).toBe(LABEL_2);
+      await load('drift', 'acme/embed-2', await plan('drift', { model: 'acme/embed-2' }), {
+        strategy: 'full_refresh',
+      });
+      expect(await labelOf(table('drift'))).toBe(LABEL_2);
       expect(await rowCount(table('drift'))).toBe(2);
       expect((await plan('drift', { model: 'acme/embed-2' })).columns[0]).toMatchObject({
-        label: 'mismatch',
-        foundLabel: { model: 'acme/embed-1', dimensions: 3 },
+        label: 'matched',
       });
+    }, 300_000);
+
+    it.each([
+      ['no label', null],
+      ['a label of another model', LABEL_1],
+      ['a comment that Dogsled did not write', 'kennel notes'],
+    ])(
+      'rebuilds a column with %s in a full refresh, and an ordinary run then embeds only new rows',
+      async (_case, before) => {
+        const stream = `rebuilt_${randomBytes(2).toString('hex')}`;
+        await load(stream, 'acme/old');
+        expect(await rowCount(table(stream))).toBe(2);
+        if (before) {
+          if (before === LABEL_1) await load(stream, 'acme/embed-1', await plan(stream));
+          else await commentOn(table(stream), before);
+        }
+        const target = { model: 'acme/embed-2', dimensions: 4 };
+        const instructed = await plan(stream, target);
+        expect(instructed.columns[0]!.fullRefresh).toMatchObject({ label: 'written' });
+        // A load that is no full refresh still writes no vector into it.
+        const labelBefore = await labelOf(table(stream));
+        await load(stream, 'acme/embed-2', instructed, { dimension: 4 });
+        expect(await labelOf(table(stream))).toBe(labelBefore);
+
+        await load(stream, 'acme/embed-2', instructed, { strategy: 'full_refresh', vectors: 4 });
+        expect(await labelOf(table(stream))).toBe(formatVectorColumnLabel(target));
+        expect(await rowCount(table(stream))).toBe(2);
+        expect(await vectorRows(table(stream), 4)).toBe(2);
+
+        const again = await plan(stream, target);
+        expect(again.columns[0]).toMatchObject({ label: 'matched' });
+        await load(stream, 'acme/embed-2', again, { vectors: 4 });
+        expect(await rowCount(table(stream))).toBe(4);
+        expect(await vectorRows(table(stream), 4)).toBe(4);
+        expect(await labelOf(table(stream))).toBe(formatVectorColumnLabel(target));
+      },
+      300_000
+    );
+
+    it.each(['evolve', 'strict', 'freeze'] as const)(
+      'rebuilds a column of another length in a full refresh under schema behavior %s',
+      async (schemaBehavior) => {
+        const stream = `rebuilt_${schemaBehavior}`;
+        await load(stream, 'acme/old');
+        const target = { model: 'acme/embed-2', dimensions: 4 };
+        const instructed = await plan(stream, target);
+        await load(stream, 'acme/embed-2', instructed, {
+          strategy: 'full_refresh',
+          vectors: 4,
+          schemaBehavior,
+        });
+        expect(await labelOf(table(stream))).toBe(formatVectorColumnLabel(target));
+        expect(await rowCount(table(stream))).toBe(2);
+        expect(await vectorRows(table(stream), 4)).toBe(2);
+        // The next full refresh finds the column as it should be.
+        await load(stream, 'acme/embed-2', await plan(stream, target), {
+          strategy: 'full_refresh',
+          vectors: 4,
+          schemaBehavior,
+        });
+        expect(await vectorRows(table(stream), 4)).toBe(2);
+      },
+      300_000
+    );
+
+    it('keeps the old rows, without vectors, from the SCHEMA until the first rows load', async () => {
+      const stream = `until_${randomBytes(2).toString('hex')}`;
+      await load(stream, 'acme/embed-1', await plan(stream));
+      expect(await vectorRows(table(stream), 3)).toBe(2);
+      const target = { model: 'acme/embed-2', dimensions: 4 };
+      await load(stream, 'acme/embed-2', await plan(stream, target), {
+        strategy: 'full_refresh',
+        vectors: 4,
+        schemaOnly: true,
+      });
+      // The column is replaced and labelled when the SCHEMA arrives; the table is not replaced.
+      expect(await labelOf(table(stream))).toBe(formatVectorColumnLabel(target));
+      expect(await rowCount(table(stream))).toBe(2);
+      expect(await vectorRows(table(stream), 4)).toBe(0);
+    }, 300_000);
+
+    it('stops a rebuild before it changes anything when another run labelled the column since the plan', async () => {
+      const stream = `raced_${randomBytes(2).toString('hex')}`;
+      await load(stream, 'acme/old');
+      const instructed = await plan(stream, { model: 'acme/embed-2', dimensions: 4 });
+      await commentOn(table(stream), 'kennel notes');
+      await expect(
+        load(stream, 'acme/embed-2', instructed, { strategy: 'full_refresh', vectors: 4 })
+      ).rejects.toThrow(/changed since the run read their labels/);
+      expect(await labelOf(table(stream))).toBe('kennel notes');
+      expect(await rowCount(table(stream))).toBe(2);
     }, 300_000);
 
     it('keeps the label when a full refresh replaces the table under a SCHEMA it already checked', async () => {
@@ -310,7 +429,7 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       const missing = await plan('legacy_long', { dimensions: 4 });
       expect(missing.columns[0]).toMatchObject({
         label: 'missing',
-        columnDimensions: config.dest === 'bigquery' ? null : 3,
+        columnDimensions: config.dest === 'bigquery' || config.dest === 'clickhouse' ? null : 3,
       });
       await load('legacy_long', 'acme/embed-1', missing, { dimension: 4 });
       expect(await labelOf(table('legacy_long'))).toBeNull();
@@ -336,10 +455,7 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
             expect((await columnsOf(table(stream))).get('body_embedding')?.dimensions).toBe(3);
           }
           if (config.dest === 'snowflake') {
-            const lengths = await store.readSnowflakeVectorLengths(
-              schema,
-              table(stream).toUpperCase()
-            );
+            const lengths = await store.readVectorLengths(schema, table(stream).toUpperCase());
             expect(lengths.get('body_embedding')).toBe(3);
           }
         }

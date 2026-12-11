@@ -53,6 +53,9 @@ supplies a `dimension`. The following destinations map vectors to native types:
 - `postgres` and `pgvector`: `vector(N)`. PostgreSQL needs the `pgvector` extension.
 - `clickhouse`: `Array(Float32)`, with an optional `vector_similarity` index from
   `--clickhouse-vector-index`
+- `databricks`: `ARRAY<FLOAT>`. Labels need Unity Catalog, and a drop or rename of a vector
+  column is refused, because Dogsled doesn't turn on Delta column mapping. Not verified on
+  a live Databricks workspace yet.
 - `turbopuffer`: `[N]f32` attributes with approximate nearest neighbor (ANN)
   indexing. Namespaces with attributes only are also supported.
 - `elasticsearch`: `dense_vector` with explicit `dims`
@@ -63,7 +66,6 @@ The following destinations reject vector columns with a validation error:
 - `mysql`
 - `sqlite`
 - `mssql`
-- `databricks`
 
 Before the first load of a pipeline that adds embeddings, check that the destination
 supports them with `dogsled load check` or a short test run.

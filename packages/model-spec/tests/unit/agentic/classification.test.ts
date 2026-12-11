@@ -118,6 +118,22 @@ describe('classification contract', () => {
     }
   );
 
+  it('requires an exact host-approved gateway model at resolution and assignment validation', () => {
+    const model = 'example/classifier';
+    const connection = { ...novaMicro, model };
+    const f = fixture();
+    f.host.platform.models.review = connection;
+    const work = { ...classificationAssignment(), profile: { name: 'review', connection } };
+    expect(() => f.context()).toThrow('classification requires a TypeSafe profile');
+    expect(AgentAssignmentSchema.safeParse(work).success).toBe(false);
+    f.host.additionalClassificationModels = ['example/other-classifier'];
+    expect(() => f.context()).toThrow('classification requires a TypeSafe profile');
+    expect(agentAssignmentSchemaFor(f.host).safeParse(work).success).toBe(false);
+    f.host.additionalClassificationModels = [model];
+    expect(f.context().resolved.steps[0]!.profile.connection.model).toBe(model);
+    expect(agentAssignmentSchemaFor(f.host).parse(work)).toEqual(work);
+  });
+
   it('accepts a Nova Micro classification assignment only with a trusted host opt-in', () => {
     const work = {
       ...classificationAssignment(),
@@ -133,13 +149,16 @@ describe('classification contract', () => {
   });
 });
 
-it.each(['jev-latest', 'amazon/nova-micro'])(
+it.each(['jev-latest', 'amazon/nova-micro', 'example/classifier'])(
   'preserves the %s classifier and choices through dispatch and checkpoint resume',
   async (classifier) => {
     const f = fixture();
     f.host.allowNovaMicroClassification = true;
-    if (classifier === 'amazon/nova-micro') {
-      f.host.platform.models.review = novaMicro;
+    if (classifier !== 'jev-latest') {
+      f.host.platform.models.review = { ...novaMicro, model: classifier };
+    }
+    if (classifier === 'example/classifier') {
+      f.host.additionalClassificationModels = [classifier];
     }
     const stateStore = new MemoryStateStore();
     const execute = vi.spyOn(f.host, 'executeAgent');
@@ -157,9 +176,10 @@ it.each(['jev-latest', 'amazon/nova-micro'])(
       stateStore,
     });
     expect(execute).toHaveBeenCalledTimes(1);
-    if (classifier === 'amazon/nova-micro') {
+    if (classifier !== 'jev-latest') {
       const context = f.context();
       f.host.allowNovaMicroClassification = false;
+      f.host.additionalClassificationModels = ['example/other-classifier'];
       await expect(
         executeAgenticRun(f.host, context, {
           run: { id: 'classification', mode: 'resume' },
@@ -168,6 +188,9 @@ it.each(['jev-latest', 'amazon/nova-micro'])(
       ).rejects.toMatchObject({ code: 'corrupt', reason: 'invalid_checkpoint' });
       expect(execute).toHaveBeenCalledTimes(1);
       f.host.allowNovaMicroClassification = true;
+      if (classifier === 'example/classifier') {
+        f.host.additionalClassificationModels = [classifier];
+      }
     }
     f.host.prepare = async () => [{ pair_id: 'p0' }, { pair_id: 'p0' }];
     await expect(

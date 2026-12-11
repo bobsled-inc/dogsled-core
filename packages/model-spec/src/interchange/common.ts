@@ -4,7 +4,15 @@ import { parse as parseYaml, stringify } from 'yaml';
 import { CommandError } from '../errors.js';
 import { boundedJsonProblem, type BoundedJsonLimits } from './storage.js';
 
-export const OSSIE_VENDOR = 'DOGSLED';
+/** Every Dogsled extension in an Ossie 0.1.1 file uses this vendor name. */
+export const OSSIE_EXTENSION_VENDOR = 'COMMON';
+/** The key that Dogsled data sits under inside a `COMMON` entry when the caller names none. */
+export const OSSIE_DEFAULT_EXTENSION_KEY = 'BOBSLED';
+/**
+ * Marks an extension as Dogsled's own between a version reader and the shared converter.
+ * It is never written to a file: Ossie 0.1.1 does not allow it as a vendor name.
+ */
+export const OWN_EXTENSION = 'DOGSLED';
 export interface ConversionObjectReference {
   documentPath: string;
   dataset?: string;
@@ -101,7 +109,28 @@ export function foreignMetadata(
   mapped: readonly string[]
 ): Record<string, unknown> {
   const result = omit(value, [...mapped, 'custom_extensions']);
-  const foreign = extensions(value).filter((e) => e.vendor_name !== OSSIE_VENDOR);
+  const foreign = extensions(value).filter((e) => e.vendor_name !== OWN_EXTENSION);
   if (foreign.length) result['custom_extensions'] = foreign;
   return result;
+}
+
+/**
+ * The key of a `COMMON` entry whose data is one JSON object with one key, such as
+ * `{"BOBSLED":{...}}`. Returns nothing for any other entry, which belongs to another tool.
+ */
+export function commonEntryKey(entry: {
+  vendor_name: string;
+  data: string;
+}): { key: string; value: unknown } | undefined {
+  if (entry.vendor_name !== OSSIE_EXTENSION_VENDOR) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(entry.data);
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const entries = Object.entries(parsed);
+  if (entries.length !== 1) return undefined;
+  return { key: entries[0]![0], value: entries[0]![1] };
 }

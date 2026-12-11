@@ -1,12 +1,13 @@
 import type { OssieCustomExtension } from './storage.js';
 import {
   assertBounded,
+  commonEntryKey,
   diagnostic,
-  OSSIE_VENDOR,
+  OSSIE_EXTENSION_VENDOR,
+  OWN_EXTENSION,
   type ConversionObjectReference,
   type ConversionResult,
 } from './common.js';
-import type { OssieVersion } from './export.js';
 
 export class ExportFailure extends Error {
   constructor(
@@ -48,31 +49,27 @@ export function warn(
 }
 
 /**
- * Returns the preserved extensions of other vendors that the profile can hold. `owner` names
+ * Returns the preserved extensions of other tools that Ossie 0.1.1 can hold. `owner` names
  * the object, such as `field orders.id`, for the collision error.
  */
 export function profileExtensions(
   values: readonly OssieCustomExtension[],
-  version: OssieVersion,
-  vendor: string,
+  extensionKey: string,
   result: ConversionResult,
   path: string,
   reference: ConversionObjectReference,
   owner: string
 ): OssieCustomExtension[] {
-  const foreign = values.filter((entry) => entry.vendor_name !== OSSIE_VENDOR);
-  if (version === '0.2.0.dev0') {
-    // Two entries with one vendor name on one object are ambiguous to readers.
-    if (foreign.some((entry) => entry.vendor_name === vendor)) {
-      fail(
-        'vendor_name_collision',
-        path,
-        `The ${owner} already has a preserved ${vendor} extension, so the export cannot also write Dogsled metadata as ${vendor}.`,
-        'Export with another vendor name, or remove the preserved extension.',
-        reference
-      );
-    }
-    return foreign;
+  const foreign = values.filter((entry) => entry.vendor_name !== OWN_EXTENSION);
+  // Two COMMON entries with one key on one object are ambiguous to import.
+  if (foreign.some((entry) => commonEntryKey(entry)?.key === extensionKey)) {
+    fail(
+      'extension_key_collision',
+      path,
+      `The ${owner} already has a preserved COMMON extension with the key ${extensionKey}, so the export cannot also write Dogsled metadata under that key.`,
+      'Export with another extension key, or remove the preserved extension.',
+      reference
+    );
   }
   const kept = foreign.filter((entry) => vendors011.has(entry.vendor_name));
   for (const entry of foreign) {
@@ -81,18 +78,22 @@ export function profileExtensions(
       result,
       'native_metadata_not_supported_by_profile',
       path,
-      `Ossie 0.1.1 does not allow the ${entry.vendor_name} extension.`,
-      'Use Ossie 0.2.0.dev0 to preserve this extension.',
+      `Ossie 0.1.1 does not allow the ${entry.vendor_name} extension, so it was left out.`,
+      `Ossie 0.1.1 allows only these vendor names: ${[...vendors011].join(', ')}.`,
       reference
     );
   }
   return kept;
 }
 
+/** Writes Dogsled metadata as a COMMON entry, with the data under the extension key. */
 export function dogsledExtension(
-  vendor: string,
+  extensionKey: string,
   data: Record<string, unknown>
 ): OssieCustomExtension {
   assertBounded(data);
-  return { vendor_name: vendor, data: JSON.stringify(data) };
+  return {
+    vendor_name: OSSIE_EXTENSION_VENDOR,
+    data: JSON.stringify({ [extensionKey]: data }),
+  };
 }

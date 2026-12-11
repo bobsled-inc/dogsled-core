@@ -31,7 +31,7 @@ function createMockSession(
     tableExists?: boolean;
     tableType?: string;
     ownershipMarker?: string;
-    existingColumns?: Array<{ column_name: string; data_type: string }>;
+    existingColumns?: Array<{ column_name: string; data_type: string; full_data_type?: string }>;
   } = {}
 ): {
   session: DatabricksSessionLike & {
@@ -628,12 +628,11 @@ describe('Databricks untrusted record values', () => {
     const insert = operations.find(({ sql }) => sql.startsWith('INSERT INTO'))?.sql;
     const escaped = value
       .replaceAll('\\', '\\\\')
-      .replaceAll("'", "''")
+      .replaceAll("'", "\\'")
       .replaceAll('\n', '\\n')
       .replaceAll('\r', '\\r')
       .replaceAll('\t', '\\t')
-      .replaceAll('\b', '\\b')
-      .replaceAll('\f', '\\f');
+      .replaceAll('\b', '\\b');
     expect(insert).toContain("'" + escaped + "'");
     await dest.close();
   });
@@ -688,6 +687,103 @@ describe('Databricks untrusted record values', () => {
       await expect(dest.deleteRows('analytics', 'docs', 'document_id', ['a'])).rejects.toThrow(
         'PERMISSION_DENIED'
       );
+    });
+  });
+
+  describe('vector columns', () => {
+    const vectorColumns: SchemaColumn[] = [
+      ...issueColumns,
+      { name: 'embedding', type: 'vector', dimension: 3 },
+    ];
+
+    it('reads an existing ARRAY<FLOAT> column from full_data_type, with no conflict', async () => {
+      const { session } = createMockSession({
+        tableExists: true,
+        existingColumns: [
+          { column_name: 'id', data_type: 'BIGINT' },
+          { column_name: 'title', data_type: 'STRING' },
+          { column_name: 'embedding', data_type: 'ARRAY', full_data_type: 'array< float >' },
+        ],
+      });
+      const { dest } = await createDestination(createMockConnection(session));
+      await dest.initialize();
+      await expect(
+        dest.ensureTable('analytics', 'issues', vectorColumns, { schemaBehavior: 'strict' })
+      ).resolves.toBeUndefined();
+      const sent = session.executeStatement.mock.calls.map(([sql]) => String(sql));
+      expect(sent.some((sql) => sql.includes('full_data_type'))).toBe(true);
+      expect(sent.filter((sql) => /^ALTER TABLE.*embedding/.test(sql))).toEqual([]);
+    });
+
+    it('sizes each INSERT from the rows as written, and sends a row over the budget alone', async () => {
+      const inserts = async (length: number, rows: number) => {
+        const { session, operations } = createMockSession();
+        const { dest } = await createDestination(createMockConnection(session));
+        mockFileContent(
+          Array.from({ length: rows }, (_, id) => ({
+            id,
+            title: 'x',
+            embedding: Array.from({ length }, () => 0.123456789),
+          }))
+        );
+        await dest.initialize();
+        await dest.loadAndFinalize(
+          'analytics',
+          'issues',
+          '/tmp/records.jsonl',
+          [...issueColumns, { name: 'embedding', type: 'vector', dimension: length }],
+          'append',
+          []
+        );
+        await dest.close();
+        return operations
+          .filter(({ sql }) => sql.startsWith('INSERT INTO'))
+          .map(({ sql }) => ({ bytes: sql.length, rows: sql.split('(CURRENT_TIMESTAMP').length }));
+      };
+      // Short vectors: the 500-row ceiling.
+      expect((await inserts(3, 600)).length).toBe(2);
+      // Long vectors: each statement stays under about 4 MiB, and no row is lost.
+      const long = await inserts(3000, 400);
+      expect(long.length).toBeGreaterThan(1);
+      expect(long.every(({ bytes }) => bytes < 4.5 * 1024 * 1024)).toBe(true);
+      // One row over the budget goes alone.
+      expect((await inserts(250_000, 2)).length).toBe(2);
+    });
+
+    it('checks every row before a full refresh empties the table', async () => {
+      const { session, operations } = createMockSession({ tableExists: true });
+      const { dest } = await createDestination(createMockConnection(session));
+      mockFileContent([
+        { id: 1, title: 'ok', embedding: [1, 2, 3] },
+        { id: 2, title: 'bad', embedding: ['x'] },
+      ]);
+      await dest.initialize();
+      await expect(
+        dest.loadAndFinalize(
+          'analytics',
+          'issues',
+          '/tmp/records.jsonl',
+          vectorColumns,
+          'full_refresh',
+          []
+        )
+      ).rejects.toThrow(/INVALID_VECTOR_VALUE/);
+      expect(operations.some(({ sql }) => /^(DELETE|INSERT)/.test(sql))).toBe(false);
+      await dest.close();
+    });
+
+    it('runs label statements on its own connection, binding values in order', async () => {
+      const { session } = createMockSession();
+      const { dest } = await createDestination(createMockConnection(session));
+      const sql = dest.vectorColumnSql();
+      expect(sql.dialect).toBe('databricks');
+      expect(sql.catalog).toBe('main');
+      await sql.query('SELECT ? AS a, ? AS b', ['x', 'y']);
+      await sql.query("ALTER TABLE `t` ALTER COLUMN `c` COMMENT 'z'");
+      const calls = session.executeStatement.mock.calls;
+      expect(calls.at(-2)).toEqual(['SELECT ? AS a, ? AS b', { ordinalParameters: ['x', 'y'] }]);
+      expect(calls.at(-1)).toEqual(["ALTER TABLE `t` ALTER COLUMN `c` COMMENT 'z'"]);
+      await dest.close();
     });
   });
 });

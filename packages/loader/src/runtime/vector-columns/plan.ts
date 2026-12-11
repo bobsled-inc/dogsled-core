@@ -12,6 +12,7 @@ import {
   type VectorColumnRequest,
 } from '@bobsled-inc/protocol';
 
+import { VECTOR_COLUMN_RULES } from './dialects.js';
 import {
   columnKey,
   hasText,
@@ -19,10 +20,13 @@ import {
   type VectorColumnDialect,
   type VectorLabelStore,
 } from './labels.js';
-import { decideCleanup, decideMove, needsEmptinessCheck } from './moves.js';
+import { decideCleanup, decideMove, decideRebuild, needsEmptinessCheck } from './moves.js';
 
 /** The destination side of each table's load strategy, as the load will resolve it. */
 export type DestinationStrategies = (table: string) => LoadStrategy | null;
+
+/** Whether a table has an ownership marker, which keeps a full refresh from changing columns. */
+export type OwnedTables = (table: string) => boolean;
 
 /** Moving columns whose COL holds no vector, by table and column. */
 export type EmptyColumns = ReadonlySet<string>;
@@ -46,6 +50,11 @@ function emptyKey(table: string, column: string): string {
  * A moving column gets two decisions from the same labels: the entry's own, for a load that is
  * no full refresh, and `fullRefresh`, for one that is. The embed and load stages pick one once
  * the stream's SCHEMA tells them the table's load strategy.
+ *
+ * Any other column that exists in the table gets a `fullRefresh` too: a column with no label of
+ * the instructed model is dropped and built again with it (`rebuilt`), since a full refresh
+ * replaces every row and there is nothing left to mix. `adopt` has no meaning there. A table
+ * with an ownership marker gets none: its column stays as it is, and the load changes no column.
  */
 export function decideVectorColumns(
   request: VectorColumnRequest,
@@ -53,7 +62,8 @@ export function decideVectorColumns(
   existing: ReadonlyMap<string, ReadonlyMap<string, ExistingColumn>>,
   dialect: VectorColumnDialect = 'postgres',
   emptyColumns: EmptyColumns = new Set(),
-  destinationStrategyFor: DestinationStrategies = () => null
+  destinationStrategyFor: DestinationStrategies = () => null,
+  ownedTable: OwnedTables = () => false
 ): VectorColumnPlan {
   /** The run declares a vector column of `stream` named `column`'s working column. */
   const nextDeclared = (stream: string, column: string): boolean =>
@@ -111,7 +121,11 @@ export function decideVectorColumns(
           sourceColumn,
           ...columnFields(decision),
           move: decision.move,
-          fullRefresh: { ...columnFields(whenFullRefresh), move: whenFullRefresh.move },
+          fullRefresh: {
+            ...columnFields(whenFullRefresh),
+            move: whenFullRefresh.move,
+            ...(whenFullRefresh.rebuilt ? { rebuilt: whenFullRefresh.rebuilt } : {}),
+          },
         };
         if (!decision.next) return [base];
         const next: VectorColumnPlanEntry = {
@@ -154,22 +168,41 @@ export function decideVectorColumns(
             : instruction.adopt && !foreignComment
               ? 'adopted'
               : 'missing';
+      const entry: VectorColumnPlanEntry = {
+        stream,
+        table,
+        column,
+        sourceColumn,
+        model,
+        dimensions,
+        label: state,
+        foundLabel: label && !same ? label : null,
+        foreignComment,
+        requestedModel: requestedModelFor(model),
+        columnDimensions: labelStateEmbeds(state)
+          ? null
+          : (found?.dimensions ?? (state === 'mismatch' ? label!.dimensions : null)),
+        ...(cleanup ? { cleanup } : {}),
+      };
+      if (!found || ownedTable(table)) return [entry];
+      // A full refresh drops the column when the label check would have refused it, and builds
+      // it again with the instructed model, whatever `adopt` says. A column with the label keeps
+      // it, and only the model is checked.
+      const rebuilt = decideRebuild(instruction, dialect, existing.get(table));
       return [
         {
-          stream,
-          table,
-          column,
-          sourceColumn,
-          model,
-          dimensions,
-          label: state,
-          foundLabel: label && !same ? label : null,
-          foreignComment,
-          requestedModel: requestedModelFor(model),
-          columnDimensions: labelStateEmbeds(state)
-            ? null
-            : (found?.dimensions ?? (state === 'mismatch' ? label!.dimensions : null)),
-          ...(cleanup ? { cleanup } : {}),
+          ...entry,
+          destinationStrategy: destinationStrategyFor(table),
+          fullRefresh: {
+            model,
+            dimensions,
+            label: rebuilt ? 'written' : state,
+            foundLabel: rebuilt ? null : entry.foundLabel,
+            foreignComment: rebuilt ? false : foreignComment,
+            requestedModel: entry.requestedModel,
+            columnDimensions: rebuilt ? null : entry.columnDimensions,
+            ...(rebuilt ? { rebuilt } : {}),
+          },
         },
       ];
     }
@@ -183,7 +216,8 @@ export async function planVectorColumns(
   schema: string,
   request: VectorColumnRequest,
   tableFor: (stream: string) => string,
-  destinationStrategyFor: DestinationStrategies = () => null
+  destinationStrategyFor: DestinationStrategies = () => null,
+  ownedTable: OwnedTables = () => false
 ): Promise<VectorColumnPlan> {
   const tables = [...new Set(request.columns.map(({ stream }) => tableFor(stream)))];
   const existing = await store.readColumns(schema, tables);
@@ -214,12 +248,14 @@ export async function planVectorColumns(
     existing,
     store.dialect,
     empty,
-    destinationStrategyFor
+    destinationStrategyFor,
+    ownedTable
   );
-  if (store.dialect !== 'snowflake') return plan;
-  // Snowflake's INFORMATION_SCHEMA has no vector length, so read it for the columns that take
-  // no vectors and keep their length: an unlabelled one, and a mismatched one, whose label
-  // can name another length than the column has.
+  const rules = VECTOR_COLUMN_RULES[store.dialect];
+  if (rules.readVectorLengths === undefined) return plan;
+  // Where the metadata query has no vector length (Snowflake's INFORMATION_SCHEMA), read the
+  // length of the columns that take no vectors and keep it: an unlabelled one, and a mismatched
+  // one, whose label can name another length than the column has.
   const lengths = new Map<string, Map<string, number>>();
   for (const entry of plan.columns) {
     // A moving column's full-refresh decision can take no vectors too.
@@ -227,12 +263,12 @@ export async function planVectorColumns(
       (target) => target.label === 'missing' || target.label === 'mismatch'
     );
     if (targets.length === 0) continue;
-    const found = existing.get(entry.table)?.get(columnKey('snowflake', entry.column));
+    const found = existing.get(entry.table)?.get(columnKey(store.dialect, entry.column));
     if (!found) continue;
     if (!lengths.has(entry.table)) {
-      lengths.set(entry.table, await store.readSnowflakeVectorLengths(schema, found.table));
+      lengths.set(entry.table, await store.readVectorLengths(schema, found.table));
     }
-    const length = lengths.get(entry.table)!.get(columnKey('snowflake', entry.column));
+    const length = lengths.get(entry.table)!.get(columnKey(store.dialect, entry.column));
     for (const target of targets) target.columnDimensions = length ?? target.columnDimensions;
   }
   return plan;

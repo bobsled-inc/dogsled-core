@@ -127,48 +127,6 @@ you deploy it. `delete` never deletes related files. An edit can leave a draft w
 reference errors, which validation reports. You can still repair or delete a draft
 with schema errors, as long as its YAML and its `type` are readable.
 
-## Exchange Ossie documents
-
-To preview an export, write an export to a new folder, and preview an import, run the
-following commands:
-
-```bash
-dogsled ontology export --ossie-version 0.2.0.dev0 --yaml
-dogsled ontology export --ossie-version 0.2.0.dev0 --out ./new-export
-dogsled ontology import ./sales.ontology.yml ./sales.mapping.yml --json
-```
-
-Ontology exchange supports only Ossie version `0.2.0.dev0`. The `--ossie-version` flag
-defaults to `0.1.1`, so pass `--ossie-version 0.2.0.dev0` to every ontology export. An
-export to an unsupported version fails before it writes any files, with or without
-`--strict`. A conversion of semantic models alone supports the versions that
-[`dogsled model ossie`](semantic-model.md#exchange-models-with-apache-ossie) supports.
-
-Import returns previews of native Dogsled files. To write a file after you review it,
-pass it to `dogsled ontology create`. Import doesn't fetch IRIs or guess connections:
-to choose a connection for imported semantic sources, pass `--connection`, such as
-`--connection warehouse`. When the documents include semantic models, the imported
-mappings bind to the imported native files. Import splits embedded legacy mappings
-into separate mapping files, and keeps allowed mapping extensions from other vendors
-without acting on them. Native bindings use a versioned `DOGSLED` mapping extension.
-Rules and identities survive conversion, but comments and folder layout might not.
-
-To write the Dogsled extensions of an export with another vendor name, pass `--vendor`,
-such as `--vendor ACME_DATA`. The name applies to the mapping extension and to the
-extensions of the semantic models in the same export. A document that you export with
-another vendor name can't be imported back with its Dogsled metadata, because import
-reads only `DOGSLED` extensions: a mapping imports without its native bindings, and each
-dataset imports as a source. An export fails when the name isn't allowed or when a
-mapping already has an extension with that name. For the rules, see
-[Vendor name of the Dogsled extensions](../../packages/model-spec/docs/ossie-interchange.md#vendor-name-of-the-dogsled-extensions).
-The `ontology_export` tool takes the same name in an optional `vendor` field.
-
-Dogsled bundles the ontology and mapping schemas from Ossie revision
-`0a908aa87ef093588416dbbcde399f8bdeac00cd`, with the semantic model schema that they
-refer to. `dogsled model ossie` uses a different pinned development revision. When its
-converter can't keep a semantic field, it reports a diagnostic. Two documents with the
-same version label aren't necessarily compatible.
-
 ## Use the library and MCP tools
 
 The `@bobsled-inc/dogsled/ontology` export has the following functions, which read
@@ -180,8 +138,6 @@ and write configuration only:
 - `getOntologyContext(catalog, request)` returns exact definitions and related
   context.
 - `editOntologyFile(root, request)` previews or applies a create, patch, or delete.
-- `importOntologyDocuments(inputs, context?)` and
-  `exportOntologyDocuments(inputs, options)` return conversion results.
 - `createOntologyTools({ projectRoot, authorize })` gives a host application the same
   operations as tools.
 
@@ -192,12 +148,12 @@ doesn't need a SQL runner. To start the server, run the following command:
 dogsled ontology serve --project-root .
 ```
 
-The server offers the `ontology_list`, `ontology_describe`, `ontology_validate`,
-`ontology_edit`, `ontology_import`, and `ontology_export` tools over standard input and
-output. It lets MCP clients read the project and preview changes. To let clients apply
-file edits, add `--allow-write`. A host application that embeds the tools must supply
-an `authorize` callback, which Dogsled calls for every read and write. Text in a
-definition never grants a tool permission.
+The server offers the `ontology_list`, `ontology_describe`, `ontology_validate`, and
+`ontology_edit` tools over standard input and output. It lets MCP clients read the
+project and preview changes. To let clients apply file edits, add `--allow-write`. A
+host application that embeds the tools must supply an `authorize` callback, which
+Dogsled calls for every read and write. Text in a definition never grants a tool
+permission.
 
 The server doesn't query data. An agent first reads the definitions and mappings, and
 then uses its semantic model and query tools to collect evidence. The server doesn't

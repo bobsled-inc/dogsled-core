@@ -107,8 +107,13 @@ export async function executeAgenticRun(
     retryFailed: options.retryFailedAssignments,
   };
   const validation =
-    host.allowNovaMicroClassification === true
-      ? Object.freeze({ allowNovaMicroClassification: true })
+    host.allowNovaMicroClassification === true || host.additionalClassificationModels?.length
+      ? Object.freeze({
+          allowNovaMicroClassification: host.allowNovaMicroClassification,
+          additionalClassificationModels: Object.freeze([
+            ...(host.additionalClassificationModels ?? []),
+          ]),
+        })
       : undefined;
   // A new session must reload durable state; never reuse the expired coordinator.
   let timedOut: AgenticStateError | undefined;

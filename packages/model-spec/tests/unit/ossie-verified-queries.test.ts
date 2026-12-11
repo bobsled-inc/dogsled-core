@@ -40,19 +40,29 @@ function exported(queries: unknown[] = [query], options = {}) {
     },
     semanticModelName: 'sales',
     selection: { all: true },
-    ossieVersion: '0.2.0.dev0',
     ...options,
   });
 }
-function imported(data: unknown, vendor = 'DOGSLED') {
+function imported(data: unknown, vendor = 'BOBSLED') {
+  const baseDoc = exported([]).files[0]!.document as {
+    version: string;
+    semantic_model: Array<Record<string, unknown>>;
+  };
+  const extensionEntry =
+    vendor === 'BOBSLED'
+      ? { vendor_name: 'COMMON', data: JSON.stringify({ BOBSLED: data }) }
+      : { vendor_name: vendor, data: typeof data === 'string' ? data : JSON.stringify(data) };
   return importOssieDocuments({
     documents: [
       {
         path: 'queries.yml',
         content: stringify({
-          ...exported([]).files[0]!.document,
-          custom_extensions: [
-            { vendor_name: vendor, data: typeof data === 'string' ? data : JSON.stringify(data) },
+          ...baseDoc,
+          semantic_model: [
+            {
+              ...baseDoc.semantic_model[0],
+              custom_extensions: [extensionEntry],
+            },
           ],
         }),
       },
@@ -67,13 +77,18 @@ describe('OSI verified queries', () => {
   it('exports native query data and restores it as a native file', () => {
     const result = exported();
     expect(result.ok).toBe(true);
-    const extension = (
-      result.files[0]!.document['custom_extensions'] as Array<{ vendor_name: string; data: string }>
+    const semanticModelEntry = (
+      result.files[0]!.document['semantic_model'] as Array<{
+        custom_extensions: Array<{ vendor_name: string; data: string }>;
+      }>
     )[0]!;
-    expect(extension.vendor_name).toBe('DOGSLED');
+    const extension = semanticModelEntry.custom_extensions[0]!;
+    expect(extension.vendor_name).toBe('COMMON');
     expect(JSON.parse(extension.data)).toEqual({
-      extension_version: '2',
-      verified_queries: [query],
+      BOBSLED: {
+        extension_version: '2',
+        verified_queries: [query],
+      },
     });
     const restored = importOssieDocuments({ documents: result.files });
     expect(restored.ready).toBe(true);
@@ -105,12 +120,16 @@ describe('OSI verified queries', () => {
 
   it('includes queries without tokens only when exporting all', () => {
     const standalone = { ...query, sql: 'SELECT 1' };
-    expect(exported([standalone]).files[0]!.document).toHaveProperty('custom_extensions');
+    expect(exported([standalone]).files[0]!.document).toHaveProperty([
+      'semantic_model',
+      0,
+      'custom_extensions',
+    ]);
     expect(
       exported([standalone], {
         selection: { selectors: [{ kind: 'source', connection: 'warehouse', name: 'orders' }] },
       }).files[0]!.document
-    ).not.toHaveProperty('custom_extensions');
+    ).not.toHaveProperty(['semantic_model', 0, 'custom_extensions']);
   });
 
   describe('parameter tokens', () => {
@@ -128,7 +147,7 @@ describe('OSI verified queries', () => {
       ['the referenced source', onlyOrders],
     ])('exports a query that uses a parameter when exporting %s', (_label, options) => {
       const result = exported([parameterized], options);
-      expect(result.files[0]!.document).toHaveProperty('custom_extensions');
+      expect(result.files[0]!.document).toHaveProperty(['semantic_model', 0, 'custom_extensions']);
       expect(result.diagnostics).not.toContainEqual(
         expect.objectContaining({ code: 'export_object_partially_selected' })
       );
@@ -160,20 +179,24 @@ describe('OSI verified queries', () => {
           {
             name: 'id',
             expression: { dialects: [{ dialect: 'ANSI_SQL', expression: 'id' }] },
-            datatype: 'Integer',
             custom_extensions: [
-              { vendor_name: 'DOGSLED', data: JSON.stringify({ sql_type: 'INTEGER' }) },
+              {
+                vendor_name: 'COMMON',
+                data: JSON.stringify({ BOBSLED: { sql_type: 'INTEGER' } }),
+              },
             ],
           },
         ],
         custom_extensions: [
           {
-            vendor_name: 'DOGSLED',
+            vendor_name: 'COMMON',
             data: JSON.stringify({
-              extension_version: '2',
-              kind: 'source',
-              source_type: 'warehouse_table',
-              ...(connection ? { connection } : {}),
+              BOBSLED: {
+                extension_version: '2',
+                kind: 'source',
+                source_type: 'warehouse_table',
+                ...(connection ? { connection } : {}),
+              },
             }),
           },
         ],
@@ -188,13 +211,19 @@ describe('OSI verified queries', () => {
           {
             path: 'sales.yml',
             content: stringify({
-              version: '0.2.0.dev0',
-              name: 'sales',
-              datasets: [dataset('orders', 'warehouse'), dataset('country')],
-              custom_extensions: [
+              version: '0.1.1',
+              semantic_model: [
                 {
-                  vendor_name: 'DOGSLED',
-                  data: JSON.stringify({ extension_version: '2', verified_queries: [inCountry] }),
+                  name: 'sales',
+                  datasets: [dataset('orders', 'warehouse'), dataset('country')],
+                  custom_extensions: [
+                    {
+                      vendor_name: 'COMMON',
+                      data: JSON.stringify({
+                        BOBSLED: { extension_version: '2', verified_queries: [inCountry] },
+                      }),
+                    },
+                  ],
                 },
               ],
             }),
@@ -209,20 +238,17 @@ describe('OSI verified queries', () => {
 
     it('includes a query whose only tokens are parameters only when exporting all', () => {
       const standalone = { ...parameterized, sql: 'SELECT {id} AS id' };
-      expect(exported([standalone]).files[0]!.document).toHaveProperty('custom_extensions');
-      expect(exported([standalone], onlyOrders).files[0]!.document).not.toHaveProperty(
-        'custom_extensions'
-      );
+      expect(exported([standalone]).files[0]!.document).toHaveProperty([
+        'semantic_model',
+        0,
+        'custom_extensions',
+      ]);
+      expect(exported([standalone], onlyOrders).files[0]!.document).not.toHaveProperty([
+        'semantic_model',
+        0,
+        'custom_extensions',
+      ]);
     });
-  });
-
-  it('warns for 0.1.1 and blocks strict export', () => {
-    const result = exported([query], { ossieVersion: '0.1.1', strict: true });
-    expect(result.ok).toBe(true);
-    expect(result.ready).toBe(false);
-    expect(result.diagnostics).toContainEqual(
-      expect.objectContaining({ code: 'verified_queries_not_supported_by_profile' })
-    );
   });
 
   it('rejects duplicate native queries', () => {
@@ -243,7 +269,7 @@ describe('OSI verified queries', () => {
   });
 
   it('does not interpret foreign query extensions', () => {
-    const result = imported({ extension_version: '2', verified_queries: [query] }, 'OTHER');
+    const result = imported({ extension_version: '2', verified_queries: [query] }, 'DBT');
     expect(result.ok).toBe(true);
     expect(queries(result)).toEqual([]);
   });
@@ -251,7 +277,19 @@ describe('OSI verified queries', () => {
   it('rejects duplicate query identities across input documents', () => {
     const first = exported().files[0]!;
     const second = exported([{ ...query, sql: 'SELECT 1' }]).files[0]!;
-    const document = { ...second.document, datasets: [{ name: 'other', source: 'PUBLIC.OTHER' }] };
+    const secondDoc = second.document as {
+      version: string;
+      semantic_model: Array<Record<string, unknown>>;
+    };
+    const document = {
+      ...secondDoc,
+      semantic_model: [
+        {
+          ...secondDoc.semantic_model[0],
+          datasets: [{ name: 'other', source: 'PUBLIC.OTHER' }],
+        },
+      ],
+    };
     const result = importOssieDocuments({
       documents: [first, { path: 'other.yml', content: stringify(document) }],
     });
