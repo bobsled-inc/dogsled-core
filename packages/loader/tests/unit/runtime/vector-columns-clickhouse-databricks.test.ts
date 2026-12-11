@@ -8,6 +8,7 @@ import {
   formatDatabricksLiteral,
   quoteDatabricksStringLiteral,
 } from '../../../src/runtime/destinations/databricks.js';
+import { vectorIndexCovers } from '../../../src/runtime/destinations/clickhouse.js';
 import { refuseColumnChanges } from '../../../src/runtime/vector-columns/column-changes.js';
 import { VECTOR_COLUMN_RULES } from '../../../src/runtime/vector-columns/dialects.js';
 import {
@@ -137,7 +138,11 @@ describe('vector column labels on Databricks', () => {
   });
 
   it('writes text with backslash escapes only, so a quote cannot pair with another', () => {
-    expect(quoteDatabricksStringLiteral("It's a\\b\n\u00e9\0")).toBe("'It\\'s a\\\\b\\n\u00e9\\0'");
+    expect(quoteDatabricksStringLiteral("It's a\\b\n\u00e9\0")).toBe("'It\\'s a\\\\b\\n\u00e9'");
+  });
+
+  it('drops a NUL, so it cannot join the digits after it into an octal escape', () => {
+    expect(quoteDatabricksStringLiteral('a\u000007b')).toBe("'a07b'");
   });
 
   it('refuses a backtick or control character in an identifier', () => {
@@ -199,6 +204,16 @@ describe('column changes the warehouse cannot make', () => {
         plan(entry({ fullRefresh, destinationStrategy: 'full_refresh' }))
       )
     ).rejects.toThrow(/column mapping/);
+  });
+
+  it.each([
+    ['a plain name', 'embedding', 'embedding', true],
+    ['a quoted name', '`embedding`', 'embedding', true],
+    ['another column', '`other`', 'embedding', false],
+    ['a name with a backtick, whatever the expression says', '`other`', 'a`b', true],
+    ['a name with a space', '`other`', 'my embedding', true],
+  ])('reads a vector index expression: %s', (_case, expression, column, covers) => {
+    expect(vectorIndexCovers(expression, column)).toBe(covers);
   });
 
   it('stops a change to a ClickHouse column that has a vector index, and only then', async () => {

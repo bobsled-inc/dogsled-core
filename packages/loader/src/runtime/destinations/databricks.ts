@@ -133,13 +133,14 @@ export function quoteDatabricksIdentifier(identifier: string): string {
 
 /**
  * A Databricks string literal. Databricks documents backslash escapes only, and a doubled quote
- * (`''`) can read as two literals side by side, so a quote is written `\'`. Not verified on a
- * live workspace.
+ * (`''`) can read as two literals side by side, so a quote is written `\'`. A NUL is dropped:
+ * Databricks documents no `\uXXXX` escape, and `\0` followed by digits may read as an octal
+ * escape. Not verified on a live workspace.
  */
 export function quoteDatabricksStringLiteral(value: string): string {
   return `'${value
     .replace(/\\/g, '\\\\')
-    .replace(/\0/g, '\\0')
+    .replace(/\0/g, '')
     .replace(/'/g, "\\'")
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')

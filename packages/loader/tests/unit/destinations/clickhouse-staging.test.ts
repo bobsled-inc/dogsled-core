@@ -59,6 +59,8 @@ function fakeClickHouse(
     denied?: string[];
     /** A server that does not know CHECK GRANT. */
     noCheckGrant?: boolean;
+    /** The vector index expressions of each table, by table name. */
+    vectorIndexes?: Record<string, string[]>;
     /** MOVE PARTITION leaves the parts in staging, as it would for rows it did not list. */
     stuck?: boolean;
     logger?: LoaderLogger;
@@ -182,8 +184,14 @@ function fakeClickHouse(
     }
   };
   const client: ClickHouseClientLike = {
-    query: async ({ query }) => {
+    query: async ({ query, query_params }) => {
       statements.push(query);
+      if (query.includes('FROM system.data_skipping_indices')) {
+        const table = String(query_params?.['p1']);
+        return {
+          json: async () => (options.vectorIndexes?.[table] ?? []).map((expr) => ({ expr })),
+        };
+      }
       const failure = [...failOnce].find((prefix) => query.startsWith(prefix));
       if (failure) {
         failOnce.delete(failure);
@@ -278,6 +286,22 @@ const created = (fake: ReturnType<typeof fakeClickHouse>) =>
   fake.statements.some((statement) => statement.startsWith('CREATE TABLE'));
 
 describe('ClickHouse staged loads', () => {
+  it('reads the target table for the vector index, not the staging table', async () => {
+    const fake = fakeClickHouse({ vectorIndexes: { orders: ['`embedding`'] } });
+    await fake.destination.initialize();
+    await fake.destination.prepareStagingTable(ref, columns);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-staging-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'orders-1.jsonl');
+    fs.writeFileSync(file, JSON.stringify({ id: 1, doc: 'a', embedding: null }));
+    await expect(
+      fake.destination.loadStagingFile(ref, file, [
+        ...columns,
+        { name: 'embedding', type: 'vector', dimension: 3 },
+      ])
+    ).rejects.toMatchObject({ exitCode: 2 });
+  });
+
   it('loads staging in inserts of up to 10,000 rows', async () => {
     const fake = fakeClickHouse();
     await fake.destination.initialize();

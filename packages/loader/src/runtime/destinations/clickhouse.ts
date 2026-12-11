@@ -109,12 +109,13 @@ async function executeLegacyClickHouseCommand(
  * the safe way to be wrong.
  */
 export function vectorIndexCovers(expression: string, column: string): boolean {
-  const bare = expression.replace(/[`\s()[\]]/g, '');
+  // A name with a character outside the identifier set may be quoted in a way that this match
+  // cannot read, so any vector index on the table counts as covering it.
+  if (/[^A-Za-z0-9_]/.test(column)) return true;
+  const bare = expression.replace(/[`\\\s()[\]]/g, '');
   if (bare === column) return true;
-  const mention = new RegExp(
-    `(^|[^A-Za-z0-9_])${column.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9_])`
-  );
-  return mention.test(expression.replace(/`/g, ''));
+  const mention = new RegExp(`(^|[^A-Za-z0-9_])${column}($|[^A-Za-z0-9_])`);
+  return mention.test(expression.replace(/[`\\]/g, ''));
 }
 
 /** What a vector column is stored as: any length, and an empty array holds no vector. */

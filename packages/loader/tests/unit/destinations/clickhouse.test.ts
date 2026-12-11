@@ -729,6 +729,51 @@ describe('ClickHouseDestination', () => {
       await dest.close();
     });
 
+    describe('ensureTable and the vector index', () => {
+      const vectorColumns = [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }];
+      const indexReads = (client: { query: ReturnType<typeof vi.fn> }) =>
+        client.query.mock.calls.filter((call) =>
+          String(call[0].query).includes('system.data_skipping_indices')
+        ).length;
+
+      it('takes the run option for a table it creates, without a query', async () => {
+        const client = createMockClient();
+        const { dest } = await createDest(client, undefined, { vectorIndex: true });
+        await dest.initialize();
+        await dest.ensureTable('test_schema', 'issues', vectorColumns as SchemaColumn[]);
+        expect(indexReads(client)).toBe(0);
+        mockFileContent([{ id: 1, title: 'Bug', embedding: null }]);
+        await expect(
+          dest.loadAndFinalize(
+            'test_schema',
+            'issues',
+            '/tmp/issues.jsonl',
+            vectorColumns as SchemaColumn[],
+            'append',
+            []
+          )
+        ).rejects.toMatchObject({ exitCode: 2 });
+        await dest.close();
+      });
+
+      it('reads an existing table once, and then uses the cache', async () => {
+        const client = createMockClient({
+          existingColumns: [
+            { name: 'id', type: 'Nullable(Int64)' },
+            { name: 'title', type: 'Nullable(String)' },
+            { name: 'embedding', type: 'Array(Float32)' },
+          ],
+          vectorIndexes: ['`embedding`'],
+        });
+        const { dest } = await createDest(client);
+        await dest.initialize();
+        await dest.ensureTable('test_schema', 'issues', vectorColumns as SchemaColumn[]);
+        await dest.ensureTable('test_schema', 'issues', vectorColumns as SchemaColumn[]);
+        expect(indexReads(client)).toBe(1);
+        await dest.close();
+      });
+    });
+
     it.each([[[null]], [['']], [[true]], [['0x10']], [[1e39]], ['abc']])(
       'refuses the vector %j',
       async (embedding) => {

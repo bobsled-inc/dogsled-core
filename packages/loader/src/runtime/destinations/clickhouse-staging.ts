@@ -268,9 +268,10 @@ export class ClickHouseStagingDestination
     const client = this.getClient();
     const staging = this.qualified(sanitizeSchemaName(ref.stagingSchema), ref.staging);
     const loadedAt = new Date().toISOString();
+    // The staging table may not carry the target's index, so the target decides.
     const indexed = await this.indexedVectorColumns(
-      sanitizeSchemaName(ref.stagingSchema),
-      ref.staging,
+      sanitizeSchemaName(ref.schema),
+      sanitizeTableName(ref.table),
       columns
     );
     let rowsAffected = 0;

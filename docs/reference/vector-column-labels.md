@@ -110,7 +110,8 @@ a length check on the column too. Dogsled finds out from the table, once, whethe
 column has an index: a missing vector is an error there instead of an empty array, and
 ClickHouse can't drop such a column, and a rename would remove the index and the check without
 a word. A run that needs a drop or a rename on such a column stops before it changes anything
-and says so.
+and says so. For a table with vector columns Dogsled reads `system.columns` and
+`system.data_skipping_indices`, so the ClickHouse user needs read access to both.
 
 **Databricks.** Labels need Unity Catalog: a label is the column's comment, read from
 `system.information_schema.columns` of the destination's catalog, and `hive_metastore` has no
@@ -124,7 +125,8 @@ the same plan serves an append, which loads the column as it is; the load checks
 embedding, and streams loaded earlier in the run stay loaded. Set the destination's load
 strategy explicitly to get the early check. Labelling, adopting a column, and loading into it work.
 Databricks names are lower case, and a name matches whatever its case. Text values are written
-with backslash escapes only.
+with backslash escapes only, and a NUL character in a text value is dropped, because Databricks
+documents no escape that is safe for it.
 
 ## How a run treats each column
 
