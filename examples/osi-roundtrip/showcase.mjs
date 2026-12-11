@@ -1,4 +1,3 @@
-import { checkOntologyRoundtrip } from './ontology-check.mjs';
 import assert from 'node:assert/strict';
 import { cp } from 'node:fs/promises';
 import path from 'node:path';
@@ -17,7 +16,6 @@ export const limitations = [
 ];
 export async function run(ctx) {
   await copyProject(ctx, new URL('./', import.meta.url));
-  await checkOntologyRoundtrip(ctx);
   const api = await publicApi('model-spec/project');
   const original = await api.loadProject(ctx.project);
   const before = await api.compileProject(ctx.project);
@@ -31,8 +29,6 @@ export async function run(ctx) {
         '--all',
         '--name',
         'shop',
-        '--ossie-version',
-        '0.2.0.dev0',
         '--out',
         'shop.ossie.yml',
         '--json',
@@ -40,11 +36,11 @@ export async function run(ctx) {
     ).stdout
   );
   assert.equal(exported.ready, true, JSON.stringify(exported.diagnostics));
-  assert.match(await ctx.read('shop.ossie.yml'), /DOGSLED/);
-  const extension = exported.files[0].document.custom_extensions.find(
-    (entry) => entry.vendor_name === 'DOGSLED'
+  assert.match(await ctx.read('shop.ossie.yml'), /COMMON/);
+  const extension = exported.files[0].document.semantic_model[0].custom_extensions.find(
+    (entry) => entry.vendor_name === 'COMMON'
   );
-  assert.deepEqual(JSON.parse(extension.data).verified_queries, [vq]);
+  assert.deepEqual(JSON.parse(extension.data).BOBSLED.verified_queries, [vq]);
   assert.doesNotMatch(await ctx.read('shop.ossie.yml'), /\bTRACK\b/);
   const imported = JSON.parse(
     (await ctx.cli(['model', 'ossie', 'import', 'shop.ossie.yml', '--out', 'converted', '--json']))

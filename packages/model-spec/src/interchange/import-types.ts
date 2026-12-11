@@ -25,7 +25,14 @@ export interface ImportOssieDocumentsRequest {
     connections?: OssieConnectionContext;
     physicalSchemas?: OssiePhysicalSchema[];
   };
-  options?: { strict?: boolean };
+  options?: {
+    strict?: boolean;
+    /**
+     * The importer's own extension key. A `COMMON` entry is read as Dogsled metadata when
+     * its key is this one or `BOBSLED`. Any other entry is kept as foreign data.
+     */
+    extensionKey?: string;
+  };
 }
 
 export interface ImportOssieOptions {
@@ -33,4 +40,6 @@ export interface ImportOssieOptions {
   sourcePath: string;
   /** Legacy connection aliases. */
   connections?: Record<string, string>;
+  /** See `ImportOssieDocumentsRequest.options.extensionKey`. */
+  extensionKey?: string;
 }

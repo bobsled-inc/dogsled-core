@@ -1,4 +1,3 @@
-import { exportOssieDocuments } from '../interchange/export.js';
 import { boundOntologyItems } from './bounds.js';
 import { z } from 'zod';
 import { scanProject } from '@bobsled-inc/project-index';
@@ -7,7 +6,6 @@ import { assertBounded } from '../interchange/common.js';
 import { loadOntologyCatalog } from './catalog.js';
 import { getOntologyContext } from './context.js';
 import { editOntologyFile } from './edit.js';
-import { importOntologyDocuments } from './conversion.js';
 
 const describeInput = z
   .object({
@@ -24,19 +22,6 @@ const editInput = z
     patch: z.record(z.string(), z.unknown()).optional(),
     delete: z.boolean().optional(),
     apply: z.boolean().optional(),
-  })
-  .strict();
-const exportInput = z
-  .object({
-    ossieVersion: z.string(),
-    strict: z.boolean().optional(),
-    vendor: z.string().max(200).optional(),
-  })
-  .strict();
-const importInput = z
-  .object({
-    defaultConnection: z.string().optional(),
-    documents: z.array(z.object({ path: z.string(), document: z.unknown() }).strict()).max(100),
   })
   .strict();
 const operations = {
@@ -58,16 +43,6 @@ const operations = {
     schema: editInput,
     description:
       'Preview a create, patch, or delete. Apply only when apply is true and write access is granted. Renames report affected references.',
-  },
-  ontology_export: {
-    schema: exportInput,
-    description:
-      'Preview Ossie ontology and mapping documents. Supports only 0.2.0.dev0; never writes files. vendor sets the vendor_name of Dogsled extensions (default DOGSLED); an export with another name does not import back with its Dogsled metadata.',
-  },
-  ontology_import: {
-    schema: importInput,
-    description:
-      'Convert supplied Ossie ontology and mapping documents to native files for review. Never fetches references or overwrites files; use ontology_edit to apply reviewed native files.',
   },
 };
 export function createOntologyTools(options: {
@@ -93,45 +68,11 @@ export function createOntologyTools(options: {
       if (!(await options.authorize(mode))) {
         throw new CommandError('Ontology permission denied.', 2);
       }
-      if (name === 'ontology_import') {
-        const request = importInput.parse(parsed);
-        return importOntologyDocuments(
-          request.documents,
-          request.defaultConnection
-            ? { connections: { defaultConnection: request.defaultConnection } }
-            : undefined
-        );
-      }
       if (name === 'ontology_edit') {
         return editOntologyFile(options.projectRoot, editInput.parse(parsed));
       }
       const index = scanProject(options.projectRoot);
       const catalog = loadOntologyCatalog(index);
-      if (name === 'ontology_export') {
-        if (catalog.diagnostics.some((d) => d.severity === 'error')) {
-          return { ok: false, ready: false, files: [], diagnostics: catalog.diagnostics };
-        }
-        return exportOssieDocuments(
-          index.entries
-            .filter((e) =>
-              [
-                'ontology',
-                'ontology_mapping',
-                'source',
-                'model',
-                'metric',
-                'relationship',
-                'vq',
-              ].includes(e.kind)
-            )
-            .map((e) => ({ path: e.path, document: e.document })),
-          exportInput.parse(parsed) as {
-            ossieVersion: '0.1.1' | '0.2.0.dev0';
-            strict?: boolean;
-            vendor?: string;
-          }
-        );
-      }
       if (name === 'ontology_validate') {
         const strict = validationInput.parse(parsed).strict;
         return {

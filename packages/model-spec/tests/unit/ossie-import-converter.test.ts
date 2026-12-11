@@ -21,97 +21,94 @@ semantic_model:
 `;
 
 const derivedDev = `
-version: 0.2.0.dev0
-name: sales
-datasets:
-  - name: orders
-    source: analytics.sales.orders
-    description: Clean orders
-    fields:
-      - name: id
-        datatype: Integer
-        expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: id
+version: 0.1.1
+semantic_model:
+  - name: sales
+    datasets:
+      - name: orders
+        source: analytics.sales.orders
+        description: Clean orders
+        fields:
+          - name: id
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: id
+            custom_extensions:
+              - vendor_name: COMMON
+                data: '{"BOBSLED":{"sql_type":"BIGINT","build_expression":"id"}}'
         custom_extensions:
-          - vendor_name: DOGSLED
-            data: '{"sql_type":"BIGINT","build_expression":"id"}'
-    custom_extensions:
-      - vendor_name: DOGSLED
-        data: '{"extension_version":"2","kind":"derived","grain":["id"],"build":{"source":{"ref":"warehouse.raw_orders"},"materialization":{"type":"table"}}}'
+          - vendor_name: COMMON
+            data: '{"BOBSLED":{"extension_version":"2","kind":"derived","grain":["id"],"build":{"source":{"ref":"warehouse.raw_orders"},"materialization":{"type":"table"}}}}'
 `;
 
 const derivedDatasetExtension =
   '{"extension_version":"2","kind":"derived","grain":["id"],"build":{"source":{"ref":"warehouse.raw_orders"},"materialization":{"type":"table"}}}';
 
 const semanticDev = `
-version: 0.2.0.dev0
-name: sales
-datasets:
-  - name: customers
-    source: analytics.sales.customers
-    ai_context: {owner: sales}
-    fields:
-      - name: id
-        datatype: Integer
-        dimension: {is_time: true}
-        ai_context: {synonyms: [customer_key]}
-        expression:
-          dialects: [{dialect: ANSI_SQL, expression: id}]
+version: 0.1.1
+semantic_model:
+  - name: sales
+    datasets:
+      - name: customers
+        source: analytics.sales.customers
+        ai_context: {owner: sales}
+        fields:
+          - name: id
+            dimension: {is_time: true}
+            ai_context: {synonyms: [customer_key]}
+            expression:
+              dialects: [{dialect: ANSI_SQL, expression: id}]
+            custom_extensions:
+              - vendor_name: COMMON
+                data: '{"BOBSLED":{"sql_type":"BIGINT"}}'
+              - vendor_name: SNOWFLAKE
+                data: 'keep field data'
         custom_extensions:
-          - vendor_name: DOGSLED
-            data: '{"sql_type":"BIGINT"}'
-          - vendor_name: CATALOG
-            data: 'keep field data'
-    custom_extensions:
-      - vendor_name: DOGSLED
-        data: '{"extension_version":"2","kind":"source","source_type":"warehouse_table","connection":"warehouse"}'
-      - vendor_name: DBT
-        data: '{"materialized":"table"}'
-      - vendor_name: TRACK
-        data: '{"legacy":true}'
-  - name: orders
-    source: analytics.sales.orders
-    fields:
-      - name: customer_id
-        datatype: Integer
-        expression:
-          dialects: [{dialect: ANSI_SQL, expression: customer_id}]
+          - vendor_name: COMMON
+            data: '{"BOBSLED":{"extension_version":"2","kind":"source","source_type":"warehouse_table","connection":"warehouse"}}'
+          - vendor_name: DBT
+            data: '{"materialized":"table"}'
+          - vendor_name: SALESFORCE
+            data: '{"legacy":true}'
+      - name: orders
+        source: analytics.sales.orders
+        fields:
+          - name: customer_id
+            expression:
+              dialects: [{dialect: ANSI_SQL, expression: customer_id}]
+            custom_extensions:
+              - vendor_name: COMMON
+                data: '{"BOBSLED":{"sql_type":"BIGINT"}}'
+          - name: amount
+            expression:
+              dialects: [{dialect: ANSI_SQL, expression: amount}]
+            custom_extensions:
+              - vendor_name: COMMON
+                data: '{"BOBSLED":{"sql_type":"DECIMAL(18,2)"}}'
         custom_extensions:
-          - vendor_name: DOGSLED
-            data: '{"sql_type":"BIGINT"}'
-      - name: amount
-        datatype: Decimal
+          - vendor_name: COMMON
+            data: '{"BOBSLED":{"extension_version":"2","kind":"source","source_type":"warehouse_table","connection":"warehouse"}}'
+    metrics:
+      - name: revenue
         expression:
-          dialects: [{dialect: ANSI_SQL, expression: amount}]
+          dialects: [{dialect: ANSI_SQL, expression: "SUM({orders.amount})"}]
         custom_extensions:
-          - vendor_name: DOGSLED
-            data: '{"sql_type":"DECIMAL(18,2)"}'
-    custom_extensions:
-      - vendor_name: DOGSLED
-        data: '{"extension_version":"2","kind":"source","source_type":"warehouse_table","connection":"warehouse"}'
-metrics:
-  - name: revenue
-    datatype: Decimal
-    expression:
-      dialects: [{dialect: ANSI_SQL, expression: "SUM({orders.amount})"}]
-    custom_extensions:
-      - vendor_name: DOGSLED
-        data: '{"extension_version":"2","datasets":["orders"],"expression":"SUM({warehouse.orders.amount})"}'
-      - vendor_name: CATALOG
-        data: 'keep metric data'
-relationships:
-  - name: orders_to_customers
-    from: orders
-    to: customers
-    from_columns: [customer_id]
-    to_columns: [id]
-    custom_extensions:
-      - vendor_name: DOGSLED
-        data: '{"extension_version":"2","left_side":"from","relationship_type":"many_to_one","join_type":"left"}'
-      - vendor_name: CATALOG
-        data: 'keep relationship data'
+          - vendor_name: COMMON
+            data: '{"BOBSLED":{"extension_version":"2","datasets":["orders"],"expression":"SUM({warehouse.orders.amount})","datatype":"Decimal"}}'
+          - vendor_name: SNOWFLAKE
+            data: 'keep metric data'
+    relationships:
+      - name: orders_to_customers
+        from: orders
+        to: customers
+        from_columns: [customer_id]
+        to_columns: [id]
+        custom_extensions:
+          - vendor_name: COMMON
+            data: '{"BOBSLED":{"extension_version":"2","left_side":"from","relationship_type":"many_to_one","join_type":"left"}}'
+          - vendor_name: SNOWFLAKE
+            data: 'keep relationship data'
 `;
 
 describe('Ossie import converter', () => {
@@ -154,7 +151,7 @@ describe('Ossie import converter', () => {
     expect(result.diagnostics[0]?.remedy).toEqual(expect.any(String));
   });
 
-  it('imports a complete 0.2.0.dev0 derived model with DOGSLED version 2 data', () => {
+  it('imports a complete 0.1.1 derived model with DOGSLED version 2 data', () => {
     const result = importOssieDocuments({
       documents: [{ path: 'sales.yml', content: derivedDev }],
     });
@@ -251,8 +248,8 @@ describe('Ossie import converter', () => {
         {
           path: 'bad-extension.yml',
           content: derivedDev.replace(
-            `data: '{"extension_version":"2","kind":"derived","grain":["id"],"build":{"source":{"ref":"warehouse.raw_orders"},"materialization":{"type":"table"}}}'`,
-            `data: 'not-json'`
+            `data: '{"BOBSLED":{"extension_version":"2","kind":"derived","grain":["id"],"build":{"source":{"ref":"warehouse.raw_orders"},"materialization":{"type":"table"}}}}'`,
+            `data: '{"BOBSLED":"not-json"}'`
           ),
         },
       ],
@@ -276,8 +273,8 @@ describe('Ossie import converter', () => {
         {
           path: 'unsafe.yml',
           content: derivedDev.replace(
-            /data: '\{"extension_version":"2"[^\n]+/,
-            `data: '{"__proto__":{}}'`
+            /data: '\{"BOBSLED":\{"extension_version":"2"[^\n]+/,
+            `data: '{"BOBSLED":{"__proto__":{}}}'`
           ),
         },
       ],
@@ -333,7 +330,7 @@ describe('Ossie import converter', () => {
       datatype: 'Decimal',
       interchange: {
         ossie: {
-          custom_extensions: [{ vendor_name: 'CATALOG', data: 'keep metric data' }],
+          custom_extensions: [{ vendor_name: 'SNOWFLAKE', data: 'keep metric data' }],
         },
       },
     });
@@ -349,7 +346,7 @@ describe('Ossie import converter', () => {
       relationship_type: 'many_to_one',
       interchange: {
         ossie: {
-          custom_extensions: [{ vendor_name: 'CATALOG', data: 'keep relationship data' }],
+          custom_extensions: [{ vendor_name: 'SNOWFLAKE', data: 'keep relationship data' }],
         },
       },
     });
@@ -371,18 +368,17 @@ describe('Ossie import converter', () => {
         ossie: {
           custom_extensions: [
             { vendor_name: 'DBT', data: '{"materialized":"table"}' },
-            { vendor_name: 'TRACK', data: '{"legacy":true}' },
+            { vendor_name: 'SALESFORCE', data: '{"legacy":true}' },
           ],
           fields: [
             {
               field: 'id',
-              custom_extensions: [{ vendor_name: 'CATALOG', data: 'keep field data' }],
+              custom_extensions: [{ vendor_name: 'SNOWFLAKE', data: 'keep field data' }],
             },
           ],
         },
       },
     });
-    expect(result.diagnostics.some((entry) => entry.code === 'legacy_vendor')).toBe(true);
 
     const rebound = importOssieDocuments({
       documents: [{ path: 'semantic.yml', content: semanticDev }],
@@ -401,9 +397,7 @@ describe('Ossie import converter', () => {
         {
           path: 'plain-relationship.yml',
           content: semanticDev.replace(
-            `      - vendor_name: DOGSLED
-        data: '{"extension_version":"2","left_side":"from","relationship_type":"many_to_one","join_type":"left"}'
-`,
+            `          - vendor_name: COMMON\n            data: '{"BOBSLED":{"extension_version":"2","left_side":"from","relationship_type":"many_to_one","join_type":"left"}}'\n`,
             ''
           ),
         },
@@ -423,11 +417,11 @@ describe('Ossie import converter', () => {
     const roundTripDocument = derivedDev
       .replace(
         'description: Clean orders',
-        'description: Clean orders\n    ai_context: {owner: sales}'
+        'description: Clean orders\n        ai_context: {owner: sales}'
       )
       .replace(
-        'datatype: Integer',
-        'datatype: Integer\n        dimension: {is_time: true}\n        ai_context: {synonyms: [order_key]}'
+        '          - name: id\n            expression:',
+        '          - name: id\n            dimension: {is_time: true}\n            ai_context: {synonyms: [order_key]}\n            expression:'
       );
     const imported = importOssieDocuments({
       documents: [{ path: 'semantic.yml', content: roundTripDocument }],
@@ -441,18 +435,22 @@ describe('Ossie import converter', () => {
     ]);
     expect(exported).toMatchObject({ ok: true, ready: true });
     const document = exported.files[0]?.document as {
-      datasets: Array<{
-        name: string;
-        ai_context?: unknown;
-        fields: Array<{
+      semantic_model: Array<{
+        datasets: Array<{
           name: string;
-          expression?: unknown;
-          dimension?: unknown;
           ai_context?: unknown;
+          fields: Array<{
+            name: string;
+            expression?: unknown;
+            dimension?: unknown;
+            ai_context?: unknown;
+          }>;
         }>;
       }>;
     };
-    const orders = document.datasets.find((dataset) => dataset.name === 'orders');
+    const orders = document.semantic_model[0]?.datasets.find(
+      (dataset) => dataset.name === 'orders'
+    );
     expect(orders).toMatchObject({ ai_context: { owner: 'sales' } });
     expect(orders?.fields[0]).toMatchObject({
       expression: { dialects: [{ dialect: 'ANSI_SQL', expression: 'id' }] },
@@ -512,5 +510,44 @@ describe('Ossie import converter', () => {
     expect(result).toMatchObject({ ok: true, ready: false });
     expect(result.files).toHaveLength(1);
     expect(result.diagnostics.some((entry) => entry.code === 'physical_type_conflict')).toBe(true);
+  });
+
+  it('refuses a 0.2.0.dev0 document with invalid_ossie_document', () => {
+    const result = importOssieDocuments({
+      documents: [
+        {
+          path: 'dev.yml',
+          content: 'version: 0.2.0.dev0\nname: sales\ndatasets: []\n',
+        },
+      ],
+    });
+
+    expect(result).toMatchObject({ ok: false, ready: false, files: [] });
+    expect(result.diagnostics[0]?.code).toBe('invalid_ossie_document');
+    expect(result.diagnostics[0]?.message).toContain('0.1.1');
+  });
+
+  it('refuses a 0.1.1 document with vendor_name DOGSLED as invalid_ossie_document', () => {
+    const result = importOssieDocuments({
+      documents: [
+        {
+          path: 'dogsled.yml',
+          content: [
+            'version: 0.1.1',
+            'semantic_model:',
+            '  - name: x',
+            '    datasets:',
+            '      - name: orders',
+            '        source: main.orders',
+            '        custom_extensions:',
+            '          - vendor_name: DOGSLED',
+            "            data: 'test'",
+          ].join('\n'),
+        },
+      ],
+    });
+
+    expect(result).toMatchObject({ ok: false, ready: false, files: [] });
+    expect(result.diagnostics[0]?.code).toBe('invalid_ossie_document');
   });
 });

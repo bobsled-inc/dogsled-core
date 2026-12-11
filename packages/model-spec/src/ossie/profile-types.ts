@@ -70,7 +70,24 @@ export type OssieField = z.infer<typeof field>;
 export type OssieMetric = z.infer<typeof metric>;
 export type OssieRelationship = z.infer<typeof relationship>;
 
+/** Something a version reader noticed that the importer reports as a warning. */
+export interface OssieReadNote {
+  code: string;
+  path: string;
+  message: string;
+  remedy: string;
+}
+
+export interface OssieReadOptions {
+  /**
+   * The keys whose `COMMON` entries are Dogsled's own, most preferred first. When one
+   * object has entries under more than one of them, only the first is read.
+   */
+  extensionKeys?: readonly string[];
+}
+
 export interface ParsedOssieDocument {
-  profile: '0.1.1' | '0.2.0.dev0';
+  profile: '0.1.1';
   semanticModels: OssieSemanticModel[];
+  notes: OssieReadNote[];
 }

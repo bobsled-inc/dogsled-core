@@ -185,11 +185,7 @@ describe('Ossie export converter', () => {
     expect(result.files[0]?.content).toContain('vendor_name: DBT');
     expect(result.files[0]?.content).not.toContain('vendor_name: CATALOG');
     expect(result.diagnostics.map((entry) => entry.code)).toEqual(
-      expect.arrayContaining([
-        'native_metadata_not_supported_by_profile',
-        'metric_datatype_not_supported_by_profile',
-        'relationship_join_type_not_preserved',
-      ])
+      expect.arrayContaining(['native_metadata_not_supported_by_profile'])
     );
     expect(exportOssieDocument(request({ strict: true }))).toMatchObject({
       ok: true,
@@ -198,25 +194,25 @@ describe('Ossie export converter', () => {
   });
 
   it('exports version 2 metadata and reimports the supported native meaning', () => {
-    const result = exportOssieDocument(
-      request({
-        ossieVersion: '0.2.0.dev0',
-      })
-    );
+    const result = exportOssieDocument(request());
 
     expect(result).toMatchObject({ ok: true, ready: true });
-    const document = result.files[0]?.document as {
-      datasets: Array<Record<string, unknown>>;
-      metrics: Array<Record<string, unknown>>;
-      relationships: Array<Record<string, unknown>>;
-    };
-    expect(document.datasets).toHaveLength(2);
-    expect(document.metrics).toHaveLength(1);
-    expect(document.relationships).toHaveLength(1);
+    const semanticModel = (
+      result.files[0]?.document['semantic_model'] as Array<{
+        datasets: Array<Record<string, unknown>>;
+        metrics: Array<Record<string, unknown>>;
+        relationships: Array<Record<string, unknown>>;
+      }>
+    )[0]!;
+    expect(semanticModel.datasets).toHaveLength(2);
+    expect(semanticModel.metrics).toHaveLength(1);
+    expect(semanticModel.relationships).toHaveLength(1);
     expect(result.files[0]?.content).toContain('"extension_version":"2"');
     expect(result.files[0]?.content).toContain('"sql_type":"DECIMAL(18,2)"');
     expect(result.files[0]?.content).toContain('vendor_name: DBT');
-    expect(result.files[0]?.content).toContain('vendor_name: CATALOG');
+    expect(result.files[0]?.content).not.toContain('vendor_name: CATALOG');
+    expect(result.files[0]?.content).toContain('vendor_name: COMMON');
+    expect(result.files[0]?.content).toContain('"BOBSLED":{');
 
     const imported = importOssieDocuments({
       documents: [{ path: 'sales.yml', content: result.files[0]!.content }],
@@ -264,21 +260,22 @@ describe('Ossie export converter', () => {
   it('keeps external dependencies, omits partial relationships, and blocks strict readiness', () => {
     const result = exportOssieDocument(
       request({
-        ossieVersion: '0.2.0.dev0',
         strict: true,
         selection: { selectors: [{ kind: 'model', name: 'completed_orders' }] },
       })
     );
 
     expect(result).toMatchObject({ ok: true, ready: false });
-    const document = result.files[0]?.document as {
-      datasets: Array<{ name: string }>;
-      metrics: Array<{ name: string }>;
-      relationships: Array<{ name: string }>;
-    };
-    expect(document.datasets.map((dataset) => dataset.name)).toEqual(['completed_orders']);
-    expect(document.metrics.map((item) => item.name)).toEqual(['completed_revenue']);
-    expect(document.relationships).toEqual([]);
+    const semanticModel = (
+      result.files[0]?.document['semantic_model'] as Array<{
+        datasets: Array<{ name: string }>;
+        metrics: Array<{ name: string }>;
+        relationships: Array<{ name: string }>;
+      }>
+    )[0]!;
+    expect(semanticModel.datasets.map((dataset) => dataset.name)).toEqual(['completed_orders']);
+    expect(semanticModel.metrics.map((item) => item.name)).toEqual(['completed_revenue']);
+    expect(semanticModel.relationships).toEqual([]);
     expect(result.diagnostics.map((entry) => entry.code)).toEqual(
       expect.arrayContaining(['export_dependency_not_selected', 'export_object_partially_selected'])
     );
@@ -325,7 +322,6 @@ describe('Ossie export converter', () => {
   it('exports agentic models as catalog-only datasets', () => {
     const result = exportOssieDocument(
       request({
-        ossieVersion: '0.2.0.dev0',
         project: {
           ...request().project,
           models: [agenticModel],
@@ -345,19 +341,21 @@ describe('Ossie export converter', () => {
         expect.objectContaining({ code: 'catalog_only_export', severity: 'warning' }),
       ])
     );
-    const document = result.files[0]?.document as {
-      datasets: Array<{
-        name: string;
-        source: string;
-        fields: Array<{ name: string; custom_extensions?: Array<{ data: string }> }>;
-        custom_extensions?: Array<{ vendor_name: string }>;
-      }>;
-    };
-    expect(document.datasets[0]).toMatchObject({
+    const semanticModel = (
+      result.files[0]?.document['semantic_model'] as Array<{
+        datasets: Array<{
+          name: string;
+          source: string;
+          fields: Array<{ name: string; custom_extensions?: Array<{ data: string }> }>;
+          custom_extensions?: Array<{ vendor_name: string }>;
+        }>;
+      }>
+    )[0]!;
+    expect(semanticModel.datasets[0]).toMatchObject({
       name: 'researched_orders',
       source: '"ANALYTICS"."MART"."RESEARCHED_ORDERS"',
     });
-    expect(document.datasets[0]?.fields.map((field) => field.name)).toEqual([
+    expect(semanticModel.datasets[0]?.fields.map((field) => field.name)).toEqual([
       'order_id',
       'summary',
       '_dogsled_run_id',
@@ -365,7 +363,7 @@ describe('Ossie export converter', () => {
       '_dogsled_confidence',
       '_dogsled_reason',
     ]);
-    expect(document.datasets[0]?.custom_extensions ?? []).toEqual([]);
+    expect(semanticModel.datasets[0]?.custom_extensions ?? []).toEqual([]);
     expect(result.files[0]?.content).not.toContain('build_expression');
     expect(result.files[0]?.content).not.toContain('replace_processed_keys');
 
@@ -385,7 +383,6 @@ describe('Ossie export converter', () => {
     expect(
       exportOssieDocument(
         request({
-          ossieVersion: '0.2.0.dev0',
           strict: true,
           project: {
             ...request().project,
@@ -406,7 +403,6 @@ describe('Ossie export converter', () => {
     };
     const result = exportOssieDocument(
       request({
-        ossieVersion: '0.2.0.dev0',
         project: { ...request().project, models: [flattened] },
       })
     );
@@ -417,14 +413,16 @@ describe('Ossie export converter', () => {
         expect.objectContaining({ code: 'catalog_only_export', severity: 'warning' }),
       ])
     );
-    const document = result.files[0]?.document as {
-      datasets: Array<{
-        name: string;
-        fields: Array<{ name: string }>;
-        custom_extensions?: Array<{ vendor_name: string }>;
-      }>;
-    };
-    const dataset = document.datasets.find((entry) => entry.name === 'completed_orders');
+    const semanticModel = (
+      result.files[0]?.document['semantic_model'] as Array<{
+        datasets: Array<{
+          name: string;
+          fields: Array<{ name: string }>;
+          custom_extensions?: Array<{ vendor_name: string }>;
+        }>;
+      }>
+    )[0]!;
+    const dataset = semanticModel.datasets.find((entry) => entry.name === 'completed_orders');
     expect(dataset?.fields.map((field) => field.name)).toEqual(['order_id', 'amount']);
     expect(dataset?.custom_extensions ?? []).toEqual([]);
     expect(result.files[0]?.content).not.toContain('flatten_json');
@@ -452,25 +450,26 @@ describe('Ossie export converter', () => {
   ] as const)('projects %s relationships with the Ossie many side first', (kind, from, to) => {
     const result = exportOssieDocument(
       request({
-        ossieVersion: '0.2.0.dev0',
         project: {
           ...request().project,
           relationships: [{ ...relationship, relationship_type: kind }],
         },
       })
     );
-    const document = result.files[0]?.document as {
-      relationships: Array<{ from: string; to: string }>;
-    };
-    expect(document.relationships[0]).toMatchObject({ from, to });
+    const semanticModel = (
+      result.files[0]?.document['semantic_model'] as Array<{
+        relationships: Array<{ from: string; to: string }>;
+      }>
+    )[0]!;
+    expect(semanticModel.relationships[0]).toMatchObject({ from, to });
     expect(
       result.diagnostics.some((entry) => entry.code === 'relationship_cardinality_projected')
     ).toBe(kind === 'one_to_one' || kind === 'many_to_many');
   });
 
   it('is deterministic and rejects unsupported wildcard outputs', () => {
-    const first = exportOssieDocument(request({ ossieVersion: '0.2.0.dev0' }));
-    const reordered = request({ ossieVersion: '0.2.0.dev0' });
+    const first = exportOssieDocument(request());
+    const reordered = request();
     reordered.project.sources.reverse();
     reordered.project.models.reverse();
     reordered.project.metrics.reverse();
@@ -480,7 +479,6 @@ describe('Ossie export converter', () => {
 
     const unsupported = exportOssieDocument(
       request({
-        ossieVersion: '0.2.0.dev0',
         project: {
           ...request().project,
           models: [{ ...model, include_all_columns: true }],
@@ -512,7 +510,6 @@ describe('Ossie export converter', () => {
       },
     };
     const exportRequest = request({
-      ossieVersion: '0.2.0.dev0',
       project: {
         ...request().project,
         sources: [nullableSource],
@@ -662,5 +659,165 @@ describe('Ossie export converter', () => {
     expect(result.diagnostics[0]?.message).toBe(
       'Input must be bounded JSON data, without cycles or unsafe property keys: project#models.completed_orders at ai_context.again contains itself.'
     );
+  });
+
+  it('writes metric datatype in the BOBSLED extension and not as a standard field', () => {
+    const result = exportOssieDocument(request());
+    expect(result.ok).toBe(true);
+    const content = result.files[0]?.content ?? '';
+    expect(content).not.toContain('\ndatatype:');
+    expect(content).toContain('"datatype":"Decimal"');
+  });
+
+  it('keeps only allowed dialects in the standard field for a BIGQUERY expression and warns once', () => {
+    // Override interchange to strip the CATALOG field extension so only the BIGQUERY dialect triggers a warning.
+    const sourceWithBigQuery = {
+      ...source,
+      interchange: {
+        ossie: {
+          custom_extensions: [{ vendor_name: 'DBT', data: '{"model":"raw_orders"}' }],
+        },
+      },
+      schema: {
+        columns: [
+          {
+            name: 'order_id',
+            type: 'BIGINT',
+            primary_key: true,
+            semantic_expression: {
+              dialects: [
+                { dialect: 'ANSI_SQL', expression: 'order_id' },
+                { dialect: 'BIGQUERY', expression: '`order_id`' },
+              ],
+            },
+          },
+          { name: 'amount', type: 'DECIMAL(18,2)' },
+        ],
+      },
+    };
+    const result = exportOssieDocument(
+      request({ project: { ...request().project, sources: [sourceWithBigQuery] } })
+    );
+    expect(result.ok).toBe(true);
+    const content = result.files[0]?.content ?? '';
+    expect(content).toContain('dialect: ANSI_SQL');
+    expect(content).toContain('"BIGQUERY"');
+    expect(
+      result.diagnostics.filter(
+        (entry) => entry.code === 'native_metadata_not_supported_by_profile'
+      )
+    ).toHaveLength(1);
+  });
+
+  it('drops a POWER_BI extension with a warning and keeps a SNOWFLAKE extension', () => {
+    const sourceWithVendors = {
+      ...source,
+      interchange: {
+        ossie: {
+          custom_extensions: [
+            { vendor_name: 'POWER_BI', data: '{"model":"orders"}' },
+            { vendor_name: 'SNOWFLAKE', data: '{"tag":"pii"}' },
+          ],
+        },
+      },
+    };
+    const result = exportOssieDocument(
+      request({ project: { ...request().project, sources: [sourceWithVendors] } })
+    );
+    expect(result.ok).toBe(true);
+    const content = result.files[0]?.content ?? '';
+    expect(content).not.toContain('POWER_BI');
+    expect(content).toContain('vendor_name: SNOWFLAKE');
+    expect(
+      result.diagnostics.some((entry) => entry.code === 'native_metadata_not_supported_by_profile')
+    ).toBe(true);
+  });
+
+  describe('extensionKey option', () => {
+    const vq = {
+      spec_version: '0.2',
+      type: 'vq',
+      name: 'all_orders',
+      nlq: 'Show all orders',
+      sql: 'SELECT * FROM {warehouse.raw_orders}',
+    };
+
+    it('uses BOBSLED as the default key inside every COMMON extension', () => {
+      const result = exportOssieDocument(
+        request({ project: { ...request().project, verifiedQueries: [vq] } })
+      );
+      expect(result.ok).toBe(true);
+      const content = result.files[0]!.content;
+      expect(content).toContain('vendor_name: COMMON');
+      expect(content).toContain('"BOBSLED":{');
+      expect(content).not.toContain('vendor_name: DOGSLED');
+    });
+
+    it('uses a custom key inside every COMMON extension when extensionKey is set', () => {
+      const result = exportOssieDocument(
+        request({
+          extensionKey: 'ACME_DATA',
+          project: { ...request().project, verifiedQueries: [vq] },
+        })
+      );
+      expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+      const content = result.files[0]!.content;
+      expect(content).toContain('"ACME_DATA":{');
+      expect(content).not.toContain('"BOBSLED":{');
+    });
+
+    it.each([
+      ['lowercase', 'acme'],
+      ['leading digit', '1ACME'],
+      ['65 characters', 'A'.repeat(65)],
+      ['empty string', ''],
+    ])('refuses %s as an extension key', (_label, extensionKey) => {
+      const result = exportOssieDocument(request({ extensionKey }));
+      expect(result).toMatchObject({ ok: false, ready: false, files: [] });
+      expect(result.diagnostics[0]?.code).toBe('invalid_extension_key');
+    });
+
+    it('accepts a 64-character extension key', () => {
+      expect(exportOssieDocument(request({ extensionKey: 'A'.repeat(64) })).ok).toBe(true);
+    });
+
+    it('fails with extension_key_collision when a preserved COMMON entry uses the export key', () => {
+      const sourceWithSameKey = {
+        ...source,
+        interchange: {
+          ossie: {
+            custom_extensions: [{ vendor_name: 'COMMON', data: '{"ACME_DATA":{"x":1}}' }],
+          },
+        },
+      };
+      const result = exportOssieDocument(
+        request({
+          extensionKey: 'ACME_DATA',
+          project: { ...request().project, sources: [sourceWithSameKey] },
+        })
+      );
+      expect(result).toMatchObject({ ok: false, files: [] });
+      expect(result.diagnostics.some((entry) => entry.code === 'extension_key_collision')).toBe(
+        true
+      );
+    });
+
+    it('writes a preserved COMMON entry with a different key next to ours', () => {
+      const sourceWithOtherKey = {
+        ...source,
+        interchange: {
+          ossie: {
+            custom_extensions: [{ vendor_name: 'COMMON', data: '{"OTHER_TOOL":{"x":1}}' }],
+          },
+        },
+      };
+      const result = exportOssieDocument(
+        request({ project: { ...request().project, sources: [sourceWithOtherKey] } })
+      );
+      expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+      const content = result.files[0]!.content;
+      expect(content).toContain('"OTHER_TOOL"');
+      expect(content).toContain('"BOBSLED"');
+    });
   });
 });

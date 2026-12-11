@@ -74,8 +74,7 @@ const metric = {
 } as const;
 
 function request(
-  project: Partial<ExportOssieDocumentRequest['project']> = {},
-  ossieVersion: ExportOssieDocumentRequest['ossieVersion'] = '0.2.0.dev0'
+  project: Partial<ExportOssieDocumentRequest['project']> = {}
 ): ExportOssieDocumentRequest {
   return {
     project: {
@@ -91,7 +90,6 @@ function request(
     },
     semanticModelName: 'parcels',
     selection: { all: true },
-    ossieVersion,
   };
 }
 
@@ -178,36 +176,36 @@ describe('synonyms in native schemas', () => {
 });
 
 describe('synonyms in Ossie export', () => {
-  for (const version of ['0.1.1', '0.2.0.dev0'] as const) {
-    it(`writes merged synonyms to ai_context in Ossie ${version}`, () => {
-      const { document, content } = exported(request({}, version));
+  it('writes merged synonyms to ai_context in Ossie 0.1.1', () => {
+    const { document, content } = exported();
 
-      expect(field(document, 'parcels', 'parcel_id').ai_context).toEqual({
-        note: 'keep me',
-        synonyms: ['Property ID', 'raw parcel id', 'APN'],
-      });
-      expect(field(document, 'parcels', 'county').ai_context).toEqual({
-        instructions: 'County name as filed.',
-        synonyms: ['shire'],
-      });
-      expect(field(document, 'parcels', 'value')).not.toHaveProperty('ai_context');
-      expect(dataset(document, 'parcels').ai_context).toEqual({
-        instructions: 'One row per parcel.',
-        synonyms: ['lots', 'plots'],
-      });
-      expect(dataset(document, 'valued_parcels').ai_context).toEqual({
-        synonyms: ['priced parcels'],
-      });
-      expect(field(document, 'valued_parcels', 'parcel_id').ai_context).toEqual({
-        synonyms: ['parcel key'],
-      });
-      expect(document.metrics[0]?.ai_context).toEqual({
-        synonyms: ['assessed total', 'portfolio value'],
-      });
-      if (version === '0.2.0.dev0') expect(content).toContain("data: '{");
-      expect(content).not.toMatch(/data: '\{[^\n]*"synonyms"/);
+    expect(field(document, 'parcels', 'parcel_id').ai_context).toEqual({
+      note: 'keep me',
+      synonyms: ['Property ID', 'raw parcel id', 'APN'],
     });
-  }
+    expect(field(document, 'parcels', 'county').ai_context).toEqual({
+      instructions: 'County name as filed.',
+      synonyms: ['shire'],
+    });
+    expect(field(document, 'parcels', 'value')).not.toHaveProperty('ai_context');
+    expect(dataset(document, 'parcels').ai_context).toEqual({
+      instructions: 'One row per parcel.',
+      synonyms: ['lots', 'plots'],
+    });
+    expect(dataset(document, 'valued_parcels').ai_context).toEqual({
+      synonyms: ['priced parcels'],
+    });
+    expect(field(document, 'valued_parcels', 'parcel_id').ai_context).toEqual({
+      synonyms: ['parcel key'],
+    });
+    expect(document.metrics[0]?.ai_context).toEqual({
+      synonyms: ['assessed total', 'portfolio value'],
+    });
+    // The exported content contains Dogsled COMMON extension data.
+    expect(content).toContain("data: '{");
+    // No extension data contains the synonyms key (synonyms travel in ai_context, not the extension).
+    expect(content).not.toMatch(/data: '\{[^\n]*"synonyms"/);
+  });
 
   it('exports a column that was published with synonyms', () => {
     const { document } = exported(

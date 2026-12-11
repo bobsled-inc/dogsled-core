@@ -19,14 +19,14 @@ import type {
 import { logicalTypeForSqlType } from '../ossie/types.js';
 import { fieldExtensionSchema } from '../ossie/translate.js';
 import {
-  assertBounded,
   diagnostic,
   errorMessage,
   extensions,
   file,
   identity,
   parseOssieYaml,
-  OSSIE_VENDOR,
+  OSSIE_DEFAULT_EXTENSION_KEY,
+  OWN_EXTENSION,
   type ConversionObjectReference,
   type ConversionResult,
 } from './common.js';
@@ -38,6 +38,16 @@ import {
   remapMetricExpression,
   remapReferences,
 } from './import-helpers.js';
+import { extensionKeyDiagnostic } from './extension-key.js';
+import {
+  dogsledExtension,
+  fail,
+  ImportFailure,
+  metricExtension,
+  preservedExpression,
+  ref,
+  relationshipExtension,
+} from './import-extensions.js';
 import { importVerifiedQueries, VerifiedQueryFailure } from './verified-queries.js';
 import type {
   ImportOssieDocumentsRequest,
@@ -60,18 +70,6 @@ interface DatasetExtension {
 interface DatasetTarget {
   nativeReference?: string;
   fieldNames: Set<string>;
-}
-
-class ImportFailure extends Error {
-  constructor(
-    readonly code: string,
-    readonly diagnosticPath: string,
-    message: string,
-    readonly objectReference: ConversionObjectReference,
-    readonly remedy: string
-  ) {
-    super(message);
-  }
 }
 
 const sourceExtensionKeys = new Set([
@@ -101,10 +99,6 @@ const rejectedBuildKeys = new Set([
   'recurse',
 ]);
 
-function ref(documentPath: string, dataset?: string, field?: string): ConversionObjectReference {
-  return { documentPath, ...(dataset ? { dataset } : {}), ...(field ? { field } : {}) };
-}
-
 function addDiagnostic(
   result: ConversionResult,
   code: string,
@@ -115,47 +109,6 @@ function addDiagnostic(
   remedy: string
 ): void {
   result.diagnostics.push(diagnostic(code, path, message, severity, objectReference, remedy));
-}
-
-function fail(
-  code: string,
-  path: string,
-  objectReference: ConversionObjectReference,
-  message: string,
-  remedy: string
-): never {
-  throw new ImportFailure(code, path, message, objectReference, remedy);
-}
-
-function dogsledExtension(
-  owner: { custom_extensions?: OssieCustomExtension[] },
-  path: string,
-  objectReference: ConversionObjectReference
-): Record<string, unknown> | undefined {
-  const entries = extensions(owner).filter((entry) => entry.vendor_name === OSSIE_VENDOR);
-  if (entries.length > 1) {
-    fail(
-      'invalid_dogsled_extension',
-      path,
-      objectReference,
-      'An owner can contain only one DOGSLED extension.',
-      'Remove the duplicate DOGSLED extension.'
-    );
-  }
-  if (!entries[0]) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(entries[0].data);
-    assertBounded(parsed);
-    return z.record(z.string(), z.unknown()).parse(parsed);
-  } catch (error) {
-    fail(
-      'invalid_dogsled_extension',
-      path,
-      objectReference,
-      `DOGSLED extension data must be a bounded JSON object: ${errorMessage(error)}`,
-      'Replace the extension data with a valid JSON object string.'
-    );
-  }
 }
 
 function parseDatasetExtension(
@@ -171,8 +124,8 @@ function parseDatasetExtension(
       version === undefined ? 'invalid_dogsled_extension' : 'unsupported_extension_version',
       path,
       objectReference,
-      'DOGSLED extension_version must be "1" or "2".',
-      'Use a supported DOGSLED extension version.'
+      'Dogsled extension_version must be "1" or "2".',
+      'Use a supported Dogsled extension version.'
     );
   }
   const kind = extension['kind'] ?? 'source';
@@ -181,7 +134,7 @@ function parseDatasetExtension(
       'unsupported_kind',
       path,
       objectReference,
-      'DOGSLED kind must be source or derived.',
+      'Dogsled kind must be source or derived.',
       'Set kind to source or derived.'
     );
   }
@@ -192,7 +145,7 @@ function parseDatasetExtension(
       'invalid_dogsled_extension',
       `${path}.${unknown}`,
       objectReference,
-      `Unknown DOGSLED dataset property ${unknown}.`,
+      `Unknown Dogsled dataset property ${unknown}.`,
       'Remove the unsupported property.'
     );
   }
@@ -203,7 +156,7 @@ function parseDatasetExtension(
         'invalid_dogsled_extension',
         `${path}.build`,
         objectReference,
-        'DOGSLED build must be an object.',
+        'Dogsled build must be an object.',
         'Use an object for build settings.'
       );
     }
@@ -228,25 +181,7 @@ function parseDatasetExtension(
 function foreignExtensions(owner: {
   custom_extensions?: OssieCustomExtension[];
 }): OssieCustomExtension[] {
-  return extensions(owner).filter((entry) => entry.vendor_name !== OSSIE_VENDOR);
-}
-
-function addLegacyVendorDiagnostic(
-  result: ConversionResult,
-  owner: { custom_extensions?: OssieCustomExtension[] },
-  path: string,
-  objectReference: ConversionObjectReference
-): void {
-  if (!foreignExtensions(owner).some((entry) => entry.vendor_name === 'TRACK')) return;
-  addDiagnostic(
-    result,
-    'legacy_vendor',
-    'warning',
-    path,
-    objectReference,
-    'The TRACK extension was preserved as foreign data and was not interpreted.',
-    'Use DOGSLED metadata when native conversion behavior is required.'
-  );
+  return extensions(owner).filter((entry) => entry.vendor_name !== OWN_EXTENSION);
 }
 
 function sourceConnection(
@@ -370,8 +305,18 @@ function convertFields(
       );
     }
     seen.add(field.name.toLowerCase());
-    addLegacyVendorDiagnostic(result, field, path, objectReference);
-    const rawFieldExtension = dogsledExtension(field, path, objectReference) ?? {};
+    const { semantic_expression: rawPreserved, ...rawFieldExtension } =
+      dogsledExtension(field, path, objectReference) ?? {};
+    const preserved = preservedExpression.optional().safeParse(rawPreserved);
+    if (!preserved.success) {
+      fail(
+        'invalid_dogsled_extension',
+        path,
+        objectReference,
+        'semantic_expression must list at least one dialect with an expression.',
+        'Correct semantic_expression in the field extension.'
+      );
+    }
     const parsedFieldExtension = fieldExtensionSchema.safeParse(rawFieldExtension);
     if (!parsedFieldExtension.success) {
       fail(
@@ -424,8 +369,8 @@ function convertFields(
         'error',
         path,
         objectReference,
-        `DOGSLED sql_type ${sql_type} conflicts with physical type ${physicalType}.`,
-        'Make the DOGSLED sql_type match the selected physical column.'
+        `Dogsled sql_type ${sql_type} conflicts with physical type ${physicalType}.`,
+        'Make the Dogsled sql_type match the selected physical column.'
       );
     }
     const exactType = sql_type ?? physicalType;
@@ -442,7 +387,7 @@ function convertFields(
         `${path}.type`,
         objectReference,
         'This source field has no exact physical SQL type.',
-        'Supply DOGSLED sql_type or a matching physical schema.'
+        'Supply Dogsled sql_type or a matching physical schema.'
       );
     }
     if (exactType && field.datatype && logicalTypeForSqlType(exactType) !== field.datatype) {
@@ -479,7 +424,7 @@ function convertFields(
       ...(exactType ? { type: exactType } : {}),
       ...(dataset.primary_key?.includes(field.name) ? { primary_key: true } : {}),
       ...(extension.kind === 'derived' && build_expression ? { expr: build_expression } : {}),
-      semantic_expression: field.expression,
+      semantic_expression: preserved.data ?? field.expression,
       ...(field.dimension?.is_time !== undefined ? { is_time: field.dimension.is_time } : {}),
       ...nativeSynonymProperties(field.ai_context),
     };
@@ -545,99 +490,6 @@ function selectedMetricExpression(metric: OssieMetric): string | undefined {
     : undefined;
 }
 
-function metricExtension(
-  metric: OssieMetric,
-  path: string,
-  objectReference: ConversionObjectReference
-): { datasets?: string[]; expression?: string; synonyms?: string[]; tags?: string[] } {
-  const extension = dogsledExtension(metric, path, objectReference);
-  if (!extension) return {};
-  if (extension['extension_version'] === undefined) {
-    const parsed = z
-      .object({ tags: z.array(z.string()).optional() })
-      .strict()
-      .safeParse(extension);
-    if (parsed.success) return parsed.data;
-  } else if (extension['extension_version'] === '2') {
-    const parsed = z
-      .object({
-        extension_version: z.literal('2'),
-        datasets: z.array(z.string()).min(1),
-        expression: z.string().min(1),
-        synonyms: z.array(z.string()).optional(),
-        tags: z.array(z.string()).optional(),
-      })
-      .strict()
-      .safeParse(extension);
-    if (parsed.success) return parsed.data;
-  } else {
-    fail(
-      'unsupported_extension_version',
-      path,
-      objectReference,
-      'Unsupported DOGSLED metric extension version.',
-      'Use extension version 2.'
-    );
-  }
-  fail(
-    'invalid_dogsled_extension',
-    path,
-    objectReference,
-    'Invalid DOGSLED metric extension.',
-    'Use the documented metric extension properties.'
-  );
-}
-
-function relationshipExtension(
-  relationship: OssieRelationship,
-  path: string,
-  objectReference: ConversionObjectReference
-): {
-  left_side?: 'from' | 'to';
-  relationship_type?: 'one_to_one' | 'one_to_many' | 'many_to_one' | 'many_to_many';
-  join_type?: 'inner' | 'left';
-  description?: string;
-  tags?: string[];
-} {
-  const extension = dogsledExtension(relationship, path, objectReference);
-  if (!extension) return {};
-  const base = {
-    join_type: z.enum(['inner', 'left']).optional(),
-    description: z.string().optional(),
-    tags: z.array(z.string()).optional(),
-  };
-  if (extension['extension_version'] === undefined) {
-    const parsed = z.object(base).strict().safeParse(extension);
-    if (parsed.success) return parsed.data;
-  } else if (extension['extension_version'] === '2') {
-    const parsed = z
-      .object({
-        extension_version: z.literal('2'),
-        left_side: z.enum(['from', 'to']),
-        relationship_type: z.enum(['one_to_one', 'one_to_many', 'many_to_one', 'many_to_many']),
-        ...base,
-      })
-      .strict()
-      .safeParse(extension);
-    if (parsed.success) return parsed.data;
-  } else {
-    fail(
-      'unsupported_extension_version',
-      path,
-      objectReference,
-      'Unsupported DOGSLED relationship extension version.',
-      'Use extension version 2.'
-    );
-  }
-  fail(
-    'invalid_dogsled_extension',
-    path,
-    objectReference,
-    'Invalid DOGSLED relationship extension.',
-    'Use the documented relationship extension properties.'
-  );
-}
-
 function datasetReferences(
   names: string[],
   targets: Map<string, DatasetTarget>,
@@ -698,7 +550,6 @@ function convertMetric(
       'Rename the metric and update its references.'
     );
   }
-  addLegacyVendorDiagnostic(result, metric, path, objectReference);
   const extension = metricExtension(metric, path, objectReference);
   const names = metricDatasetNames(metric, extension, model);
   if (!names) {
@@ -709,7 +560,7 @@ function convertMetric(
       path,
       objectReference,
       'Dogsled cannot determine which datasets this metric uses.',
-      'Add DOGSLED dataset references or qualify a dataset in the metric expression.'
+      'Add Dogsled dataset references or qualify a dataset in the metric expression.'
     );
     return undefined;
   }
@@ -724,7 +575,7 @@ function convertMetric(
       path,
       objectReference,
       'Dogsled cannot select one native metric expression.',
-      'Add an ANSI_SQL expression or a DOGSLED native expression.'
+      'Add an ANSI_SQL expression or a Dogsled native expression.'
     );
     return undefined;
   }
@@ -737,8 +588,8 @@ function convertMetric(
     ...(metric.description !== undefined ? { description: metric.description } : {}),
     ...(references.length === 1 ? { model: references[0] } : { models: references }),
     expression,
-    ...(metric.datatype !== undefined ? { datatype: metric.datatype } : {}),
-    semantic_expression: metric.expression,
+    ...(extension.datatype !== undefined ? { datatype: extension.datatype } : {}),
+    semantic_expression: extension.semantic_expression ?? metric.expression,
     ...nativeSynonymProperties(metric.ai_context, extension.synonyms),
     ...(extension.tags ? { tags: extension.tags } : {}),
     ...(interchange ? { interchange } : {}),
@@ -776,7 +627,6 @@ function convertRelationship(
       'Rename the relationship and update its references.'
     );
   }
-  addLegacyVendorDiagnostic(result, relationship, path, objectReference);
   const extension = relationshipExtension(relationship, path, objectReference);
   if (relationship.from_columns.length !== relationship.to_columns.length) {
     addDiagnostic(
@@ -836,7 +686,7 @@ function convertRelationship(
       path,
       objectReference,
       'The relationship join type defaulted to inner.',
-      'Add DOGSLED relationship metadata when another join type is required.'
+      'Add Dogsled relationship metadata when another join type is required.'
     );
   }
   const interchange = entityInterchange(relationship);
@@ -916,7 +766,6 @@ function convertSemanticModel(
     }
     const path = `${documentPath}#datasets.${dataset.name}`;
     const objectReference = ref(documentPath, dataset.name);
-    addLegacyVendorDiagnostic(result, dataset, path, objectReference);
     const extension = parseDatasetExtension(dataset, path, objectReference);
     if (dataset.unique_keys?.length) {
       addDiagnostic(
@@ -1095,6 +944,14 @@ export function importOssieDocuments(request: ImportOssieDocumentsRequest): Conv
     semanticIndex: number;
     model: OssieSemanticModel;
   }> = [];
+  const extensionKey = request.options?.extensionKey ?? OSSIE_DEFAULT_EXTENSION_KEY;
+  const keyProblem = extensionKeyDiagnostic(extensionKey);
+  if (keyProblem) {
+    result.diagnostics.push(keyProblem);
+    return result;
+  }
+  // The caller's own key wins. BOBSLED is always Dogsled's format, so it is read as well.
+  const extensionKeys = [extensionKey, OSSIE_DEFAULT_EXTENSION_KEY];
   let fatal = false;
   for (const input of request.documents) {
     try {
@@ -1102,7 +959,18 @@ export function importOssieDocuments(request: ImportOssieDocumentsRequest): Conv
         throw new Error(`${input.path}: Ossie import accepts .yml and .yaml files only`);
       }
       const document = parseOssieYaml(input.content, input.path);
-      const profile = readOssieProfile(document, input.path);
+      const profile = readOssieProfile(document, input.path, { extensionKeys });
+      for (const note of profile.notes) {
+        addDiagnostic(
+          result,
+          note.code,
+          'warning',
+          note.path,
+          ref(input.path),
+          note.message,
+          note.remedy
+        );
+      }
       profile.semanticModels.forEach((model, semanticIndex) => {
         parsed.push({ path: input.path, semanticIndex, model });
       });
@@ -1115,7 +983,7 @@ export function importOssieDocuments(request: ImportOssieDocumentsRequest): Conv
         input.path,
         ref(input.path),
         errorMessage(error),
-        'Validate the YAML against Ossie 0.1.1 or 0.2.0.dev0.'
+        'Validate the YAML against Ossie 0.1.1.'
       );
     }
   }
@@ -1189,5 +1057,8 @@ export function importOssieDocument(input: unknown, options: ImportOssieOptions)
     context: options.connections
       ? { connections: { connectionAliases: options.connections } }
       : undefined,
+    ...(options.extensionKey !== undefined
+      ? { options: { extensionKey: options.extensionKey } }
+      : {}),
   });
 }
