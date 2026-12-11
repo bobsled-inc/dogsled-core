@@ -372,6 +372,7 @@ describe('vector columns are left out of agent input', () => {
     ['vector (3)', true],
     ['schéma.vector', true],
     ['sche\u0301ma.vector', true],
+    ['vector\u0301', false],
     ['vecto\u0155', false],
     ['vector\u00e9', false],
     ['vector$tag', false],
