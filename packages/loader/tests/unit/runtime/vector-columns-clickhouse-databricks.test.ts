@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import { formatVectorColumnLabel } from '@bobsled-inc/protocol';
 
+import type { VectorColumnPlan } from '@bobsled-inc/protocol';
 import { databaseTargetSchema } from '../../../src/commands/vector-labels.js';
 import {
   formatDatabricksLiteral,
   quoteDatabricksStringLiteral,
 } from '../../../src/runtime/destinations/databricks.js';
+import { refuseColumnChanges } from '../../../src/runtime/vector-columns/column-changes.js';
 import { VECTOR_COLUMN_RULES } from '../../../src/runtime/vector-columns/dialects.js';
 import {
   VectorLabelStore,
@@ -50,7 +52,7 @@ describe('vector column labels on ClickHouse', () => {
   it('writes a label as a column comment, escaping a backslash and a quote', async () => {
     const rules = VECTOR_COLUMN_RULES.clickhouse;
     expect(rules.labelStatement('db', 't', 'v', rules.literal("a\\b'c"))).toBe(
-      "ALTER TABLE `db`.`t` COMMENT COLUMN `v` 'a\\\\b\\'c'"
+      "ALTER TABLE `db`.`t` COMMENT COLUMN `v` 'a\\\\b\\'c' SETTINGS alter_sync = 2"
     );
     expect(rules.holdsVector('`v`')).toBe('length(`v`) > 0');
   });
@@ -75,15 +77,15 @@ describe('vector column labels on Databricks', () => {
     const fake = fakeSql('databricks', () => [
       { table_name: 'docs', column_name: 'body', comment: LABEL, data_type: 'ARRAY<FLOAT>' },
     ]);
-    const columns = await new VectorLabelStore(fake.sql).readColumns('Analytics', [
-      'Docs',
-      'notes',
-    ]);
-    expect(fake.calls[0]!.sql).toBe(
-      'SELECT table_name, column_name, comment, data_type FROM information_schema.columns ' +
-        'WHERE table_schema = ? AND lower(table_name) IN (?, ?)'
+    const columns = await new VectorLabelStore({ ...fake.sql, catalog: 'Main' }).readColumns(
+      'Analytics',
+      ['Docs', 'notes']
     );
-    expect(fake.calls[0]!.params).toEqual(['analytics', 'docs', 'notes']);
+    expect(fake.calls[0]!.sql).toBe(
+      'SELECT table_name, column_name, comment, data_type FROM system.information_schema.columns ' +
+        'WHERE table_catalog = ? AND table_schema = ? AND lower(table_name) IN (?, ?)'
+    );
+    expect(fake.calls[0]!.params).toEqual(['main', 'analytics', 'docs', 'notes']);
     // Names ignore case, so Docs finds docs.
     expect(columns.get('Docs')?.get('body')?.comment).toBe(LABEL);
   });
@@ -105,22 +107,95 @@ describe('vector column labels on Databricks', () => {
   });
 
   it('writes a vector as float values and no vector as an empty array', () => {
-    expect(formatDatabricksLiteral([0.5, 1, -2], 'vector')).toBe(
-      'array(CAST(0.5 AS FLOAT), CAST(1 AS FLOAT), CAST(-2 AS FLOAT))'
+    expect(formatDatabricksLiteral([0.5, 1, '-2', ' 3e-2 '], 'vector')).toBe(
+      'array(CAST(0.5 AS FLOAT), CAST(1 AS FLOAT), CAST(-2 AS FLOAT), CAST(0.03 AS FLOAT))'
     );
     expect(formatDatabricksLiteral(null, 'vector')).toBe('array()');
     expect(formatDatabricksLiteral(undefined, 'vector')).toBe('array()');
-    expect(() => formatDatabricksLiteral([1, 'x'], 'vector')).toThrow(/finite numeric/);
-    expect(() => formatDatabricksLiteral([1, Infinity], 'vector')).toThrow(/finite numeric/);
+  });
+
+  it.each([
+    [[1, 'x']],
+    [[null]],
+    [['']],
+    [[true]],
+    [['0x10']],
+    [[Infinity]],
+    [[1e39]],
+    ['abc'],
+    [{}],
+  ])('refuses the vector %j', (value) => {
+    expect(() => formatDatabricksLiteral(value, 'vector')).toThrow(/INVALID_VECTOR_VALUE/);
   });
 
   it('writes text with backslash escapes only, so a quote cannot pair with another', () => {
     expect(quoteDatabricksStringLiteral("It's a\\b\n\u00e9")).toBe("'It\\'s a\\\\b\\n\u00e9'");
   });
 
+  it('refuses a backtick or control character in an identifier', () => {
+    expect(() => VECTOR_COLUMN_RULES.databricks.quote('a\nb')).toThrow();
+  });
+
   it('names the schema as the schema of its tables', () => {
     expect(
       databaseTargetSchema({ dest: 'databricks', catalog: 'c', schema: 'analytics' } as never)
     ).toBe('analytics');
+  });
+});
+
+describe('column changes the warehouse cannot make', () => {
+  const entry = (extra: Record<string, unknown>) =>
+    ({
+      stream: 'docs',
+      table: 'docs',
+      column: 'body_embedding',
+      role: undefined,
+      ...extra,
+    }) as unknown as VectorColumnPlan['columns'][number];
+  const plan = (...columns: VectorColumnPlan['columns']): VectorColumnPlan => ({
+    formatVersion: 1,
+    columns,
+  });
+  const move = { actions: ['drop_column'], destinationStrategy: null };
+
+  it('stops a plan with a move on Databricks, before any vector is made', async () => {
+    const store = new VectorLabelStore(fakeSql('databricks', () => []).sql);
+    await expect(refuseColumnChanges(store, 'analytics', plan(entry({ move })))).rejects.toThrow(
+      /column mapping.*Nothing was changed/s
+    );
+    await expect(
+      refuseColumnChanges(store, 'analytics', plan(entry({ cleanup: 'drop_next' })))
+    ).rejects.toThrow(/column mapping/);
+  });
+
+  it('lets a plan with no column change through, and a full refresh only when it applies', async () => {
+    const store = new VectorLabelStore(fakeSql('databricks', () => []).sql);
+    await expect(refuseColumnChanges(store, 'analytics', plan(entry({})))).resolves.toBeUndefined();
+    const fullRefresh = { rebuilt: 'length' };
+    await expect(
+      refuseColumnChanges(store, 'analytics', plan(entry({ fullRefresh })))
+    ).resolves.toBeUndefined();
+    await expect(
+      refuseColumnChanges(
+        store,
+        'analytics',
+        plan(entry({ fullRefresh, destinationStrategy: 'full_refresh' }))
+      )
+    ).rejects.toThrow(/column mapping/);
+  });
+
+  it('stops a change to a ClickHouse column that has a vector index, and only then', async () => {
+    const indexed = fakeSql('clickhouse', () => [{ found: 1 }]);
+    await expect(
+      refuseColumnChanges(new VectorLabelStore(indexed.sql), 'analytics', plan(entry({ move })))
+    ).rejects.toThrow(/vector index/);
+    expect(indexed.calls[0]!.params).toEqual(['analytics', 'docs', 'body_embedding']);
+    await expect(
+      refuseColumnChanges(
+        new VectorLabelStore(fakeSql('clickhouse', () => []).sql),
+        'analytics',
+        plan(entry({ move }))
+      )
+    ).resolves.toBeUndefined();
   });
 });

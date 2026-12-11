@@ -698,6 +698,63 @@ describe('ClickHouseDestination', () => {
       await dest.close();
     });
 
+    it('fails a missing vector early on a column with a vector index', async () => {
+      const { dest, client } = await createDest(undefined, undefined, { vectorIndex: true });
+      await dest.initialize();
+      mockFileContent([{ id: 1, title: 'Bug', embedding: null }]);
+
+      await expect(
+        dest.loadAndFinalize(
+          'test_schema',
+          'issues',
+          '/tmp/issues.jsonl',
+          [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+          'append',
+          []
+        )
+      ).rejects.toMatchObject({ exitCode: 2 });
+      expect(client.insert).not.toHaveBeenCalled();
+      await dest.close();
+    });
+
+    it('rejects a vector value that does not fit a Float32', async () => {
+      const { dest } = await createDest();
+      await dest.initialize();
+      mockFileContent([{ id: 1, title: 'Bug', embedding: [1, 1e39, 3] }]);
+
+      await expect(
+        dest.loadAndFinalize(
+          'test_schema',
+          'issues',
+          '/tmp/issues.jsonl',
+          [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+          'append',
+          []
+        )
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await dest.close();
+    });
+
+    it('runs label statements on its connection: a SELECT binds by name, a statement binds nothing', async () => {
+      const { dest, client } = await createDest();
+      await dest.initialize();
+      const sql = dest.vectorColumnSql();
+      expect(sql.dialect).toBe('clickhouse');
+      await sql.query('SELECT {p0:String}, {p1:String}', ['a', 'b']);
+      expect(client.query).toHaveBeenLastCalledWith({
+        query: 'SELECT {p0:String}, {p1:String}',
+        query_params: { p0: 'a', p1: 'b' },
+      });
+      await sql.query("ALTER TABLE `t` COMMENT COLUMN `c` 'x'");
+      expect(client.exec).toHaveBeenLastCalledWith({
+        query: "ALTER TABLE `t` COMMENT COLUMN `c` 'x'",
+      });
+      await expect(sql.query('ALTER TABLE `t` DROP COLUMN `c`', ['a'])).rejects.toThrow(
+        /only in a SELECT/
+      );
+      await dest.close();
+    });
+
     it('rejects a vector that holds something other than numbers', async () => {
       const { dest } = await createDest();
       await dest.initialize();

@@ -278,7 +278,7 @@ export class ClickHouseStagingDestination
       rowsAffected += sending.length;
     };
     for await (const record of readJsonlRecords(filePath)) {
-      batch.push(buildClickHouseRow(record, columns, loadedAt));
+      batch.push(buildClickHouseRow(record, columns, loadedAt, this.vectorIndex));
       if (batch.length >= STAGED_INSERT_ROWS) await send();
     }
     await send();

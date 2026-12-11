@@ -491,13 +491,20 @@ export class VectorColumnGuard {
             : entry.cleanup === 'finish_rename'
               ? ['finish_rename']
               : [];
-      if (actions.length > 0 && this.rules.refusesColumnChanges !== undefined) {
-        throw new VectorColumnGuardError(
-          `Vector column "${entry.column}" of table "${table}" needs a column change, but ` +
-            `${this.rules.refusesColumnChanges}. Nothing was changed. Load into a new table, or ` +
-            'change the column by hand.',
-          1
-        );
+      if (actions.length > 0) {
+        const refusal =
+          this.rules.refusesColumnChanges ??
+          (this.rules.blocksColumnChange
+            ? await this.store.columnChangeRefusal(schema, table, entry.column)
+            : undefined);
+        if (refusal !== undefined) {
+          throw new VectorColumnGuardError(
+            `Vector column "${entry.column}" of table "${table}" needs a column change, but ` +
+              `${refusal}. Nothing was changed in this table; streams loaded earlier in this ` +
+              'run are loaded. Load into a new table, or change the column by hand.',
+            1
+          );
+        }
       }
       if (actions.some((action) => action === 'drop_column') && this.replaced?.(schema, table)) {
         throw new VectorColumnGuardError(

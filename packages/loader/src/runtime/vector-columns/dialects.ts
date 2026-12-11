@@ -1,4 +1,8 @@
-import { POSTGRES_MAX_IDENTIFIER_BYTES, type SchemaColumn } from '@bobsled-inc/protocol';
+import {
+  assertBacktickIdentifier,
+  POSTGRES_MAX_IDENTIFIER_BYTES,
+  type SchemaColumn,
+} from '@bobsled-inc/protocol';
 
 import { quoteBqIdentifier } from '../destinations/bigquery-identifiers.js';
 import { mapBigQueryType } from '../destinations/bigquery-type-mapping.js';
@@ -64,7 +68,7 @@ export interface VectorColumnRules {
   /** The schema-qualified, quoted name of a table. */
   qualified(schema: string, table: string): string;
   /** One statement that lists the columns of `tables` with their comments. */
-  readColumns(schema: string, tables: readonly string[]): ColumnsQuery;
+  readColumns(schema: string, tables: readonly string[], catalog?: string): ColumnsQuery;
   /** Whether a failed metadata read means the schema is not there, so no table is. */
   schemaIsMissing?(error: unknown): boolean;
   /** The most bytes of an identifier, where the warehouse has a limit. */
@@ -100,6 +104,16 @@ export interface VectorColumnRules {
    * refusal before any change is made.
    */
   refusesColumnChanges?: string;
+  /**
+   * A reason, found in the warehouse, why this column can't be dropped or renamed: `undefined`
+   * when it can. Asked before any change, for a table that needs one.
+   */
+  blocksColumnChange?(
+    sql: VectorColumnSql,
+    schema: string,
+    table: string,
+    column: string
+  ): Promise<string | undefined>;
   /** Drop and add a column in the one statement of `change`. */
   replacesInOneStatement: boolean;
   /** The option of a destination's configuration that names the schema or dataset of its tables. */
@@ -441,8 +455,22 @@ const clickHouseRules: VectorColumnRules = {
   holdsVector: (column) => `length(${column}) > 0`,
   labelStatement: (schema, table, column, value) =>
     `ALTER TABLE ${clickHouseQualified(schema, table)} ` +
-    `COMMENT COLUMN ${quoteClickHouseIdentifier(column)} ${value}`,
+    // alter_sync = 2 waits for every replica, so the label read back is the label written.
+    `COMMENT COLUMN ${quoteClickHouseIdentifier(column)} ${value} SETTINGS alter_sync = 2`,
   columnChanges: standardColumnChanges(quoteClickHouseIdentifier),
+  blocksColumnChange: async (sql, schema, table, column) => {
+    // A drop fails on a column with a vector index, and a rename drops the index and its length
+    // check without saying so, so neither is made.
+    const rows = await sql.query(
+      'SELECT 1 AS found FROM system.data_skipping_indices WHERE database = {p0:String} ' +
+        "AND table = {p1:String} AND type = 'vector_similarity' " +
+        "AND (expr = {p2:String} OR expr = concat('`', {p2:String}, '`')) LIMIT 1",
+      [schema, table, column]
+    );
+    return rows.length === 0
+      ? undefined
+      : 'it has a vector index, which a drop would fail on and a rename would remove with its length check';
+  },
   replacesInOneStatement: false,
   schemaOption: 'database',
   labelsRideOnLoadJobs: false,
@@ -453,7 +481,10 @@ const clickHouseRules: VectorColumnRules = {
 // ---------------------------------------------------------------------------------------------
 // Databricks
 
-const backticked = (identifier: string) => `\`${identifier.replace(/`/g, '``')}\``;
+const backticked = (identifier: string) => {
+  assertBacktickIdentifier(identifier, 'Databricks identifier');
+  return `\`${identifier.replace(/`/g, '``')}\``;
+};
 
 const databricksQualified = (schema: string, table: string) =>
   `${backticked(schema.toLowerCase())}.${backticked(table.toLowerCase())}`;
@@ -476,12 +507,21 @@ const databricksRules: VectorColumnRules = {
   quote: backticked,
   literal: (value) => quoteDatabricksStringLiteral(value),
   qualified: databricksQualified,
-  readColumns: (schema, tables) => ({
-    sql:
-      'SELECT table_name, column_name, comment, data_type FROM information_schema.columns ' +
-      `WHERE table_schema = ? AND lower(table_name) IN (${tables.map(() => '?').join(', ')})`,
-    params: [schema.toLowerCase(), ...tables.map((table) => table.toLowerCase())],
-  }),
+  readColumns: (schema, tables, catalog) => {
+    if (catalog === undefined) {
+      throw new Error('Databricks needs its catalog to read column comments');
+    }
+    return {
+      sql:
+        'SELECT table_name, column_name, comment, data_type FROM system.information_schema.columns ' +
+        `WHERE table_catalog = ? AND table_schema = ? AND lower(table_name) IN (${tables.map(() => '?').join(', ')})`,
+      params: [
+        catalog.toLowerCase(),
+        schema.toLowerCase(),
+        ...tables.map((table) => table.toLowerCase()),
+      ],
+    };
+  },
   readsTableMetadata: false,
   reportsLengthInColumns: false,
   holdsVector: (column) => `size(${column}) > 0`,

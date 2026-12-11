@@ -214,7 +214,7 @@ export class ClickHouseDestination implements DatabaseDestination {
   private readonly username: string;
   private readonly password: string;
   private readonly ssl: boolean;
-  private readonly vectorIndex: boolean;
+  protected readonly vectorIndex: boolean;
   private readonly requestTimeoutMs: number;
   protected readonly logger?: LoaderLogger;
   private readonly connectionFactory: () => Promise<ClickHouseClientLike>;
@@ -299,6 +299,9 @@ export class ClickHouseDestination implements DatabaseDestination {
       query: async (sql, params = []) => {
         const client = this.getClient();
         if (!/^\s*SELECT\b/i.test(sql)) {
+          if (params.length > 0) {
+            throw new Error('ClickHouse binds values only in a SELECT of vector column labels');
+          }
           await withRetry(() => client.exec({ query: sql }));
           return [];
         }
@@ -638,7 +641,7 @@ export class ClickHouseDestination implements DatabaseDestination {
       let rowsAffected = 0;
       let batch: Array<Record<string, unknown>> = [];
       for await (const record of readJsonlRecords(filePath)) {
-        batch.push(buildClickHouseRow(record, columns, loadedAt));
+        batch.push(buildClickHouseRow(record, columns, loadedAt, this.vectorIndex));
         if (batch.length < batchSize) {
           continue;
         }
@@ -685,10 +688,10 @@ export class ClickHouseDestination implements DatabaseDestination {
       );
 
       let batch: Array<Record<string, unknown>> = [
-        buildClickHouseRow(firstRecord.value, columns, loadedAt),
+        buildClickHouseRow(firstRecord.value, columns, loadedAt, this.vectorIndex),
       ];
       for await (const record of recordIterator) {
-        batch.push(buildClickHouseRow(record, columns, loadedAt));
+        batch.push(buildClickHouseRow(record, columns, loadedAt, this.vectorIndex));
         if (batch.length < batchSize) {
           continue;
         }
@@ -833,33 +836,38 @@ export async function insertBatchNoRetry(
 export function buildClickHouseRow(
   record: Record<string, unknown>,
   columns: SchemaColumn[],
-  loadedAt: string
+  loadedAt: string,
+  vectorIndex = false
 ): Record<string, unknown> {
   const row: Record<string, unknown> = {};
   for (const column of columns) {
-    row[column.name] = convertClickHouseValue(record[column.name], column.type);
+    row[column.name] = convertClickHouseValue(record[column.name], column.type, vectorIndex);
   }
   row[SYSTEM_COLUMNS.TIME_EXTRACTED] = record[SYSTEM_COLUMNS.TIME_EXTRACTED] ?? null;
   row[SYSTEM_COLUMNS.LOADED_AT] = loadedAt;
   return row;
 }
 
-function convertClickHouseValue(value: unknown, type: ColumnType): unknown {
+function convertClickHouseValue(value: unknown, type: ColumnType, vectorIndex: boolean): unknown {
   if (type === 'vector') {
-    // No vector is an empty array: the column can't hold NULL, and search skips an empty one.
-    if (value === null || value === undefined) return [];
+    // No vector is an empty array: the column can't hold NULL, and search skips an empty one. A
+    // column with a vector index has a length check and an index that need every array to be
+    // as long as the column, so a missing vector fails here, before any row is sent.
+    if ((value === null || value === undefined) && !vectorIndex) return [];
     if (!Array.isArray(value)) {
       throw new CommandError(
         JSON.stringify({
           code: 'INVALID_VECTOR_VALUE',
-          message: 'ClickHouse vector columns require a numeric array',
+          message: vectorIndex
+            ? 'ClickHouse vector columns with a vector index require a non-null numeric array'
+            : 'ClickHouse vector columns require a numeric array',
           destination: 'clickhouse',
         }),
         EXIT_VALIDATION
       );
     }
     const numbers = value.map((v) => Number(v));
-    if (!numbers.every((n) => Number.isFinite(n))) {
+    if (!numbers.every((n) => Number.isFinite(Math.fround(n)))) {
       throw new CommandError(
         JSON.stringify({
           code: 'INVALID_VECTOR_VALUE',

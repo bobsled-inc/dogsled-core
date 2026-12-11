@@ -90,20 +90,34 @@ Dogsled label.
 
 ### ClickHouse and Databricks
 
+> [!WARNING]
+> Databricks support has not been tested on a live workspace yet. Its statements are checked
+> against the documentation and by unit tests only. ClickHouse is tested against a live
+> server.
+
 On ClickHouse a vector column is `Array(Float32)` and on Databricks it is `ARRAY<FLOAT>`. Neither
 type carries a length, so Dogsled can't tell the length of an unlabelled column, and the plan
-reports it as unknown, as it does on BigQuery. Neither warehouse can store a null vector in
-these columns, so a row without a vector holds an empty array, and a check for "a row holds a
-vector" looks for a non-empty array.
+reports it as unknown, as it does on BigQuery. A row without a vector holds an empty array,
+which Dogsled writes, and a check for "a row holds a vector" looks for a non-empty array. A
+vector that holds anything but numbers that fit a 32-bit float is refused.
 
-ClickHouse makes every column change with one plain `ALTER TABLE`, so moves and rebuilds work
-as on the other warehouses. A label write checks nothing and reads the label back afterwards.
+**ClickHouse.** A label is the column's comment, and it is written with `alter_sync = 2`, so on
+a replicated table every replica has it before Dogsled reads it back. The destination's
+`database` name must be made of letters, digits, and underscores. Moves and rebuilds drop and add
+a column with plain `ALTER TABLE`. A table made with `vectorIndex: true` has a vector index and
+a length check on the column: a missing vector is an error there instead of an empty array, and
+ClickHouse can't drop such a column, and a rename would remove the index and the check without
+a word. A run that needs a drop or a rename on such a column stops before it changes anything
+and says so.
 
-Databricks drops or renames a column of a Delta table only when the table has column mapping,
-and Dogsled never turns that on, because it can't be undone. A run that needs to drop or
-rename a column on Databricks stops before it changes anything and says so. Labelling, adopting
-a column, and loading into it work. Databricks names are lower case, and a name matches
-whatever its case.
+**Databricks.** A label is the column's comment, read from `system.information_schema.columns`
+of the destination's catalog. A Delta table can drop or rename a column only with column
+mapping, and Dogsled doesn't turn it on, so a run that needs to drop or rename a column on
+Databricks stops before it changes anything and says so. That happens in the plan step, before
+the embed stage embeds anything; a load checks again before it changes a table, so streams
+loaded earlier in the run stay loaded. Labelling, adopting a column, and loading into it work.
+Databricks names are lower case, and a name matches whatever its case. Text values are written
+with backslash escapes only.
 
 ## How a run treats each column
 
@@ -123,8 +137,8 @@ A run with instructions goes through the following steps:
    of a column that takes vectors and has none: a new column, an adopted column, or a
    column whose label a full refresh removed. If another run labelled the column with
    another model before this check, the load stops before it writes a row into that table,
-   and you can run the pipeline again. On Snowflake and BigQuery, Dogsled reads a label it
-   wrote back once more, at the run's first state save after the write or at the end of its
+   and you can run the pipeline again. On Snowflake, BigQuery, ClickHouse, and Databricks,
+   Dogsled reads a label it wrote back once more, at the run's first state save after the write or at the end of its
    input when no state comes first, and on BigQuery also once before the run first deletes
    or loads rows of the table, because its load job writes the label again (a conflict found
    there changes no row). On both, another run's label can appear after rows were loaded.
@@ -159,8 +173,8 @@ in the column: Dogsled can't check it.
 
 On PostgreSQL, a label write doesn't overwrite a comment that Dogsled didn't write, unless
 someone else commits one in the short gap between Dogsled's check and its write: the lock
-that the label write takes holds off other Dogsled runs only. On Snowflake and BigQuery,
-Dogsled checks for such a comment just before it writes the label, which leaves a similar
+that the label write takes holds off other Dogsled runs only. On Snowflake, BigQuery,
+ClickHouse, and Databricks, Dogsled checks for such a comment just before it writes the label, which leaves a similar
 window; see
 [What a label can't guarantee](#what-a-label-cant-guarantee). A full refresh that
 replaces the table can remove other comments, and Dogsled doesn't restore them. A column
@@ -202,12 +216,12 @@ when the stream's SCHEMA arrives, before the first row:
 1. Just before the drop, the load reads the column's comment again and decides as the plan
    did. If another run labelled or commented the column since the plan, the load stops
    before it changes anything. On PostgreSQL the drop also checks this again, under a lock on
-   the table, in the same transaction. Snowflake and BigQuery check again just before the
-   drop too, but without a lock.
+   the table, in the same transaction. Snowflake, BigQuery, and ClickHouse check again just
+   before the drop too, but without a lock. Databricks never drops a column; see below.
 1. The load replaces the column: it drops it and adds it again with the type and the
    instructed length of the SCHEMA, as the destination maps that type. On PostgreSQL this is
-   one statement, so the table is never without the column. On Snowflake and BigQuery it is a
-   drop and then an add. The old vectors are gone, and so is everything that hung on the old
+   one statement, so the table is never without the column. On Snowflake, BigQuery, and
+   ClickHouse it is a drop and then an add. The old vectors are gone, and so is everything that hung on the old
    column: its comment, its indexes, and any grants, tags or policies on it. Create those
    again if you need them. If the warehouse refuses to drop the column, for example because a
    PostgreSQL view uses it, the run stops and that column is unchanged. Other columns of the same
@@ -218,11 +232,11 @@ when the stream's SCHEMA arrives, before the first row:
 1. The load writes the label. On BigQuery the load job's schema carries the same label.
 1. The rows load, and the embed stage embeds every one of them with the instructed model.
 
-On Snowflake and BigQuery the drop and the add are two statements. A run that stops between
+On Snowflake, BigQuery, and ClickHouse the drop and the add are two statements. A run that stops between
 them, or whose add fails, leaves the table without the column. With schema behavior `evolve`,
 the next run adds it. With `strict` or `freeze` it can't, so the run says so: the column was
 dropped and couldn't be added again, with the warehouse's reason. Add the column yourself with the type of the SCHEMA
-(`VECTOR(FLOAT, n)` on Snowflake, `ARRAY<FLOAT64>` on BigQuery), or run once with `evolve`, and
+(`VECTOR(FLOAT, n)` on Snowflake, `ARRAY<FLOAT64>` on BigQuery, `Array(Float32)` on ClickHouse), or run once with `evolve`, and
 then run the full refresh again.
 
 Until the first rows load, the table's old rows are still there, without vectors in this
@@ -391,7 +405,7 @@ the table is such a run, one at a time:
 - Concurrent runs into one table. On PostgreSQL, label writes of one table take a lock, and
   a label is written only over an empty comment or the same label, so the second of two
   runs with different models stops before it loads a row. Dogsled doesn't write labels
-  conditionally on Snowflake and BigQuery: it reads a label back after writing it, once more
+  conditionally on Snowflake, BigQuery, ClickHouse, and Databricks: it reads a label back after writing it, once more
   at the run's first state save after that or at the end of its input, and on BigQuery also
   before the run first deletes or loads rows of the table, and fails the run when another
   model's label has appeared by then. Rows that the run loaded before that check stay in the

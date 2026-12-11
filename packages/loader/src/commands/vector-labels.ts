@@ -37,6 +37,7 @@ import {
   type DatabaseDestConfig,
 } from './run-database-destination.js';
 import { handleRunError } from './run-errors.js';
+import { refuseColumnChanges } from '../runtime/vector-columns/column-changes.js';
 import { addLoadOptions } from './run-options.js';
 import { resolveRunConfig, resolveRunOptions } from './run-reconciliation.js';
 import {
@@ -164,6 +165,7 @@ export async function runVectorLabels(
       destinationStrategies(config),
       ownedTables(config)
     );
+    await refuseColumnChanges(store, schema, plan);
     (dependencies.stdout ?? process.stdout).write(`${JSON.stringify(plan)}\n`);
     return plan;
   } finally {

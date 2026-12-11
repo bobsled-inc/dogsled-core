@@ -66,9 +66,32 @@ export interface DatabricksDestinationOptions {
 /** Values per DELETE statement for REPLACE. */
 const DELETE_BATCH_SIZE = 500;
 
-/** Rows per INSERT. A vector is long, so a table with one takes fewer rows to stay in a statement. */
+/** The most SQL text one INSERT of vectors should hold, in bytes. */
+const INSERT_BYTE_BUDGET = 4 * 1024 * 1024;
+/** What one vector value takes in the statement, at most, in bytes: `CAST(-1.2345679e-7 AS FLOAT), `. */
+const VECTOR_VALUE_BYTES = 32;
+
+/** Rows per INSERT: 500, or fewer when the vectors of a row would take the statement past its budget. */
 function insertBatchSize(columns: SchemaColumn[]): number {
-  return columns.some((column) => column.type === 'vector') ? 20 : 500;
+  const vectorBytes = columns.reduce(
+    (sum, column) => (column.type === 'vector' ? sum + column.dimension * VECTOR_VALUE_BYTES : sum),
+    0
+  );
+  if (vectorBytes === 0) return 500;
+  return Math.max(1, Math.min(500, Math.floor(INSERT_BYTE_BUDGET / (vectorBytes + 1024))));
+}
+
+/**
+ * A column's type as the loader compares it. `data_type` holds only the simple name (`ARRAY` for
+ * `ARRAY<FLOAT>`), so an array is read from `full_data_type`, in upper case and without spaces.
+ */
+function existingColumnType(row: Record<string, unknown>): string {
+  const simple = String(row['data_type']);
+  const full = row['full_data_type'];
+  if (simple.toUpperCase() === 'ARRAY' && typeof full === 'string') {
+    return full.replace(/\s+/g, '').toUpperCase();
+  }
+  return simple;
 }
 
 /** What a vector column is stored as: any length, and an empty array holds no vector. */
@@ -123,6 +146,22 @@ export function quoteDatabricksStringLiteral(value: string): string {
     .replace(/\f/g, '\\f')}'`;
 }
 
+function invalidVector(message: string): CommandError {
+  return new CommandError(
+    JSON.stringify({ code: 'INVALID_VECTOR_VALUE', message, destination: 'databricks' }),
+    EXIT_VALIDATION
+  );
+}
+
+const DECIMAL_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/** A number, or a string that is a decimal number, as a number; anything else is undefined. */
+function vectorNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string' && DECIMAL_NUMBER.test(value.trim())) return Number(value.trim());
+  return undefined;
+}
+
 export function formatDatabricksLiteral(value: unknown, type: ColumnType | 'timestamp'): string {
   if ((value === null || value === undefined) && type !== 'vector') {
     return 'NULL';
@@ -142,16 +181,13 @@ export function formatDatabricksLiteral(value: unknown, type: ColumnType | 'time
       return quoteDatabricksStringLiteral(String(value));
     case 'vector': {
       // No vector is an empty array: search skips it, and a label probe reads it as none.
-      const numbers = Array.isArray(value) ? value.map((v) => Number(v)) : [];
-      if (!numbers.every((n) => Number.isFinite(n))) {
-        throw new CommandError(
-          JSON.stringify({
-            code: 'INVALID_VECTOR_VALUE',
-            message: 'Databricks vector columns require finite numeric values',
-            destination: 'databricks',
-          }),
-          EXIT_VALIDATION
-        );
+      if (value === null || value === undefined) return 'array()';
+      if (!Array.isArray(value)) {
+        throw invalidVector('Databricks vector columns require a numeric array');
+      }
+      const numbers = value.map(vectorNumber);
+      if (!numbers.every((n) => n !== undefined && Number.isFinite(Math.fround(n)))) {
+        throw invalidVector('Databricks vector columns require finite numeric values');
       }
       return `array(${numbers.map((n) => `CAST(${n} AS FLOAT)`).join(', ')})`;
     }
@@ -303,6 +339,7 @@ export class DatabricksDestination implements DatabaseDestination {
   vectorColumnSql(): VectorColumnSql {
     return {
       dialect: 'databricks',
+      catalog: this.catalog,
       query: (sql, params) => this.query(sql, params ? [...params] : undefined),
     };
   }
@@ -407,9 +444,11 @@ export class DatabricksDestination implements DatabaseDestination {
     tableName: string
   ): Promise<Map<string, string>> {
     const rows = await this.query(
-      `SELECT column_name, data_type FROM system.information_schema.columns WHERE table_catalog = ${quoteDatabricksStringLiteral(this.catalog.toLowerCase())} AND table_schema = ${quoteDatabricksStringLiteral(schemaName.toLowerCase())} AND table_name = ${quoteDatabricksStringLiteral(tableName.toLowerCase())}`
+      `SELECT column_name, data_type, full_data_type FROM system.information_schema.columns WHERE table_catalog = ${quoteDatabricksStringLiteral(this.catalog.toLowerCase())} AND table_schema = ${quoteDatabricksStringLiteral(schemaName.toLowerCase())} AND table_name = ${quoteDatabricksStringLiteral(tableName.toLowerCase())}`
     );
-    return new Map(rows.map((row) => [String(row['column_name']), String(row['data_type'])]));
+    return new Map(
+      rows.map((row) => [String(row['column_name']), existingColumnType(row)] as [string, string])
+    );
   }
 
   async ensureTable(
