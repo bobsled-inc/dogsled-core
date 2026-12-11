@@ -57,7 +57,7 @@ function clickhouseConfig(prefix: string): DatabaseDestConfig | undefined {
   return {
     dest: 'clickhouse',
     host: url.hostname,
-    port: Number(url.port || 8123),
+    port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)),
     database: env['DOGSLED_LOADER_CLICKHOUSE_DATABASE'] ?? 'default',
     username: decodeURIComponent(url.username || 'default'),
     password: url.password ? decodeURIComponent(url.password) : undefined,

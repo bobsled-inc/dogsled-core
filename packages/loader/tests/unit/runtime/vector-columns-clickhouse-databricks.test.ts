@@ -138,11 +138,11 @@ describe('vector column labels on Databricks', () => {
   });
 
   it('writes text with backslash escapes only, so a quote cannot pair with another', () => {
-    expect(quoteDatabricksStringLiteral("It's a\\b\n\u00e9\0")).toBe("'It\\'s a\\\\b\\n\u00e9'");
+    expect(quoteDatabricksStringLiteral("It's a\\b\n\u00e9\0")).toBe("'It\\'s a\\\\b\\n\u00e9\0'");
   });
 
-  it('drops a NUL, so it cannot join the digits after it into an octal escape', () => {
-    expect(quoteDatabricksStringLiteral('a\u000007b')).toBe("'a07b'");
+  it('writes a NUL and a form feed as they are, with no escape that could join digits', () => {
+    expect(quoteDatabricksStringLiteral('a\u000007b\f')).toBe("'a\u000007b\f'");
   });
 
   it('refuses a backtick or control character in an identifier', () => {
@@ -214,6 +214,47 @@ describe('column changes the warehouse cannot make', () => {
     ['a name with a space', '`other`', 'my embedding', true],
   ])('reads a vector index expression: %s', (_case, expression, column, covers) => {
     expect(vectorIndexCovers(expression, column)).toBe(covers);
+  });
+
+  it.each([
+    [
+      'an index on the working column only stops a cleanup',
+      'drop_next',
+      ['`body_embedding__next`'],
+      true,
+    ],
+    [
+      'an index on the column alone lets a working-column cleanup go',
+      'drop_next',
+      ['`body_embedding`'],
+      false,
+    ],
+    [
+      'an index on the working column stops a finished rename',
+      'finish_rename',
+      ['`body_embedding__next`'],
+      true,
+    ],
+  ])('checks the column each action changes: %s', async (_case, cleanup, indexes, refused) => {
+    const store = new VectorLabelStore(
+      fakeSql('clickhouse', () => indexes.map((expr) => ({ expr }))).sql
+    );
+    const check = refuseColumnChanges(store, 'analytics', plan(entry({ cleanup })));
+    if (refused) await expect(check).rejects.toThrow(/vector index/);
+    else await expect(check).resolves.toBeUndefined();
+  });
+
+  it('stops a rename of the working column when only the column has an index', async () => {
+    const store = new VectorLabelStore(
+      fakeSql('clickhouse', () => [{ expr: '`body_embedding`' }]).sql
+    );
+    await expect(
+      refuseColumnChanges(
+        store,
+        'analytics',
+        plan(entry({ move: { actions: ['rename_next'], destinationStrategy: null } }))
+      )
+    ).rejects.toThrow(/vector index/);
   });
 
   it('stops a change to a ClickHouse column that has a vector index, and only then', async () => {

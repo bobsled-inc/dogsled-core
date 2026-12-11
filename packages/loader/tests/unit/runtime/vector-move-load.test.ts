@@ -930,6 +930,48 @@ describe('a column change the warehouse cannot make, at load', () => {
     expect(w.ddl).toEqual([]);
   });
 
+  it('refuses every column of the table before it changes the first', async () => {
+    const w = warehouse(
+      { [COL]: { comment: 'kennel notes' }, other_embedding: { comment: 'more notes' } },
+      'clickhouse'
+    );
+    const columns = new Map(
+      [...w.state].map(([name, column]): [string, ExistingColumn] => [
+        columnKey('clickhouse', name),
+        { table: 'docs', name, comment: column.comment },
+      ])
+    );
+    const plan = decideVectorColumns(
+      {
+        formatVersion: 1,
+        columns: [
+          { stream: 'docs', column: COL, sourceColumn: 'body' },
+          { stream: 'docs', column: 'other_embedding', sourceColumn: 'title' },
+        ],
+        instructions: [
+          instruction({ move: undefined }),
+          instruction({ column: 'other_embedding', move: undefined }),
+        ],
+        requestedModel: null,
+      },
+      (stream) => stream,
+      new Map([['docs', columns]]),
+      'clickhouse',
+      new Set(),
+      () => null
+    );
+    const guard = new VectorColumnGuard(plan, w.store);
+    guard.checkSchema('docs', [vector(COL, A), vector('other_embedding', A)], refreshed);
+    (
+      w.store as unknown as {
+        columnChangeRefusal: (...args: string[]) => Promise<string | undefined>;
+      }
+    ).columnChangeRefusal = async (_schema, _table, column) =>
+      column === 'other_embedding' ? 'it has a vector index' : undefined;
+    await expect(guard.applyMoves('analytics', 'docs')).rejects.toMatchObject({ exitCode: 1 });
+    expect(w.ddl).toEqual([]);
+  });
+
   it('goes on on ClickHouse when the column has no vector index', async () => {
     const { w, guard } = rebuild('clickhouse');
     (w.store as unknown as { columnChangeRefusal: () => Promise<undefined> }).columnChangeRefusal =

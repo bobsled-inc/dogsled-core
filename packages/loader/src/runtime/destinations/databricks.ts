@@ -67,19 +67,35 @@ export interface DatabricksDestinationOptions {
 /** Values per DELETE statement for REPLACE. */
 const DELETE_BATCH_SIZE = 500;
 
-/** The most SQL text one INSERT of vectors should hold, in bytes. */
+/** Rows per INSERT, at most. */
+const INSERT_MAX_ROWS = 500;
+/** The most SQL text one INSERT should hold, in bytes. */
 const INSERT_BYTE_BUDGET = 4 * 1024 * 1024;
-/** What one vector value takes in the statement, in bytes, with room to spare: `CAST(-0.12345678901234568 AS FLOAT), ` is 38. */
-const VECTOR_VALUE_BYTES = 48;
 
-/** Rows per INSERT: 500, or fewer when the vectors of a row would take the statement past its budget. */
-function insertBatchSize(columns: SchemaColumn[]): number {
-  const vectorBytes = columns.reduce(
-    (sum, column) => (column.type === 'vector' ? sum + column.dimension * VECTOR_VALUE_BYTES : sum),
-    0
-  );
-  if (vectorBytes === 0) return 500;
-  return Math.max(1, Math.min(500, Math.floor(INSERT_BYTE_BUDGET / (vectorBytes + 1024))));
+/**
+ * Group value tuples into INSERT batches of at most 500 rows and about 4 MiB of SQL, measured on
+ * the tuples as written. A row that is bigger than the budget on its own goes in a batch of its
+ * own, because it can't be split.
+ */
+function batchTuples(tuples: string[]): string[][] {
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let bytes = 0;
+  for (const tuple of tuples) {
+    const size = Buffer.byteLength(tuple) + 2;
+    if (
+      batch.length > 0 &&
+      (batch.length >= INSERT_MAX_ROWS || bytes + size > INSERT_BYTE_BUDGET)
+    ) {
+      batches.push(batch);
+      batch = [];
+      bytes = 0;
+    }
+    batch.push(tuple);
+    bytes += size;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
 }
 
 /**
@@ -133,20 +149,18 @@ export function quoteDatabricksIdentifier(identifier: string): string {
 
 /**
  * A Databricks string literal. Databricks documents backslash escapes only, and a doubled quote
- * (`''`) can read as two literals side by side, so a quote is written `\'`. A NUL is dropped:
- * Databricks documents no `\uXXXX` escape, and `\0` followed by digits may read as an octal
- * escape. Not verified on a live workspace.
+ * (`''`) can read as two literals side by side, so a quote is written `\'`. Only the documented escapes are used (`\\`, `\'`, `\n`, `\r`, `\t`, `\b`). Any other
+ * backslash escape reads as the bare character, so a form feed or a NUL goes in as it is, which
+ * the lexer accepts inside quotes. Not verified on a live workspace.
  */
 export function quoteDatabricksStringLiteral(value: string): string {
   return `'${value
     .replace(/\\/g, '\\\\')
-    .replace(/\0/g, '')
     .replace(/'/g, "\\'")
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')
     .replace(/\t/g, '\\t')
-    .replace(/\x08/g, '\\b')
-    .replace(/\f/g, '\\f')}'`;
+    .replace(/\x08/g, '\\b')}'`;
 }
 
 function invalidVector(message: string): CommandError {
@@ -746,17 +760,6 @@ export class DatabricksDestination implements DatabaseDestination {
       return { rowsAffected: 0 };
     }
 
-    if (strategy === 'full_refresh') {
-      const qualifiedKey = `${safeSchema}.${safeTable}`;
-      if (!this.truncatedTables.has(qualifiedKey)) {
-        await withRetry(async () => {
-          await this.assertOwnershipBeforeMutation(safeSchema, safeTable);
-          return this.query(`DELETE FROM ${qualifiedTable}`);
-        });
-        this.truncatedTables.add(qualifiedKey);
-      }
-    }
-
     if (strategy === 'append' || strategy === 'full_refresh') {
       // Direct INSERT with VALUES for append/full_refresh
       const paramCols = [
@@ -768,6 +771,8 @@ export class DatabricksDestination implements DatabaseDestination {
         quoteDatabricksIdentifier(SYSTEM_COLUMNS.LOADED_AT),
       ].join(', ');
 
+      // Every row is written, and so checked, before the first statement runs: a bad value must
+      // not leave a full refresh with an emptied table.
       const valueTuples = records.map((record) => {
         const vals = columns.map((c) => formatDatabricksLiteral(record[c.name], c.type));
         vals.push(formatDatabricksLiteral(record[SYSTEM_COLUMNS.TIME_EXTRACTED], 'timestamp'));
@@ -775,11 +780,19 @@ export class DatabricksDestination implements DatabaseDestination {
         return `(${vals.join(', ')})`;
       });
 
-      // Batch in groups of 500 to avoid overly large statements
-      const batchSize = insertBatchSize(columns);
+      if (strategy === 'full_refresh') {
+        const qualifiedKey = `${safeSchema}.${safeTable}`;
+        if (!this.truncatedTables.has(qualifiedKey)) {
+          await withRetry(async () => {
+            await this.assertOwnershipBeforeMutation(safeSchema, safeTable);
+            return this.query(`DELETE FROM ${qualifiedTable}`);
+          });
+          this.truncatedTables.add(qualifiedKey);
+        }
+      }
+
       let rowsAffected = 0;
-      for (let i = 0; i < valueTuples.length; i += batchSize) {
-        const batch = valueTuples.slice(i, i + batchSize);
+      for (const batch of batchTuples(valueTuples)) {
         const sql = `INSERT INTO ${qualifiedTable} (${insertColList}) VALUES ${batch.join(', ')}`;
         await withRetry(async () => {
           await this.assertOwnershipBeforeMutation(safeSchema, safeTable);
@@ -794,6 +807,13 @@ export class DatabricksDestination implements DatabaseDestination {
     if (keyColumns.length === 0) {
       throw new Error('merge strategy requires at least one key column');
     }
+
+    // Written, and so checked, before the staging table exists.
+    const stagingTuples = records.map((record) => {
+      const vals = columns.map((c) => formatDatabricksLiteral(record[c.name], c.type));
+      vals.push(formatDatabricksLiteral(record[SYSTEM_COLUMNS.TIME_EXTRACTED], 'timestamp'));
+      return `(${vals.join(', ')})`;
+    });
 
     const stagingName = `_dogsled_stg_${safeTable}_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
     const qualifiedStaging = `${quoteDatabricksIdentifier(safeSchema)}.${quoteDatabricksIdentifier(stagingName)}`;
@@ -813,15 +833,8 @@ export class DatabricksDestination implements DatabaseDestination {
         quoteDatabricksIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED),
       ].join(', ');
 
-      const batchSize = insertBatchSize(columns);
-      for (let i = 0; i < records.length; i += batchSize) {
-        const batch = records.slice(i, i + batchSize);
-        const valueTuples = batch.map((record) => {
-          const vals = columns.map((c) => formatDatabricksLiteral(record[c.name], c.type));
-          vals.push(formatDatabricksLiteral(record[SYSTEM_COLUMNS.TIME_EXTRACTED], 'timestamp'));
-          return `(${vals.join(', ')})`;
-        });
-        const sql = `INSERT INTO ${qualifiedStaging} (${stagingCols}) VALUES ${valueTuples.join(', ')}`;
+      for (const batch of batchTuples(stagingTuples)) {
+        const sql = `INSERT INTO ${qualifiedStaging} (${stagingCols}) VALUES ${batch.join(', ')}`;
         await withRetry(() => this.query(sql));
       }
 

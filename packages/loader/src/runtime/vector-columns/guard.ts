@@ -32,7 +32,13 @@ import {
   type VectorLabelStore,
 } from './labels.js';
 import { VECTOR_COLUMN_RULES } from './dialects.js';
-import { decideCleanup, decideMove, decideRebuild, needsEmptinessCheck } from './moves.js';
+import {
+  columnsChangedBy,
+  decideCleanup,
+  decideMove,
+  decideRebuild,
+  needsEmptinessCheck,
+} from './moves.js';
 import type { EnsureTableOptions } from '../destinations/database.js';
 
 /** A guard refusal. The loader reports it without connection advice. */
@@ -478,6 +484,12 @@ export class VectorColumnGuard {
   async applyMoves(schema: string, table: string): Promise<void> {
     if (this.moved.has(table)) return;
     this.moved.add(table);
+    // Every refusal comes before the first change, so a refused column leaves the others as
+    // they are.
+    const planned: Array<{
+      entry: VectorColumnPlanEntry;
+      actions: VectorMoveAction[] | Array<'finish_rename'>;
+    }> = [];
     for (const entry of this.entries(table)) {
       if (entry.role === 'next') continue;
       const actions: VectorMoveAction[] | Array<'finish_rename'> = entry.move
@@ -491,20 +503,22 @@ export class VectorColumnGuard {
             : entry.cleanup === 'finish_rename'
               ? ['finish_rename']
               : [];
-      if (actions.length > 0) {
+      if (actions.length > 0) planned.push({ entry, actions });
+    }
+    for (const { entry, actions } of planned) {
+      for (const changed of columnsChangedBy(entry.column, actions)) {
         const refusal =
           this.rules.refusesColumnChanges ??
           (this.rules.blocksColumnChange
-            ? await this.store.columnChangeRefusal(schema, table, entry.column)
+            ? await this.store.columnChangeRefusal(schema, table, changed)
             : undefined);
-        if (refusal !== undefined) {
-          throw new VectorColumnGuardError(
-            `Vector column "${entry.column}" of table "${table}" needs a column change, but ` +
-              `${refusal}. Nothing was changed in this table; streams loaded earlier in this ` +
-              'run are loaded. Load into a new table, or change the column by hand.',
-            1
-          );
-        }
+        if (refusal === undefined) continue;
+        throw new VectorColumnGuardError(
+          `Vector column "${entry.column}" of table "${table}" needs a change to column ` +
+            `"${changed}", but ${refusal}. Nothing was changed in this table; streams loaded ` +
+            'earlier in this run are loaded. Load into a new table, or change the column by hand.',
+          1
+        );
       }
       if (actions.some((action) => action === 'drop_column') && this.replaced?.(schema, table)) {
         throw new VectorColumnGuardError(
@@ -516,6 +530,8 @@ export class VectorColumnGuard {
           1
         );
       }
+    }
+    for (const { entry, actions } of planned) {
       for (let index = 0; index < actions.length; index += 1) {
         const columns = await this.store.readTable(schema, table);
         const remaining = actions.slice(index);

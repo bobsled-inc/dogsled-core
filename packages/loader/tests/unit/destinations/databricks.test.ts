@@ -632,8 +632,7 @@ describe('Databricks untrusted record values', () => {
       .replaceAll('\n', '\\n')
       .replaceAll('\r', '\\r')
       .replaceAll('\t', '\\t')
-      .replaceAll('\b', '\\b')
-      .replaceAll('\f', '\\f');
+      .replaceAll('\b', '\\b');
     expect(insert).toContain("'" + escaped + "'");
     await dest.close();
   });
@@ -716,15 +715,15 @@ describe('Databricks untrusted record values', () => {
       expect(sent.filter((sql) => /^ALTER TABLE.*embedding/.test(sql))).toEqual([]);
     });
 
-    it('sends fewer rows per INSERT as the vectors get longer, at least one', async () => {
-      const inserts = async (dimension: number, rows: number) => {
+    it('sizes each INSERT from the rows as written, and sends a row over the budget alone', async () => {
+      const inserts = async (length: number, rows: number) => {
         const { session, operations } = createMockSession();
         const { dest } = await createDestination(createMockConnection(session));
         mockFileContent(
           Array.from({ length: rows }, (_, id) => ({
             id,
             title: 'x',
-            embedding: Array.from({ length: Math.min(dimension, 3) }, () => 0.5),
+            embedding: Array.from({ length }, () => 0.123456789),
           }))
         );
         await dest.initialize();
@@ -732,16 +731,45 @@ describe('Databricks untrusted record values', () => {
           'analytics',
           'issues',
           '/tmp/records.jsonl',
-          [...issueColumns, { name: 'embedding', type: 'vector', dimension }],
+          [...issueColumns, { name: 'embedding', type: 'vector', dimension: length }],
           'append',
           []
         );
         await dest.close();
-        return operations.filter(({ sql }) => sql.startsWith('INSERT INTO')).length;
+        return operations
+          .filter(({ sql }) => sql.startsWith('INSERT INTO'))
+          .map(({ sql }) => ({ bytes: sql.length, rows: sql.split('(CURRENT_TIMESTAMP').length }));
       };
-      expect(await inserts(3, 600)).toBe(2);
-      expect(await inserts(1536, 100)).toBe(2);
-      expect(await inserts(16_384, 20)).toBe(4);
+      // Short vectors: the 500-row ceiling.
+      expect((await inserts(3, 600)).length).toBe(2);
+      // Long vectors: each statement stays under about 4 MiB, and no row is lost.
+      const long = await inserts(3000, 400);
+      expect(long.length).toBeGreaterThan(1);
+      expect(long.every(({ bytes }) => bytes < 4.5 * 1024 * 1024)).toBe(true);
+      // One row over the budget goes alone.
+      expect((await inserts(250_000, 2)).length).toBe(2);
+    });
+
+    it('checks every row before a full refresh empties the table', async () => {
+      const { session, operations } = createMockSession({ tableExists: true });
+      const { dest } = await createDestination(createMockConnection(session));
+      mockFileContent([
+        { id: 1, title: 'ok', embedding: [1, 2, 3] },
+        { id: 2, title: 'bad', embedding: ['x'] },
+      ]);
+      await dest.initialize();
+      await expect(
+        dest.loadAndFinalize(
+          'analytics',
+          'issues',
+          '/tmp/records.jsonl',
+          vectorColumns,
+          'full_refresh',
+          []
+        )
+      ).rejects.toThrow(/INVALID_VECTOR_VALUE/);
+      expect(operations.some(({ sql }) => /^(DELETE|INSERT)/.test(sql))).toBe(false);
+      await dest.close();
     });
 
     it('runs label statements on its own connection, binding values in order', async () => {

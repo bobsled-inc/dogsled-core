@@ -125,8 +125,10 @@ the same plan serves an append, which loads the column as it is; the load checks
 embedding, and streams loaded earlier in the run stay loaded. Set the destination's load
 strategy explicitly to get the early check. Labelling, adopting a column, and loading into it work.
 Databricks names are lower case, and a name matches whatever its case. Text values are written
-with backslash escapes only, and a NUL character in a text value is dropped, because Databricks
-documents no escape that is safe for it.
+with the escapes that Databricks documents (`\\`, `\'`, `\n`, `\r`, `\t`, `\b`). A NUL or a form
+feed goes in as it is, because Databricks documents no escape for them that is safe. An insert
+holds up to 500 rows and about 4 MiB of SQL, measured on the rows as written, so longer vectors
+mean fewer rows per statement.
 
 ## How a run treats each column
 

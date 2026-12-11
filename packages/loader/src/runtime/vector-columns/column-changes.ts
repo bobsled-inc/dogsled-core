@@ -2,20 +2,20 @@ import type { VectorColumnPlan, VectorColumnPlanEntry } from '@bobsled-inc/proto
 
 import { VectorColumnGuardError } from './guard.js';
 import type { VectorLabelStore } from './labels.js';
+import { columnsChangedBy } from './moves.js';
 
 /** The actions a plan holds for a table's column that drop, rename or add one. */
-function needsColumnChange(entry: VectorColumnPlanEntry): boolean {
-  if (entry.role === 'next') return false;
+function plannedActions(entry: VectorColumnPlanEntry): string[] {
+  if (entry.role === 'next') return [];
   const withFullRefresh =
     entry.destinationStrategy === 'full_refresh' ||
     entry.move?.destinationStrategy === 'full_refresh';
-  return (
-    (entry.move?.actions.length ?? 0) > 0 ||
-    entry.cleanup !== undefined ||
-    (withFullRefresh &&
-      (entry.fullRefresh?.rebuilt !== undefined ||
-        (entry.fullRefresh?.move?.actions.length ?? 0) > 0))
-  );
+  return [
+    ...(entry.move?.actions ?? []),
+    ...(entry.cleanup !== undefined ? [entry.cleanup] : []),
+    ...(withFullRefresh && entry.fullRefresh?.rebuilt !== undefined ? ['drop_column'] : []),
+    ...(withFullRefresh ? (entry.fullRefresh?.move?.actions ?? []) : []),
+  ];
 }
 
 /**
@@ -29,13 +29,15 @@ export async function refuseColumnChanges(
   plan: VectorColumnPlan
 ): Promise<void> {
   for (const entry of plan.columns) {
-    if (!needsColumnChange(entry)) continue;
-    const refusal = await store.columnChangeRefusal(schema, entry.table, entry.column);
-    if (refusal === undefined) continue;
-    throw new VectorColumnGuardError(
-      `Vector column "${entry.column}" of table "${entry.table}" needs a column change, but ` +
-        `${refusal}. Nothing was changed. Load into a new table, or change the column by hand.`,
-      1
-    );
+    for (const changed of columnsChangedBy(entry.column, plannedActions(entry))) {
+      const refusal = await store.columnChangeRefusal(schema, entry.table, changed);
+      if (refusal === undefined) continue;
+      throw new VectorColumnGuardError(
+        `Vector column "${entry.column}" of table "${entry.table}" needs a change to column ` +
+          `"${changed}", but ${refusal}. Nothing was changed. Load into a new table, or change ` +
+          'the column by hand.',
+        1
+      );
+    }
   }
 }
