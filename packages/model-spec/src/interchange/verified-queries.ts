@@ -11,7 +11,8 @@ import {
   diagnostic,
   extensions,
   file,
-  OSSIE_VENDOR,
+  OSSIE_EXTENSION_VENDOR,
+  OWN_EXTENSION,
   type ConversionResult,
 } from './common.js';
 import { outputPath } from './import-helpers.js';
@@ -27,7 +28,7 @@ const queryExtension = z
 
 export class VerifiedQueryFailure extends Error {
   readonly objectReference: { documentPath: string };
-  readonly remedy = 'Correct the DOGSLED verified-query definitions and retry.';
+  readonly remedy = 'Correct the verified-query definitions in the Dogsled extension and retry.';
   constructor(
     readonly code: string,
     readonly diagnosticPath: string,
@@ -52,6 +53,7 @@ function datasetReferences(sql: string, parameters: ReadonlySet<string>): string
 
 export function exportVerifiedQueries(
   request: ExportOssieDocumentRequest,
+  extensionKey: string,
   selected: Set<string>,
   result: ConversionResult
 ): { custom_extensions?: Array<{ vendor_name: string; data: string }> } {
@@ -98,24 +100,14 @@ export function exportVerifiedQueries(
       return false;
     });
   if (!queries.length) return {};
-  if ((request.ossieVersion ?? '0.1.1') === '0.1.1') {
-    result.diagnostics.push(
-      diagnostic(
-        'verified_queries_not_supported_by_profile',
-        'project#verified_queries',
-        'OSI 0.1.1 cannot store DOGSLED verified queries; they were omitted.',
-        'warning',
-        { documentPath: 'project' },
-        'Use OSI 0.2.0.dev0 to preserve verified queries.'
-      )
-    );
-    return {};
-  }
+  assertBounded(queries);
   return {
     custom_extensions: [
       {
-        vendor_name: request.vendor ?? OSSIE_VENDOR,
-        data: JSON.stringify({ extension_version: '2', verified_queries: queries }),
+        vendor_name: OSSIE_EXTENSION_VENDOR,
+        data: JSON.stringify({
+          [extensionKey]: { extension_version: '2', verified_queries: queries },
+        }),
       },
     ],
   };
@@ -130,13 +122,13 @@ export function importVerifiedQueries(
   result: ConversionResult
 ): void {
   const path = `${documentPath}#verified_queries`;
-  const owned = extensions(model).filter((entry) => entry.vendor_name === OSSIE_VENDOR);
+  const owned = extensions(model).filter((entry) => entry.vendor_name === OWN_EXTENSION);
   if (!owned.length) return;
   if (owned.length !== 1) {
     throw new VerifiedQueryFailure(
       'invalid_dogsled_extension',
       path,
-      'Use only one semantic-model DOGSLED extension.'
+      'Use only one Dogsled extension on the semantic model.'
     );
   }
   let payload: z.infer<typeof queryExtension>;
@@ -148,7 +140,7 @@ export function importVerifiedQueries(
     throw new VerifiedQueryFailure(
       'invalid_dogsled_extension',
       path,
-      'Expected DOGSLED extension_version "2" and valid verified_queries.'
+      'Expected extension_version "2" and valid verified_queries in the Dogsled extension.'
     );
   }
   for (const query of payload.verified_queries) {

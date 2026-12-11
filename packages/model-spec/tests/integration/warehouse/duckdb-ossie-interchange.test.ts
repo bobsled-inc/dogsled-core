@@ -60,8 +60,6 @@ describe.skipIf(!warehouseEnabled('duckdb'))(
         'model:inline_orders',
         '--name',
         'orders',
-        '--ossie-version',
-        '0.2.0.dev0',
         '--project',
         harness.projectDir,
         '--out',
@@ -69,7 +67,7 @@ describe.skipIf(!warehouseEnabled('duckdb'))(
       ]);
       expect(exported.diagnostics).toEqual([]);
       expect(exported.ok).toBe(true);
-      expect(exported.files[0].document.datasets).toHaveLength(5);
+      expect(exported.files[0].document.semantic_model[0].datasets).toHaveLength(5);
       const imported = await convert([
         'import',
         exportFile,

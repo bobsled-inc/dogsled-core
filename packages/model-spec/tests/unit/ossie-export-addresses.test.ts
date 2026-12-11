@@ -181,8 +181,6 @@ it('exports exact CLI selectors through the versioned converter', async () => {
       root,
       '--name',
       'sales',
-      '--ossie-version',
-      '0.2.0.dev0',
     ],
     { from: 'user' }
   );
@@ -190,11 +188,13 @@ it('exports exact CLI selectors through the versioned converter', async () => {
   const report = JSON.parse(stdout.mock.calls.map(([value]) => String(value)).join(''));
   expect(report).toMatchObject({ ok: true, ready: true });
   expect(report.files[0].document).toMatchObject({
-    version: '0.2.0.dev0',
-    name: 'sales',
+    version: '0.1.1',
+    semantic_model: [{ name: 'sales' }],
   });
   expect(
-    report.files[0].document.datasets.map((dataset: { name: string }) => dataset.name)
+    report.files[0].document.semantic_model[0].datasets.map(
+      (dataset: { name: string }) => dataset.name
+    )
   ).toEqual(['orders', 'raw']);
 });
 
@@ -206,23 +206,13 @@ it('includes agentic models in catalog-only CLI exports', async () => {
   registerOssieCommand(command);
 
   await command.parseAsync(
-    [
-      'ossie',
-      'export',
-      'model:researched_orders',
-      '--project',
-      root,
-      '--name',
-      'sales',
-      '--ossie-version',
-      '0.2.0.dev0',
-    ],
+    ['ossie', 'export', 'model:researched_orders', '--project', root, '--name', 'sales'],
     { from: 'user' }
   );
 
   const report = JSON.parse(stdout.mock.calls.map(([value]) => String(value)).join(''));
   expect(report).toMatchObject({ ok: true, ready: true });
-  expect(report.files[0].document.datasets).toEqual(
+  expect(report.files[0].document.semantic_model[0].datasets).toEqual(
     expect.arrayContaining([expect.objectContaining({ name: 'researched_orders' })])
   );
   expect(report.diagnostics).toEqual(
@@ -249,7 +239,25 @@ it('writes the default 0.1.1 CLI profile to one requested file', async () => {
 });
 
 it('keeps a strict CLI export as a preview when conversion reports warnings', async () => {
-  const { root } = await setup([integration('warehouse', 'analytics'), source(), model()]);
+  // A BIGQUERY dialect expression generates a native_metadata_not_supported_by_profile warning.
+  const srcWithBigQuery = {
+    ...source(),
+    schema: {
+      columns: [
+        {
+          name: 'id',
+          type: 'BIGINT',
+          semantic_expression: {
+            dialects: [
+              { dialect: 'ANSI_SQL', expression: 'id' },
+              { dialect: 'BIGQUERY', expression: '`id`' },
+            ],
+          },
+        },
+      ],
+    },
+  };
+  const { root } = await setup([integration('warehouse', 'analytics'), srcWithBigQuery, model()]);
   const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const command = new Command();
   registerOssieCommand(command);

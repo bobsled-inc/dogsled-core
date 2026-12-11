@@ -9,17 +9,11 @@ This page is for people who exchange semantic models with other tools, and for
 developers who call the conversion from code. The Ossie project maintains the
 [core specification](https://github.com/apache/ossie/tree/main/core-spec).
 
-## Supported versions
+## Supported version
 
-Import accepts YAML for two pinned profiles of the specification:
-
-- Ossie `0.1.1`, revision `faf581054dcf7964d5fe0ceae7d6f415c8ce32a5`.
-- Ossie `0.2.0.dev0`, revision `9cb2ad99f335beacdedc85c861e8f47f354bf449`.
-
-The `0.2.0.dev0` profile is a development draft, and the specification can change before
-its release. Pinning a revision makes conversion reproducible, but it doesn't make other
-snapshots compatible. Import reads DOGSLED extension version `1` and the complete version
-`2` contract. Export writes version `2` only.
+Import and export use Ossie `0.1.1`, revision `faf581054dcf7964d5fe0ceae7d6f415c8ce32a5`.
+Pinning a revision makes conversion reproducible. Dogsled reads extension version `1` and
+the complete version `2` contract. Export writes version `2` only.
 
 ## Import
 
@@ -40,8 +34,9 @@ To import several documents as one atomic batch, list them all:
 dogsled model ossie import customers.yml orders.yml products.yml --json
 ```
 
-Datasets without a DOGSLED kind import as sources. Valid DOGSLED metadata can declare a
-source or a derived model. You don't need a kind map or a companion file.
+Datasets without a Dogsled kind extension import as sources. Valid Dogsled metadata in a
+`COMMON` extension can declare a source or a derived model. You don't need a kind map or
+a companion file.
 
 ### Write the files
 
@@ -75,11 +70,12 @@ physical schema. Otherwise, import returns the draft with exact diagnostics. The
 `expression` of an Ossie field describes a semantic output, and Dogsled never copies it
 into the native build `expr`.
 
-A complete DOGSLED version `2` document can supply the native settings. A partial
-extension produces an incomplete draft. The following conditions are fatal errors that
+A complete Dogsled version `2` extension in `COMMON` can supply the native settings. A
+partial extension produces an incomplete draft. The following conditions are fatal errors that
 produce no files:
 
 - Malformed YAML.
+- An unsupported version (including draft `0.2.0.dev0`).
 - An unsupported extension version.
 - Duplicate native identities.
 - An unsupported output transform.
@@ -107,7 +103,7 @@ following value:
 --bind sales.yml#raw_orders=warehouse
 ```
 
-To map the connection handles in imported DOGSLED data to local handles, pass
+To map the connection handles in imported Dogsled extension data to local handles, pass
 `--map-connection`:
 
 ```bash
@@ -129,7 +125,7 @@ Standard metrics and relationships become native Dogsled files when their datase
 references are clear. A plain relationship becomes `many_to_one`, and it defaults to an
 `inner` join with a diagnostic. Foreign extensions on datasets, fields, metrics, and
 relationships stay on their native owner as inert `interchange.ossie` data. Verified
-queries in the DOGSLED extension become native files. For more information, see
+queries in the Dogsled `COMMON` extension become native files. For more information, see
 [Verified queries](#verified-queries). Other semantic-model-level data and `unique_keys`
 aren't preserved, and they produce diagnostics.
 
@@ -149,23 +145,10 @@ dogsled model ossie export \
   --project ./sales-project
 ```
 
-The default output is Ossie `0.1.1`. It contains standard Ossie data and no DOGSLED
-extensions. To let another Dogsled project recreate the native build settings, use the
-draft round-trip profile:
-
-```bash
-dogsled model ossie export \
-  model:orders \
-  source:warehouse.raw_orders \
-  --name sales \
-  --project ./sales-project \
-  --ossie-version 0.2.0.dev0 \
-  --out ./sales.ossie.yml
-```
-
-Without `--out`, the command returns a preview in the report. With `--out`, it writes
-one new YAML file, and the parent directory must exist. Export never replaces an
-existing file or symbolic link.
+Export always writes Ossie `0.1.1`. It contains standard Ossie data and Dogsled build
+settings in `COMMON` extensions. Without `--out`, the command returns a preview in the
+report. With `--out`, it writes one new YAML file, and the parent directory must exist.
+Export never replaces an existing file or symbolic link.
 
 ### Select what to export
 
@@ -177,8 +160,8 @@ selectors.
 Export doesn't include dependencies automatically. Select every model and source that
 you intend to exchange:
 
-- In `0.2.0.dev0`, an unselected dependency of a model stays in the DOGSLED build data,
-  and the report has the diagnostic `export_dependency_not_selected`.
+- An unselected dependency of a model stays in the Dogsled build data in its `COMMON`
+  extension, and the report has the diagnostic `export_dependency_not_selected`.
 - A metric or relationship is included only when all the datasets that it references are
   selected. A partially selected metric or relationship is omitted, with the diagnostic
   `export_object_partially_selected`.
@@ -203,49 +186,59 @@ Use `--strict` to block a write when a warning identifies lost or incomplete mea
 report still contains the generated preview, with `ok: true` and `ready: false`. Without
 strict mode, a valid document stays ready, and the same warnings explain its limits.
 
-### Vendor name of the Dogsled extensions
+### Extension key
 
-In `0.2.0.dev0`, export writes the Dogsled metadata into custom extensions with
-`vendor_name: DOGSLED`. To write another name, pass `--vendor`:
+Ossie `0.1.1` lets only a fixed set of vendor names appear in `custom_extensions`. Dogsled uses `vendor_name: COMMON` and places its metadata in one JSON object with a single key:
+
+```yaml
+custom_extensions:
+  - vendor_name: COMMON
+    data: '{"BOBSLED":{"extension_version":"2","kind":"derived","grain":["id"],...}}'
+```
+
+The key inside the JSON object is the **extension key**. The default is `BOBSLED`. To use a different key, pass `--extension-key`:
 
 ```bash
 dogsled model ossie export --all \
   --name sales \
   --project ./sales-project \
-  --ossie-version 0.2.0.dev0 \
-  --vendor ACME_DATA \
+  --extension-key ACME_DATA \
   --out ./sales.ossie.yml
 ```
 
-The name replaces `DOGSLED` on every extension that export writes: on datasets, fields,
-metrics, relationships, and the verified queries of the semantic model. The JSON data in
-each extension stays the same.
+#### Key rules
 
-> [!IMPORTANT]
-> A document that you export with another vendor name can't be imported back with its
-> Dogsled metadata. Import reads only `DOGSLED` extensions as Dogsled metadata, because
-> it can't know the format of another vendor's extension. Import keeps the renamed
-> extensions as opaque metadata, so every dataset imports as a source, and the build
-> settings, exact types, verified queries, and exact metric and relationship data aren't
-> restored. To exchange models between Dogsled projects, keep the default name.
+An extension key must start with an uppercase letter, use only uppercase letters, digits,
+and underscores, and have at most 64 characters. A key that breaks this rule fails the
+export with exit code 2 and the code `invalid_extension_key`.
 
-A vendor name must meet the following rules. A name that breaks one fails the export
-with exit code 2, before any file is written:
+#### Import reads one key
 
-- The name starts with an uppercase letter, uses only uppercase letters, digits, and
-  underscores, and has at most 64 characters. Export doesn't convert a lowercase name.
-  A name that breaks this rule fails with `invalid_vendor_name`.
-- The name isn't `TRACK`, `COMMON`, `SNOWFLAKE`, `SALESFORCE`, `DBT`, `DATABRICKS`, or
-  `GOODDATA`, in any letter case. These names already have a meaning in Ossie documents.
-  A reserved name fails with `reserved_vendor_name`.
-- No exported dataset, field, metric, or relationship already has a preserved extension
-  with the same vendor name. Two extensions with one vendor name on one object are
-  ambiguous to readers, so the export fails with `vendor_name_collision` and names the
-  object. Choose another name, or remove the preserved extension.
+Import looks for Dogsled metadata under the key you pass with `--extension-key` or the
+default `BOBSLED`. Any other key is treated as opaque foreign data. When a `COMMON`
+extension has both the caller's key and `BOBSLED`, the caller's key wins and a warning
+names the other.
 
-Ossie `0.1.1` output has no Dogsled extensions, so the name doesn't change it. Export
-still checks the name against the first two rules. Native project files always use
-`DOGSLED`, whatever name an export writes.
+A file exchanged between callers that use different extension keys imports without
+Dogsled build settings: every dataset becomes a plain source, and the build, grain,
+exact types, and verified queries are not restored. To round-trip between two Dogsled
+projects, keep the default key, or agree on a shared key with `--extension-key`.
+
+The following table summarises round-trip fidelity:
+
+| Scenario                                             | Result                                                            |
+| ---------------------------------------------------- | ----------------------------------------------------------------- |
+| Same caller, same key (or both on `BOBSLED`)         | Full round trip: build settings, types, verified queries          |
+| Caller exports with `BOBSLED`, importer uses own key | Full round trip: `BOBSLED` matches the default read               |
+| Different keys, or key changed between export/import | Plain source: no build settings, exact types, or verified queries |
+
+Foreign `COMMON` entries whose key is not the caller's key or `BOBSLED`, and foreign extensions on datasets, fields, metrics, and relationships, are kept as opaque `interchange.ossie` data on the native owner and written back on export. The semantic model itself does not carry foreign data, so another key's verified queries at the semantic-model level are not kept.
+
+#### Dialects and foreign extensions
+
+An expression dialect outside the Ossie `0.1.1` list (`ANSI_SQL`, `SNOWFLAKE`, `MDX`, `TABLEAU`, `DATABRICKS`, `MAQL`) is kept in the field or metric `COMMON` extension as `semantic_expression` and restored on import. The diagnostic `native_metadata_not_supported_by_profile` is raised once per export.
+
+A `custom_extensions` entry with a vendor name outside the `0.1.1` list is omitted from the export with a `native_metadata_not_supported_by_profile` warning.
 
 ### Models that export as catalog entries
 
@@ -267,8 +260,8 @@ can't describe its fields. If you select such a model by name, the export fails 
 
 Ossie always treats the `from` side of a relationship as the many side. Export keeps
 `many_to_one`, reverses `one_to_many`, and projects `one_to_one` and `many_to_many` as
-many-to-one. The last two produce `relationship_cardinality_projected`. DOGSLED version
-`2` data keeps the exact native cardinality in the draft profile.
+many-to-one. The last two produce `relationship_cardinality_projected`. Dogsled extension
+version `2` data keeps the exact native cardinality in the import draft.
 
 ## Example mapping
 
@@ -291,77 +284,74 @@ columns:
     description: Stable order identifier
 ```
 
-The `0.2.0.dev0` export puts the address of the finished table in `source`, and it moves
-the build details to DOGSLED extensions. The extension data is a JSON string, and the
-string exists only in the exchanged Ossie file. The following sample shows the `orders`
-dataset. The export also contains a dataset for the `raw_orders` source:
+Export puts the address of the finished table in `source` and moves the build details
+into a `COMMON` extension. The extension data is a JSON string with one key; the default
+key is `BOBSLED`. The following sample shows the `orders` dataset. The export also
+contains a dataset for the `raw_orders` source:
 
 ```yaml
-version: 0.2.0.dev0
-name: sales
-datasets:
-  - name: orders
-    source: analytics.orders
-    description: Orders
-    fields:
-      - name: id
-        expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: id
-        description: Stable order identifier
-        datatype: Integer
+version: 0.1.1
+semantic_model:
+  - name: sales
+    datasets:
+      - name: orders
+        source: analytics.orders
+        description: Orders
+        fields:
+          - name: id
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: id
+            description: Stable order identifier
+            custom_extensions:
+              - vendor_name: COMMON
+                data: '{"BOBSLED":{"sql_type":"BIGINT","build_expression":"id"}}'
         custom_extensions:
-          - vendor_name: DOGSLED
-            data: '{"sql_type":"BIGINT","build_expression":"id"}'
-    custom_extensions:
-      - vendor_name: DOGSLED
-        data: '{"extension_version":"2","kind":"derived","grain":["id"],"build":{"trust_tier":"bronze","source":{"ref":"warehouse.raw_orders"},"joins":[],"materialization":{"type":"table"},"expect":[]}}'
+          - vendor_name: COMMON
+            data: '{"BOBSLED":{"extension_version":"2","kind":"derived","grain":["id"],"build":{"trust_tier":"bronze","source":{"ref":"warehouse.raw_orders"},"joins":[],"materialization":{"type":"table"},"expect":[]}}}'
 ```
 
 The following table shows where each piece of native information goes:
 
-| Native information                                                                   | Export location                                                |
-| ------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
-| Model or source name and description                                                 | Standard dataset `name` and `description`                      |
-| Resolved output address                                                              | Standard dataset `source`                                      |
-| Column name and description                                                          | Standard field `name` and `description`                        |
-| Exact native type, when declared                                                     | DOGSLED field `sql_type`, plus the standard logical `datatype` |
-| Build formula                                                                        | DOGSLED field `build_expression`                               |
-| Derived primary key flags                                                            | Standard dataset `primary_key`                                 |
-| Native grain                                                                         | DOGSLED dataset `grain`                                        |
-| Source connection, resource settings, and field metadata                             | DOGSLED source and field settings                              |
-| Parent, joins, filters, aggregation, sorting, unions, variables, and materialization | DOGSLED dataset `build`, using native schema keys              |
-| Wildcard outputs, pivot, unpivot, hierarchy, and recursion                           | Rejected by name, left out under `--all`                       |
-| `flatten_json`, derived columns, and agentic models                                  | Finished dataset only, with a warning                          |
-
-The default `0.1.1` profile omits the JSON extensions and the logical datatypes, because
-that released schema can't carry them. Diagnostics report the lost connection, physical
-types, derived build data, exact metric ownership, and relationship behavior. The
-`0.2.0.dev0` profile writes logical types as standard Ossie data and keeps the exact
-physical types in DOGSLED `sql_type`.
+| Native information                                                                   | Export location                                                                                                     |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| Model or source name and description                                                 | Standard dataset `name` and `description`                                                                           |
+| Resolved output address                                                              | Standard dataset `source`                                                                                           |
+| Column name and description                                                          | Standard field `name` and `description`                                                                             |
+| Exact native type, when declared                                                     | `COMMON` field extension `sql_type` (the standard `datatype` field is not written; Ossie `0.1.1` has no such field) |
+| Build formula                                                                        | `COMMON` field extension `build_expression`                                                                         |
+| Derived primary key flags                                                            | Standard dataset `primary_key`                                                                                      |
+| Native grain                                                                         | `COMMON` dataset extension `grain`                                                                                  |
+| Source connection, resource settings, and field metadata                             | `COMMON` source and field extension settings                                                                        |
+| Parent, joins, filters, aggregation, sorting, unions, variables, and materialization | `COMMON` dataset extension `build`, using native schema keys                                                        |
+| Wildcard outputs, pivot, unpivot, hierarchy, and recursion                           | Rejected by name, left out under `--all`                                                                            |
+| `flatten_json`, derived columns, and agentic models                                  | Finished dataset only, with a warning                                                                               |
 
 ## Verified queries
 
-Ossie `0.2.0.dev0` exports verified queries in one `custom_extensions` entry at the
-semantic model level, with `vendor_name: DOGSLED`. Its JSON data has the following shape:
+Export includes verified queries in one `custom_extensions` entry at the semantic model
+level, with `vendor_name: COMMON`. Its JSON data has the following shape:
 
 ```json
 {
-  "extension_version": "2",
-  "verified_queries": [
-    {
-      "spec_version": "0.2",
-      "type": "vq",
-      "name": "all_orders",
-      "nlq": "Show all orders",
-      "sql": "SELECT * FROM {warehouse.orders}"
-    }
-  ]
+  "BOBSLED": {
+    "extension_version": "2",
+    "verified_queries": [
+      {
+        "spec_version": "0.2",
+        "type": "vq",
+        "name": "all_orders",
+        "nlq": "Show all orders",
+        "sql": "SELECT * FROM {warehouse.orders}"
+      }
+    ]
+  }
 }
 ```
 
-Each entry uses the native verified query schema, so the question, SQL, description,
+The key inside the JSON object is the extension key (default `BOBSLED`). Each query
+entry uses the native verified query schema, so the question, SQL, description,
 parameters, connection, and tags all carry over. The CLI exports the `type: vq` files of
 the project. SDK callers pass them in `project.verifiedQueries`.
 
@@ -374,18 +364,16 @@ Export includes a query only when every dataset that it refers to is selected:
   import leaves it unchanged.
 - Tokens inside SQL strings and comments aren't references.
 
-Import checks the DOGSLED extension and writes one native file for each query under
-`verified_queries/`. It doesn't run the queries. Source bindings and connection aliases
-apply to real tokens, and strings and comments stay unchanged. A query that refers to a
-dataset outside the document, or whose tokens are rebound to more than one connection,
-makes the draft incomplete, so that you can review it. An invalid definition or a
-duplicate name fails the whole import with no partial files. Imported queries are
-runnable native files, so review their SQL and questions before you run them or give the
-project to a coding agent.
+Import checks the `COMMON` extension under the extension key and writes one native file
+for each query under `verified_queries/`. It doesn't run the queries. Source bindings
+and connection aliases apply to real tokens, and strings and comments stay unchanged. A
+query that refers to a dataset outside the document, or whose tokens are rebound to more
+than one connection, makes the draft incomplete, so that you can review it. An invalid
+definition or a duplicate name fails the whole import with no partial files. Imported
+queries are runnable native files, so review their SQL and questions before you run them
+or give the project to a coding agent.
 
-The default `0.1.1` profile can't carry DOGSLED extensions, so export leaves verified
-queries out and warns. With `--strict`, that warning blocks the export. Dogsled never
-turns query extensions from other vendors into native queries.
+Dogsled never turns query extensions from other vendors or keys into native queries.
 
 ## Opaque metadata and edits
 
@@ -395,9 +383,9 @@ them. Import doesn't create a shared companion file.
 
 The native model owns the mapped values. When you change a description, the export
 changes. When you delete it, the old imported description doesn't come back. Export
-regenerates the DOGSLED build settings from the current native file. Dogsled keeps the
-`data` strings of foreign extensions as strings, and it doesn't interpret or rewrite
-them.
+regenerates the Dogsled build settings in the `COMMON` extension from the current native
+file. Dogsled keeps the `data` strings of foreign extensions as strings, and it doesn't
+interpret or rewrite them.
 
 Each field that has foreign extensions has an origin ID and an explicit current field
 name. A manual rename or deletion that leaves unmatched data blocks export. A human must
@@ -409,8 +397,8 @@ extension data. Never guess ownership from the field order or a similar name.
 A round trip isn't lossless. Dogsled doesn't guarantee YAML comments, whitespace,
 ordering, or arbitrary semantic meaning. It keeps the supported owner extensions, but it
 can't prove that foreign expressions stay meaningful after structural edits. It doesn't
-keep foreign extensions at the semantic model level. It restores the supported DOGSLED
-verified query extension as native files.
+keep foreign extensions at the semantic model level. It restores the Dogsled verified
+query extension from `COMMON` as native files.
 
 ## SDK and agent workflow
 
@@ -460,19 +448,16 @@ const exported = exportOssieDocument({
       { kind: 'model', name: 'orders' },
     ],
   },
-  ossieVersion: '0.2.0.dev0',
   strict: false,
-  // Optional. The default is DOGSLED. Import reads only DOGSLED as Dogsled metadata.
-  vendor: 'ACME_DATA',
+  // Optional. Defaults to 'BOBSLED'. Import reads the matching key from COMMON extensions.
+  extensionKey: 'BOBSLED',
 });
 ```
 
-A host that stores a vendor name can check it with `validateOssieVendorName(name)` from
-the same module before it exports. The function returns nothing for an allowed name, and
-a `code`, `message`, and `remedy` for a name that export refuses. The reserved names are
-in `OSSIE_RESERVED_VENDOR_NAMES`, and the length limit is `OSSIE_VENDOR_NAME_MAX_LENGTH`.
-For the rules, see
-[Vendor name of the Dogsled extensions](#vendor-name-of-the-dogsled-extensions).
+A host that stores an extension key can validate it with `validateOssieExtensionKey(key)`
+from the same module before it exports. The function returns nothing for an allowed key
+and a `code`, `message`, and `remedy` for a key that export refuses. The length limit is
+`OSSIE_EXTENSION_KEY_MAX_LENGTH`. For the rules, see [Extension key](#extension-key).
 
 The functions are pure: they don't open files, read environment variables, or connect to
 a warehouse. Hosts supply the import context and the resolved export addresses. Generated

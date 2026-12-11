@@ -1863,10 +1863,11 @@ experimental publication callback.
 
 Dogsled imports and exports semantic models in the Apache Ossie (incubating) format.
 `dogsled model ossie import` and `dogsled model ossie export` convert between Ossie
-documents and native source, model, metric, and relationship YAML, and verified queries
-with Ossie `0.2.0.dev0`. For the CLI and SDK, incomplete imports, `DOGSLED` extensions,
-metadata preservation, export limits, and migration from older raw Ossie project files,
-see [Import and export Ossie semantic models](docs/ossie-interchange.md).
+`0.1.1` documents and native source, model, metric, and relationship YAML. Build
+settings and verified queries are carried in `COMMON` extensions under the default key
+`BOBSLED`. For the CLI and SDK, incomplete imports, `COMMON` extensions, metadata
+preservation, export limits, and migration from older raw Ossie project files, see
+[Import and export Ossie semantic models](docs/ossie-interchange.md).
 
 ## License
 

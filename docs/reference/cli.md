@@ -10,7 +10,7 @@ This page is generated. After you change a command, build the packages and run
 
 The following commands are available:
 
-- [`dogsled ontology`](#dogsled-ontology): Author, validate, and exchange customer ontologies
+- [`dogsled ontology`](#dogsled-ontology): Author and validate customer ontologies
 - [`dogsled init`](#dogsled-init): Initialize a new Dogsled project
 - [`dogsled doctor`](#dogsled-doctor): Check Dogsled project health
 - [`dogsled extract`](#dogsled-extract): Extractor commands
@@ -58,8 +58,7 @@ Options:
   -h, --help                       display help for command
 
 Commands:
-  ontology                         Author, validate, and exchange customer
-                                   ontologies
+  ontology                         Author and validate customer ontologies
   init [options] [project-name]    Initialize a new Dogsled project
   doctor [options]                 Check Dogsled project health
   extract [options]                Extractor commands
@@ -103,7 +102,7 @@ Commands:
 ```text
 Usage: dogsled ontology [options] [command]
 
-Author, validate, and exchange customer ontologies
+Author and validate customer ontologies
 
 Options:
   -h, --help                       display help for command
@@ -115,8 +114,6 @@ Commands:
   create [options] <path> <input>  Preview creation from a native YAML file
   edit [options] <path> <patch>    Preview a patch from a YAML or JSON file
   delete [options] <path>          Preview deletion and affected references
-  import [options] <inputs...>     Preview native files from Ossie documents
-  export [options]                 Preview Ossie ontology documents
   serve [options]                  Serve config-only ontology MCP tools over
                                    local stdio
   help [command]                   display help for command
@@ -210,41 +207,6 @@ Options:
   --yaml                 YAML output
   --apply                Delete the file
   -h, --help             display help for command
-```
-
-#### `dogsled ontology import`
-
-```text
-Usage: dogsled ontology import [options] <inputs...>
-
-Preview native files from Ossie documents
-
-Options:
-  --project-root <path>  Project root
-  --json                 JSON output
-  --yaml                 YAML output
-  --connection <name>    Explicit connection for imported sources
-  -h, --help             display help for command
-```
-
-#### `dogsled ontology export`
-
-```text
-Usage: dogsled ontology export [options]
-
-Preview Ossie ontology documents
-
-Options:
-  --project-root <path>      Project root
-  --json                     JSON output
-  --yaml                     YAML output
-  --ossie-version <version>  Required ontology target: 0.2.0.dev0 (default:
-                             "0.1.1")
-  --strict                   Reject lossy conversion
-  --vendor <name>            vendor_name for Dogsled extensions (default:
-                             DOGSLED); import reads only DOGSLED
-  --out <directory>          Write into a new directory
-  -h, --help                 display help for command
 ```
 
 #### `dogsled ontology serve`
@@ -1867,7 +1829,7 @@ Options:
 ```text
 Usage: dogsled model ossie [options] [command]
 
-Import/export Ossie using native Dogsled files and DOGSLED extensions
+Import/export Ossie 0.1.1 using native Dogsled files and COMMON extensions
 
 Options:
   -h, --help                       display help for command
@@ -1894,6 +1856,8 @@ Options:
   --map-connection <old=new>  Map an imported connection handle (default: [])
   --project <directory>       Validate connection handles against a Dogsled
                               project
+  --extension-key <name>      Key that Dogsled metadata sits under inside COMMON
+                              extensions (default: BOBSLED)
   --out <directory>           New output directory; existing paths are never
                               overwritten
   --strict                    Block readiness and writes when the conversion
@@ -1912,19 +1876,17 @@ Usage: dogsled model ossie export [options] [selectors...]
 Convert selected native sources and models to one Ossie YAML document
 
 Options:
-  --project <directory>      Native Dogsled project directory (default: ".")
-  --name <name>              Ossie semantic model name
-  --all                      Export every supported source and model
-  --ossie-version <version>  Ossie version: 0.1.1 (default) or 0.2.0.dev0
-                             (default: "0.1.1")
-  --vendor <name>            vendor_name for Dogsled extensions (default:
-                             DOGSLED); import reads only DOGSLED
-  --out <file>               New YAML file; existing paths are never overwritten
-  --strict                   Block writes when the conversion loses meaning
-  --human                    Readable conversion report
-  --json                     JSON conversion report (default)
-  --yaml                     YAML conversion report
-  -h, --help                 display help for command
+  --project <directory>   Native Dogsled project directory (default: ".")
+  --name <name>           Ossie semantic model name
+  --all                   Export every supported source and model
+  --extension-key <name>  Key that Dogsled metadata sits under inside COMMON
+                          extensions (default: BOBSLED)
+  --out <file>            New YAML file; existing paths are never overwritten
+  --strict                Block writes when the conversion loses meaning
+  --human                 Readable conversion report
+  --json                  JSON conversion report (default)
+  --yaml                  YAML conversion report
+  -h, --help              display help for command
 ```
 
 ### `dogsled query`
