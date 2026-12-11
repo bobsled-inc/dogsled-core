@@ -19,7 +19,6 @@ export * from './executor.js';
 export {
   AgenticAssignmentError,
   AgenticHostError,
-  describeZodIssues,
   formatAgenticError,
   type AgenticAssignmentFailure,
 } from './errors.js';

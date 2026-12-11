@@ -15,7 +15,6 @@ import {
   AgenticColumnsSchema,
   withHostModelDeclarations,
   createAgenticRowSchema,
-  describeZodIssues,
   getModelOutputColumns,
   type AgenticHost,
   type ExecuteAgent,
@@ -26,6 +25,7 @@ import {
   selectIntegrationContexts,
 } from '@bobsled-inc/model-spec/project';
 import { CommandError } from '@bobsled-inc/protocol';
+import type { ZodIssue } from 'zod';
 import { knownModelCostUsd } from '@bobsled-inc/ai';
 import { normalizeAgenticInputValue } from './agentic-input.js';
 export { normalizeAgenticInputValue } from './agentic-input.js';
@@ -68,7 +68,48 @@ export const defaultAgenticPriceUsage: NonNullable<AgenticHost['priceUsage']> = 
 
 /** A declared vector column: VECTOR, pgvector's halfvec and sparsevec, any case, optionally schema-qualified or quoted. */
 function isVectorType(type: string): boolean {
-  return /^(?:"?\w+"?\.)?"?(?:vector|halfvec|sparsevec)"?(?![A-Za-z0-9_])/i.test(type.trim());
+  return /^(?:(?:"(?:[^"]|"")+"|\w+)\.)*"?(?:vector|halfvec|sparsevec)"?(?![A-Za-z0-9_])/i.test(
+    type.trim()
+  );
+}
+
+/**
+ * Describe row schema failures without any row data. Only issue codes, schema type names, the
+ * first path segment when it is a declared column, and the type name of a value are used;
+ * Zod's own messages, deeper path segments and unexpected key names are never included.
+ */
+function describeRowIssues(
+  error: { issues: readonly ZodIssue[] },
+  columnNames: ReadonlySet<string>,
+  row: Record<string, unknown>
+): string {
+  const typeName = (value: unknown) =>
+    value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+  const lines = error.issues.slice(0, 5).map((issue) => {
+    const head = issue.path[0];
+    const column = typeof head === 'string' && columnNames.has(head) ? head : undefined;
+    const subject = column ?? 'a value';
+    const nested = issue.path.length > 1 ? ' (nested value)' : '';
+    switch (issue.code) {
+      case 'invalid_type':
+        return `${subject}${nested} expected ${issue.expected}${
+          column && issue.path.length === 1 ? `, got ${typeName(row[column])}` : ''
+        }`;
+      case 'invalid_format':
+        return `${subject}${nested} is not a valid ${issue.format}`;
+      case 'too_big':
+      case 'too_small':
+        return `${subject}${nested} is ${issue.code === 'too_big' ? 'above' : 'below'} the allowed ${issue.origin} range`;
+      case 'unrecognized_keys':
+        return `${subject}${nested} has fields that are not declared`;
+      case 'custom':
+        return `${subject}${nested} is not bounded JSON data`;
+      default:
+        return `${subject}${nested} is not valid (${issue.code})`;
+    }
+  });
+  const more = error.issues.length > 5 ? `; and ${error.issues.length - 5} more` : '';
+  return `${lines.join('; ')}${more}`;
 }
 
 function formatBytes(bytes: number): string {
@@ -187,6 +228,7 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
           );
         }
         const schema = createAgenticRowSchema(columns);
+        const columnNames = new Set(columns.map((column) => column.name));
         let bytes = 2;
         let rowNumber = 0;
         const normalizedRows: unknown[] = [];
@@ -208,9 +250,9 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
           rowNumber += 1;
           const checked = schema.safeParse(normalized);
           if (!checked.success) {
-            // Issue text keeps field names and drops quoted values, so no row data is exposed.
+            // Built from issue codes and column names only, so no row data is exposed.
             throw new CommandError(
-              `Agentic input "${context.inputRef}" row ${rowNumber} of this read does not match its declared column types: ${describeZodIssues(checked.error)}`,
+              `Agentic input "${context.inputRef}" row ${rowNumber} of this read does not match its declared column types: ${describeRowIssues(checked.error, columnNames, normalized)}`,
               2
             );
           }
