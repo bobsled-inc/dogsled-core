@@ -68,7 +68,7 @@ export const defaultAgenticPriceUsage: NonNullable<AgenticHost['priceUsage']> = 
 
 /** A declared vector column: VECTOR, pgvector's halfvec and sparsevec, any case, optionally schema-qualified or quoted. */
 function isVectorType(type: string): boolean {
-  return /^(?:(?:"(?:[^"]|"")+"|\w+)\.)*"?(?:vector|halfvec|sparsevec)"?(?![A-Za-z0-9_])/i.test(
+  return /^(?:(?:"(?:[^"]|"")+"|\w+)\.)*(?:"(?:vector|halfvec|sparsevec)"|(?:vector|halfvec|sparsevec))(?![\w.])/i.test(
     type.trim()
   );
 }
@@ -88,7 +88,7 @@ function describeRowIssues(
   const lines = error.issues.slice(0, 5).map((issue) => {
     const head = issue.path[0];
     const column = typeof head === 'string' && columnNames.has(head) ? head : undefined;
-    const subject = column ?? 'a value';
+    const subject = column === undefined ? 'a value' : JSON.stringify(column);
     const nested = issue.path.length > 1 ? ' (nested value)' : '';
     switch (issue.code) {
       case 'invalid_type':

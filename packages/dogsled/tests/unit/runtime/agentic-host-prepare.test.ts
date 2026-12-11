@@ -366,6 +366,11 @@ describe('vector columns are left out of agent input', () => {
     ['halfvec(3)', true],
     ['sparsevec(3)', true],
     ['VECTOR(FLOAT, 1024)', true],
+    ['vector.int', false],
+    ['"vector".text', false],
+    ['"my.schema"."vector"', true],
+    ['"extensions"."vector"', true],
+    ['halfvec(8)', true],
     ['vector_id', false],
     ['vectors', false],
     ['vector2', false],
@@ -396,13 +401,19 @@ describe('vector columns are left out of agent input', () => {
     expect(names).toEqual(left ? ['id'] : ['id', 'probe']);
   });
   it.each([
-    ['a wrong type', 'string', false, ['secret-value'], 'note expected string, got array'],
-    ['a null', 'string', false, null, 'note expected string, got null'],
-    ['a text in a number', 'number', true, 'secret-value', 'note expected number, got string'],
-    ['a bad timestamp', 'timestamp', true, 'secret-value', 'note is not a valid datetime'],
-    ['a bad date', 'date', true, 'secret-value', 'note is not a valid date'],
-    ['an integer too large', 'integer', true, 2 ** 60, 'note is above the allowed number range'],
-    ['an integer too small', 'integer', true, -(2 ** 60), 'note is below the allowed number range'],
+    ['a wrong type', 'string', false, ['secret-value'], '"note" expected string, got array'],
+    ['a null', 'string', false, null, '"note" expected string, got null'],
+    ['a text in a number', 'number', true, 'secret-value', '"note" expected number, got string'],
+    ['a bad timestamp', 'timestamp', true, 'secret-value', '"note" is not a valid datetime'],
+    ['a bad date', 'date', true, 'secret-value', '"note" is not a valid date'],
+    ['an integer too large', 'integer', true, 2 ** 60, '"note" is above the allowed number range'],
+    [
+      'an integer too small',
+      'integer',
+      true,
+      -(2 ** 60),
+      '"note" is below the allowed number range',
+    ],
     [
       'a nested value that is not JSON',
       'object',
@@ -415,7 +426,7 @@ describe('vector columns are left out of agent input', () => {
       'array',
       true,
       { 'secret-key': 'secret-value' },
-      'note expected array, got object',
+      '"note" expected array, got object',
     ],
   ])('describes %s without a key or value', async (_label, type, nullable, value, expected) => {
     mocks.query.mockResolvedValue([{ note: value }]);
@@ -466,7 +477,7 @@ describe('vector columns are left out of agent input', () => {
       new AgenticHostError('Agentic input preparation failed', { cause: failure })
     );
     for (const text of [failure.message, formatted]) {
-      expect(text).toContain('_dogsled_evidence');
+      expect(text).toContain('"_dogsled_evidence"');
       expect(text).toContain('fields that are not declared');
       expect(text).not.toMatch(/SENSITIVE|SECRET-VALUE|prefix/);
     }
@@ -480,7 +491,7 @@ describe('vector columns are left out of agent input', () => {
     const failure = await instance.prepare!(stepContext(instance, 'companies')).catch((e) => e);
     expect(failure).toMatchObject({ exitCode: 2 });
     expect(failure.message).toContain('Agentic input "companies" row 2 of this read');
-    expect(failure.message).toContain('note_text expected string, got array');
+    expect(failure.message).toContain('"note_text" expected string, got array');
     expect(failure.message).not.toContain('top-secret-value');
     const wrapped = new AgenticHostError('Agentic input preparation failed', { cause: failure });
     const text = formatAgenticError(wrapped);
