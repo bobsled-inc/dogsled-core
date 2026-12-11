@@ -16,6 +16,7 @@ import {
   reverseMapDbType,
 } from './database.js';
 import { withRetry } from '../retry.js';
+import { float32Numbers } from './vector-values.js';
 
 import type { BatchEncoding, SchemaColumn, ColumnType } from '@bobsled-inc/protocol';
 import type {
@@ -68,8 +69,8 @@ const DELETE_BATCH_SIZE = 500;
 
 /** The most SQL text one INSERT of vectors should hold, in bytes. */
 const INSERT_BYTE_BUDGET = 4 * 1024 * 1024;
-/** What one vector value takes in the statement, at most, in bytes: `CAST(-1.2345679e-7 AS FLOAT), `. */
-const VECTOR_VALUE_BYTES = 32;
+/** What one vector value takes in the statement, in bytes, with room to spare: `CAST(-0.12345678901234568 AS FLOAT), ` is 38. */
+const VECTOR_VALUE_BYTES = 48;
 
 /** Rows per INSERT: 500, or fewer when the vectors of a row would take the statement past its budget. */
 function insertBatchSize(columns: SchemaColumn[]): number {
@@ -138,6 +139,7 @@ export function quoteDatabricksIdentifier(identifier: string): string {
 export function quoteDatabricksStringLiteral(value: string): string {
   return `'${value
     .replace(/\\/g, '\\\\')
+    .replace(/\0/g, '\\0')
     .replace(/'/g, "\\'")
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')
@@ -151,15 +153,6 @@ function invalidVector(message: string): CommandError {
     JSON.stringify({ code: 'INVALID_VECTOR_VALUE', message, destination: 'databricks' }),
     EXIT_VALIDATION
   );
-}
-
-const DECIMAL_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
-
-/** A number, or a string that is a decimal number, as a number; anything else is undefined. */
-function vectorNumber(value: unknown): number | undefined {
-  if (typeof value === 'number') return value;
-  if (typeof value === 'string' && DECIMAL_NUMBER.test(value.trim())) return Number(value.trim());
-  return undefined;
 }
 
 export function formatDatabricksLiteral(value: unknown, type: ColumnType | 'timestamp'): string {
@@ -185,8 +178,8 @@ export function formatDatabricksLiteral(value: unknown, type: ColumnType | 'time
       if (!Array.isArray(value)) {
         throw invalidVector('Databricks vector columns require a numeric array');
       }
-      const numbers = value.map(vectorNumber);
-      if (!numbers.every((n) => n !== undefined && Number.isFinite(Math.fround(n)))) {
+      const numbers = float32Numbers(value);
+      if (numbers === undefined) {
         throw invalidVector('Databricks vector columns require finite numeric values');
       }
       return `array(${numbers.map((n) => `CAST(${n} AS FLOAT)`).join(', ')})`;

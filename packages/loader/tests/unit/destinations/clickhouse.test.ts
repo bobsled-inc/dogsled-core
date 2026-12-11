@@ -20,6 +20,8 @@ function createMockClient(
   options: {
     existingColumns?: Array<{ name: string; type: string }>;
     sortingKey?: string;
+    /** The expressions of the table's vector indexes. */
+    vectorIndexes?: string[];
   } = {}
 ): ClickHouseClientLike & {
   query: ReturnType<typeof vi.fn>;
@@ -29,6 +31,9 @@ function createMockClient(
 } {
   return {
     query: vi.fn(async (opts: { query: string }) => {
+      if (opts.query.includes('system.data_skipping_indices')) {
+        return { json: async () => (options.vectorIndexes ?? []).map((expr) => ({ expr })) };
+      }
       if (opts.query.includes('system.columns')) {
         return { json: async () => options.existingColumns ?? [] };
       }
@@ -698,24 +703,51 @@ describe('ClickHouseDestination', () => {
       await dest.close();
     });
 
-    it('fails a missing vector early on a column with a vector index', async () => {
-      const { dest, client } = await createDest(undefined, undefined, { vectorIndex: true });
+    it.each([
+      ['the table has a vector index, whatever the run says', ['`embedding`'], false, true],
+      ['the run asks for an index but the table has none', [], true, false],
+    ])('follows the table: %s', async (_case, vectorIndexes, vectorIndex, fails) => {
+      const client = createMockClient({ vectorIndexes });
+      const { dest } = await createDest(client, undefined, { vectorIndex });
       await dest.initialize();
       mockFileContent([{ id: 1, title: 'Bug', embedding: null }]);
-
-      await expect(
-        dest.loadAndFinalize(
-          'test_schema',
-          'issues',
-          '/tmp/issues.jsonl',
-          [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
-          'append',
-          []
-        )
-      ).rejects.toMatchObject({ exitCode: 2 });
-      expect(client.insert).not.toHaveBeenCalled();
+      const load = dest.loadAndFinalize(
+        'test_schema',
+        'issues',
+        '/tmp/issues.jsonl',
+        [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+        'append',
+        []
+      );
+      if (fails) {
+        await expect(load).rejects.toMatchObject({ exitCode: 2 });
+        expect(client.insert).not.toHaveBeenCalled();
+      } else {
+        await load;
+        expect(client.insert.mock.calls[0]?.[0].values[0]?.['embedding']).toEqual([]);
+      }
       await dest.close();
     });
+
+    it.each([[[null]], [['']], [[true]], [['0x10']], [[1e39]], ['abc']])(
+      'refuses the vector %j',
+      async (embedding) => {
+        const { dest } = await createDest();
+        await dest.initialize();
+        mockFileContent([{ id: 1, title: 'Bug', embedding }]);
+        await expect(
+          dest.loadAndFinalize(
+            'test_schema',
+            'issues',
+            '/tmp/issues.jsonl',
+            [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+            'append',
+            []
+          )
+        ).rejects.toMatchObject({ exitCode: 2 });
+        await dest.close();
+      }
+    );
 
     it('rejects a vector value that does not fit a Float32', async () => {
       const { dest } = await createDest();

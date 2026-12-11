@@ -102,20 +102,27 @@ which Dogsled writes, and a check for "a row holds a vector" looks for a non-emp
 vector that holds anything but numbers that fit a 32-bit float is refused.
 
 **ClickHouse.** A label is the column's comment, and it is written with `alter_sync = 2`, so on
-a replicated table every replica has it before Dogsled reads it back. The destination's
+a replicated table every replica has it before Dogsled reads it back. That wait lasts as long as
+ClickHouse's timeout for an inactive replica. The destination's
 `database` name must be made of letters, digits, and underscores. Moves and rebuilds drop and add
-a column with plain `ALTER TABLE`. A table made with `vectorIndex: true` has a vector index and
-a length check on the column: a missing vector is an error there instead of an empty array, and
+a column with plain `ALTER TABLE`. A table with a vector index (made with `vectorIndex: true`) has
+a length check on the column too. Dogsled finds out from the table, once, whether a vector
+column has an index: a missing vector is an error there instead of an empty array, and
 ClickHouse can't drop such a column, and a rename would remove the index and the check without
 a word. A run that needs a drop or a rename on such a column stops before it changes anything
 and says so.
 
-**Databricks.** A label is the column's comment, read from `system.information_schema.columns`
-of the destination's catalog. A Delta table can drop or rename a column only with column
+**Databricks.** Labels need Unity Catalog: a label is the column's comment, read from
+`system.information_schema.columns` of the destination's catalog, and `hive_metastore` has no
+rows there. A Delta table can drop or rename a column only with column
 mapping, and Dogsled doesn't turn it on, so a run that needs to drop or rename a column on
-Databricks stops before it changes anything and says so. That happens in the plan step, before
-the embed stage embeds anything; a load checks again before it changes a table, so streams
-loaded earlier in the run stay loaded. Labelling, adopting a column, and loading into it work.
+Databricks stops before it changes anything and says so, also for a table that already has
+column mapping. The plan step refuses what it can see before extract, before the embed stage
+embeds anything: a move, a cleanup, and a rebuild when the destination's load strategy is a
+full refresh. A full refresh that only the source's SCHEMA declares can't be seen then, because
+the same plan serves an append, which loads the column as it is; the load checks it, after
+embedding, and streams loaded earlier in the run stay loaded. Set the destination's load
+strategy explicitly to get the early check. Labelling, adopting a column, and loading into it work.
 Databricks names are lower case, and a name matches whatever its case. Text values are written
 with backslash escapes only.
 

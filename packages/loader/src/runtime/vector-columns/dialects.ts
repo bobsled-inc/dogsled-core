@@ -8,6 +8,7 @@ import { quoteBqIdentifier } from '../destinations/bigquery-identifiers.js';
 import { mapBigQueryType } from '../destinations/bigquery-type-mapping.js';
 import {
   clickHouseVectorType,
+  vectorIndexCovers,
   quoteIdentifier as quoteClickHouseIdentifier,
 } from '../destinations/clickhouse.js';
 import { databricksVectorType, quoteDatabricksStringLiteral } from '../destinations/databricks.js';
@@ -462,14 +463,13 @@ const clickHouseRules: VectorColumnRules = {
     // A drop fails on a column with a vector index, and a rename drops the index and its length
     // check without saying so, so neither is made.
     const rows = await sql.query(
-      'SELECT 1 AS found FROM system.data_skipping_indices WHERE database = {p0:String} ' +
-        "AND table = {p1:String} AND type = 'vector_similarity' " +
-        "AND (expr = {p2:String} OR expr = concat('`', {p2:String}, '`')) LIMIT 1",
-      [schema, table, column]
+      'SELECT expr FROM system.data_skipping_indices WHERE database = {p0:String} ' +
+        "AND table = {p1:String} AND type = 'vector_similarity'",
+      [schema, table]
     );
-    return rows.length === 0
-      ? undefined
-      : 'it has a vector index, which a drop would fail on and a rename would remove with its length check';
+    return rows.some((row) => vectorIndexCovers(String(row['expr']), column))
+      ? 'it has a vector index, which a drop would fail on and a rename would remove with its length check'
+      : undefined;
   },
   replacesInOneStatement: false,
   schemaOption: 'database',

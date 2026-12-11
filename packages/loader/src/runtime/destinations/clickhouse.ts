@@ -14,6 +14,7 @@ import {
 } from './database.js';
 import { readJsonlRecords } from '../jsonl.js';
 import { withRetry } from '../retry.js';
+import { float32Numbers } from './vector-values.js';
 
 import type {
   BatchEncoding,
@@ -100,6 +101,20 @@ async function executeLegacyClickHouseCommand(
     throw new Error('ClickHouse client does not provide command or exec');
   }
   await legacyExec.call(client, options);
+}
+
+/**
+ * Whether a vector index expression uses a column. A bare column name, with or without backticks
+ * or brackets, is the column; any other expression that mentions the name counts too, which is
+ * the safe way to be wrong.
+ */
+export function vectorIndexCovers(expression: string, column: string): boolean {
+  const bare = expression.replace(/[`\s()[\]]/g, '');
+  if (bare === column) return true;
+  const mention = new RegExp(
+    `(^|[^A-Za-z0-9_])${column.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9_])`
+  );
+  return mention.test(expression.replace(/`/g, ''));
 }
 
 /** What a vector column is stored as: any length, and an empty array holds no vector. */
@@ -215,6 +230,8 @@ export class ClickHouseDestination implements DatabaseDestination {
   private readonly password: string;
   private readonly ssl: boolean;
   protected readonly vectorIndex: boolean;
+  /** Per table, the vector columns that have a vector index: the table decides, not the run. */
+  private indexedColumns = new Map<string, ReadonlySet<string>>();
   private readonly requestTimeoutMs: number;
   protected readonly logger?: LoaderLogger;
   private readonly connectionFactory: () => Promise<ClickHouseClientLike>;
@@ -290,6 +307,43 @@ export class ClickHouseDestination implements DatabaseDestination {
   }
 
   /**
+   * The vector columns of a table that have a vector index, read once from the table. A missing
+   * vector in one of them fails the load, because the index and the length check need every
+   * array to be as long as the column.
+   */
+  protected async indexedVectorColumns(
+    schema: string,
+    table: string,
+    columns: SchemaColumn[]
+  ): Promise<ReadonlySet<string>> {
+    const key = `${schema}.${table}`;
+    const known = this.indexedColumns.get(key);
+    if (known) return known;
+    const vectorNames = columns.filter((c) => c.type === 'vector').map((c) => c.name);
+    let indexed = new Set<string>();
+    if (vectorNames.length > 0) {
+      const expressions = await this.readVectorIndexExpressions(schema, table);
+      indexed = new Set(
+        vectorNames.filter((name) => expressions.some((e) => vectorIndexCovers(e, name)))
+      );
+    }
+    this.indexedColumns.set(key, indexed);
+    return indexed;
+  }
+
+  private async readVectorIndexExpressions(schema: string, table: string): Promise<string[]> {
+    const result = await withRetry(() =>
+      this.getClient().query({
+        query:
+          'SELECT expr FROM system.data_skipping_indices WHERE database = {p0:String} ' +
+          "AND table = {p1:String} AND type = 'vector_similarity'",
+        query_params: { p0: schema, p1: table },
+      })
+    );
+    return ((await result.json()) as Array<{ expr?: unknown }>).map((row) => String(row.expr));
+  }
+
+  /**
    * Statements on this connection for vector column labels. A `SELECT` binds its values as
    * `{p0:String}`, `{p1:String}` and so on; anything else is a statement without rows.
    */
@@ -332,6 +386,21 @@ export class ClickHouseDestination implements DatabaseDestination {
   }
 
   async ensureTable(
+    schemaName: string,
+    tableName: string,
+    columns: SchemaColumn[],
+    options?: EnsureTableOptions
+  ): Promise<void> {
+    await this.ensureTableColumns(schemaName, tableName, columns, options);
+    // Find out once whether the table's vector columns have a vector index.
+    await this.indexedVectorColumns(
+      sanitizeSchemaName(schemaName),
+      sanitizeTableName(tableName),
+      columns
+    );
+  }
+
+  private async ensureTableColumns(
     schemaName: string,
     tableName: string,
     columns: SchemaColumn[],
@@ -492,6 +561,10 @@ export class ClickHouseDestination implements DatabaseDestination {
         [SYSTEM_COLUMNS.LOADED_AT, 'Nullable(DateTime64(3))'],
       ]);
       this.columnCache.set(cacheKey, columnMap);
+      this.indexedColumns.set(
+        cacheKey,
+        new Set(this.vectorIndex ? vectorColumns.map((c) => c.name) : [])
+      );
       return;
     }
 
@@ -619,6 +692,7 @@ export class ClickHouseDestination implements DatabaseDestination {
 
     const batchSize = 500;
     const loadedAt = new Date().toISOString();
+    const indexed = await this.indexedVectorColumns(safeSchema, safeTable, columns);
     const truncateIfNeeded = async (): Promise<void> => {
       if (strategy !== 'full_refresh') {
         return;
@@ -641,7 +715,7 @@ export class ClickHouseDestination implements DatabaseDestination {
       let rowsAffected = 0;
       let batch: Array<Record<string, unknown>> = [];
       for await (const record of readJsonlRecords(filePath)) {
-        batch.push(buildClickHouseRow(record, columns, loadedAt, this.vectorIndex));
+        batch.push(buildClickHouseRow(record, columns, loadedAt, indexed));
         if (batch.length < batchSize) {
           continue;
         }
@@ -688,10 +762,10 @@ export class ClickHouseDestination implements DatabaseDestination {
       );
 
       let batch: Array<Record<string, unknown>> = [
-        buildClickHouseRow(firstRecord.value, columns, loadedAt, this.vectorIndex),
+        buildClickHouseRow(firstRecord.value, columns, loadedAt, indexed),
       ];
       for await (const record of recordIterator) {
-        batch.push(buildClickHouseRow(record, columns, loadedAt, this.vectorIndex));
+        batch.push(buildClickHouseRow(record, columns, loadedAt, indexed));
         if (batch.length < batchSize) {
           continue;
         }
@@ -837,28 +911,32 @@ export function buildClickHouseRow(
   record: Record<string, unknown>,
   columns: SchemaColumn[],
   loadedAt: string,
-  vectorIndex = false
+  indexedColumns: ReadonlySet<string> = new Set()
 ): Record<string, unknown> {
   const row: Record<string, unknown> = {};
   for (const column of columns) {
-    row[column.name] = convertClickHouseValue(record[column.name], column.type, vectorIndex);
+    row[column.name] = convertClickHouseValue(
+      record[column.name],
+      column.type,
+      indexedColumns.has(column.name)
+    );
   }
   row[SYSTEM_COLUMNS.TIME_EXTRACTED] = record[SYSTEM_COLUMNS.TIME_EXTRACTED] ?? null;
   row[SYSTEM_COLUMNS.LOADED_AT] = loadedAt;
   return row;
 }
 
-function convertClickHouseValue(value: unknown, type: ColumnType, vectorIndex: boolean): unknown {
+function convertClickHouseValue(value: unknown, type: ColumnType, indexed: boolean): unknown {
   if (type === 'vector') {
     // No vector is an empty array: the column can't hold NULL, and search skips an empty one. A
     // column with a vector index has a length check and an index that need every array to be
     // as long as the column, so a missing vector fails here, before any row is sent.
-    if ((value === null || value === undefined) && !vectorIndex) return [];
+    if ((value === null || value === undefined) && !indexed) return [];
     if (!Array.isArray(value)) {
       throw new CommandError(
         JSON.stringify({
           code: 'INVALID_VECTOR_VALUE',
-          message: vectorIndex
+          message: indexed
             ? 'ClickHouse vector columns with a vector index require a non-null numeric array'
             : 'ClickHouse vector columns require a numeric array',
           destination: 'clickhouse',
@@ -866,8 +944,8 @@ function convertClickHouseValue(value: unknown, type: ColumnType, vectorIndex: b
         EXIT_VALIDATION
       );
     }
-    const numbers = value.map((v) => Number(v));
-    if (!numbers.every((n) => Number.isFinite(Math.fround(n)))) {
+    const numbers = float32Numbers(value);
+    if (numbers === undefined) {
       throw new CommandError(
         JSON.stringify({
           code: 'INVALID_VECTOR_VALUE',

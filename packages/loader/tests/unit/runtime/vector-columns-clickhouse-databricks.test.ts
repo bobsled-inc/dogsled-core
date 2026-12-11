@@ -128,8 +128,16 @@ describe('vector column labels on Databricks', () => {
     expect(() => formatDatabricksLiteral(value, 'vector')).toThrow(/INVALID_VECTOR_VALUE/);
   });
 
+  it('refuses a number written with more than 64 characters', () => {
+    expect(formatDatabricksLiteral(['0'.repeat(64)], 'vector')).toBe('array(CAST(0 AS FLOAT))');
+    expect(() => formatDatabricksLiteral(['0'.repeat(65)], 'vector')).toThrow(/finite numeric/);
+    expect(() => formatDatabricksLiteral([`${'1'.repeat(100_000)}x`], 'vector')).toThrow(
+      /finite numeric/
+    );
+  });
+
   it('writes text with backslash escapes only, so a quote cannot pair with another', () => {
-    expect(quoteDatabricksStringLiteral("It's a\\b\n\u00e9")).toBe("'It\\'s a\\\\b\\n\u00e9'");
+    expect(quoteDatabricksStringLiteral("It's a\\b\n\u00e9\0")).toBe("'It\\'s a\\\\b\\n\u00e9\\0'");
   });
 
   it('refuses a backtick or control character in an identifier', () => {
@@ -168,12 +176,21 @@ describe('column changes the warehouse cannot make', () => {
     ).rejects.toThrow(/column mapping/);
   });
 
-  it('lets a plan with no column change through, and a full refresh only when it applies', async () => {
+  it('lets a plan without a change through, and counts a full refresh only when the destination declares it', async () => {
     const store = new VectorLabelStore(fakeSql('databricks', () => []).sql);
     await expect(refuseColumnChanges(store, 'analytics', plan(entry({})))).resolves.toBeUndefined();
     const fullRefresh = { rebuilt: 'length' };
     await expect(
       refuseColumnChanges(store, 'analytics', plan(entry({ fullRefresh })))
+    ).resolves.toBeUndefined();
+    // The destination says nothing: the SCHEMA may or may not make the load a full refresh, and
+    // an append would load the column as it is, so the guard decides at load.
+    await expect(
+      refuseColumnChanges(
+        store,
+        'analytics',
+        plan(entry({ fullRefresh, destinationStrategy: null }))
+      )
     ).resolves.toBeUndefined();
     await expect(
       refuseColumnChanges(
@@ -185,11 +202,11 @@ describe('column changes the warehouse cannot make', () => {
   });
 
   it('stops a change to a ClickHouse column that has a vector index, and only then', async () => {
-    const indexed = fakeSql('clickhouse', () => [{ found: 1 }]);
+    const indexed = fakeSql('clickhouse', () => [{ expr: '`body_embedding`' }]);
     await expect(
       refuseColumnChanges(new VectorLabelStore(indexed.sql), 'analytics', plan(entry({ move })))
     ).rejects.toThrow(/vector index/);
-    expect(indexed.calls[0]!.params).toEqual(['analytics', 'docs', 'body_embedding']);
+    expect(indexed.calls[0]!.params).toEqual(['analytics', 'docs']);
     await expect(
       refuseColumnChanges(
         new VectorLabelStore(fakeSql('clickhouse', () => []).sql),

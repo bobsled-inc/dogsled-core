@@ -741,7 +741,7 @@ describe('Databricks untrusted record values', () => {
       };
       expect(await inserts(3, 600)).toBe(2);
       expect(await inserts(1536, 100)).toBe(2);
-      expect(await inserts(16_384, 20)).toBe(3);
+      expect(await inserts(16_384, 20)).toBe(4);
     });
 
     it('runs label statements on its own connection, binding values in order', async () => {
