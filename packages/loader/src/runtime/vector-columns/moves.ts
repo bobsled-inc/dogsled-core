@@ -2,7 +2,6 @@ import {
   nextColumnName,
   type LoadStrategy,
   parseVectorColumnLabel,
-  POSTGRES_MAX_IDENTIFIER_BYTES,
   splitNextColumnLabel,
   type VectorColumnInstruction,
   type VectorColumnLabel,
@@ -13,6 +12,7 @@ import {
   type VectorMovePlan,
 } from '@bobsled-inc/protocol';
 
+import { VECTOR_COLUMN_RULES } from './dialects.js';
 import { columnKey, hasText, type ExistingColumn, type VectorColumnDialect } from './labels.js';
 
 /**
@@ -99,10 +99,8 @@ export interface MoveInput {
 
 /** Whether the working column's name fits the warehouse. */
 export function nextNameFits(dialect: VectorColumnDialect, column: string): boolean {
-  return (
-    dialect !== 'postgres' ||
-    Buffer.byteLength(nextColumnName(column)) <= POSTGRES_MAX_IDENTIFIER_BYTES
-  );
+  const longest = VECTOR_COLUMN_RULES[dialect].maxIdentifierBytes;
+  return longest === undefined || Buffer.byteLength(nextColumnName(column)) <= longest;
 }
 
 /**

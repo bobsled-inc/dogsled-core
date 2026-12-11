@@ -4,16 +4,32 @@ import {
   type VectorColumnLabel,
 } from '@bobsled-inc/protocol';
 
-import { quoteBqIdentifier } from '../destinations/bigquery-identifiers.js';
 import { readVectorExtensionSchema } from '../destinations/postgres-vector.js';
+import {
+  VECTOR_COLUMN_RULES,
+  vectorLength,
+  type VectorColumnDialect,
+  type VectorColumnRules,
+} from './dialects.js';
+import {
+  boundComment,
+  errorText,
+  hasText,
+  loadDescriptionOf,
+  lowerKeys,
+  MAX_COMMENT_CHARACTERS,
+  storeLoadDescription,
+  text,
+} from './label-text.js';
+
+export { VECTOR_COLUMN_DIALECTS, type VectorColumnDialect } from './dialects.js';
+export { hasText, loadDescriptionOf };
 
 /**
  * Vector column labels in the warehouse: a comment (PostgreSQL, Snowflake) or a description
  * (BigQuery) on each vector column that names the model and length of its vectors. Only runs
  * that a host gives vector column instructions read or write them.
  */
-
-export type VectorColumnDialect = 'snowflake' | 'bigquery' | 'postgres';
 
 /**
  * Runs one statement on a destination's own connection. Placeholders are `$1` (PostgreSQL),
@@ -45,61 +61,23 @@ export interface ExistingColumn {
   dimensions?: number | null;
 }
 
-/**
- * The key that tells tables apart: the Snowflake loader upper-cases names, and PostgreSQL and
- * BigQuery keep table names exact.
- */
+/** The key that tells tables apart: see `VectorColumnRules.tableKey`. */
 export function tableKey(dialect: VectorColumnDialect, name: string): string {
-  return dialect === 'snowflake' ? name.toUpperCase() : name;
+  return VECTOR_COLUMN_RULES[dialect].tableKey(name);
 }
 
-/**
- * The key that tells columns apart: PostgreSQL keeps quoted names exact, and Snowflake and
- * BigQuery column names ignore case.
- */
+/** The key that tells columns apart: see `VectorColumnRules.columnKey`. */
 export function columnKey(dialect: VectorColumnDialect, name: string): string {
-  return dialect === 'postgres' ? name : name.toLowerCase();
+  return VECTOR_COLUMN_RULES[dialect].columnKey(name);
 }
 
-/**
- * A column's name as the loader creates it: the Snowflake loader upper-cases names, and
- * PostgreSQL and BigQuery keep them. A rename must give the name the loader will look for.
- */
+/** A column's name as the loader creates it: see `VectorColumnRules.columnName`. */
 export function warehouseColumnName(dialect: VectorColumnDialect, name: string): string {
-  return dialect === 'snowflake' ? name.toUpperCase() : name;
-}
-
-/** A vector type's length; `0` for a PostgreSQL `vector` without a declared length. */
-function vectorLength(type: string | null): number | null {
-  if (type !== null && /^vector$/i.test(type.trim())) return 0;
-  const match = type ? /^vector\(\s*(?:float\s*,\s*)?(\d+)\s*\)$/i.exec(type.trim()) : null;
-  return match ? Number(match[1]) : null;
+  return VECTOR_COLUMN_RULES[dialect].columnName(name);
 }
 
 /** The most tables one metadata query names, well below every warehouse's parameter limit. */
 const TABLES_PER_QUERY = 1_000;
-
-/**
- * The most characters of a comment kept in memory. A label is far shorter, so a longer
- * comment is someone else's text either way.
- */
-const MAX_COMMENT_CHARACTERS = 512;
-
-/**
- * The characters of a blank comment, which holds nothing to keep. The same in the label
- * write's SQL and in TypeScript: ASCII whitespace only.
- */
-const BLANK_CHARACTERS = ' \\t\\n\\r\\f\\v';
-const BLANK = new RegExp(`^[${BLANK_CHARACTERS}]*$`);
-const NOT_BLANK = new RegExp(`[^${BLANK_CHARACTERS}]`);
-
-/** Whether a comment holds text: an empty or blank comment holds nothing to keep. */
-export function hasText(comment: string | null): boolean {
-  return comment !== null && !BLANK.test(comment);
-}
-
-/** The name of the dollar quote of the PostgreSQL block that writes a label. */
-const POSTGRES_BLOCK_TAG = 'dogsled_vector_label';
 
 /** A PostgreSQL label write found a comment other than an empty one or the same label. */
 export class VectorLabelConflictError extends Error {
@@ -146,196 +124,24 @@ export interface MoveExpectation {
   emptyColumn?: string;
 }
 
-/** Statements that meet a concurrent table update on BigQuery try this many times. */
-const BIGQUERY_ATTEMPTS = 4;
-const BIGQUERY_RETRY_MS = 2_000;
-
-/** Labels that a BigQuery load job keeps on the schema it writes, so a full refresh keeps them. */
-const loadDescriptions = new WeakMap<SchemaColumn, string>();
-
-/** The description a BigQuery load job writes for a SCHEMA column, when it has a label. */
-export function loadDescriptionOf(column: SchemaColumn): string | undefined {
-  return loadDescriptions.get(column);
-}
-
 /**
  * Keep `label` on the column in the schema of every BigQuery load job of this run: a label,
  * or a working column's whole label text as the run read it, which keeps its watermark.
  */
 export function setLoadDescription(column: SchemaColumn, label: VectorColumnLabel | string): void {
-  loadDescriptions.set(column, typeof label === 'string' ? label : formatVectorColumnLabel(label));
-}
-
-function placeholders(dialect: VectorColumnDialect, count: number, offset = 0): string {
-  return Array.from({ length: count }, (_, index) =>
-    dialect === 'postgres'
-      ? `$${offset + index + 1}`
-      : dialect === 'snowflake'
-        ? '?'
-        : `@p${offset + index}`
-  ).join(', ');
-}
-
-function quote(dialect: VectorColumnDialect, identifier: string): string {
-  if (dialect === 'bigquery') return quoteBqIdentifier(identifier);
-  return `"${identifier.replace(/"/g, '""')}"`;
-}
-
-/**
- * A string literal. PostgreSQL gets an escape string, which reads the same whatever
- * `standard_conforming_strings` is set to, so a backslash in a name can't end it.
- */
-function literal(dialect: VectorColumnDialect, value: string): string {
-  switch (dialect) {
-    case 'postgres':
-      return `E'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
-    case 'snowflake':
-      return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
-    case 'bigquery':
-      // A quoted BigQuery string can't hold a line break, which a working column's label has.
-      return `"${value.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n')}"`;
-  }
-}
-
-function lowerKeys(row: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(row).map(([name, value]) => [name.toLowerCase(), value])
-  );
-}
-
-function text(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'object' && 'value' in value) {
-    return String((value as { value: unknown }).value);
-  }
-  return String(value);
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isBigQueryContention(error: unknown): boolean {
-  return /concurrent update|could not serialize access|exceeded rate limits|too many table update/i.test(
-    errorText(error)
-  );
-}
-
-const POSTGRES_CONFLICT = 'dogsled vector column label conflict';
-const POSTGRES_MOVE_CONFLICT = 'dogsled vector column move conflict';
-
-/** A PostgreSQL block's dollar quote: one that none of the block's quoted values contains. */
-function dollarQuoted(block: string): string {
-  let tag = `$${POSTGRES_BLOCK_TAG}$`;
-  for (let suffix = 1; block.includes(tag); suffix += 1) tag = `$${POSTGRES_BLOCK_TAG}_${suffix}$`;
-  return `${tag} ${block} ${tag}`;
-}
-
-/** The advisory lock that every Dogsled label write and move change of a table takes. */
-function postgresTableLock(qualified: string): string {
-  return `PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(${literal('postgres', `dogsled-vector-label:${qualified}`)})); `;
-}
-
-/**
- * One PostgreSQL transaction: take a lock for the table, then comment only when the column
- * has no comment or already this label. Every Dogsled label write of the table takes the same
- * lock, so two runs can't both see an empty comment and both write. The transaction reads
- * committed data whatever the session's default isolation is, so the read after the lock sees
- * a label that another run committed while this one waited. Sent as one query string, the
- * two statements run as one transaction, and an error leaves the session as it was.
- */
-function postgresLabelBlock(
-  schema: string,
-  table: string,
-  column: string,
-  value: string,
-  replacing?: string
-): string {
-  const qualified = `${quote('postgres', schema)}.${quote('postgres', table)}`;
-  const block =
-    'DECLARE existing text; BEGIN ' +
-    postgresTableLock(qualified) +
-    'SELECT pg_catalog.col_description(a.attrelid, a.attnum) INTO existing ' +
-    `FROM pg_catalog.pg_attribute a WHERE a.attrelid = ${literal('postgres', qualified)}::regclass ` +
-    `AND a.attname = ${literal('postgres', column)} AND NOT a.attisdropped; ` +
-    `IF coalesce(existing, '') !~ ${literal('postgres', `^[${BLANK_CHARACTERS}]*$`)} ` +
-    `AND existing <> ${value}${replacing === undefined ? '' : ` AND existing <> ${literal('postgres', replacing)}`} THEN ` +
-    `RAISE EXCEPTION '${POSTGRES_CONFLICT}'; END IF; ` +
-    `COMMENT ON COLUMN ${qualified}.${quote('postgres', column)} IS ${value}; END`;
-  // The names and the label are quoted inside the block, so the quote that ends the block is
-  // one that none of them contains.
-  return `SET TRANSACTION ISOLATION LEVEL READ COMMITTED; DO ${dollarQuoted(block)}`;
-}
-
-/**
- * One PostgreSQL transaction for a move change: wait at most five seconds for each lock, take
- * the table's label lock and then the table itself, read the columns the decision read again,
- * and make the change only when they are as the run read them just before, and the column to
- * drop as empty holds no vector. Otherwise it raises, and nothing changes.
- */
-function postgresMoveBlock(
-  schema: string,
-  table: string,
-  expect: MoveExpectation,
-  change: string
-): string {
-  const qualified = `${quote('postgres', schema)}.${quote('postgres', table)}`;
-  const raise = `RAISE EXCEPTION '${POSTGRES_MOVE_CONFLICT}'; END IF; `;
-  const checks = expect.columns.map(({ name, comment, cut }) => {
-    const read =
-      'present := false; existing := NULL; ' +
-      'SELECT true, pg_catalog.col_description(a.attrelid, a.attnum) INTO present, existing ' +
-      `FROM pg_catalog.pg_attribute a WHERE a.attrelid = ${literal('postgres', qualified)}::regclass ` +
-      `AND a.attname = ${literal('postgres', name)} AND NOT a.attisdropped; `;
-    if (comment === undefined) return `${read}IF coalesce(present, false) THEN ${raise}`;
-    const missing = 'NOT coalesce(present, false)';
-    if (comment === null || !hasText(comment)) {
-      return (
-        `${read}IF ${missing} OR coalesce(existing, '') !~ ` +
-        `${literal('postgres', `^[${BLANK_CHARACTERS}]*$`)} THEN ${raise}`
-      );
-    }
-    // A comment the run kept only the start of is someone else's text: it must still be long.
-    if (cut === true || comment.length > MAX_COMMENT_CHARACTERS) {
-      return `${read}IF ${missing} OR coalesce(char_length(existing), 0) <= ${MAX_COMMENT_CHARACTERS} THEN ${raise}`;
-    }
-    return `${read}IF ${missing} OR existing IS DISTINCT FROM ${literal('postgres', comment)} THEN ${raise}`;
-  });
-  const empty =
-    expect.emptyColumn === undefined
-      ? ''
-      : `IF EXISTS (SELECT 1 FROM ${qualified} WHERE ${quote('postgres', expect.emptyColumn)} IS NOT NULL) THEN ${raise}`;
-  const block =
-    'DECLARE present boolean; existing text; BEGIN ' +
-    "PERFORM pg_catalog.set_config('lock_timeout', '5s', true); " +
-    postgresTableLock(qualified) +
-    `LOCK TABLE ${qualified} IN ACCESS EXCLUSIVE MODE; ` +
-    checks.join('') +
-    empty +
-    `ALTER TABLE ${qualified} ${change}; END`;
-  return `SET TRANSACTION ISOLATION LEVEL READ COMMITTED; DO ${dollarQuoted(block)}`;
-}
-
-/**
- * At most `MAX_COMMENT_CHARACTERS + 1` characters of a comment, which keep what matters: the
- * whole of a comment short enough to be a label, and whether a longer one holds text. A long
- * comment that starts with blanks keeps one blank and then the text after them, so its start
- * is no label either.
- */
-function boundComment(comment: string): string {
-  if (comment.length <= MAX_COMMENT_CHARACTERS + 1) return comment;
-  const start = comment.search(NOT_BLANK);
-  return start <= 0
-    ? comment.slice(0, MAX_COMMENT_CHARACTERS + 1)
-    : ` ${comment.slice(start, start + MAX_COMMENT_CHARACTERS)}`;
+  storeLoadDescription(column, typeof label === 'string' ? label : formatVectorColumnLabel(label));
 }
 
 export class VectorLabelStore {
+  private readonly rules: VectorColumnRules;
+
   constructor(
     private readonly sql: VectorColumnSql,
     private readonly wait: (milliseconds: number) => Promise<void> = (milliseconds) =>
       new Promise((resolve) => setTimeout(resolve, milliseconds))
-  ) {}
+  ) {
+    this.rules = VECTOR_COLUMN_RULES[sql.dialect];
+  }
 
   get dialect(): VectorColumnDialect {
     return this.sql.dialect;
@@ -370,10 +176,10 @@ export class VectorLabelStore {
     tables: readonly string[],
     found: Map<string, Map<string, ExistingColumn>>
   ): Promise<void> {
-    const dialect = this.dialect;
+    const rules = this.rules;
     const requested = new Map<string, string>();
     for (const table of tables) {
-      if (!requested.has(tableKey(dialect, table))) requested.set(tableKey(dialect, table), table);
+      if (!requested.has(rules.tableKey(table))) requested.set(rules.tableKey(table), table);
     }
     const add = (
       table: string | null,
@@ -382,54 +188,27 @@ export class VectorLabelStore {
       type: string | null
     ): void => {
       if (table === null || name === null) return;
-      const key = requested.get(tableKey(dialect, table));
+      const key = requested.get(rules.tableKey(table));
       if (key === undefined) return;
       const columns = found.get(key) ?? new Map<string, ExistingColumn>();
-      columns.set(columnKey(dialect, name), {
+      columns.set(rules.columnKey(name), {
         table,
         name,
         comment: comment === null ? null : boundComment(comment),
         ...(comment !== null && comment.length > MAX_COMMENT_CHARACTERS + 1
           ? { commentCut: true }
           : {}),
-        ...(dialect === 'postgres' ? { dimensions: vectorLength(type) } : {}),
+        ...(rules.reportsLengthInColumns ? { dimensions: vectorLength(type) } : {}),
       });
       found.set(key, columns);
     };
+    const query = rules.readColumns(schema, tables);
     let rows: Record<string, unknown>[];
-    switch (this.dialect) {
-      case 'postgres':
-        rows = await this.sql.query(
-          'SELECT c.relname AS table_name, a.attname AS column_name, ' +
-            'pg_catalog.col_description(a.attrelid, a.attnum) AS comment, ' +
-            'pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type ' +
-            'FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid = c.oid ' +
-            'JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid ' +
-            `WHERE n.nspname = $1 AND c.relname IN (${placeholders('postgres', tables.length, 1)}) ` +
-            "AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped",
-          [schema, ...tables]
-        );
-        break;
-      case 'snowflake':
-        rows = await this.sql.query(
-          'SELECT TABLE_NAME, COLUMN_NAME, COMMENT FROM INFORMATION_SCHEMA.COLUMNS ' +
-            `WHERE TABLE_SCHEMA = ? AND UPPER(TABLE_NAME) IN (${placeholders('snowflake', tables.length)})`,
-          [schema.toUpperCase(), ...tables.map((table) => table.toUpperCase())]
-        );
-        break;
-      case 'bigquery':
-        try {
-          rows = await this.sql.query(
-            'SELECT table_name, column_name, description AS comment ' +
-              `FROM ${quote('bigquery', schema)}.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS ` +
-              `WHERE table_name IN (${placeholders('bigquery', tables.length)}) AND field_path = column_name`,
-            tables
-          );
-        } catch (error) {
-          if (/not found: dataset/i.test(errorText(error))) return;
-          throw error;
-        }
-        break;
+    try {
+      rows = await this.sql.query(query.sql, query.params);
+    } catch (error) {
+      if (rules.schemaIsMissing?.(error)) return;
+      throw error;
     }
     for (const raw of rows) {
       const row = lowerKeys(raw);
@@ -443,47 +222,30 @@ export class VectorLabelStore {
   }
 
   /**
-   * The vector lengths of a Snowflake table's columns, keyed by `columnKey`, from DESCRIBE
-   * TABLE: INFORMATION_SCHEMA reports a vector column without its length. `table` is the name
-   * the warehouse uses.
+   * The vector lengths of a table's columns, keyed by `columnKey`, from a query other than
+   * the metadata query, for a warehouse whose metadata query reports a vector column without
+   * its length (Snowflake: DESCRIBE TABLE). `table` is the name the warehouse uses.
    */
+  async readVectorLengths(schema: string, table: string): Promise<Map<string, number>> {
+    return (await this.rules.readVectorLengths?.(this.sql, schema, table)) ?? new Map();
+  }
+
+  /** The vector lengths of a Snowflake table's columns. See `readVectorLengths`. */
   async readSnowflakeVectorLengths(schema: string, table: string): Promise<Map<string, number>> {
-    const rows = await this.sql.query(
-      `DESCRIBE TABLE ${quote('snowflake', schema.toUpperCase())}.${quote('snowflake', table)}`
-    );
-    const lengths = new Map<string, number>();
-    for (const raw of rows) {
-      const row = lowerKeys(raw);
-      const name = text(row['name']);
-      const length = vectorLength(text(row['type']));
-      if (name !== null && length !== null) lengths.set(columnKey('snowflake', name), length);
-    }
-    return lengths;
+    return this.readVectorLengths(schema, table);
   }
 
   /**
    * Whether any row of a column holds a vector, from one probe that stops at the first such
    * row on PostgreSQL and Snowflake. On BigQuery it bills a scan of the column. `table` and
-   * `column` are the names the warehouse uses. A BigQuery vector column holds an empty array
-   * where it has none.
+   * `column` are the names the warehouse uses.
    */
   async holdsVector(schema: string, table: string, column: string): Promise<boolean> {
-    const dialect = this.dialect;
-    const holds =
-      dialect === 'bigquery'
-        ? `ARRAY_LENGTH(${quote(dialect, column)}) > 0`
-        : `${quote(dialect, column)} IS NOT NULL`;
+    const holds = this.rules.holdsVector(this.rules.quote(column));
     const rows = await this.sql.query(
-      `SELECT 1 AS n FROM ${this.qualified(schema, table)} WHERE ${holds} LIMIT 1`
+      `SELECT 1 AS n FROM ${this.rules.qualified(schema, table)} WHERE ${holds} LIMIT 1`
     );
     return rows.length > 0;
-  }
-
-  private qualified(schema: string, table: string): string {
-    const dialect = this.dialect;
-    return dialect === 'snowflake'
-      ? `${quote(dialect, schema.toUpperCase())}.${quote(dialect, table)}`
-      : `${quote(dialect, schema)}.${quote(dialect, table)}`;
   }
 
   /**
@@ -500,19 +262,15 @@ export class VectorLabelStore {
     label: VectorColumnLabel,
     replacing?: string
   ): Promise<void> {
-    const value = literal(this.dialect, formatVectorColumnLabel(label));
-    const statement =
-      this.dialect === 'bigquery'
-        ? `ALTER TABLE ${quote('bigquery', schema)}.${quote('bigquery', table)} ` +
-          `ALTER COLUMN ${quote('bigquery', column)} SET OPTIONS (description = ${value})`
-        : this.dialect === 'postgres'
-          ? postgresLabelBlock(schema, table, column, value, replacing)
-          : `COMMENT ON COLUMN ${quote('snowflake', schema.toUpperCase())}.` +
-            `${quote('snowflake', table)}.${quote('snowflake', column)} IS ${value}`;
+    const value = this.rules.literal(formatVectorColumnLabel(label));
+    const statement = this.rules.labelStatement(schema, table, column, value, replacing);
     try {
       await this.execute(statement);
     } catch (error) {
-      if (this.dialect === 'postgres' && errorText(error).includes(POSTGRES_CONFLICT)) {
+      if (
+        this.rules.labelConflict !== undefined &&
+        errorText(error).includes(this.rules.labelConflict)
+      ) {
         throw new VectorLabelConflictError();
       }
       throw error;
@@ -524,14 +282,14 @@ export class VectorLabelStore {
    * On BigQuery from the table's metadata, which a DDL statement just before shows at once.
    */
   async readTable(schema: string, table: string): Promise<Map<string, ExistingColumn> | undefined> {
-    if (this.dialect !== 'bigquery' || !this.sql.tableColumns) {
+    if (!this.rules.readsTableMetadata || !this.sql.tableColumns) {
       return (await this.readColumns(schema, [table])).get(table);
     }
     const fields = await this.sql.tableColumns(schema, table);
     if (fields === null) return undefined;
     return new Map(
       fields.map((field) => [
-        columnKey('bigquery', field.name),
+        this.rules.columnKey(field.name),
         {
           table,
           name: field.name,
@@ -557,7 +315,7 @@ export class VectorLabelStore {
     column: string,
     expect: MoveExpectation
   ): Promise<void> {
-    await this.alter(schema, table, `DROP COLUMN ${this.quoteColumn(column)}`, expect);
+    await this.alter(schema, table, `DROP COLUMN ${this.rules.quote(column)}`, expect);
   }
 
   /**
@@ -573,15 +331,15 @@ export class VectorLabelStore {
     sqlType: string,
     expect: MoveExpectation
   ): Promise<void> {
-    const name = this.quoteColumn(column);
-    if (this.dialect === 'postgres') {
+    const name = this.rules.quote(column);
+    if (this.rules.replacesInOneStatement) {
       await this.alter(schema, table, `DROP COLUMN ${name}, ADD COLUMN ${name} ${sqlType}`, expect);
       return;
     }
     await this.alter(schema, table, `DROP COLUMN ${name}`, expect);
     try {
       await this.execute(
-        `ALTER TABLE ${this.qualified(schema, table)} ADD COLUMN ${name} ${sqlType}`
+        `ALTER TABLE ${this.rules.qualified(schema, table)} ADD COLUMN ${name} ${sqlType}`
       );
     } catch (error) {
       throw new VectorColumnReAddError(column, sqlType, { cause: error });
@@ -599,13 +357,9 @@ export class VectorLabelStore {
     await this.alter(
       schema,
       table,
-      `RENAME COLUMN ${this.quoteColumn(from)} TO ${this.quoteColumn(to)}`,
+      `RENAME COLUMN ${this.rules.quote(from)} TO ${this.rules.quote(to)}`,
       expect
     );
-  }
-
-  private quoteColumn(column: string): string {
-    return quote(this.dialect, column);
   }
 
   private async alter(
@@ -614,33 +368,35 @@ export class VectorLabelStore {
     change: string,
     expect: MoveExpectation
   ): Promise<void> {
-    if (this.dialect !== 'postgres') {
-      await this.execute(`ALTER TABLE ${this.qualified(schema, table)} ${change}`);
+    const checked = this.rules.checkedChange;
+    if (checked === undefined) {
+      await this.execute(`ALTER TABLE ${this.rules.qualified(schema, table)} ${change}`);
       return;
     }
     try {
-      await this.execute(postgresMoveBlock(schema, table, expect, change));
+      await this.execute(checked.statement(schema, table, expect, change));
     } catch (error) {
-      if (errorText(error).includes(POSTGRES_MOVE_CONFLICT)) throw new VectorMoveConflictError();
+      if (errorText(error).includes(checked.conflict)) throw new VectorMoveConflictError();
       throw error;
     }
   }
 
-  /** Run a statement; on BigQuery, again after a concurrent table update. */
+  /** Run a statement; where the warehouse meets concurrent table updates, again after one. */
   private async execute(statement: string): Promise<void> {
+    const contention = this.rules.contention;
     for (let attempt = 1; ; attempt += 1) {
       try {
         await this.sql.query(statement);
         return;
       } catch (error) {
         if (
-          this.dialect !== 'bigquery' ||
-          !isBigQueryContention(error) ||
-          attempt >= BIGQUERY_ATTEMPTS
+          contention === undefined ||
+          !contention.matches(error) ||
+          attempt >= contention.attempts
         ) {
           throw error;
         }
-        await this.wait(BIGQUERY_RETRY_MS * attempt);
+        await this.wait(contention.delayMs * attempt);
       }
     }
   }

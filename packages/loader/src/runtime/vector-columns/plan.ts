@@ -12,6 +12,7 @@ import {
   type VectorColumnRequest,
 } from '@bobsled-inc/protocol';
 
+import { VECTOR_COLUMN_RULES } from './dialects.js';
 import {
   columnKey,
   hasText,
@@ -250,8 +251,9 @@ export async function planVectorColumns(
     destinationStrategyFor,
     ownedTable
   );
-  if (store.dialect !== 'snowflake') return plan;
-  // Snowflake's INFORMATION_SCHEMA has no vector length, so read it for the columns that take
+  const rules = VECTOR_COLUMN_RULES[store.dialect];
+  if (rules.readVectorLengths === undefined) return plan;
+  // Where the metadata query has no vector length (Snowflake's INFORMATION_SCHEMA), so read it for the columns that take
   // no vectors and keep their length: an unlabelled one, and a mismatched one, whose label
   // can name another length than the column has.
   const lengths = new Map<string, Map<string, number>>();
@@ -261,12 +263,12 @@ export async function planVectorColumns(
       (target) => target.label === 'missing' || target.label === 'mismatch'
     );
     if (targets.length === 0) continue;
-    const found = existing.get(entry.table)?.get(columnKey('snowflake', entry.column));
+    const found = existing.get(entry.table)?.get(columnKey(store.dialect, entry.column));
     if (!found) continue;
     if (!lengths.has(entry.table)) {
-      lengths.set(entry.table, await store.readSnowflakeVectorLengths(schema, found.table));
+      lengths.set(entry.table, await store.readVectorLengths(schema, found.table));
     }
-    const length = lengths.get(entry.table)!.get(columnKey('snowflake', entry.column));
+    const length = lengths.get(entry.table)!.get(columnKey(store.dialect, entry.column));
     for (const target of targets) target.columnDimensions = length ?? target.columnDimensions;
   }
   return plan;

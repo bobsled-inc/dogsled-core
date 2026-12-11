@@ -23,6 +23,7 @@ import {
 import { sanitizeSchemaName, sanitizeTableName } from '../runtime/destinations/database.js';
 import type { DatabaseDestination } from '../runtime/destinations/database.js';
 import { createLogger } from '../runtime/logger.js';
+import { VECTOR_COLUMN_DIALECTS } from '../runtime/vector-columns/dialects.js';
 import { VectorLabelStore } from '../runtime/vector-columns/labels.js';
 import { planVectorColumns } from '../runtime/vector-columns/plan.js';
 import type { LoaderConfig } from '../schemas/config.js';
@@ -40,7 +41,7 @@ import {
 } from './stream-overrides.js';
 
 /** The destinations that keep vector column labels. */
-export const VECTOR_LABEL_DESTINATIONS = ['snowflake', 'bigquery', 'postgres'] as const;
+export const VECTOR_LABEL_DESTINATIONS = VECTOR_COLUMN_DIALECTS;
 
 /** The schema or dataset that holds a database destination's tables. */
 export function databaseTargetSchema(config: DatabaseDestConfig): string {

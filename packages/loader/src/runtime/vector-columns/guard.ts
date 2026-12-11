@@ -31,23 +31,9 @@ import {
   type MoveExpectation,
   type VectorLabelStore,
 } from './labels.js';
+import { VECTOR_COLUMN_RULES } from './dialects.js';
 import { decideCleanup, decideMove, decideRebuild, needsEmptinessCheck } from './moves.js';
 import type { EnsureTableOptions } from '../destinations/database.js';
-import { mapBigQueryType } from '../destinations/bigquery-type-mapping.js';
-import { mapPostgresType } from '../destinations/postgres.js';
-import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
-import { mapSnowflakeColumnType } from '../destinations/snowflake-type-mapping.js';
-
-/**
- * A PostgreSQL error for a drop that other objects depend on: SQLSTATE 2BP01, which the driver's
- * error carries whatever language the server speaks; the English text is a fallback.
- */
-function dependsOnColumn(error: unknown): boolean {
-  if (typeof error === 'object' && error !== null && 'code' in error) {
-    if ((error as { code: unknown }).code === '2BP01') return true;
-  }
-  return /other objects depend on it/i.test(error instanceof Error ? error.message : '');
-}
 
 /** A guard refusal. The loader reports it without connection advice. */
 export class VectorColumnGuardError extends CommandError {}
@@ -156,6 +142,10 @@ export class VectorColumnGuard {
      */
     private readonly replaced?: (schema: string, table: string) => boolean
   ) {}
+
+  private get rules() {
+    return VECTOR_COLUMN_RULES[this.store.dialect];
+  }
 
   /**
    * How the load treats the column an entry belongs to, as the embed stage decided from the
@@ -273,7 +263,7 @@ export class VectorColumnGuard {
         // 0 keeps a PostgreSQL vector column that has no declared length.
         column.dimension = entry.columnDimensions;
       }
-      if (this.store.dialect === 'bigquery') {
+      if (this.rules.labelsRideOnLoadJobs) {
         // A working column keeps its whole label, watermark included, through every load.
         if (labelStateEmbeds(entry.label) && entry.role === 'next' && entry.nextLabel) {
           setLoadDescription(column, entry.nextLabel);
@@ -329,10 +319,11 @@ export class VectorColumnGuard {
     table: string,
     options?: EnsureTableOptions
   ): Promise<void> {
-    if (this.store.dialect !== 'snowflake') return;
+    const replacesOnDrift = this.rules.replacesTableOnDrift;
+    if (replacesOnDrift === undefined) return;
     // A table that differs from the SCHEMA in a way the SCHEMA doesn't show, such as a column
     // the SCHEMA no longer has, is replaced even when the SCHEMA is the one already checked.
-    if (snowflakeReplacesOnDrift(options)) this.labelled.delete(table);
+    if (replacesOnDrift(options)) this.labelled.delete(table);
     if (this.labelled.get(table) === (this.shapes.get(table) ?? '')) return;
     const embedding = this.embedding(table);
     if (embedding.length === 0) return;
@@ -378,11 +369,11 @@ export class VectorColumnGuard {
           await this.write(schema, table, found, entry, entry.foundLabel!);
         }
       }
-      if (wrote && this.store.dialect !== 'postgres') {
+      if (wrote && this.rules.readsBackAfterWrite) {
         // Another run can have labelled the column between the read and the write.
         await this.verify(schema, table, AGAIN);
         this.unverified.add(table);
-        if (this.store.dialect === 'bigquery') this.unloaded.add(table);
+        if (this.rules.labelsRideOnLoadJobs) this.unloaded.add(table);
       }
     }
     this.labelled.set(table, shape);
@@ -569,7 +560,7 @@ export class VectorColumnGuard {
           }
         } catch (error) {
           if (error instanceof VectorMoveConflictError) throw this.changed(entry);
-          if (this.store.dialect === 'postgres' && dependsOnColumn(error)) {
+          if (this.rules.dependsOnColumn?.(error)) {
             throw new VectorColumnGuardError(
               `Column "${failed}" of table "${table}" can't be dropped or renamed because ` +
                 'another object depends on it, such as a view, so this column is unchanged. ' +
@@ -609,15 +600,7 @@ export class VectorColumnGuard {
         2
       );
     }
-    switch (this.store.dialect) {
-      case 'postgres':
-        // The extension may live in a schema that the role's search path does not include.
-        return mapPostgresType(column, await this.store.vectorExtensionSchema());
-      case 'snowflake':
-        return mapSnowflakeColumnType(column);
-      case 'bigquery':
-        return mapBigQueryType(column);
-    }
+    return this.rules.sqlType(column, () => this.store.vectorExtensionSchema());
   }
 
   private changed(entry: VectorColumnPlanEntry): VectorColumnGuardError {
