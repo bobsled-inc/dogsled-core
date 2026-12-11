@@ -66,9 +66,14 @@ export const defaultAgenticPriceUsage: NonNullable<AgenticHost['priceUsage']> = 
     outputTokens: usage.output_tokens,
   });
 
-/** A declared vector column: VECTOR, pgvector's halfvec and sparsevec, any case, optionally schema-qualified or quoted. */
+/**
+ * A declared vector column: VECTOR, pgvector's halfvec and sparsevec, any case, optionally
+ * schema-qualified or quoted. Unquoted names follow PostgreSQL's identifier rule: a letter or
+ * underscore first, then letters, digits, underscores or dollar signs, and any non-ASCII
+ * character counts as an identifier character.
+ */
 function isVectorType(type: string): boolean {
-  return /^(?:(?:"(?:[^"]|"")+"|[\p{L}_][\p{L}\p{N}_$]*)\s*\.\s*)*(?:"(?:vector|halfvec|sparsevec)"|(?:vector|halfvec|sparsevec))(?![\p{L}\p{N}_$])(?!\s*\.)/iu.test(
+  return /^(?:(?:"(?:[^"]|"")+"|[A-Za-z_\P{ASCII}][\w$\P{ASCII}]*)\s*\.\s*)*(?:"(?:vector|halfvec|sparsevec)"|(?:vector|halfvec|sparsevec))(?![\w$\P{ASCII}])(?!\s*\.)/iu.test(
     type.trim()
   );
 }
