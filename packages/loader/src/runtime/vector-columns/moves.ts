@@ -293,3 +293,23 @@ export function decideRebuild(
   if (hasText(found.comment)) return 'foreign_comment';
   return 'label_missing';
 }
+
+/**
+ * The columns a list of move actions changes, for a base column: dropping or finishing a rename
+ * changes the working column, renaming it also changes the base column, and any other action
+ * changes the base column.
+ */
+export function columnsChangedBy(column: string, actions: readonly string[]): string[] {
+  const changed = new Set<string>();
+  for (const action of actions) {
+    if (action === 'drop_next' || action === 'finish_rename') {
+      changed.add(nextColumnName(column));
+    } else if (action === 'rename_next') {
+      changed.add(nextColumnName(column));
+      changed.add(column);
+    } else {
+      changed.add(column);
+    }
+  }
+  return [...changed];
+}

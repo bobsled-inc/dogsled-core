@@ -37,6 +37,8 @@ export { hasText, loadDescriptionOf };
  */
 export interface VectorColumnSql {
   readonly dialect: VectorColumnDialect;
+  /** Databricks: the catalog that holds the tables, which its metadata query names. */
+  readonly catalog?: string;
   query(sql: string, params?: readonly string[]): Promise<Record<string, unknown>[]>;
   /**
    * BigQuery: a table's top-level columns and their descriptions from the table's metadata,
@@ -202,7 +204,7 @@ export class VectorLabelStore {
       });
       found.set(key, columns);
     };
-    const query = rules.readColumns(schema, tables);
+    const query = rules.readColumns(schema, tables, this.sql.catalog);
     let rows: Record<string, unknown>[];
     try {
       rows = await this.sql.query(query.sql, query.params);
@@ -219,6 +221,18 @@ export class VectorLabelStore {
         text(row['data_type'])
       );
     }
+  }
+
+  /** The reason why a column can't be dropped or renamed, or `undefined`. Reads only. */
+  async columnChangeRefusal(
+    schema: string,
+    table: string,
+    column: string
+  ): Promise<string | undefined> {
+    return (
+      this.rules.refusesColumnChanges ??
+      (await this.rules.blocksColumnChange?.(this.sql, schema, table, column))
+    );
   }
 
   /**

@@ -1513,9 +1513,46 @@ describe('load vector-labels', () => {
     expect(fake.calls[0]!.sql.startsWith('SELECT')).toBe(true);
   });
 
+  it('refuses a plan that needs a Databricks column change, before it prints anything', async () => {
+    const databricks = {
+      ...config,
+      dest: 'databricks',
+      catalog: 'main',
+      loadStrategy: 'full_refresh',
+    } as unknown as DatabaseDestConfig;
+    const { dest, vectorColumnSql, fake } = destination(
+      () => [{ table_name: 'docs', column_name: 'body_embedding', comment: 'kennel notes' }],
+      'databricks'
+    );
+    vectorColumnSql.mockReturnValue({ ...fake.sql, catalog: 'main' });
+    const stdout = new BufferingWritable();
+    await expect(
+      runVectorLabels(
+        databricks,
+        request({
+          instructions: [
+            {
+              table: 'docs',
+              column: 'body_embedding',
+              model: 'acme/embed-1',
+              dimensions: 3,
+            },
+          ],
+        }),
+        { createDatabaseDestination: () => dest, stdout, stderr: new BufferingWritable() }
+      )
+    ).rejects.toMatchObject({
+      exitCode: 1,
+      message: expect.stringMatching(/column mapping.*Nothing was changed/s),
+    });
+    expect(stdout.chunks).toEqual([]);
+  });
+
   it('refuses a destination that keeps no labels', async () => {
     await expect(
       runVectorLabels({ ...config, dest: 'duckdb' } as unknown as DatabaseDestConfig, request())
-    ).rejects.toThrow('Vector column labels need a snowflake, bigquery, postgres destination');
+    ).rejects.toThrow(
+      'Vector column labels need a snowflake, bigquery, postgres, clickhouse, databricks destination'
+    );
   });
 });

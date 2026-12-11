@@ -155,8 +155,9 @@ model roles, except `ai-gateway` and `typesafe`, and also accepts
 `dogsled pipeline`, pass the configuration with `--embed-config-json`.
 
 The DuckDB, DuckLake, BigQuery, Snowflake, PostgreSQL (with the pgvector extension),
-ClickHouse, Elasticsearch, Chroma, and Turbopuffer destinations store vector columns.
-MySQL, SQLite, SQL Server, and Databricks reject them. Chroma reads vectors only from
+ClickHouse, Databricks, Elasticsearch, Chroma, and Turbopuffer destinations store vector
+columns. Databricks support has not been tested on a live workspace yet. MySQL, SQLite, and
+SQL Server reject them. Chroma reads vectors only from
 a column named `embedding` or `vector`, so set `as` to one of those names for Chroma.
 
 ## Embed in a project pipeline
