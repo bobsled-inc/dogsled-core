@@ -113,8 +113,9 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
     const created = new Set<string>();
     const sql = (statement: string, params?: string[]) =>
       destination.vectorColumnSql!().query(statement, params);
+    const ticks = config.dest === 'bigquery' || config.dest === 'clickhouse';
     const quoteTable = (name: string) =>
-      config.dest === 'bigquery'
+      ticks
         ? `\`${schema}\`.\`${name}\``
         : config.dest === 'snowflake'
           ? `"${schema.toUpperCase()}"."${name.toUpperCase()}"`
@@ -160,18 +161,19 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
     const columnsOf = async (name: string) =>
       (await store.readColumns(schema, [name])).get(name) ?? new Map();
     const labelOf = async (name: string) =>
-      (await columnsOf(name)).get('body_embedding')?.comment ?? null;
+      (await columnsOf(name)).get('body_embedding')?.comment || null;
     const commentOn = async (name: string, text: string) => {
-      const column =
-        config.dest === 'bigquery'
-          ? '`body_embedding`'
-          : config.dest === 'snowflake'
-            ? '"BODY_EMBEDDING"'
-            : '"body_embedding"';
+      const column = ticks
+        ? '`body_embedding`'
+        : config.dest === 'snowflake'
+          ? '"BODY_EMBEDDING"'
+          : '"body_embedding"';
       await sql(
         config.dest === 'bigquery'
           ? `ALTER TABLE ${quoteTable(name)} ALTER COLUMN ${column} SET OPTIONS (description = "${text}")`
-          : `COMMENT ON COLUMN ${quoteTable(name)}.${column} IS '${text}'`
+          : config.dest === 'clickhouse'
+            ? `ALTER TABLE ${quoteTable(name)} COMMENT COLUMN ${column} '${text}'`
+            : `COMMENT ON COLUMN ${quoteTable(name)}.${column} IS '${text}'`
       );
     };
     /** The rows whose vector has this length. */
@@ -180,7 +182,9 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       const rows = await sql(
         config.dest === 'bigquery'
           ? `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE ARRAY_LENGTH(\`body_embedding\`) = ${length}`
-          : `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE ${column} IS NOT NULL`
+          : config.dest === 'clickhouse'
+            ? `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE length(\`body_embedding\`) = ${length}`
+            : `SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE ${column} IS NOT NULL`
       );
       return Number(Object.values(rows[0] ?? {})[0]);
     };
@@ -425,7 +429,7 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
       const missing = await plan('legacy_long', { dimensions: 4 });
       expect(missing.columns[0]).toMatchObject({
         label: 'missing',
-        columnDimensions: config.dest === 'bigquery' ? null : 3,
+        columnDimensions: config.dest === 'bigquery' || config.dest === 'clickhouse' ? null : 3,
       });
       await load('legacy_long', 'acme/embed-1', missing, { dimension: 4 });
       expect(await labelOf(table('legacy_long'))).toBeNull();

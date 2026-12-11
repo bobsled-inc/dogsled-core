@@ -2,6 +2,11 @@ import { POSTGRES_MAX_IDENTIFIER_BYTES, type SchemaColumn } from '@bobsled-inc/p
 
 import { quoteBqIdentifier } from '../destinations/bigquery-identifiers.js';
 import { mapBigQueryType } from '../destinations/bigquery-type-mapping.js';
+import {
+  clickHouseVectorType,
+  quoteIdentifier as quoteClickHouseIdentifier,
+} from '../destinations/clickhouse.js';
+import { databricksVectorType } from '../destinations/databricks.js';
 import type { EnsureTableOptions } from '../destinations/database.js';
 import { mapPostgresType } from '../destinations/postgres.js';
 import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
@@ -22,7 +27,8 @@ import type { MoveExpectation, VectorColumnSql } from './labels.js';
  * `ALTER TABLE <table> <change>` wrapper) or `if` on a warehouse's name: adding a warehouse means adding one `VectorColumnRules` here and a way to
  * run its statements (`DatabaseDestination.vectorColumnSql`).
  */
-export type VectorColumnDialect = 'snowflake' | 'bigquery' | 'postgres';
+export type VectorColumnDialect =
+  'snowflake' | 'bigquery' | 'postgres' | 'clickhouse' | 'databricks';
 
 /** What a metadata query reads: the statement, and the values that bind to it as text. */
 export interface ColumnsQuery {
@@ -89,10 +95,15 @@ export interface VectorColumnRules {
   };
   /** The text of each column change after `ALTER TABLE <table>`. */
   columnChanges: ColumnChanges;
+  /**
+   * The warehouse can't drop or rename a column the way a move needs. The text says why, for a
+   * refusal before any change is made.
+   */
+  refusesColumnChanges?: string;
   /** Drop and add a column in the one statement of `change`. */
   replacesInOneStatement: boolean;
   /** The option of a destination's configuration that names the schema or dataset of its tables. */
-  schemaOption: 'schema' | 'targetSchema' | 'datasetId';
+  schemaOption: 'schema' | 'targetSchema' | 'datasetId' | 'database';
   /** A statement that meets a concurrent table update tries again. */
   contention?: { attempts: number; delayMs: number; matches(error: unknown): boolean };
   /** The lengths of the vector columns of a table, where a metadata query does not report them. */
@@ -388,10 +399,129 @@ const bigQueryRules: VectorColumnRules = {
   sqlType: async (column) => mapBigQueryType(column),
 };
 
+// ---------------------------------------------------------------------------------------------
+// ClickHouse
+
+/** A ClickHouse string literal: backslash escapes, so a name can't end it. */
+function clickHouseLiteral(value: string): string {
+  return `'${value
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/\0/g, '')}'`;
+}
+
+const clickHouseQualified = (schema: string, table: string) =>
+  `${quoteClickHouseIdentifier(schema)}.${quoteClickHouseIdentifier(table)}`;
+
+/**
+ * ClickHouse keeps names exact, stores a vector as `Array(Float32)` of any length, and keeps
+ * "no vector" as an empty array. A label is the column's comment. Each column change is one
+ * plain `ALTER TABLE`.
+ */
+const clickHouseRules: VectorColumnRules = {
+  tableKey: (name) => name,
+  columnKey: (name) => name,
+  columnName: (name) => name,
+  quote: quoteClickHouseIdentifier,
+  literal: clickHouseLiteral,
+  qualified: clickHouseQualified,
+  // The database is the schema. Values bind by name: the destination reads `{p0:String}`.
+  readColumns: (schema, tables) => ({
+    sql:
+      'SELECT table AS table_name, name AS column_name, comment, type AS data_type ' +
+      'FROM system.columns WHERE database = {p0:String} ' +
+      `AND table IN (${tables.map((_, index) => `{p${index + 1}:String}`).join(', ')})`,
+    params: [schema, ...tables],
+  }),
+  readsTableMetadata: false,
+  reportsLengthInColumns: false,
+  holdsVector: (column) => `length(${column}) > 0`,
+  labelStatement: (schema, table, column, value) =>
+    `ALTER TABLE ${clickHouseQualified(schema, table)} ` +
+    `COMMENT COLUMN ${quoteClickHouseIdentifier(column)} ${value}`,
+  columnChanges: standardColumnChanges(quoteClickHouseIdentifier),
+  replacesInOneStatement: false,
+  schemaOption: 'database',
+  labelsRideOnLoadJobs: false,
+  readsBackAfterWrite: true,
+  sqlType: async () => clickHouseVectorType,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Databricks
+
+/** A Databricks string literal: backslash escapes, so a quote can't end it. */
+function databricksLiteral(value: string): string {
+  return `'${value
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/\0/g, '')}'`;
+}
+
+const backticked = (identifier: string) => `\`${identifier.replace(/`/g, '``')}\``;
+
+const databricksQualified = (schema: string, table: string) =>
+  `${backticked(schema.toLowerCase())}.${backticked(table.toLowerCase())}`;
+
+/**
+ * Databricks keeps table and column names in lower case, ignores case when it compares them, and
+ * stores a vector as `ARRAY<FLOAT>`. A label is the column's comment. The statements run in the
+ * destination's catalog (it runs `USE CATALOG` when it connects). A Delta table can drop or
+ * rename a column only with column mapping, which Dogsled never turns on, so a move that needs
+ * either is refused before it changes anything.
+ */
+const DATABRICKS_NO_COLUMN_CHANGES =
+  "Databricks can't drop or rename a column of a Delta table unless the table has column " +
+  'mapping, and Dogsled never turns that on because it cannot be undone';
+
+const databricksRules: VectorColumnRules = {
+  tableKey: (name) => name.toLowerCase(),
+  columnKey: (name) => name.toLowerCase(),
+  columnName: (name) => name,
+  quote: backticked,
+  literal: databricksLiteral,
+  qualified: databricksQualified,
+  readColumns: (schema, tables) => ({
+    sql:
+      'SELECT table_name, column_name, comment, data_type FROM information_schema.columns ' +
+      `WHERE table_schema = ? AND lower(table_name) IN (${tables.map(() => '?').join(', ')})`,
+    params: [schema.toLowerCase(), ...tables.map((table) => table.toLowerCase())],
+  }),
+  readsTableMetadata: false,
+  reportsLengthInColumns: false,
+  holdsVector: (column) => `size(${column}) > 0`,
+  labelStatement: (schema, table, column, value) =>
+    `ALTER TABLE ${databricksQualified(schema, table)} ` +
+    `ALTER COLUMN ${backticked(column)} COMMENT ${value}`,
+  refusesColumnChanges: DATABRICKS_NO_COLUMN_CHANGES,
+  columnChanges: {
+    drop: () => {
+      throw new Error(DATABRICKS_NO_COLUMN_CHANGES);
+    },
+    add: (column, sqlType) => `ADD COLUMN ${backticked(column)} ${sqlType}`,
+    rename: () => {
+      throw new Error(DATABRICKS_NO_COLUMN_CHANGES);
+    },
+  },
+  replacesInOneStatement: false,
+  schemaOption: 'schema',
+  labelsRideOnLoadJobs: false,
+  readsBackAfterWrite: true,
+  sqlType: async () => databricksVectorType,
+};
+
 export const VECTOR_COLUMN_RULES: Readonly<Record<VectorColumnDialect, VectorColumnRules>> = {
   snowflake: snowflakeRules,
   bigquery: bigQueryRules,
   postgres: postgresRules,
+  clickhouse: clickHouseRules,
+  databricks: databricksRules,
 };
 
 /** The warehouses whose destinations keep vector column labels. */

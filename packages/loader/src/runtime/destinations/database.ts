@@ -116,7 +116,7 @@ export interface DatabaseDestination {
   cancel?(): Promise<void>;
   /**
    * Statements on the destination's own connection for vector column labels. Only Snowflake,
-   * BigQuery and Postgres have it; a run with vector column instructions refuses the others.
+   * BigQuery, Postgres, ClickHouse and Databricks have it; a run with vector column instructions refuses the others.
    */
   vectorColumnSql?(): VectorColumnSql;
   /**
@@ -394,7 +394,7 @@ export function reverseMapDbType(dbType: string): ColumnType {
   const trimmed = dbType.trim();
   const upperTrimmed = trimmed.toUpperCase();
 
-  if (upperTrimmed === 'ARRAY<FLOAT64>') return 'vector';
+  if (upperTrimmed === 'ARRAY<FLOAT64>' || upperTrimmed === 'ARRAY<FLOAT>') return 'vector';
   if (/^ARRAY\((FLOAT32|FLOAT64|BFLOAT16)\)$/.test(upperTrimmed)) return 'vector';
   if (/^(FLOAT|DOUBLE)\[\d*\]$/i.test(trimmed)) return 'vector';
   if (/^VECTOR(?:\s*\(\s*(?:(?:FLOAT|INT)\s*,\s*)?\d+\s*\))?$/i.test(trimmed)) return 'vector';

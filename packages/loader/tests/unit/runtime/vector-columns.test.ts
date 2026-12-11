@@ -1516,6 +1516,8 @@ describe('load vector-labels', () => {
   it('refuses a destination that keeps no labels', async () => {
     await expect(
       runVectorLabels({ ...config, dest: 'duckdb' } as unknown as DatabaseDestConfig, request())
-    ).rejects.toThrow('Vector column labels need a snowflake, bigquery, postgres destination');
+    ).rejects.toThrow(
+      'Vector column labels need a snowflake, bigquery, postgres, clickhouse, databricks destination'
+    );
   });
 });

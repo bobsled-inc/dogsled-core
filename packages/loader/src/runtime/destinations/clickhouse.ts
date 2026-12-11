@@ -28,9 +28,14 @@ import type {
   SchemaComparisonResult,
 } from './database.js';
 import type { LoaderLogger } from '../logger.js';
+import type { VectorColumnSql } from '../vector-columns/labels.js';
 
 export interface ClickHouseClientLike {
-  query(options: { query: string; params?: unknown[] }): Promise<{
+  query(options: {
+    query: string;
+    params?: unknown[];
+    query_params?: Record<string, unknown>;
+  }): Promise<{
     json(): Promise<unknown[]>;
   }>;
   command?(options: { query: string; query_params?: Record<string, unknown> }): Promise<void>;
@@ -97,6 +102,9 @@ async function executeLegacyClickHouseCommand(
   await legacyExec.call(client, options);
 }
 
+/** What a vector column is stored as: any length, and an empty array holds no vector. */
+export const clickHouseVectorType = 'Array(Float32)';
+
 function mapClickHouseType(type: ColumnType): string {
   switch (type) {
     case 'integer':
@@ -112,7 +120,7 @@ function mapClickHouseType(type: ColumnType): string {
     case 'object':
       return 'Nullable(String)';
     case 'vector':
-      return 'Array(Float32)';
+      return clickHouseVectorType;
     default: {
       const _exhaustive: never = type;
       throw new Error(`Unsupported column type: ${_exhaustive}`);
@@ -279,6 +287,26 @@ export class ClickHouseDestination implements DatabaseDestination {
         `Failed to load @clickhouse/client. Install it to use --dest clickhouse. ${message}`
       );
     }
+  }
+
+  /**
+   * Statements on this connection for vector column labels. A `SELECT` binds its values as
+   * `{p0:String}`, `{p1:String}` and so on; anything else is a statement without rows.
+   */
+  vectorColumnSql(): VectorColumnSql {
+    return {
+      dialect: 'clickhouse',
+      query: async (sql, params = []) => {
+        const client = this.getClient();
+        if (!/^\s*SELECT\b/i.test(sql)) {
+          await withRetry(() => client.exec({ query: sql }));
+          return [];
+        }
+        const query_params = Object.fromEntries(params.map((value, index) => [`p${index}`, value]));
+        const result = await withRetry(() => client.query({ query: sql, query_params }));
+        return (await result.json()) as Record<string, unknown>[];
+      },
+    };
   }
 
   protected getClient(): ClickHouseClientLike {
@@ -818,11 +846,13 @@ export function buildClickHouseRow(
 
 function convertClickHouseValue(value: unknown, type: ColumnType): unknown {
   if (type === 'vector') {
+    // No vector is an empty array: the column can't hold NULL, and search skips an empty one.
+    if (value === null || value === undefined) return [];
     if (!Array.isArray(value)) {
       throw new CommandError(
         JSON.stringify({
           code: 'INVALID_VECTOR_VALUE',
-          message: 'ClickHouse vector columns require a non-null numeric array',
+          message: 'ClickHouse vector columns require a numeric array',
           destination: 'clickhouse',
         }),
         EXIT_VALIDATION

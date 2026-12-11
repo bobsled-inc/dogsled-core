@@ -25,6 +25,7 @@ import type {
   SchemaComparisonResult,
 } from './database.js';
 import type { LoaderLogger } from '../logger.js';
+import type { VectorColumnSql } from '../vector-columns/labels.js';
 
 export interface DatabricksOperationLike {
   fetchAll(): Promise<Record<string, unknown>[]>;
@@ -65,6 +66,14 @@ export interface DatabricksDestinationOptions {
 /** Values per DELETE statement for REPLACE. */
 const DELETE_BATCH_SIZE = 500;
 
+/** Rows per INSERT. A vector is long, so a table with one takes fewer rows to stay in a statement. */
+function insertBatchSize(columns: SchemaColumn[]): number {
+  return columns.some((column) => column.type === 'vector') ? 20 : 500;
+}
+
+/** What a vector column is stored as: any length, and an empty array holds no vector. */
+export const databricksVectorType = 'ARRAY<FLOAT>';
+
 function mapDatabricksType(type: ColumnType): string {
   switch (type) {
     case 'integer':
@@ -82,15 +91,7 @@ function mapDatabricksType(type: ColumnType): string {
     case 'object':
       return 'STRING';
     case 'vector':
-      throw new CommandError(
-        JSON.stringify({
-          code: 'UNSUPPORTED_COLUMN_TYPE',
-          message: 'Databricks destination does not support vector columns',
-          destination: 'databricks',
-          columnType: 'vector',
-        }),
-        EXIT_VALIDATION
-      );
+      return databricksVectorType;
     default: {
       const _exhaustive: never = type;
       throw new Error(`Unsupported column type: ${_exhaustive}`);
@@ -111,7 +112,7 @@ export function quoteDatabricksStringLiteral(value: string): string {
 }
 
 export function formatDatabricksLiteral(value: unknown, type: ColumnType | 'timestamp'): string {
-  if (value === null || value === undefined) {
+  if ((value === null || value === undefined) && type !== 'vector') {
     return 'NULL';
   }
   switch (type) {
@@ -127,6 +128,21 @@ export function formatDatabricksLiteral(value: unknown, type: ColumnType | 'time
       return `TIMESTAMP ${quoteDatabricksStringLiteral(String(value))}`;
     case 'string':
       return quoteDatabricksStringLiteral(String(value));
+    case 'vector': {
+      // No vector is an empty array: search skips it, and a label probe reads it as none.
+      const numbers = Array.isArray(value) ? value.map((v) => Number(v)) : [];
+      if (!numbers.every((n) => Number.isFinite(n))) {
+        throw new CommandError(
+          JSON.stringify({
+            code: 'INVALID_VECTOR_VALUE',
+            message: 'Databricks vector columns require finite numeric values',
+            destination: 'databricks',
+          }),
+          EXIT_VALIDATION
+        );
+      }
+      return `array(${numbers.map((n) => `CAST(${n} AS FLOAT)`).join(', ')})`;
+    }
     case 'array':
     case 'object':
       return quoteDatabricksStringLiteral(JSON.stringify(value));
@@ -269,6 +285,14 @@ export class DatabricksDestination implements DatabaseDestination {
   async initialize(): Promise<void> {
     await this.query(`USE CATALOG ${quoteDatabricksIdentifier(this.catalog)}`);
     await this.query(`USE SCHEMA ${quoteDatabricksIdentifier(this.schema)}`);
+  }
+
+  /** Statements on this connection for vector column labels; values bind in order as `?`. */
+  vectorColumnSql(): VectorColumnSql {
+    return {
+      dialect: 'databricks',
+      query: (sql, params) => this.query(sql, params ? [...params] : undefined),
+    };
   }
 
   protected async query(
@@ -707,7 +731,7 @@ export class DatabricksDestination implements DatabaseDestination {
       });
 
       // Batch in groups of 500 to avoid overly large statements
-      const batchSize = 500;
+      const batchSize = insertBatchSize(columns);
       let rowsAffected = 0;
       for (let i = 0; i < valueTuples.length; i += batchSize) {
         const batch = valueTuples.slice(i, i + batchSize);
@@ -744,7 +768,7 @@ export class DatabricksDestination implements DatabaseDestination {
         quoteDatabricksIdentifier(SYSTEM_COLUMNS.TIME_EXTRACTED),
       ].join(', ');
 
-      const batchSize = 500;
+      const batchSize = insertBatchSize(columns);
       for (let i = 0; i < records.length; i += batchSize) {
         const batch = records.slice(i, i + batchSize);
         const valueTuples = batch.map((record) => {

@@ -64,7 +64,7 @@ A vector column that the run loads without an instruction fails the run before i
 anything.
 
 Instructions apply to a pipeline whose embed block has `provider: host` and whose one
-destination has the type `snowflake`, `bigquery`, or `postgres`.
+destination has the type `snowflake`, `bigquery`, `postgres`, `clickhouse`, or `databricks`.
 
 - With an embed block of another provider, `runProjectPipeline` throws an error with exit
   code 2 before it starts anything, so that provider's vectors never reach a labelled column.
@@ -78,8 +78,8 @@ requests, and writes the same output as before.
 
 ## The label
 
-The label is the column's comment on PostgreSQL and Snowflake, and its description on
-BigQuery. It has the following form:
+The label is the column's comment on PostgreSQL, Snowflake, ClickHouse, and Databricks, and its
+description on BigQuery. It has the following form:
 
 ```text
 dogsled-embed v1: model=<model>, dims=<dimensions>
@@ -87,6 +87,23 @@ dogsled-embed v1: model=<model>, dims=<dimensions>
 
 For example, `dogsled-embed v1: model=acme-embed-1, dims=1024`. Any other comment is no
 Dogsled label.
+
+### ClickHouse and Databricks
+
+On ClickHouse a vector column is `Array(Float32)` and on Databricks it is `ARRAY<FLOAT>`. Neither
+type carries a length, so Dogsled can't tell the length of an unlabelled column, and the plan
+reports it as unknown, as it does on BigQuery. Neither warehouse can store a null vector in
+these columns, so a row without a vector holds an empty array, and a check for "a row holds a
+vector" looks for a non-empty array.
+
+ClickHouse makes every column change with one plain `ALTER TABLE`, so moves and rebuilds work
+as on the other warehouses. A label write checks nothing and reads the label back afterwards.
+
+Databricks drops or renames a column of a Delta table only when the table has column mapping,
+and Dogsled never turns that on, because it can't be undone. A run that needs to drop or
+rename a column on Databricks stops before it changes anything and says so. Labelling, adopting
+a column, and loading into it work. Databricks names are lower case, and a name matches
+whatever its case.
 
 ## How a run treats each column
 

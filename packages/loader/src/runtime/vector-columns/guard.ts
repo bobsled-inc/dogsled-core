@@ -491,6 +491,14 @@ export class VectorColumnGuard {
             : entry.cleanup === 'finish_rename'
               ? ['finish_rename']
               : [];
+      if (actions.length > 0 && this.rules.refusesColumnChanges !== undefined) {
+        throw new VectorColumnGuardError(
+          `Vector column "${entry.column}" of table "${table}" needs a column change, but ` +
+            `${this.rules.refusesColumnChanges}. Nothing was changed. Load into a new table, or ` +
+            'change the column by hand.',
+          1
+        );
+      }
       if (actions.some((action) => action === 'drop_column') && this.replaced?.(schema, table)) {
         throw new VectorColumnGuardError(
           `Vector column "${entry.column}" of table "${table}" would be dropped, but a full ` +

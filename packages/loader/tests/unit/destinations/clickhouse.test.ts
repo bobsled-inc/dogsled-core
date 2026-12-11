@@ -676,10 +676,32 @@ describe('ClickHouseDestination', () => {
       await dest.close();
     });
 
-    it('rejects null vector values with a validation error', async () => {
+    it('stores a missing vector as an empty array', async () => {
+      const { dest, client } = await createDest();
+      await dest.initialize();
+      mockFileContent([
+        { id: 1, title: 'Bug', embedding: null },
+        { id: 2, title: 'Fix' },
+      ]);
+
+      await dest.loadAndFinalize(
+        'test_schema',
+        'issues',
+        '/tmp/issues.jsonl',
+        [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+        'append',
+        []
+      );
+
+      const rows = client.insert.mock.calls[0]?.[0].values;
+      expect(rows?.map((row) => row['embedding'])).toEqual([[], []]);
+      await dest.close();
+    });
+
+    it('rejects a vector that holds something other than numbers', async () => {
       const { dest } = await createDest();
       await dest.initialize();
-      mockFileContent([{ id: 1, title: 'Bug', embedding: null }]);
+      mockFileContent([{ id: 1, title: 'Bug', embedding: [1, 'x', 3] }]);
 
       await expect(
         dest.loadAndFinalize(

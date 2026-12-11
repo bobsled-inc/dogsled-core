@@ -1,0 +1,119 @@
+import { describe, expect, it } from 'vitest';
+
+import { formatVectorColumnLabel } from '@bobsled-inc/protocol';
+
+import { databaseTargetSchema } from '../../../src/commands/vector-labels.js';
+import { formatDatabricksLiteral } from '../../../src/runtime/destinations/databricks.js';
+import { VECTOR_COLUMN_RULES } from '../../../src/runtime/vector-columns/dialects.js';
+import {
+  VectorLabelStore,
+  type VectorColumnDialect,
+  type VectorColumnSql,
+} from '../../../src/runtime/vector-columns/labels.js';
+
+const LABEL = formatVectorColumnLabel({ model: 'acme/embed-1', dimensions: 3 });
+
+function fakeSql(dialect: VectorColumnDialect, reply: (sql: string) => Record<string, unknown>[]) {
+  const calls: Array<{ sql: string; params: readonly string[] }> = [];
+  const sql: VectorColumnSql = {
+    dialect,
+    async query(statement, params = []) {
+      calls.push({ sql: statement, params });
+      return reply(statement);
+    },
+  };
+  return { sql, calls };
+}
+
+describe('vector column labels on ClickHouse', () => {
+  it('reads every table in one query, with the values bound by name', async () => {
+    const fake = fakeSql('clickhouse', () => [
+      { table_name: 'Docs', column_name: 'Body', comment: LABEL, data_type: 'Array(Float32)' },
+      { table_name: 'docs', column_name: 'body', comment: '', data_type: 'String' },
+    ]);
+    const columns = await new VectorLabelStore(fake.sql).readColumns('analytics', ['Docs', 'docs']);
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0]!.sql).toBe(
+      'SELECT table AS table_name, name AS column_name, comment, type AS data_type ' +
+        'FROM system.columns WHERE database = {p0:String} AND table IN ({p1:String}, {p2:String})'
+    );
+    expect(fake.calls[0]!.params).toEqual(['analytics', 'Docs', 'docs']);
+    // Names are exact: Docs and docs are two tables.
+    expect(columns.get('Docs')?.get('Body')?.comment).toBe(LABEL);
+    expect(columns.get('docs')?.get('body')?.comment).toBe('');
+    expect(columns.get('docs')?.has('Body')).toBe(false);
+  });
+
+  it('writes a label as a column comment, escaping a backslash and a quote', async () => {
+    const rules = VECTOR_COLUMN_RULES.clickhouse;
+    expect(rules.labelStatement('db', 't', 'v', rules.literal("a\\b'c"))).toBe(
+      "ALTER TABLE `db`.`t` COMMENT COLUMN `v` 'a\\\\b\\'c'"
+    );
+    expect(rules.holdsVector('`v`')).toBe('length(`v`) > 0');
+  });
+
+  it('changes a column with plain ALTER TABLE text', () => {
+    const { columnChanges } = VECTOR_COLUMN_RULES.clickhouse;
+    expect(columnChanges.drop('v')).toBe('DROP COLUMN `v`');
+    expect(columnChanges.add('v', 'Array(Float32)')).toBe('ADD COLUMN `v` Array(Float32)');
+    expect(columnChanges.rename('a', 'b')).toBe('RENAME COLUMN `a` TO `b`');
+    expect(VECTOR_COLUMN_RULES.clickhouse.refusesColumnChanges).toBeUndefined();
+  });
+
+  it('names the database as the schema of its tables', () => {
+    expect(databaseTargetSchema({ dest: 'clickhouse', database: 'analytics' } as never)).toBe(
+      'analytics'
+    );
+  });
+});
+
+describe('vector column labels on Databricks', () => {
+  it('reads every table in one query, with the values bound in order', async () => {
+    const fake = fakeSql('databricks', () => [
+      { table_name: 'docs', column_name: 'body', comment: LABEL, data_type: 'ARRAY<FLOAT>' },
+    ]);
+    const columns = await new VectorLabelStore(fake.sql).readColumns('Analytics', [
+      'Docs',
+      'notes',
+    ]);
+    expect(fake.calls[0]!.sql).toBe(
+      'SELECT table_name, column_name, comment, data_type FROM information_schema.columns ' +
+        'WHERE table_schema = ? AND lower(table_name) IN (?, ?)'
+    );
+    expect(fake.calls[0]!.params).toEqual(['analytics', 'docs', 'notes']);
+    // Names ignore case, so Docs finds docs.
+    expect(columns.get('Docs')?.get('body')?.comment).toBe(LABEL);
+  });
+
+  it('writes a label as a column comment in backslash-escaped text', () => {
+    const rules = VECTOR_COLUMN_RULES.databricks;
+    expect(rules.labelStatement('Db', 'T', 'v', rules.literal("a'b\\c"))).toBe(
+      "ALTER TABLE `db`.`t` ALTER COLUMN `v` COMMENT 'a\\'b\\\\c'"
+    );
+    expect(rules.holdsVector('`v`')).toBe('size(`v`) > 0');
+  });
+
+  it('refuses to drop or rename a column, and says why', () => {
+    const rules = VECTOR_COLUMN_RULES.databricks;
+    expect(rules.refusesColumnChanges).toMatch(/column mapping/);
+    expect(() => rules.columnChanges.drop('v')).toThrow(/column mapping/);
+    expect(() => rules.columnChanges.rename('a', 'b')).toThrow(/column mapping/);
+    expect(rules.columnChanges.add('v', 'ARRAY<FLOAT>')).toBe('ADD COLUMN `v` ARRAY<FLOAT>');
+  });
+
+  it('writes a vector as float values and no vector as an empty array', () => {
+    expect(formatDatabricksLiteral([0.5, 1, -2], 'vector')).toBe(
+      'array(CAST(0.5 AS FLOAT), CAST(1 AS FLOAT), CAST(-2 AS FLOAT))'
+    );
+    expect(formatDatabricksLiteral(null, 'vector')).toBe('array()');
+    expect(formatDatabricksLiteral(undefined, 'vector')).toBe('array()');
+    expect(() => formatDatabricksLiteral([1, 'x'], 'vector')).toThrow(/finite numeric/);
+    expect(() => formatDatabricksLiteral([1, Infinity], 'vector')).toThrow(/finite numeric/);
+  });
+
+  it('names the schema as the schema of its tables', () => {
+    expect(
+      databaseTargetSchema({ dest: 'databricks', catalog: 'c', schema: 'analytics' } as never)
+    ).toBe('analytics');
+  });
+});
