@@ -432,6 +432,45 @@ describe('vector columns are left out of agent input', () => {
     expect(failure.message).toContain(expected);
     expect(failure.message).not.toMatch(/secret|\d{10}/);
   });
+  it('does not echo an undeclared key from saved evidence, even one with quotes', async () => {
+    mocks.query.mockResolvedValue([
+      {
+        _dogsled_evidence: [
+          {
+            source: 'docs',
+            reference: 'r1',
+            support_excerpt: null,
+            retrieved_at: '2026-01-01T00:00:00Z',
+            'prefix"SENSITIVE': 'SECRET-VALUE',
+          },
+        ],
+      },
+    ]);
+    const failure = await (
+      await host()
+    )
+      .prepare(
+        context({
+          resolved: {
+            steps: [
+              {
+                input_columns: [{ name: '_dogsled_evidence', type: 'array', nullable: true }],
+              },
+            ],
+          } as never,
+          maxBytes: 10_000,
+        })
+      )
+      .catch((error) => error);
+    const formatted = formatAgenticError(
+      new AgenticHostError('Agentic input preparation failed', { cause: failure })
+    );
+    for (const text of [failure.message, formatted]) {
+      expect(text).toContain('_dogsled_evidence');
+      expect(text).toContain('fields that are not declared');
+      expect(text).not.toMatch(/SENSITIVE|SECRET-VALUE|prefix/);
+    }
+  });
   it('names the input, row, and column of a value that does not fit, without the value', async () => {
     mocks.query.mockResolvedValue([
       { note_id: 'n1', note_text: 'fine' },
