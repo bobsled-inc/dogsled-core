@@ -68,7 +68,7 @@ export const defaultAgenticPriceUsage: NonNullable<AgenticHost['priceUsage']> = 
 
 /** A declared vector column: VECTOR, pgvector's halfvec and sparsevec, any case, optionally schema-qualified or quoted. */
 function isVectorType(type: string): boolean {
-  return /^(?:(?:"(?:[^"]|"")+"|\w+)\.)*(?:"(?:vector|halfvec|sparsevec)"|(?:vector|halfvec|sparsevec))(?![\w.])/i.test(
+  return /^(?:(?:"(?:[^"]|"")+"|[\p{L}_][\p{L}\p{N}_$]*)\s*\.\s*)*(?:"(?:vector|halfvec|sparsevec)"|(?:vector|halfvec|sparsevec))(?![\p{L}\p{N}_$])(?!\s*\.)/iu.test(
     type.trim()
   );
 }
