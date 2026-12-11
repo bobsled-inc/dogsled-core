@@ -783,7 +783,7 @@ Commands:
   vector-labels [args...]  Internal step of a pipeline run with vector column
                            instructions: read the labels of its vector columns
                            and print which take vectors (snowflake, bigquery,
-                           postgres)
+                           postgres, clickhouse, databricks)
   help [command]           display help for command
 ```
 
@@ -910,7 +910,7 @@ Options:
   --staged-deadline <time>                            ISO 8601 time used to estimate whether publish fits before the deadline
   --staged-disk-reserve <size>                        Free disk that staged files, warehouse buffers and a pipeline capture must leave, for example 8GB (8e9 bytes). Default 8GiB. 0 turns the buffer and capture checks off
   --dry-run                                           Read protocol and print strategy table without loading
-  --vector-plan <path>                                Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (snowflake, bigquery, postgres)
+  --vector-plan <path>                                Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (snowflake, bigquery, postgres, clickhouse, databricks)
   -h, --help                                          display help for command
 ```
 
@@ -1301,7 +1301,7 @@ Usage: dogsled load vector-labels [options]
 
 Internal step of a pipeline run with vector column instructions: read the labels
 of its vector columns and print which take vectors (snowflake, bigquery,
-postgres)
+postgres, clickhouse, databricks)
 
 Options:
   --format <format>                                   Output format: jsonl, csv, parquet, or arrow

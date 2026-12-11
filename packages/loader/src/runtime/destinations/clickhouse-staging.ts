@@ -268,6 +268,12 @@ export class ClickHouseStagingDestination
     const client = this.getClient();
     const staging = this.qualified(sanitizeSchemaName(ref.stagingSchema), ref.staging);
     const loadedAt = new Date().toISOString();
+    // The staging table may not carry the target's index, so the target decides.
+    const indexed = await this.indexedVectorColumns(
+      sanitizeSchemaName(ref.schema),
+      sanitizeTableName(ref.table),
+      columns
+    );
     let rowsAffected = 0;
     let batch: Array<Record<string, unknown>> = [];
     const send = async (): Promise<void> => {
@@ -278,7 +284,7 @@ export class ClickHouseStagingDestination
       rowsAffected += sending.length;
     };
     for await (const record of readJsonlRecords(filePath)) {
-      batch.push(buildClickHouseRow(record, columns, loadedAt));
+      batch.push(buildClickHouseRow(record, columns, loadedAt, indexed));
       if (batch.length >= STAGED_INSERT_ROWS) await send();
     }
     await send();

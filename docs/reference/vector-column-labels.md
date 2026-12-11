@@ -64,7 +64,7 @@ A vector column that the run loads without an instruction fails the run before i
 anything.
 
 Instructions apply to a pipeline whose embed block has `provider: host` and whose one
-destination has the type `snowflake`, `bigquery`, or `postgres`.
+destination has the type `snowflake`, `bigquery`, `postgres`, `clickhouse`, or `databricks`.
 
 - With an embed block of another provider, `runProjectPipeline` throws an error with exit
   code 2 before it starts anything, so that provider's vectors never reach a labelled column.
@@ -78,8 +78,8 @@ requests, and writes the same output as before.
 
 ## The label
 
-The label is the column's comment on PostgreSQL and Snowflake, and its description on
-BigQuery. It has the following form:
+The label is the column's comment on PostgreSQL, Snowflake, ClickHouse, and Databricks, and its
+description on BigQuery. It has the following form:
 
 ```text
 dogsled-embed v1: model=<model>, dims=<dimensions>
@@ -87,6 +87,48 @@ dogsled-embed v1: model=<model>, dims=<dimensions>
 
 For example, `dogsled-embed v1: model=acme-embed-1, dims=1024`. Any other comment is no
 Dogsled label.
+
+### ClickHouse and Databricks
+
+> [!WARNING]
+> Databricks support has not been tested on a live workspace yet. Its statements are checked
+> against the documentation and by unit tests only. ClickHouse is tested against a live
+> server.
+
+On ClickHouse a vector column is `Array(Float32)` and on Databricks it is `ARRAY<FLOAT>`. Neither
+type carries a length, so Dogsled can't tell the length of an unlabelled column, and the plan
+reports it as unknown, as it does on BigQuery. A row without a vector holds an empty array,
+which Dogsled writes, and a check for "a row holds a vector" looks for a non-empty array. A
+vector that holds anything but numbers that fit a 32-bit float is refused.
+
+**ClickHouse.** A label is the column's comment, and it is written with `alter_sync = 2`, so on
+a replicated table every replica has it before Dogsled reads it back. That wait lasts as long as
+ClickHouse's timeout for an inactive replica. The destination's
+`database` name must be made of letters, digits, and underscores. Moves and rebuilds drop and add
+a column with plain `ALTER TABLE`. A table with a vector index (made with `vectorIndex: true`) has
+a length check on the column too. Dogsled finds out from the table, once, whether a vector
+column has an index: a missing vector is an error there instead of an empty array, and
+ClickHouse can't drop such a column, and a rename would remove the index and the check without
+a word. A run that needs a drop or a rename on such a column stops before it changes anything
+and says so. For a table with vector columns Dogsled reads `system.columns` and
+`system.data_skipping_indices`, so the ClickHouse user needs read access to both.
+
+**Databricks.** Labels need Unity Catalog: a label is the column's comment, read from
+`system.information_schema.columns` of the destination's catalog, and `hive_metastore` has no
+rows there. A Delta table can drop or rename a column only with column
+mapping, and Dogsled doesn't turn it on, so a run that needs to drop or rename a column on
+Databricks stops before it changes anything and says so, also for a table that already has
+column mapping. The plan step refuses what it can see before extract, before the embed stage
+embeds anything: a move, a cleanup, and a rebuild when the destination's load strategy is a
+full refresh. A full refresh that only the source's SCHEMA declares can't be seen then, because
+the same plan serves an append, which loads the column as it is; the load checks it, after
+embedding, and streams loaded earlier in the run stay loaded. Set the destination's load
+strategy explicitly to get the early check. Labelling, adopting a column, and loading into it work.
+Databricks names are lower case, and a name matches whatever its case. Text values are written
+with the escapes that Databricks documents (`\\`, `\'`, `\n`, `\r`, `\t`, `\b`). A NUL or a form
+feed goes in as it is, because Databricks documents no escape for them that is safe. An insert
+holds up to 500 rows and about 4 MiB of SQL, measured on the rows as written, so longer vectors
+mean fewer rows per statement.
 
 ## How a run treats each column
 
@@ -106,8 +148,8 @@ A run with instructions goes through the following steps:
    of a column that takes vectors and has none: a new column, an adopted column, or a
    column whose label a full refresh removed. If another run labelled the column with
    another model before this check, the load stops before it writes a row into that table,
-   and you can run the pipeline again. On Snowflake and BigQuery, Dogsled reads a label it
-   wrote back once more, at the run's first state save after the write or at the end of its
+   and you can run the pipeline again. On Snowflake, BigQuery, ClickHouse, and Databricks,
+   Dogsled reads a label it wrote back once more, at the run's first state save after the write or at the end of its
    input when no state comes first, and on BigQuery also once before the run first deletes
    or loads rows of the table, because its load job writes the label again (a conflict found
    there changes no row). On both, another run's label can appear after rows were loaded.
@@ -142,8 +184,8 @@ in the column: Dogsled can't check it.
 
 On PostgreSQL, a label write doesn't overwrite a comment that Dogsled didn't write, unless
 someone else commits one in the short gap between Dogsled's check and its write: the lock
-that the label write takes holds off other Dogsled runs only. On Snowflake and BigQuery,
-Dogsled checks for such a comment just before it writes the label, which leaves a similar
+that the label write takes holds off other Dogsled runs only. On Snowflake, BigQuery,
+ClickHouse, and Databricks, Dogsled checks for such a comment just before it writes the label, which leaves a similar
 window; see
 [What a label can't guarantee](#what-a-label-cant-guarantee). A full refresh that
 replaces the table can remove other comments, and Dogsled doesn't restore them. A column
@@ -185,12 +227,12 @@ when the stream's SCHEMA arrives, before the first row:
 1. Just before the drop, the load reads the column's comment again and decides as the plan
    did. If another run labelled or commented the column since the plan, the load stops
    before it changes anything. On PostgreSQL the drop also checks this again, under a lock on
-   the table, in the same transaction. Snowflake and BigQuery check again just before the
-   drop too, but without a lock.
+   the table, in the same transaction. Snowflake, BigQuery, and ClickHouse check again just
+   before the drop too, but without a lock. Databricks never drops a column; see below.
 1. The load replaces the column: it drops it and adds it again with the type and the
    instructed length of the SCHEMA, as the destination maps that type. On PostgreSQL this is
-   one statement, so the table is never without the column. On Snowflake and BigQuery it is a
-   drop and then an add. The old vectors are gone, and so is everything that hung on the old
+   one statement, so the table is never without the column. On Snowflake, BigQuery, and
+   ClickHouse it is a drop and then an add. The old vectors are gone, and so is everything that hung on the old
    column: its comment, its indexes, and any grants, tags or policies on it. Create those
    again if you need them. If the warehouse refuses to drop the column, for example because a
    PostgreSQL view uses it, the run stops and that column is unchanged. Other columns of the same
@@ -201,11 +243,11 @@ when the stream's SCHEMA arrives, before the first row:
 1. The load writes the label. On BigQuery the load job's schema carries the same label.
 1. The rows load, and the embed stage embeds every one of them with the instructed model.
 
-On Snowflake and BigQuery the drop and the add are two statements. A run that stops between
+On Snowflake, BigQuery, and ClickHouse the drop and the add are two statements. A run that stops between
 them, or whose add fails, leaves the table without the column. With schema behavior `evolve`,
 the next run adds it. With `strict` or `freeze` it can't, so the run says so: the column was
 dropped and couldn't be added again, with the warehouse's reason. Add the column yourself with the type of the SCHEMA
-(`VECTOR(FLOAT, n)` on Snowflake, `ARRAY<FLOAT64>` on BigQuery), or run once with `evolve`, and
+(`VECTOR(FLOAT, n)` on Snowflake, `ARRAY<FLOAT64>` on BigQuery, `Array(Float32)` on ClickHouse), or run once with `evolve`, and
 then run the full refresh again.
 
 Until the first rows load, the table's old rows are still there, without vectors in this
@@ -374,7 +416,7 @@ the table is such a run, one at a time:
 - Concurrent runs into one table. On PostgreSQL, label writes of one table take a lock, and
   a label is written only over an empty comment or the same label, so the second of two
   runs with different models stops before it loads a row. Dogsled doesn't write labels
-  conditionally on Snowflake and BigQuery: it reads a label back after writing it, once more
+  conditionally on Snowflake, BigQuery, ClickHouse, and Databricks: it reads a label back after writing it, once more
   at the run's first state save after that or at the end of its input, and on BigQuery also
   before the run first deletes or loads rows of the table, and fails the run when another
   model's label has appeared by then. Rows that the run loaded before that check stay in the

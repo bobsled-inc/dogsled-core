@@ -20,6 +20,8 @@ function createMockClient(
   options: {
     existingColumns?: Array<{ name: string; type: string }>;
     sortingKey?: string;
+    /** The expressions of the table's vector indexes. */
+    vectorIndexes?: string[];
   } = {}
 ): ClickHouseClientLike & {
   query: ReturnType<typeof vi.fn>;
@@ -29,6 +31,9 @@ function createMockClient(
 } {
   return {
     query: vi.fn(async (opts: { query: string }) => {
+      if (opts.query.includes('system.data_skipping_indices')) {
+        return { json: async () => (options.vectorIndexes ?? []).map((expr) => ({ expr })) };
+      }
       if (opts.query.includes('system.columns')) {
         return { json: async () => options.existingColumns ?? [] };
       }
@@ -676,10 +681,161 @@ describe('ClickHouseDestination', () => {
       await dest.close();
     });
 
-    it('rejects null vector values with a validation error', async () => {
-      const { dest } = await createDest();
+    it('stores a missing vector as an empty array', async () => {
+      const { dest, client } = await createDest();
+      await dest.initialize();
+      mockFileContent([
+        { id: 1, title: 'Bug', embedding: null },
+        { id: 2, title: 'Fix' },
+      ]);
+
+      await dest.loadAndFinalize(
+        'test_schema',
+        'issues',
+        '/tmp/issues.jsonl',
+        [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+        'append',
+        []
+      );
+
+      const rows = client.insert.mock.calls[0]?.[0].values;
+      expect(rows?.map((row) => row['embedding'])).toEqual([[], []]);
+      await dest.close();
+    });
+
+    it.each([
+      ['the table has a vector index, whatever the run says', ['`embedding`'], false, true],
+      ['the run asks for an index but the table has none', [], true, false],
+    ])('follows the table: %s', async (_case, vectorIndexes, vectorIndex, fails) => {
+      const client = createMockClient({ vectorIndexes });
+      const { dest } = await createDest(client, undefined, { vectorIndex });
       await dest.initialize();
       mockFileContent([{ id: 1, title: 'Bug', embedding: null }]);
+      const load = dest.loadAndFinalize(
+        'test_schema',
+        'issues',
+        '/tmp/issues.jsonl',
+        [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+        'append',
+        []
+      );
+      if (fails) {
+        await expect(load).rejects.toMatchObject({ exitCode: 2 });
+        expect(client.insert).not.toHaveBeenCalled();
+      } else {
+        await load;
+        expect(client.insert.mock.calls[0]?.[0].values[0]?.['embedding']).toEqual([]);
+      }
+      await dest.close();
+    });
+
+    describe('ensureTable and the vector index', () => {
+      const vectorColumns = [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }];
+      const indexReads = (client: { query: ReturnType<typeof vi.fn> }) =>
+        client.query.mock.calls.filter((call) =>
+          String(call[0].query).includes('system.data_skipping_indices')
+        ).length;
+
+      it('takes the run option for a table it creates, without a query', async () => {
+        const client = createMockClient();
+        const { dest } = await createDest(client, undefined, { vectorIndex: true });
+        await dest.initialize();
+        await dest.ensureTable('test_schema', 'issues', vectorColumns as SchemaColumn[]);
+        expect(indexReads(client)).toBe(0);
+        mockFileContent([{ id: 1, title: 'Bug', embedding: null }]);
+        await expect(
+          dest.loadAndFinalize(
+            'test_schema',
+            'issues',
+            '/tmp/issues.jsonl',
+            vectorColumns as SchemaColumn[],
+            'append',
+            []
+          )
+        ).rejects.toMatchObject({ exitCode: 2 });
+        await dest.close();
+      });
+
+      it('reads an existing table once, and then uses the cache', async () => {
+        const client = createMockClient({
+          existingColumns: [
+            { name: 'id', type: 'Nullable(Int64)' },
+            { name: 'title', type: 'Nullable(String)' },
+            { name: 'embedding', type: 'Array(Float32)' },
+          ],
+          vectorIndexes: ['`embedding`'],
+        });
+        const { dest } = await createDest(client);
+        await dest.initialize();
+        await dest.ensureTable('test_schema', 'issues', vectorColumns as SchemaColumn[]);
+        await dest.ensureTable('test_schema', 'issues', vectorColumns as SchemaColumn[]);
+        expect(indexReads(client)).toBe(1);
+        await dest.close();
+      });
+    });
+
+    it.each([[[null]], [['']], [[true]], [['0x10']], [[1e39]], ['abc']])(
+      'refuses the vector %j',
+      async (embedding) => {
+        const { dest } = await createDest();
+        await dest.initialize();
+        mockFileContent([{ id: 1, title: 'Bug', embedding }]);
+        await expect(
+          dest.loadAndFinalize(
+            'test_schema',
+            'issues',
+            '/tmp/issues.jsonl',
+            [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+            'append',
+            []
+          )
+        ).rejects.toMatchObject({ exitCode: 2 });
+        await dest.close();
+      }
+    );
+
+    it('rejects a vector value that does not fit a Float32', async () => {
+      const { dest } = await createDest();
+      await dest.initialize();
+      mockFileContent([{ id: 1, title: 'Bug', embedding: [1, 1e39, 3] }]);
+
+      await expect(
+        dest.loadAndFinalize(
+          'test_schema',
+          'issues',
+          '/tmp/issues.jsonl',
+          [...issueColumns, { name: 'embedding', type: 'vector', dimension: 3 }],
+          'append',
+          []
+        )
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await dest.close();
+    });
+
+    it('runs label statements on its connection: a SELECT binds by name, a statement binds nothing', async () => {
+      const { dest, client } = await createDest();
+      await dest.initialize();
+      const sql = dest.vectorColumnSql();
+      expect(sql.dialect).toBe('clickhouse');
+      await sql.query('SELECT {p0:String}, {p1:String}', ['a', 'b']);
+      expect(client.query).toHaveBeenLastCalledWith({
+        query: 'SELECT {p0:String}, {p1:String}',
+        query_params: { p0: 'a', p1: 'b' },
+      });
+      await sql.query("ALTER TABLE `t` COMMENT COLUMN `c` 'x'");
+      expect(client.exec).toHaveBeenLastCalledWith({
+        query: "ALTER TABLE `t` COMMENT COLUMN `c` 'x'",
+      });
+      await expect(sql.query('ALTER TABLE `t` DROP COLUMN `c`', ['a'])).rejects.toThrow(
+        /only in a SELECT/
+      );
+      await dest.close();
+    });
+
+    it('rejects a vector that holds something other than numbers', async () => {
+      const { dest } = await createDest();
+      await dest.initialize();
+      mockFileContent([{ id: 1, title: 'Bug', embedding: [1, 'x', 3] }]);
 
       await expect(
         dest.loadAndFinalize(

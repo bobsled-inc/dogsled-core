@@ -243,7 +243,7 @@ export interface PipelineOptions {
   staged?: PipelineStagedOptions;
   /**
    * Vector column instructions, from a trusted host only. Applies to a `provider: host` embed block
-   * with one Snowflake, BigQuery or Postgres destination.
+   * with one Snowflake, BigQuery, Postgres, ClickHouse or Databricks destination.
    */
   vectorColumns?: VectorColumnsOptions;
 }

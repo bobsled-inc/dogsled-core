@@ -114,18 +114,15 @@ describe.skipIf(configs.length === 0)('vector column moves on warehouses', () =>
     const table = destinationTableNamer(config);
     const created = new Set<string>();
     const sql = (statement: string) => destination.vectorColumnSql!().query(statement);
+    const ticks = config.dest === 'bigquery' || config.dest === 'clickhouse';
     const quoteTable = (name: string) =>
-      config.dest === 'bigquery'
+      ticks
         ? `\`${schema}\`.\`${name}\``
         : config.dest === 'snowflake'
           ? `"${schema.toUpperCase()}"."${name.toUpperCase()}"`
           : `"${schema}"."${name}"`;
     const quoteColumn = (name: string) =>
-      config.dest === 'bigquery'
-        ? `\`${name}\``
-        : config.dest === 'snowflake'
-          ? `"${name.toUpperCase()}"`
-          : `"${name}"`;
+      ticks ? `\`${name}\`` : config.dest === 'snowflake' ? `"${name.toUpperCase()}"` : `"${name}"`;
 
     /** The run's options; `loadStrategy` is the destination side of the load strategy. */
     const options = (loadStrategy?: 'full_refresh') =>
@@ -176,7 +173,9 @@ describe.skipIf(configs.length === 0)('vector column moves on warehouses', () =>
     const commentsOf = async (name: string) => {
       const columns = (await store.readTable(schema, name)) ?? new Map();
       const of = (column: string) =>
-        columns.get(config.dest === 'postgres' ? column : column.toLowerCase());
+        columns.get(
+          config.dest === 'postgres' || config.dest === 'clickhouse' ? column : column.toLowerCase()
+        );
       return {
         col: of(COL) ? (of(COL)!.comment ?? null) : 'absent',
         next: of(NEXT) ? (of(NEXT)!.comment ?? null) : 'absent',
@@ -190,14 +189,18 @@ describe.skipIf(configs.length === 0)('vector column moves on warehouses', () =>
       await sql(
         config.dest === 'bigquery'
           ? `ALTER TABLE ${quoteTable(name)} ALTER COLUMN ${quoteColumn(column)} SET OPTIONS (description = ${literal})`
-          : `COMMENT ON COLUMN ${quoteTable(name)}.${quoteColumn(column)} IS ${literal}`
+          : config.dest === 'clickhouse'
+            ? `ALTER TABLE ${quoteTable(name)} COMMENT COLUMN ${quoteColumn(column)} ${literal}`
+            : `COMMENT ON COLUMN ${quoteTable(name)}.${quoteColumn(column)} IS ${literal}`
       );
     };
     const vectorRows = async (name: string, column: string) => {
       const holds =
         config.dest === 'bigquery'
           ? `ARRAY_LENGTH(${quoteColumn(column)}) > 0`
-          : `${quoteColumn(column)} IS NOT NULL`;
+          : config.dest === 'clickhouse'
+            ? `length(${quoteColumn(column)}) > 0`
+            : `${quoteColumn(column)} IS NOT NULL`;
       const rows = await sql(`SELECT COUNT(*) AS n FROM ${quoteTable(name)} WHERE ${holds}`);
       return Number(Object.values(rows[0] ?? {})[0]);
     };

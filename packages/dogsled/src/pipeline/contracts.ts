@@ -155,8 +155,8 @@ export interface RunProjectPipelineOptions {
    * instructed model, carries a label that names it, and gets null vectors rather than vectors
    * of another model. The label holds only when every writer to the table is a run with this
    * option, one at a time; see "What a label can't guarantee" in
-   * docs/reference/vector-column-labels.md. Needs one Snowflake, BigQuery or Postgres
-   * destination and no staged mode. Without it, a run behaves as before.
+   * docs/reference/vector-column-labels.md. Needs one Snowflake, BigQuery, Postgres, ClickHouse or
+   * Databricks destination and no staged mode. Without it, a run behaves as before.
    */
   vectorColumns?: VectorColumnsOptions;
 }

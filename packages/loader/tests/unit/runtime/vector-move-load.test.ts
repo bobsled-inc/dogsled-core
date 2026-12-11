@@ -896,3 +896,87 @@ describe("the plan step's load strategies", () => {
     expect(destinationStrategies({})('raw_docs')).toBeNull();
   });
 });
+
+describe('a column change the warehouse cannot make, at load', () => {
+  const rebuild = (dialect: 'databricks' | 'clickhouse') => {
+    const w = warehouse({ [COL]: { comment: 'kennel notes' } }, dialect);
+    const plan = planFor(w, { move: undefined });
+    const guard = new VectorColumnGuard(plan, w.store);
+    expect(plan.columns[0]!.fullRefresh?.rebuilt).toBe('foreign_comment');
+    guard.checkSchema('docs', [vector(COL, A)], refreshed);
+    return { w, guard };
+  };
+
+  it('stops on Databricks before it changes the table, and says so', async () => {
+    const { w, guard } = rebuild('databricks');
+    await expect(guard.applyMoves('analytics', 'docs')).rejects.toMatchObject({
+      exitCode: 1,
+      message: expect.stringMatching(
+        /column mapping.*Nothing was changed in this table; streams loaded earlier in this run are loaded/s
+      ),
+    });
+    expect(w.ddl).toEqual([]);
+  });
+
+  it('stops on a ClickHouse column that has a vector index, with the reason it was given', async () => {
+    const { w, guard } = rebuild('clickhouse');
+    const refusal = vi.fn(async () => 'it has a vector index');
+    (w.store as unknown as { columnChangeRefusal: typeof refusal }).columnChangeRefusal = refusal;
+    await expect(guard.applyMoves('analytics', 'docs')).rejects.toMatchObject({
+      exitCode: 1,
+      message: expect.stringContaining('it has a vector index. Nothing was changed in this table'),
+    });
+    expect(refusal).toHaveBeenCalledWith('analytics', 'docs', COL);
+    expect(w.ddl).toEqual([]);
+  });
+
+  it('refuses every column of the table before it changes the first', async () => {
+    const w = warehouse(
+      { [COL]: { comment: 'kennel notes' }, other_embedding: { comment: 'more notes' } },
+      'clickhouse'
+    );
+    const columns = new Map(
+      [...w.state].map(([name, column]): [string, ExistingColumn] => [
+        columnKey('clickhouse', name),
+        { table: 'docs', name, comment: column.comment },
+      ])
+    );
+    const plan = decideVectorColumns(
+      {
+        formatVersion: 1,
+        columns: [
+          { stream: 'docs', column: COL, sourceColumn: 'body' },
+          { stream: 'docs', column: 'other_embedding', sourceColumn: 'title' },
+        ],
+        instructions: [
+          instruction({ move: undefined }),
+          instruction({ column: 'other_embedding', move: undefined }),
+        ],
+        requestedModel: null,
+      },
+      (stream) => stream,
+      new Map([['docs', columns]]),
+      'clickhouse',
+      new Set(),
+      () => null
+    );
+    const guard = new VectorColumnGuard(plan, w.store);
+    guard.checkSchema('docs', [vector(COL, A), vector('other_embedding', A)], refreshed);
+    (
+      w.store as unknown as {
+        columnChangeRefusal: (...args: string[]) => Promise<string | undefined>;
+      }
+    ).columnChangeRefusal = async (_schema, _table, column) =>
+      column === 'other_embedding' ? 'it has a vector index' : undefined;
+    await expect(guard.applyMoves('analytics', 'docs')).rejects.toMatchObject({ exitCode: 1 });
+    expect(w.ddl).toEqual([]);
+  });
+
+  it('goes on on ClickHouse when the column has no vector index', async () => {
+    const { w, guard } = rebuild('clickhouse');
+    (w.store as unknown as { columnChangeRefusal: () => Promise<undefined> }).columnChangeRefusal =
+      async () => undefined;
+    await guard.applyMoves('analytics', 'docs');
+    expect(w.ddl).toEqual([`replace ${COL}`]);
+  });
+});
