@@ -15,6 +15,7 @@ import {
   AgenticColumnsSchema,
   withHostModelDeclarations,
   createAgenticRowSchema,
+  describeZodIssues,
   getModelOutputColumns,
   type AgenticHost,
   type ExecuteAgent,
@@ -65,6 +66,11 @@ export const defaultAgenticPriceUsage: NonNullable<AgenticHost['priceUsage']> = 
     outputTokens: usage.output_tokens,
   });
 
+/** A declared VECTOR column (any case, with or without parameters). */
+function isVectorType(type: string): boolean {
+  return /^vector(?![A-Za-z0-9_])/i.test(type.trim());
+}
+
 function formatBytes(bytes: number): string {
   return bytes >= 1048576 ? `${Math.floor(bytes / 1048576)} MiB` : `${bytes} bytes`;
 }
@@ -80,7 +86,9 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
   const inputs: Record<string, unknown> = Object.create(null);
   for (const [ref, entry] of project.sourceEntries) {
     if ('columns' in entry && entry.columns?.length) {
-      inputs[ref] = entry.columns.map((column) => ({
+      // Embedding vectors are not useful to a model and cost tokens, so AI steps never read them.
+      const readable = entry.columns.filter((column) => !isVectorType(column.sqlType));
+      inputs[ref] = readable.map((column) => ({
         name: column.name,
         type: column.sqlType.toLowerCase() === 'date' ? 'date' : column.type,
         nullable: !column.primary_key,
@@ -90,15 +98,17 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
   for (const node of project.models) {
     const columns = getModelOutputColumns(node.parsedSpec);
     if (columns.every((column) => column.type)) {
-      inputs[node.name] = columns.map((column) => ({
-        name: column.name,
-        type: column.type!.toLowerCase() === 'date' ? 'date' : bucketColumnType(column.type!),
-        nullable:
-          'nullable' in column
-            ? column.nullable
-            : !('not_null' in column && column.not_null) &&
-              !('primary_key' in column && column.primary_key),
-      }));
+      inputs[node.name] = columns
+        .filter((column) => !isVectorType(column.type!))
+        .map((column) => ({
+          name: column.name,
+          type: column.type!.toLowerCase() === 'date' ? 'date' : bucketColumnType(column.type!),
+          nullable:
+            'nullable' in column
+              ? column.nullable
+              : !('not_null' in column && column.not_null) &&
+                !('primary_key' in column && column.primary_key),
+        }));
     }
   }
   return {
@@ -177,6 +187,7 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
         }
         const schema = createAgenticRowSchema(columns);
         let bytes = 2;
+        let rowNumber = 0;
         const normalizedRows: unknown[] = [];
         for (const row of rows) {
           const normalized: Record<string, unknown> = Object.create(null);
@@ -193,7 +204,16 @@ export function createAgenticHost(options: AgenticHostOptions): AgenticHost {
             }
             normalized[column.name] = normalizeAgenticInputValue(value, column.type);
           }
-          const parsed = schema.parse(normalized);
+          rowNumber += 1;
+          const checked = schema.safeParse(normalized);
+          if (!checked.success) {
+            // Issue text keeps field names and drops quoted values, so no row data is exposed.
+            throw new CommandError(
+              `Agentic input "${context.inputRef}" row ${rowNumber} does not match its declared column types: ${describeZodIssues(checked.error)}`,
+              2
+            );
+          }
+          const parsed = checked.data;
           bytes += Buffer.byteLength(JSON.stringify(parsed)) + 1;
           normalizedRows.push(parsed);
           // In batch mode one row past the byte limit tells Dogsled more rows remain.

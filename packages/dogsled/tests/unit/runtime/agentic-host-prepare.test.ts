@@ -32,7 +32,12 @@ vi.mock('../../../src/runner/config/loader.js', () => ({
   findDogsledProject: vi.fn().mockReturnValue(null),
 }));
 import { createCliAgenticHost } from '../../../src/runtime/cli-agentic-host.js';
-import type { AgenticProbeContext } from '@bobsled-inc/model-spec/agentic';
+import {
+  formatAgenticError,
+  AgenticHostError,
+  resolveAgenticModel,
+  type AgenticProbeContext,
+} from '@bobsled-inc/model-spec/agentic';
 
 let directory: string;
 beforeEach(async () => {
@@ -179,6 +184,137 @@ describe('bounded agent input preparation', () => {
       (await host()).prepare(context({ signal: AbortSignal.abort() }))
     ).rejects.toThrow();
     expect(mocks.resolveRunner).not.toHaveBeenCalled();
+  });
+});
+
+describe('vector columns are left out of agent input', () => {
+  const column = (name: string, sqlType: string, type: string) => ({ name, sqlType, type });
+  function vectorHost() {
+    return createAgenticHost({
+      project: {
+        sourceEntries: new Map([
+          [
+            'companies',
+            {
+              kind: 'warehouse_table',
+              columns: [
+                { ...column('note_id', 'STRING', 'string'), primary_key: true },
+                column('note_text', 'STRING', 'string'),
+                column('note_embedding', 'VECTOR', 'string'),
+                column('note_embedding_sized', 'vector(1024)', 'string'),
+              ],
+            },
+          ],
+        ]),
+        models: [
+          {
+            name: 'scored',
+            parsedSpec: {
+              model_kind: 'select',
+              columns: [
+                { name: 'note_id', type: 'STRING', not_null: true },
+                { name: 'score_embedding', type: 'Vector(3)' },
+              ],
+            },
+          },
+        ],
+      },
+      executeAgent: vi.fn(),
+      secretResolver: {},
+      platform: {},
+    } as unknown as Parameters<typeof createAgenticHost>[0]);
+  }
+  function stepContext(instance: ReturnType<typeof vectorHost>, ref: string) {
+    return context({
+      inputRef: ref,
+      resolved: { steps: [{ input_columns: instance.inputs[ref] }] } as never,
+      maxRows: 5,
+      maxBytes: 10_000,
+    });
+  }
+  it('omits vector columns from source and model inputs', () => {
+    const instance = vectorHost();
+    expect((instance.inputs['companies'] as { name: string }[]).map((c) => c.name)).toEqual([
+      'note_id',
+      'note_text',
+    ]);
+    expect((instance.inputs['scored'] as { name: string }[]).map((c) => c.name)).toEqual([
+      'note_id',
+    ]);
+  });
+  it.each([
+    ['a BigQuery-style list of numbers', [0.1, 0.2, 0.3]],
+    ['a Postgres-style text value', '[0.1,0.2,0.3]'],
+  ])('does not select or return a vector that arrives as %s', async (_label, vector) => {
+    mocks.query.mockResolvedValue([
+      { note_id: 'n1', note_text: 'hello', note_embedding: vector, note_embedding_sized: vector },
+    ]);
+    const instance = vectorHost();
+    const rows = await instance.prepare!(stepContext(instance, 'companies'));
+    expect(rows).toEqual([{ note_id: 'n1', note_text: 'hello' }]);
+    expect(mocks.query.mock.calls[0]![0]).toContain('SELECT "note_id", "note_text" FROM');
+    expect(mocks.query.mock.calls[0]![0]).not.toContain('embedding');
+  });
+  it('refuses a vector named as a group key because the step cannot read it', () => {
+    const instance = vectorHost();
+    const spec = {
+      spec_version: '0.2',
+      type: 'model',
+      model_kind: 'agentic',
+      name: 'keyed_by_vector',
+      description: 'Assess notes.',
+      grain: ['note_embedding'],
+      sources: { notes: { ref: 'companies' } },
+      llm: { profile: 'review' },
+      limits: { tokens: 1000, timeout_seconds: 60 },
+      plan: {
+        steps: [
+          {
+            id: 'assess',
+            source: { ref: 'notes' },
+            map: { over: 'notes', group_by: ['note_embedding'] },
+            execution: { mode: 'llm_call' },
+            instructions: 'Assess.',
+            columns: [{ name: 'note_embedding', type: 'string', nullable: false }],
+          },
+        ],
+      },
+      output: { from: 'assess' },
+      materialization: {
+        type: 'table',
+        strategy: 'replace_processed_keys',
+        keys: ['note_embedding'],
+      },
+    };
+    expect(() =>
+      resolveAgenticModel(spec, {
+        inputs: instance.inputs,
+        platform: {
+          models: {
+            review: { provider: 'openai', model: 'm', api_key: '$K', auth_env_vars: ['K'] },
+          },
+        },
+      })
+    ).toThrow('Input key "note_embedding" must be a non-null scalar column');
+  });
+  it('names the input, row, and column of a value that does not fit, without the value', async () => {
+    mocks.query.mockResolvedValue([
+      { note_id: 'n1', note_text: 'fine' },
+      { note_id: 'n2', note_text: ['top-secret-value'] },
+    ]);
+    const instance = vectorHost();
+    const failure = await instance.prepare!(stepContext(instance, 'companies')).catch((e) => e);
+    expect(failure).toMatchObject({ exitCode: 2 });
+    expect(failure.message).toContain('Agentic input "companies" row 2');
+    expect(failure.message).toContain('note_text: Invalid input: expected string, received array');
+    expect(failure.message).not.toContain('top-secret-value');
+    const wrapped = new AgenticHostError('Agentic input preparation failed', { cause: failure });
+    const text = formatAgenticError(wrapped);
+    expect(text).toContain('row 2');
+    expect(text).toContain('note_text');
+    expect(text).not.toContain('top-secret-value');
+    expect(text).not.toContain('details hidden');
+    expect(mocks.close).toHaveBeenCalledOnce();
   });
 });
 
