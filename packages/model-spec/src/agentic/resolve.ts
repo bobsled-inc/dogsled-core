@@ -11,6 +11,9 @@ import { AgenticColumnsSchema, AgenticModelSpecSchema, getAgenticContextSources 
 import { AGENTIC_METADATA_COLUMNS } from './model.js';
 import type { AgenticColumn, AgenticModelSpec, AgenticStep } from './model.js';
 
+const HINT =
+  ' AI steps do not read VECTOR columns, so an input with only those columns, or a column of that type, is not available.';
+
 export const AgenticProfileSchema = z
   .object({
     name: z.string().trim().min(1).max(256),
@@ -101,11 +104,12 @@ export function resolveAgenticModel(
     const column = inputs
       .get(alias)
       ?.find((item) => item.name === source.incremental!.cursor_field);
-    if (
-      !column ||
-      column.nullable ||
-      !['timestamp', 'date', 'integer', 'number'].includes(column.type)
-    ) {
+    if (!column) {
+      fail(
+        `Incremental cursor column "${source.incremental.cursor_field}" is not in the prepared input "${alias}".${HINT}`
+      );
+    }
+    if (column!.nullable || !['timestamp', 'date', 'integer', 'number'].includes(column!.type)) {
       fail(
         `Incremental cursor "${alias}.${source.incremental.cursor_field}" must be a non-null timestamp, date, or number`
       );
@@ -121,20 +125,23 @@ export function resolveAgenticModel(
   }
   const steps = model.plan.steps.map((step): ResolvedAgenticStep => {
     const input_columns = inputs.get(step.source.ref);
-    if (!input_columns) fail(`No prepared input schema for "${step.source.ref}"`);
+    if (!input_columns) fail(`No prepared input schema for "${step.source.ref}".${HINT}`);
     const grouping = 'map' in step ? step.map : step.reduce;
     const refs = Array.isArray(grouping.over) ? grouping.over : [grouping.over];
     const input_schemas = Object.fromEntries(
       refs.map((ref) => {
         const columns = inputs.get(ref);
-        if (!columns) fail(`No prepared input schema for "${ref}"`);
+        if (!columns) fail(`No prepared input schema for "${ref}".${HINT}`);
         return [ref, columns!];
       })
     );
-    for (const columns of Object.values(input_schemas)) {
+    for (const [inputRef, columns] of Object.entries(input_schemas)) {
       for (const name of [...grouping.group_by, ...model.materialization.keys]) {
         const column = columns.find((column) => column.name === name);
-        if (!column || column.nullable || ['array', 'object'].includes(column.type)) {
+        if (!column) {
+          fail(`Input key "${name}" is not in the prepared input "${inputRef}".${HINT}`);
+        }
+        if (column!.nullable || ['array', 'object'].includes(column!.type)) {
           fail(`Input key "${name}" must be a non-null scalar column`);
         }
         const returned = step.columns.find((column) => column.name === name);
