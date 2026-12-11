@@ -230,11 +230,6 @@ export class VectorLabelStore {
     return (await this.rules.readVectorLengths?.(this.sql, schema, table)) ?? new Map();
   }
 
-  /** The vector lengths of a Snowflake table's columns. See `readVectorLengths`. */
-  async readSnowflakeVectorLengths(schema: string, table: string): Promise<Map<string, number>> {
-    return this.readVectorLengths(schema, table);
-  }
-
   /**
    * Whether any row of a column holds a vector, from one probe that stops at the first such
    * row on PostgreSQL and Snowflake. On BigQuery it bills a scan of the column. `table` and
@@ -315,7 +310,7 @@ export class VectorLabelStore {
     column: string,
     expect: MoveExpectation
   ): Promise<void> {
-    await this.alter(schema, table, `DROP COLUMN ${this.rules.quote(column)}`, expect);
+    await this.alter(schema, table, this.rules.columnChanges.drop(column), expect);
   }
 
   /**
@@ -331,15 +326,15 @@ export class VectorLabelStore {
     sqlType: string,
     expect: MoveExpectation
   ): Promise<void> {
-    const name = this.rules.quote(column);
+    const { drop, add } = this.rules.columnChanges;
     if (this.rules.replacesInOneStatement) {
-      await this.alter(schema, table, `DROP COLUMN ${name}, ADD COLUMN ${name} ${sqlType}`, expect);
+      await this.alter(schema, table, `${drop(column)}, ${add(column, sqlType)}`, expect);
       return;
     }
-    await this.alter(schema, table, `DROP COLUMN ${name}`, expect);
+    await this.alter(schema, table, drop(column), expect);
     try {
       await this.execute(
-        `ALTER TABLE ${this.rules.qualified(schema, table)} ADD COLUMN ${name} ${sqlType}`
+        `ALTER TABLE ${this.rules.qualified(schema, table)} ${add(column, sqlType)}`
       );
     } catch (error) {
       throw new VectorColumnReAddError(column, sqlType, { cause: error });
@@ -354,12 +349,7 @@ export class VectorLabelStore {
     to: string,
     expect: MoveExpectation
   ): Promise<void> {
-    await this.alter(
-      schema,
-      table,
-      `RENAME COLUMN ${this.rules.quote(from)} TO ${this.rules.quote(to)}`,
-      expect
-    );
+    await this.alter(schema, table, this.rules.columnChanges.rename(from, to), expect);
   }
 
   private async alter(

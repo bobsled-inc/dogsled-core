@@ -253,9 +253,9 @@ export async function planVectorColumns(
   );
   const rules = VECTOR_COLUMN_RULES[store.dialect];
   if (rules.readVectorLengths === undefined) return plan;
-  // Where the metadata query has no vector length (Snowflake's INFORMATION_SCHEMA), so read it for the columns that take
-  // no vectors and keep their length: an unlabelled one, and a mismatched one, whose label
-  // can name another length than the column has.
+  // Where the metadata query has no vector length (Snowflake's INFORMATION_SCHEMA), read the
+  // length of the columns that take no vectors and keep it: an unlabelled one, and a mismatched
+  // one, whose label can name another length than the column has.
   const lengths = new Map<string, Map<string, number>>();
   for (const entry of plan.columns) {
     // A moving column's full-refresh decision can take no vectors too.

@@ -23,7 +23,11 @@ import {
 import { sanitizeSchemaName, sanitizeTableName } from '../runtime/destinations/database.js';
 import type { DatabaseDestination } from '../runtime/destinations/database.js';
 import { createLogger } from '../runtime/logger.js';
-import { VECTOR_COLUMN_DIALECTS } from '../runtime/vector-columns/dialects.js';
+import {
+  VECTOR_COLUMN_DIALECTS,
+  VECTOR_COLUMN_RULES,
+  type VectorColumnDialect,
+} from '../runtime/vector-columns/dialects.js';
 import { VectorLabelStore } from '../runtime/vector-columns/labels.js';
 import { planVectorColumns } from '../runtime/vector-columns/plan.js';
 import type { LoaderConfig } from '../schemas/config.js';
@@ -41,25 +45,25 @@ import {
 } from './stream-overrides.js';
 
 /** The destinations that keep vector column labels. */
-export const VECTOR_LABEL_DESTINATIONS = VECTOR_COLUMN_DIALECTS;
+export const VECTOR_LABEL_DESTINATIONS: readonly VectorColumnDialect[] = VECTOR_COLUMN_DIALECTS;
+
+/** The destination names as a list for a message, such as `snowflake, bigquery, postgres`. */
+export const VECTOR_LABEL_DESTINATION_LIST = VECTOR_LABEL_DESTINATIONS.join(', ');
 
 /** The schema or dataset that holds a database destination's tables. */
 export function databaseTargetSchema(config: DatabaseDestConfig): string {
-  switch (config.dest) {
-    case 'bigquery':
-      return sanitizeSchemaName(config.datasetId);
-    case 'snowflake':
-      return sanitizeSchemaName(config.targetSchema);
-    case 'postgres':
-      return sanitizeSchemaName(config.schema);
-    default:
-      throw notSupported(config.dest);
-  }
+  if (!isVectorLabelDestination(config.dest)) throw notSupported(config.dest);
+  const option = VECTOR_COLUMN_RULES[config.dest].schemaOption;
+  return sanitizeSchemaName((config as unknown as Record<string, string>)[option]!);
+}
+
+function isVectorLabelDestination(dest: string): dest is VectorColumnDialect {
+  return (VECTOR_LABEL_DESTINATIONS as readonly string[]).includes(dest);
 }
 
 function notSupported(dest: string): CommandError {
   return new CommandError(
-    `Vector column labels need a ${VECTOR_LABEL_DESTINATIONS.join(', ')} destination, not ${dest}.`,
+    `Vector column labels need a ${VECTOR_LABEL_DESTINATION_LIST} destination, not ${dest}.`,
     2
   );
 }
@@ -114,7 +118,7 @@ export function vectorLabelStore(
   config: DatabaseDestConfig,
   destination: DatabaseDestination
 ): VectorLabelStore {
-  if (!(VECTOR_LABEL_DESTINATIONS as readonly string[]).includes(config.dest)) {
+  if (!isVectorLabelDestination(config.dest)) {
     throw notSupported(config.dest);
   }
   const sql = destination.vectorColumnSql?.();
@@ -191,7 +195,9 @@ export function registerVectorLabelsCommand(program: Command): void {
     program
       .command('vector-labels')
       .description(
-        'Internal step of a pipeline run with vector column instructions: read the labels of its vector columns and print which take vectors (snowflake, bigquery, postgres)'
+        'Internal step of a pipeline run with vector column instructions: read the labels of its vector columns and print which take vectors (' +
+          VECTOR_LABEL_DESTINATION_LIST +
+          ')'
       )
   )
     .requiredOption(

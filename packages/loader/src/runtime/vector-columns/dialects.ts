@@ -18,8 +18,8 @@ import type { MoveExpectation, VectorColumnSql } from './labels.js';
 
 /**
  * Everything in the vector column labels that differs between warehouses. `labels.ts`,
- * `guard.ts`, `plan.ts` and `moves.ts` contain no warehouse-specific SQL or `if` on a
- * warehouse's name: adding a warehouse means adding one `VectorColumnRules` here and a way to
+ * `guard.ts`, `plan.ts` and `moves.ts` contain no warehouse-specific SQL (only the ordinary
+ * `ALTER TABLE <table> <change>` wrapper) or `if` on a warehouse's name: adding a warehouse means adding one `VectorColumnRules` here and a way to
  * run its statements (`DatabaseDestination.vectorColumnSql`).
  */
 export type VectorColumnDialect = 'snowflake' | 'bigquery' | 'postgres';
@@ -28,6 +28,22 @@ export type VectorColumnDialect = 'snowflake' | 'bigquery' | 'postgres';
 export interface ColumnsQuery {
   sql: string;
   params: string[];
+}
+
+/** The text of the column changes of a move, after `ALTER TABLE <table>`. */
+export interface ColumnChanges {
+  drop(column: string): string;
+  add(column: string, sqlType: string): string;
+  rename(from: string, to: string): string;
+}
+
+/** The ordinary SQL text of the column changes, for a warehouse that has no other. */
+function standardColumnChanges(quote: (identifier: string) => string): ColumnChanges {
+  return {
+    drop: (column) => `DROP COLUMN ${quote(column)}`,
+    add: (column, sqlType) => `ADD COLUMN ${quote(column)} ${sqlType}`,
+    rename: (from, to) => `RENAME COLUMN ${quote(from)} TO ${quote(to)}`,
+  };
 }
 
 export interface VectorColumnRules {
@@ -71,8 +87,12 @@ export interface VectorColumnRules {
     statement(schema: string, table: string, expect: MoveExpectation, change: string): string;
     conflict: string;
   };
+  /** The text of each column change after `ALTER TABLE <table>`. */
+  columnChanges: ColumnChanges;
   /** Drop and add a column in the one statement of `change`. */
   replacesInOneStatement: boolean;
+  /** The option of a destination's configuration that names the schema or dataset of its tables. */
+  schemaOption: 'schema' | 'targetSchema' | 'datasetId';
   /** A statement that meets a concurrent table update tries again. */
   contention?: { attempts: number; delayMs: number; matches(error: unknown): boolean };
   /** The lengths of the vector columns of a table, where a metadata query does not report them. */
@@ -251,7 +271,9 @@ const postgresRules: VectorColumnRules = {
     statement: postgresMoveBlock,
     conflict: POSTGRES_MOVE_CONFLICT,
   },
+  columnChanges: standardColumnChanges(doubleQuoted),
   replacesInOneStatement: true,
+  schemaOption: 'schema',
   labelsRideOnLoadJobs: false,
   readsBackAfterWrite: false,
   /**
@@ -302,7 +324,9 @@ const snowflakeRules: VectorColumnRules = {
   labelStatement: (schema, table, column, value) =>
     `COMMENT ON COLUMN ${doubleQuoted(schema.toUpperCase())}.` +
     `${doubleQuoted(table)}.${doubleQuoted(column)} IS ${value}`,
+  columnChanges: standardColumnChanges(doubleQuoted),
   replacesInOneStatement: false,
+  schemaOption: 'targetSchema',
   // INFORMATION_SCHEMA has no vector length, so DESCRIBE TABLE gives it.
   readVectorLengths: async (sql, schema, table) => {
     const rows = await sql.query(`DESCRIBE TABLE ${snowflakeQualified(schema, table)}`);
@@ -348,7 +372,9 @@ const bigQueryRules: VectorColumnRules = {
   labelStatement: (schema, table, column, value) =>
     `ALTER TABLE ${quoteBqIdentifier(schema)}.${quoteBqIdentifier(table)} ` +
     `ALTER COLUMN ${quoteBqIdentifier(column)} SET OPTIONS (description = ${value})`,
+  columnChanges: standardColumnChanges(quoteBqIdentifier),
   replacesInOneStatement: false,
+  schemaOption: 'datasetId',
   contention: {
     attempts: 4,
     delayMs: 2_000,

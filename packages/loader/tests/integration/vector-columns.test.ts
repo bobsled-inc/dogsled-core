@@ -451,10 +451,7 @@ describe.skipIf(configs.length === 0)('vector column labels on warehouses', () =
             expect((await columnsOf(table(stream))).get('body_embedding')?.dimensions).toBe(3);
           }
           if (config.dest === 'snowflake') {
-            const lengths = await store.readSnowflakeVectorLengths(
-              schema,
-              table(stream).toUpperCase()
-            );
+            const lengths = await store.readVectorLengths(schema, table(stream).toUpperCase());
             expect(lengths.get('body_embedding')).toBe(3);
           }
         }

@@ -252,10 +252,7 @@ describe('VectorLabelStore', () => {
       { name: 'BODY_EMBEDDING', type: 'VECTOR(FLOAT, 1536)' },
       { name: 'BODY', type: 'VARCHAR(16777216)' },
     ]);
-    const lengths = await new VectorLabelStore(fake.sql).readSnowflakeVectorLengths(
-      'analytics',
-      'DOCS'
-    );
+    const lengths = await new VectorLabelStore(fake.sql).readVectorLengths('analytics', 'DOCS');
     expect(fake.calls).toEqual([{ sql: 'DESCRIBE TABLE "ANALYTICS"."DOCS"', params: [] }]);
     expect(lengths).toEqual(new Map([['body_embedding', 1536]]));
   });

@@ -79,6 +79,7 @@ import {
 } from '../runtime/vector-columns/guard.js';
 import {
   readVectorPlanFile,
+  VECTOR_LABEL_DESTINATION_LIST,
   vectorLabelStore,
   writeVectorColumnPrepared,
 } from './vector-labels.js';
@@ -986,7 +987,9 @@ export function registerRunCommand(program: Command, runHandler: RunHandler = ru
     .option('--dry-run', 'Read protocol and print strategy table without loading')
     .option(
       '--vector-plan <path>',
-      'Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (snowflake, bigquery, postgres)'
+      'Internal step of a pipeline run with vector column instructions: the plan from `load vector-labels` to check and label vector columns against (' +
+        VECTOR_LABEL_DESTINATION_LIST +
+        ')'
     )
     .action(async (options, command: Command) => {
       try {
