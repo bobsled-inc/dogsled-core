@@ -251,7 +251,7 @@ describe('Databricks publish SQL', () => {
         replace: { key: 'doc', values: ["a'b"] },
       })
     ).toBe(
-      `INSERT INTO ${TARGET_SQL} REPLACE WHERE \`_dogsled_loaded_at\` = TIMESTAMP '2026-11-30T12:00:00.123456Z' OR \`doc\` IN ('a''b') ` +
+      `INSERT INTO ${TARGET_SQL} REPLACE WHERE \`_dogsled_loaded_at\` = TIMESTAMP '2026-11-30T12:00:00.123456Z' OR \`doc\` IN ('a\\'b') ` +
         `SELECT \`id\`, \`doc\`, NULL, \`_time_extracted\`, TIMESTAMP '2026-11-30T12:00:00.123456Z' FROM ${STAGING_SQL}`
     );
     expect(buildDatabricksPublishSql({ ...shared, fullRefresh: true })).toBe(

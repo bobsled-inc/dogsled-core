@@ -628,7 +628,7 @@ describe('Databricks untrusted record values', () => {
     const insert = operations.find(({ sql }) => sql.startsWith('INSERT INTO'))?.sql;
     const escaped = value
       .replaceAll('\\', '\\\\')
-      .replaceAll("'", "''")
+      .replaceAll("'", "\\'")
       .replaceAll('\n', '\\n')
       .replaceAll('\r', '\\r')
       .replaceAll('\t', '\\t')

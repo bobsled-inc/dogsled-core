@@ -1,4 +1,4 @@
-import { assertBacktickIdentifier, quoteWarehouseLiteral } from '@bobsled-inc/protocol';
+import { assertBacktickIdentifier } from '@bobsled-inc/protocol';
 import { assertDriverVersion } from '@bobsled-inc/connections';
 import { createRequire } from 'node:module';
 import * as fs from 'node:fs/promises';
@@ -107,8 +107,20 @@ export function quoteDatabricksIdentifier(identifier: string): string {
   return `\`${identifier}\``;
 }
 
+/**
+ * A Databricks string literal. Databricks documents backslash escapes only, and a doubled quote
+ * (`''`) can read as two literals side by side, so a quote is written `\'`. Not verified on a
+ * live workspace.
+ */
 export function quoteDatabricksStringLiteral(value: string): string {
-  return quoteWarehouseLiteral(value);
+  return `'${value
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/\x08/g, '\\b')
+    .replace(/\f/g, '\\f')}'`;
 }
 
 export function formatDatabricksLiteral(value: unknown, type: ColumnType | 'timestamp'): string {

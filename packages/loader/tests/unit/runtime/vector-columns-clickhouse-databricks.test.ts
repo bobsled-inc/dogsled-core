@@ -3,7 +3,10 @@ import { describe, expect, it } from 'vitest';
 import { formatVectorColumnLabel } from '@bobsled-inc/protocol';
 
 import { databaseTargetSchema } from '../../../src/commands/vector-labels.js';
-import { formatDatabricksLiteral } from '../../../src/runtime/destinations/databricks.js';
+import {
+  formatDatabricksLiteral,
+  quoteDatabricksStringLiteral,
+} from '../../../src/runtime/destinations/databricks.js';
 import { VECTOR_COLUMN_RULES } from '../../../src/runtime/vector-columns/dialects.js';
 import {
   VectorLabelStore,
@@ -109,6 +112,10 @@ describe('vector column labels on Databricks', () => {
     expect(formatDatabricksLiteral(undefined, 'vector')).toBe('array()');
     expect(() => formatDatabricksLiteral([1, 'x'], 'vector')).toThrow(/finite numeric/);
     expect(() => formatDatabricksLiteral([1, Infinity], 'vector')).toThrow(/finite numeric/);
+  });
+
+  it('writes text with backslash escapes only, so a quote cannot pair with another', () => {
+    expect(quoteDatabricksStringLiteral("It's a\\b\n\u00e9")).toBe("'It\\'s a\\\\b\\n\u00e9'");
   });
 
   it('names the schema as the schema of its tables', () => {

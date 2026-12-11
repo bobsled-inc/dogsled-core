@@ -6,7 +6,7 @@ import {
   clickHouseVectorType,
   quoteIdentifier as quoteClickHouseIdentifier,
 } from '../destinations/clickhouse.js';
-import { databricksVectorType } from '../destinations/databricks.js';
+import { databricksVectorType, quoteDatabricksStringLiteral } from '../destinations/databricks.js';
 import type { EnsureTableOptions } from '../destinations/database.js';
 import { mapPostgresType } from '../destinations/postgres.js';
 import { snowflakeReplacesOnDrift } from '../destinations/snowflake-table-maintenance.js';
@@ -453,17 +453,6 @@ const clickHouseRules: VectorColumnRules = {
 // ---------------------------------------------------------------------------------------------
 // Databricks
 
-/** A Databricks string literal: backslash escapes, so a quote can't end it. */
-function databricksLiteral(value: string): string {
-  return `'${value
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t')
-    .replace(/\0/g, '')}'`;
-}
-
 const backticked = (identifier: string) => `\`${identifier.replace(/`/g, '``')}\``;
 
 const databricksQualified = (schema: string, table: string) =>
@@ -485,7 +474,7 @@ const databricksRules: VectorColumnRules = {
   columnKey: (name) => name.toLowerCase(),
   columnName: (name) => name,
   quote: backticked,
-  literal: databricksLiteral,
+  literal: (value) => quoteDatabricksStringLiteral(value),
   qualified: databricksQualified,
   readColumns: (schema, tables) => ({
     sql:
