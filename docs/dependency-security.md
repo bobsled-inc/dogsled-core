@@ -221,8 +221,10 @@ SDKs.
   FTP path can't receive input through these adapters. Maintainers re-reviewed this entry
   on November 13, 2026. On November 23, 2026, no supported driver had a fix: `get-uri`
   8.0.2 uses a fixed `basic-ftp`, but every Databricks SQL 2.x release requires
-  `proxy-agent` ^6.3.1, whose `get-uri` 6 requires `basic-ftp` ^5. Review by December
-  20, 2026. Databricks SQL 3.0.0 keeps the same proxy path, and its `engines`
+  `proxy-agent` ^6.3.1, whose `get-uri` 6 requires `basic-ftp` ^5. Maintainers re-reviewed
+  it on December 13, 2026: Databricks SQL 2.4.0 is still the newest 2.x release, `proxy-agent`
+  6.x still resolves `get-uri` 6, and no fixed `basic-ftp` 5.x exists. Review by January
+  10, 2027. Databricks SQL 3.0.0 keeps the same proxy path, and its `engines`
   field excludes Node.js 24.0 through 24.22.0, which Dogsled supports. The optional peer
   ranges are therefore capped at `>=2.0.0 <3` until maintainers decide to support 3.x.
 - **Snowflake and Tedious > Azure Identity > MSAL Node:** GHSA-xcx6-jx8p-x3h5 is resolved.
