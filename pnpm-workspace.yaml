@@ -26,7 +26,7 @@ catalog:
   openapi-types: 12.1.3
   playwright: 1.65.1
   react-test-renderer: ^19.3.1
-  undici: 8.13.1
+  undici: 8.14.1
   unpdf: 2.2.3
   vite-tsconfig-paths: 6.1.1
   vitest: 4.1.12
@@ -148,7 +148,7 @@ catalogs:
     '@modelcontextprotocol/sdk': 1.32.2
   security:
     '@secretlint/secretlint-rule-preset-recommend': 13.1.0
-    audit-ci: 7.1.0
+    audit-ci: 7.1.1
     secretlint: 13.1.0
   sqlite:
     '@types/better-sqlite3': 7.6.13
