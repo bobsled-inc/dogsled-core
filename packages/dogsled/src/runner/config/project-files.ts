@@ -91,15 +91,57 @@ export interface ProjectResource {
   readonly filePath: string;
 }
 
-/** Every project resource that declares (or, at a conventional path, implies) its owner. */
-export function projectResources(project: DogsledProject): ProjectResource[] {
-  return entriesOfKind(project.index, 'resource').flatMap((entry) => {
+interface ProjectResourceLookup {
+  readonly all: readonly ProjectResource[];
+  /** The first resource, in index order, for each `<integration>/<name>` identity. */
+  readonly byIdentity: ReadonlyMap<string, ProjectResource>;
+  /** The first resource, in index order, for each project-relative file path. */
+  readonly byPath: ReadonlyMap<string, ProjectResource>;
+  readonly orderOf: ReadonlyMap<ProjectResource, number>;
+}
+
+// One pass over the project index serves every resource lookup in a validation.
+// A project with thousands of resources would otherwise rescan the index for each
+// resource a pipeline names.
+const resourceLookups = new WeakMap<ProjectIndex, Map<string, ProjectResourceLookup>>();
+
+function resourceIdentityKey(integration: string, name: string): string {
+  return `${integration}\u0000${name}`;
+}
+
+function projectResourceLookup(project: DogsledProject): ProjectResourceLookup {
+  let byFolder = resourceLookups.get(project.index);
+  if (byFolder === undefined) {
+    byFolder = new Map();
+    resourceLookups.set(project.index, byFolder);
+  }
+  const cached = byFolder.get(project.resourcesFolder);
+  if (cached !== undefined) return cached;
+
+  const all = entriesOfKind(project.index, 'resource').flatMap((entry) => {
     const integration = resourceIntegration(entry, project.resourcesFolder);
     const name = documentName(entry);
     return integration && name
       ? [{ integration, name, entry, filePath: entryFilePath(project.index, entry) }]
       : [];
   });
+  const byIdentity = new Map<string, ProjectResource>();
+  const byPath = new Map<string, ProjectResource>();
+  const orderOf = new Map<ProjectResource, number>();
+  all.forEach((resource, position) => {
+    orderOf.set(resource, position);
+    const identity = resourceIdentityKey(resource.integration, resource.name);
+    if (!byIdentity.has(identity)) byIdentity.set(identity, resource);
+    if (!byPath.has(resource.entry.path)) byPath.set(resource.entry.path, resource);
+  });
+  const lookup = { all, byIdentity, byPath, orderOf };
+  byFolder.set(project.resourcesFolder, lookup);
+  return lookup;
+}
+
+/** Every project resource that declares (or, at a conventional path, implies) its owner. */
+export function projectResources(project: DogsledProject): readonly ProjectResource[] {
+  return projectResourceLookup(project).all;
 }
 
 /**
@@ -111,8 +153,12 @@ export function resourceInSourceFolder(
   source: string,
   name: string
 ): ProjectResource | undefined {
-  const candidates = [`resources/${source}/${name}.yml`, `resources/${source}/${name}.yaml`];
-  return projectResources(project).find((resource) => candidates.includes(resource.entry.path));
+  const lookup = projectResourceLookup(project);
+  const found = [`resources/${source}/${name}.yml`, `resources/${source}/${name}.yaml`]
+    .map((candidate) => lookup.byPath.get(candidate))
+    .filter((resource): resource is ProjectResource => resource !== undefined);
+  // The first match in index order wins, as when the index is searched in order.
+  return found.sort((left, right) => lookup.orderOf.get(left)! - lookup.orderOf.get(right)!)[0];
 }
 
 /**
@@ -126,9 +172,7 @@ export function findProjectResource(
   name: string
 ): ProjectResource | undefined {
   if (/[\\/]/.test(name)) return resourceInSourceFolder(project, source, name);
-  return projectResources(project).find(
-    (resource) => resource.integration === source && resource.name === name
-  );
+  return projectResourceLookup(project).byIdentity.get(resourceIdentityKey(source, name));
 }
 
 /**

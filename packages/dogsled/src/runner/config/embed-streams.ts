@@ -21,7 +21,8 @@ function documentSource(document: unknown): Record<string, unknown> | undefined 
   return kind === 'document' ? source : undefined;
 }
 
-function documentResources(
+/** The document Resources a pipeline lists, by declared name and by the key it was listed under. */
+export function documentResources(
   pipeline: ResolvedPipeline,
   project: DogsledProject
 ): DocumentResource[] {

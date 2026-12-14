@@ -1,5 +1,26 @@
 import type { ExtractPipelineConfig, ResourceRef } from './schema.js';
 import type { ResolvedResource } from './loader.js';
+import { isResourceSelectorText } from './resource-selector.js';
+
+/**
+ * The authored `resources` split into explicit entries and selectors. A selector
+ * (a string entry with `*`) has no name until it is expanded against the project's
+ * files, so it stays out of the resolved resources and is carried on its own.
+ */
+export function splitResourceRefs(entries: ResourceRef[]): {
+  resources: ResolvedResource[];
+  selectors: string[];
+} {
+  const selectors = entries.filter(
+    (ref): ref is string => typeof ref === 'string' && isResourceSelectorText(ref)
+  );
+  return {
+    resources: normalizeResources(
+      entries.filter((ref) => typeof ref !== 'string' || !isResourceSelectorText(ref))
+    ),
+    selectors,
+  };
+}
 
 export function normalizeResources(refs: ResourceRef[]): ResolvedResource[] {
   return refs.map((ref) => {

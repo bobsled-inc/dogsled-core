@@ -1447,6 +1447,60 @@ pipelines:
     expect(loadArgs.filter((arg) => arg === '--stream-table')).toHaveLength(1);
   });
 
+  it('forwards the overrides of an entity-named resource to a task that names its variant', async () => {
+    // A compiled task runs `--resource teams_mcp`; the authored entry is `teams` beside a selector.
+    const projectRoot = makeProject(`destinations:
+  warehouse:
+    type: duckdb
+    db_path: ./data.duckdb
+pipelines:
+  linear:
+    schedule: daily
+    source: linear
+    destination: warehouse
+    resources:
+      - 'custom/*'
+      - resource: teams
+        via: mcp
+        table: my_team_table
+`);
+    tempDirs.push(projectRoot);
+    fs.mkdirSync(path.join(projectRoot, 'resources/linear/custom'), { recursive: true });
+    fs.writeFileSync(
+      path.join(projectRoot, 'resources/linear/custom/widgets.yml'),
+      `spec_version: '1'
+type: resource
+name: widgets
+integration: linear
+api:
+  endpoint: /widgets
+  method: GET
+output:
+  id: { type: string, path: '$.id' }
+extract:
+  record_path: '$'
+  incremental: { strategy: full_refresh }
+`
+    );
+    const extractChild = createMockChild({ stdout: new PassThrough() });
+    const loadChild = createMockChild({ stdin: new PassThrough() });
+    const spawn = vi.fn().mockReturnValueOnce(extractChild).mockReturnValueOnce(loadChild) as Mock;
+
+    const promise = runProjectPipeline(
+      { projectRoot, pipelineName: 'linear', resources: ['teams_mcp'] },
+      { metaUrl: 'file:///dogsled/tests/mock.ts', spawn }
+    );
+    await waitForSpawns(spawn);
+    extractChild.emit('close', 0);
+    loadChild.emit('close', 0);
+    await expect(promise).resolves.toMatchObject({ exitCode: 0, status: 'success' });
+
+    const extractArgs = spawn.mock.calls[0]?.[1] as string[];
+    const loadArgs = spawn.mock.calls[1]?.[1] as string[];
+    expect(extractArgs).toEqual(expect.arrayContaining(['--resource-via', 'teams_mcp:mcp']));
+    expect(loadArgs).toEqual(expect.arrayContaining(['--stream-table', 'teams_mcp:my_team_table']));
+  });
+
   it('forwards a reserved Snowflake table and ownership marker together', async () => {
     const projectRoot = makeProject(`destinations:
   staging:

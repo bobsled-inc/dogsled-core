@@ -1,0 +1,400 @@
+{
+  "kind": "dogsled.pipeline.dag",
+  "version": 7,
+  "dogsled_cli_version": "golden-version",
+  "command_contract": {
+    "default_command": "dogsled",
+    "command_env": "DOGSLED_PIPELINE_COMMAND",
+    "cwd_env": "DOGSLED_PIPELINE_CWD",
+    "timeout_seconds_env": "DOGSLED_PIPELINE_TIMEOUT_SECONDS",
+    "default_timeout_seconds": 1800,
+    "output": "jsonl"
+  },
+  "pipelines": [
+    {
+      "name": "orders",
+      "kind": "extract",
+      "integration": "acme_files",
+      "graph_id": "track_orders",
+      "schedule": {
+        "expression": "0 * * * *",
+        "cron": "0 * * * *"
+      },
+      "trigger": "schedule",
+      "state": {
+        "resource_runs": "append",
+        "model_runs": "append",
+        "errors": "append"
+      },
+      "resource_metadata": {
+        "orders/refunds": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "orders__"
+              }
+            },
+            "table_prefix": "orders__"
+          }
+        },
+        "orders/invoices": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "load_strategy": "merge",
+                "table_prefix": "orders__"
+              }
+            },
+            "table_prefix": "orders__",
+            "load_strategy": "merge"
+          }
+        },
+        "orders/customers": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "orders__"
+              }
+            },
+            "table_prefix": "orders__"
+          }
+        },
+        "orders/payments": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "orders__"
+              }
+            },
+            "table_prefix": "orders__"
+          }
+        }
+      },
+      "nodes": [
+        {
+          "id": "extract_0_orders_refunds",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "orders",
+          "integration": "acme_files",
+          "resource": "orders/refunds",
+          "resources": [
+            "orders/refunds"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "orders",
+            "--resource",
+            "orders/refunds",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        },
+        {
+          "id": "extract_1_orders_invoices",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "orders",
+          "integration": "acme_files",
+          "resource": "orders/invoices",
+          "resources": [
+            "orders/invoices"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "orders",
+            "--resource",
+            "orders/invoices",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ],
+          "load": {
+            "load_strategy": "merge"
+          }
+        },
+        {
+          "id": "extract_2_orders_customers",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "orders",
+          "integration": "acme_files",
+          "resource": "orders/customers",
+          "resources": [
+            "orders/customers"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "orders",
+            "--resource",
+            "orders/customers",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        },
+        {
+          "id": "extract_3_orders_payments",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "orders",
+          "integration": "acme_files",
+          "resource": "orders/payments",
+          "resources": [
+            "orders/payments"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "orders",
+            "--resource",
+            "orders/payments",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "__start__",
+          "to": "extract_0_orders_refunds"
+        },
+        {
+          "from": "extract_0_orders_refunds",
+          "to": "__end__"
+        },
+        {
+          "from": "__start__",
+          "to": "extract_1_orders_invoices"
+        },
+        {
+          "from": "extract_1_orders_invoices",
+          "to": "__end__"
+        },
+        {
+          "from": "__start__",
+          "to": "extract_2_orders_customers"
+        },
+        {
+          "from": "extract_2_orders_customers",
+          "to": "__end__"
+        },
+        {
+          "from": "__start__",
+          "to": "extract_3_orders_payments"
+        },
+        {
+          "from": "extract_3_orders_payments",
+          "to": "__end__"
+        }
+      ]
+    },
+    {
+      "name": "billing",
+      "kind": "extract",
+      "integration": "acme_files",
+      "graph_id": "track_billing",
+      "schedule": {
+        "expression": "15 * * * *",
+        "cron": "15 * * * *"
+      },
+      "trigger": "schedule",
+      "state": {
+        "resource_runs": "append",
+        "model_runs": "append",
+        "errors": "append"
+      },
+      "resource_metadata": {
+        "billing/plans": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "billing__"
+              }
+            },
+            "table_prefix": "billing__"
+          }
+        },
+        "billing/invoices": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "billing__"
+              }
+            },
+            "table_prefix": "billing__"
+          }
+        },
+        "billing_usage": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "billing__"
+              }
+            },
+            "table_prefix": "billing__"
+          }
+        },
+        "root_table": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "billing__"
+              }
+            },
+            "table_prefix": "billing__"
+          }
+        }
+      },
+      "nodes": [
+        {
+          "id": "extract_0_billing_plans",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "billing",
+          "integration": "acme_files",
+          "resource": "billing/plans",
+          "resources": [
+            "billing/plans"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "billing",
+            "--resource",
+            "billing/plans",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        },
+        {
+          "id": "extract_1_billing_invoices",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "billing",
+          "integration": "acme_files",
+          "resource": "billing/invoices",
+          "resources": [
+            "billing/invoices"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "billing",
+            "--resource",
+            "billing/invoices",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        },
+        {
+          "id": "extract_2_billing_usage",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "billing",
+          "integration": "acme_files",
+          "resource": "billing_usage",
+          "resources": [
+            "billing_usage"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "billing",
+            "--resource",
+            "billing_usage",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        },
+        {
+          "id": "extract_3_root_table",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "billing",
+          "integration": "acme_files",
+          "resource": "root_table",
+          "resources": [
+            "root_table"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "billing",
+            "--resource",
+            "root_table",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "__start__",
+          "to": "extract_0_billing_plans"
+        },
+        {
+          "from": "extract_0_billing_plans",
+          "to": "__end__"
+        },
+        {
+          "from": "__start__",
+          "to": "extract_1_billing_invoices"
+        },
+        {
+          "from": "extract_1_billing_invoices",
+          "to": "__end__"
+        },
+        {
+          "from": "__start__",
+          "to": "extract_2_billing_usage"
+        },
+        {
+          "from": "extract_2_billing_usage",
+          "to": "__end__"
+        },
+        {
+          "from": "__start__",
+          "to": "extract_3_root_table"
+        },
+        {
+          "from": "extract_3_root_table",
+          "to": "__end__"
+        }
+      ]
+    }
+  ]
+}

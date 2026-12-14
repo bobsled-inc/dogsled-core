@@ -143,6 +143,7 @@ export async function runProjectPipeline(
     projectRoot: options.projectRoot,
     ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
     pipelineName: options.pipelineName,
+    ...(options.resources !== undefined ? { resources: options.resources } : {}),
   } satisfies ResolvePipelineRunOptions;
   const { project, index }: { project: ResolvedPipelineRunProject; index?: ProjectIndex } =
     dependencies.resolvePipeline
