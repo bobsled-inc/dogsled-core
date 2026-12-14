@@ -3,7 +3,7 @@
 Generated from the bundled AI, CLI and PDF worker metafile inputs and upstream source maps. Regenerate with
 `node scripts/release/third-party-notices.mjs` after building.
 
-## @ai-sdk/amazon-bedrock@4.0.221
+## @ai-sdk/amazon-bedrock@4.0.222
 
 Declared license: Apache-2.0
 
@@ -47,7 +47,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-## @ai-sdk/gateway@3.0.244
+## @ai-sdk/gateway@3.0.248
 
 Declared license: Apache-2.0
 
@@ -3710,7 +3710,7 @@ Apache License
    limitations under the License.
 ```
 
-## ai@6.0.339
+## ai@6.0.343
 
 Declared license: Apache-2.0
 Embedded file licenses: MIT
