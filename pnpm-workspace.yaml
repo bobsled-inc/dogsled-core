@@ -60,9 +60,11 @@ overrides:
   proxy-addr: 2.0.8
   # GHSA-rfgv-xxqx-mfg5, GHSA-w293-vg96-wgc3, GHSA-xjj6-f33q-929c, GHSA-2m5v-pch6-74hx,
   # GHSA-4w7w-5xrc-9h26 and GHSA-qrxm-fqhp-jwvm: nested client fixes.
-  undici@7: 7.30.1
+  # GHSA-h5rf-4xrf-76mc and GHSA-w33r-f3gw-3gch: patched HTTP response handling and HTTP/2 replay.
+  undici@7: 7.30.5
   # GHSA-xjj6-f33q-929c, GHSA-2m5v-pch6-74hx and GHSA-qrxm-fqhp-jwvm: AI SDK download client.
-  undici@6: 6.29.1
+  # GHSA-h5rf-4xrf-76mc: patched HTTP response handling.
+  undici@6: 6.29.2
   # GHSA-4qx8-w7c3-pj3p, GHSA-9j65-hcg3-gc64 and GHSA-9qmh-m7c6-f92p: Snowflake TOML parser.
   toml: 5.0.1
   # GHSA-4p3w-j4w9-5jqw: fixed date parsing.
