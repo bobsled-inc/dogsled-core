@@ -175,6 +175,12 @@ export interface ResolvePipelineRunOptions {
   projectRoot: string;
   configPath?: string;
   pipelineName: string;
+  /**
+   * The resources the run asked for by name. They are authoritative: the pipeline's
+   * resource selectors are not expanded, so a run that holds only part of the
+   * Project's files still resolves exactly these resources.
+   */
+  resources?: readonly string[];
 }
 
 export interface ResolvedPipelineRunProject {

@@ -65,13 +65,15 @@ export function enrichForEachParents(
  * Validate that every `for_each` child in a pipeline can actually run:
  * the runner supports iteration and the child's parent is selected in the
  * same pipeline. The parent must run first in the shared extraction process
- * so the child can read its records from the in-memory cache.
+ * so the child can read its records from the in-memory cache. A run that names its
+ * resources (`namedRun`) reports a missing parent as a selection to widen.
  */
 export function validateForEachIteration(
   pipeline: ResolvedPipeline,
   lib: IntegrationsLib | undefined,
   project: DogsledProject,
-  errors: ValidationIssue[]
+  errors: ValidationIssue[],
+  namedRun = false
 ): void {
   const caps = getRunnerCapabilities(pipeline.runner);
   const inPipeline = new Set(pipeline.resources.map((resource) => resource.name));
@@ -126,7 +128,16 @@ export function validateForEachIteration(
       continue;
     }
 
-    if (!inPipeline.has(parent)) {
+    if (!inPipeline.has(parent) && namedRun) {
+      // The run names its resources, so the pipeline's own list may well select the parent.
+      errors.push({
+        path: `dogsled.yml:pipelines.${pipeline.name}.resources`,
+        message:
+          `Resource selection includes for_each child "${resource.requestedName ?? resource.name}" ` +
+          `without its required parent "${parent}". ` +
+          'Select both resources so the extractor can populate the parent cache.',
+      });
+    } else if (!inPipeline.has(parent)) {
       errors.push({
         path: `dogsled.yml:pipelines.${pipeline.name}.resources`,
         message:

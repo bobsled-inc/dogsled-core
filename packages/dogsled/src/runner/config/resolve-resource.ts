@@ -5,18 +5,14 @@ import {
   type DogsledProject,
 } from './project-files.js';
 
+import { escapesSourceFolder } from './resource-selector.js';
+
 import type { IntegrationsLib, ResolvedPipeline, ValidationIssue } from './loader.js';
 
 function isPathLikeResource(name: string): boolean {
   // Detect both POSIX and Windows separators so a backslash-laden name
   // can't bypass the path-like branch and reach the bare-name resolver.
   return /[\\/]/.test(name);
-}
-
-function escapesSourceFolder(name: string): boolean {
-  return (
-    name.split(/[\\/]/).some((segment) => segment === '..' || segment === '') || /^[\\/]/.test(name)
-  );
 }
 
 /**

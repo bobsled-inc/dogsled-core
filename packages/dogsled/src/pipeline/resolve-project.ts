@@ -14,6 +14,9 @@ export async function resolveDefaultPipelineRunProject(
   const project = await resolveProjectPipelines({
     projectRoot: options.projectRoot,
     configPath: options.configPath,
+    ...(options.resources
+      ? { resourceSelection: { pipeline: options.pipelineName, resources: options.resources } }
+      : {}),
     declaredEnvNames,
     hostManagedModelAuth,
   });

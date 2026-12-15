@@ -27,6 +27,7 @@ import {
 import { openDogsledProject } from './project-files.js';
 import { normalizePipelineBlueprint } from './legacy-blueprint.js';
 import { enrichForEachParents } from './resolve-for-each.js';
+import type { ResourceSelection } from './resolve-resource-selectors.js';
 import {
   isExtractPipelineConfig,
   DogsledConfigFragmentSchema,
@@ -73,6 +74,13 @@ export interface LoadedProjectPipelineConfig {
 export interface ResolveProjectPipelinesOptions extends LoadProjectPipelineConfigOptions {
   /** Override the built-in metadata-only integration validation catalog. */
   validationCatalog?: ValidationCatalog;
+  /**
+   * Resources a run names for one pipeline. The names are authoritative: the
+   * pipeline's resource selectors are not expanded, and no pipeline's selectors are
+   * checked, so a run that holds only part of the Project's files resolves the
+   * same names as the whole Project.
+   */
+  resourceSelection?: ResourceSelection;
 }
 
 export interface ResolvedProjectPipelines extends LoadedProjectPipelineConfig {
@@ -599,7 +607,8 @@ export async function validateProjectPipelines(
     loaded.config,
     project.root,
     validationCatalog,
-    project.index
+    project.index,
+    options.resourceSelection ? { resourceSelection: options.resourceSelection } : {}
   );
   validation.warnings.push(...undeclaredCredentialWarnings(project.index, declaredEnvNames));
   if (!validation.valid) {
