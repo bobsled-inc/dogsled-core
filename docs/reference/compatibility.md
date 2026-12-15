@@ -84,7 +84,7 @@ supports:
 | `@databricks/sql`          | Databricks loading and models                                                          | `>=2.0.0 <3`                     |
 | `mysql2`                   | MySQL extraction and loading                                                           | `>=3.22.0`                       |
 | `@clickhouse/client`       | ClickHouse extraction, loading, and models                                             | `>=1.0.0`                        |
-| `tedious`                  | SQL Server connection checks with `dogsled load check --dest mssql`                    | `>=18.0.0`                       |
+| `tedious`                  | SQL Server loading and connection checks                                               | `>=20.4.1`                       |
 | `better-sqlite3`           | SQLite loading                                                                         | `>=12.0.0`                       |
 | `chromadb`                 | Chroma loading                                                                         | `>=1.0.0`                        |
 | `@turbopuffer/turbopuffer` | Turbopuffer loading                                                                    | `>=2.0.0`                        |
