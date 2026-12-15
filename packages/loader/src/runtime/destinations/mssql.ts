@@ -1,4 +1,7 @@
 import * as fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+
+import { assertDriverVersion } from '@bobsled-inc/connections';
 
 import {
   sanitizeSchemaName,
@@ -117,6 +120,7 @@ export class MsSqlDestination implements DatabaseDestination {
     }
 
     try {
+      assertDriverVersion('tedious', '20.4.1', createRequire(import.meta.url));
       const tds = await import('tedious');
       const { Connection } = tds;
 

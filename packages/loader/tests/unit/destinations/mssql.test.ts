@@ -67,6 +67,7 @@ function mockFileContent(records: Record<string, unknown>[]): void {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.resetModules();
+  vi.doUnmock('@bobsled-inc/connections');
   vi.doUnmock('tedious');
 });
 
@@ -226,6 +227,27 @@ describe('MsSqlDestination', () => {
     await dest.close();
 
     expect(pool.close).toHaveBeenCalled();
+  });
+
+  it('requires a patched tedious version before loading the driver', async () => {
+    const assertDriverVersion = vi.fn(() => {
+      throw new Error(
+        'tedious >= 20.4.1 required; installed 19.2.1. Upgrade the driver before use.'
+      );
+    });
+    const loadDriver = vi.fn(() => ({}));
+    vi.doMock('@bobsled-inc/connections', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('@bobsled-inc/connections')>()),
+      assertDriverVersion,
+    }));
+    vi.doMock('tedious', loadDriver);
+
+    const { MsSqlDestination } = await import('../../../src/runtime/destinations/mssql.js');
+    const dest = new MsSqlDestination({ host: 'localhost', database: 'analytics' });
+
+    await expect(dest.initialize()).rejects.toThrow('tedious >= 20.4.1 required');
+    expect(assertDriverVersion).toHaveBeenCalledWith('tedious', '20.4.1', expect.any(Function));
+    expect(loadDriver).not.toHaveBeenCalled();
   });
 
   it('throws a helpful error when tedious is unavailable', async () => {
