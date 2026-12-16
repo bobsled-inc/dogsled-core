@@ -58,6 +58,8 @@ import {
   type DiscoveredModel,
   type ModelNode,
 } from './model-discovery.js';
+import { validateModelPipelineOrdering } from './model-ordering.js';
+import { selectPipelineModels, usesSelectors } from './model-selectors.js';
 import {
   findProjectResource,
   openDogsledProject,
@@ -566,14 +568,17 @@ export function expandAuthoredModelPipelines(
     // deterministic across machines — `models` discovery walks the filesystem,
     // and the resulting Map iteration order can flap between dev/CI and make
     // `runner generate --check` falsely report drift on identical configs.
-    // Explicit lists pass through verbatim (authors choose the order).
+    // A list with dbt-style selectors resolves in dependency order. A list of plain
+    // names passes through verbatim (authors choose the order).
     const resolvedModels =
       pipeline.models === '*'
         ? [...models.entries()]
             .filter(([, meta]) => meta.connection === pipeline.connection)
             .map(([name]) => name)
             .sort()
-        : [...pipeline.models];
+        : usesSelectors(pipeline.models)
+          ? selectPipelineModels(pipeline.models, pipeline.connection, models).models
+          : [...pipeline.models];
     return {
       name: pipeline.name,
       description: pipeline.description,
@@ -1130,6 +1135,13 @@ export async function validateDogsledConfig(
   // 8a. Validate `start_after`: every name is a pipeline the managed runner runs, none
   //     follows itself, and the models pipelines do not follow each other in a cycle.
   validateStartAfter(config, errors, warnings);
+  validateModelPipelineOrdering(
+    config,
+    project,
+    (found) => resolveAllModelPipelinesFromModels(config, found),
+    errors,
+    warnings
+  );
 
   // 8b. Validate model-pipeline warehouse selectors against their connection's
   //     declared warehouse IDs. A supplied selector cannot be best-effort.

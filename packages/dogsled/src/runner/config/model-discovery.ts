@@ -26,6 +26,7 @@ import {
 
 import type { ResolvedModelPipeline, ValidationIssue } from './loader.js';
 import { openDogsledProject, projectFileIssues, type DogsledProject } from './project-files.js';
+import { selectPipelineModels, usesSelectors } from './model-selectors.js';
 import type { DogsledConfig } from './schema.js';
 
 /**
@@ -301,21 +302,6 @@ function collectBareModelRefs(obj: Record<string, unknown>): string[] {
   return bare;
 }
 
-/**
- * Backwards-compatible thin wrapper around `discoverModels` that keeps only
- * the connection slug for callers that don't care about materialization.
- */
-function discoverModelConnections(
-  config: DogsledConfig,
-  project: DogsledProject
-): Map<string, string | undefined> {
-  const out = new Map<string, string | undefined>();
-  for (const [name, meta] of discoverProjectModels(config, project).entries()) {
-    out.set(name, meta.connection);
-  }
-  return out;
-}
-
 function resolveConnection(
   name: string,
   refs: Map<string, string[]>,
@@ -355,9 +341,11 @@ export function validateModelPipelineMembership(
 ): void {
   if (modelPipelines.length === 0) return;
 
+  let discovered: Map<string, DiscoveredModel>;
   let modelConnections: Map<string, string | undefined>;
   try {
-    modelConnections = discoverModelConnections(config, project);
+    discovered = discoverProjectModels(config, project);
+    modelConnections = new Map([...discovered].map(([name, meta]) => [name, meta.connection]));
   } catch (error) {
     if (!(error instanceof ProjectIndexError)) throw error;
     errors.push(...projectFileIssues(error, config.models?.project));
@@ -384,6 +372,17 @@ export function validateModelPipelineMembership(
       continue;
     }
 
+    if (usesSelectors(pipeline.models)) {
+      validateSelectorMembership(
+        pipeline,
+        pipeline.models as string[],
+        discovered,
+        errors,
+        warnings
+      );
+      continue;
+    }
+
     for (const modelName of pipeline.models) {
       const canonical = modelName.toLowerCase();
       const conn = connectionByCanonical.get(canonical);
@@ -402,5 +401,32 @@ export function validateModelPipelineMembership(
         });
       }
     }
+  }
+}
+
+/** A `models:` list with selectors: the selection must resolve, and should select something. */
+function validateSelectorMembership(
+  pipeline: ResolvedModelPipeline,
+  selectors: readonly string[],
+  discovered: ReadonlyMap<string, DiscoveredModel>,
+  errors: ValidationIssue[],
+  warnings: string[]
+): void {
+  const where = `dogsled.yml:pipelines.${pipeline.name}.models`;
+  try {
+    const { models, clipped } = selectPipelineModels(selectors, pipeline.connection, discovered);
+    if (clipped.length > 0) {
+      warnings.push(
+        `Pipeline "${pipeline.name}": the selection also matched models of another connection, which the pipeline leaves out: ${clipped.join(', ')}.`
+      );
+    }
+    if (models.length === 0) {
+      warnings.push(
+        `Pipeline "${pipeline.name}": models: ${JSON.stringify(selectors)} matched zero derived models for connection "${pipeline.connection}".`
+      );
+    }
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    errors.push({ path: where, message: error.message });
   }
 }

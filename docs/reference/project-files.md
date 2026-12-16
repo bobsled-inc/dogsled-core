@@ -151,6 +151,22 @@ extract pipelines and other `type: models` pipelines, but not itself or a cycle 
 pipelines. The orchestrator that runs the manifest decides what a finished run does with
 the list; Dogsled Core only records it.
 
+A `models` list is a saved selection. Its entries are model names, or the selectors that
+`dogsled model run` takes: `tag:daily`, `+mart` (the model and everything it depends on),
+`mart+` (the model and everything that depends on it), and `+mart+` for both. A selector
+needs the same single leading or trailing `+` as on the command line, and the comma
+(intersection) is not supported. A list of plain names runs exactly those models in the
+order you wrote them. A list with a selector runs the union of its entries, in dependency
+order, and keeps the models of the pipeline's `connection`; a selected model of another
+connection is left out, with a warning. A name that no model has is an error, a tag that no
+model carries selects nothing, and a pipeline that selects no model gets a warning.
+
+A pipeline runs only its own models, so a model that refs a model of another pipeline is
+an edge that the run doesn't wait for. `runner validate` reports each such pair as
+`model_ref_pipeline_unordered` unless the pipeline starts after the other one, directly or
+through other pipelines. It is a warning, and an error when either pipeline uses
+`start_after`.
+
 `type: entity-graph` pipelines take `connection`, `schedule`, `entities` (a list or
 `'*'`), and optionally `phases`, `chunk_sources`, `description`, and `enabled`. `phases`
 lists `resolve`, `cluster`, `profile`, `extract_mentions`, or `extract_relationships`,
