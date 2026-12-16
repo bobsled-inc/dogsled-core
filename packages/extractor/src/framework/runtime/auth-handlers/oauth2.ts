@@ -7,17 +7,17 @@ import {
   readResponseJsonWithLimit,
   resolveAndValidateHost,
   RESPONSE_BODY_LIMITS,
-  safeFetch,
 } from '../../core/index.js';
 import type { ApplyAuthParams, ApplyAuthResult, AuthHandler } from '../http-client.js';
 import type { OAuth2Auth } from '../../core/index.js';
+import { DEFAULT_RETRY_BACKOFF, type RetryBackoffPolicy } from '../../../runtime/retry-delay.js';
 import { TokenCache } from './token-cache.js';
 import { OAuth2AuthStateStore } from './oauth2-state.js';
+import { requestToken, UNPROCESSED_TOKEN_STATUSES } from './token-request.js';
 
 const DEFAULT_EXPIRES_IN = 3600;
 
-/** Timeout for token fetch requests (ms). */
-export const TOKEN_FETCH_TIMEOUT_MS = 30_000;
+export { TOKEN_FETCH_TIMEOUT_MS } from './token-request.js';
 
 type OAuth2AccessToken = {
   accessToken: string;
@@ -62,9 +62,10 @@ function cacheKey(auth: OAuth2Auth, refreshToken?: string): string {
 
 async function fetchToken(
   auth: OAuth2Auth,
-  refreshToken?: string,
-  signal?: AbortSignal,
-  beforeRequestAttempt?: () => void
+  refreshToken: string | undefined,
+  signal: AbortSignal | undefined,
+  beforeRequestAttempt: (() => void) | undefined,
+  retry: RetryBackoffPolicy
 ): Promise<{ value: OAuth2AccessToken; expiresIn: number }> {
   signal?.throwIfAborted();
   const tokenHostname = new URL(auth.token_url).hostname;
@@ -94,14 +95,10 @@ async function fetchToken(
     body.set('resource', auth.resource);
   }
 
-  const controller = new AbortController();
-  const forwardAbort = () => controller.abort(signal?.reason);
-  signal?.addEventListener('abort', forwardAbort, { once: true });
-  const timeout = setTimeout(() => controller.abort(), TOKEN_FETCH_TIMEOUT_MS);
-  let response: Response;
-  try {
-    beforeRequestAttempt?.();
-    response = await safeFetch(auth.token_url, {
+  const payload = await requestToken({
+    label: 'OAuth2 token',
+    url: auth.token_url,
+    init: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -109,23 +106,18 @@ async function fetchToken(
       },
       body: body.toString(),
       redirect: 'error',
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timeout);
-    signal?.removeEventListener('abort', forwardAbort);
-  }
-
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error(`OAuth2 token request failed: ${response.status} ${response.statusText}`);
-  }
-
-  const payload = await readResponseJsonWithLimit(
-    response,
-    RESPONSE_BODY_LIMITS.token,
-    'OAuth2 token response'
-  );
+    },
+    retry,
+    // A refresh grant may rotate the refresh token before the endpoint fails,
+    // so it is sent again only when the endpoint says it did not process it.
+    ...(auth.grant_type === 'authorization_code'
+      ? { retryableStatuses: UNPROCESSED_TOKEN_STATUSES }
+      : {}),
+    signal,
+    beforeRequestAttempt,
+    read: (response) =>
+      readResponseJsonWithLimit(response, RESPONSE_BODY_LIMITS.token, 'OAuth2 token response'),
+  });
   if (!payload || typeof payload !== 'object') {
     throw new Error('OAuth2 token response is not a JSON object');
   }
@@ -178,7 +170,14 @@ export const oauth2AuthHandler: AuthHandler = {
     // of any one request. TokenCache races each waiter against its own signal.
     const token = await tokenCache.get(
       resolvedCacheKey,
-      () => fetchToken(auth, effectiveRefreshToken, undefined, params.beforeRequestAttempt),
+      () =>
+        fetchToken(
+          auth,
+          effectiveRefreshToken,
+          undefined,
+          params.beforeRequestAttempt,
+          params.tokenRetry ?? DEFAULT_RETRY_BACKOFF
+        ),
       params.signal
     );
 
