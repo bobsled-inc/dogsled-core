@@ -42,11 +42,12 @@ parsing.
   schedule for it.
 
 Dogsled Core records `start_after`; it doesn't start a pipeline when the pipelines it
-follows finish. That is up to the application that runs the manifest. A host that
-compiles a models pipeline together with only some of the extract pipelines it follows
-gets an error, because the manifest would start the models early. Compile all of them,
-or none. If you compile none, the manifest keeps no upstream names for the models pipeline.
-Your host must start that pipeline after the extract pipelines finish.
+follows finish. That is up to the application that runs the manifest. A host that leaves
+out an extract pipeline listed in `start_after` while the manifest keeps another listed
+pipeline, extract or models, gets an error, because the manifest would start the models
+early. Compile all of them, or none. Only when the manifest keeps none of the listed
+pipelines does it drop the extract names, and then your host must start that models
+pipeline after those extract pipelines finish.
 
 ## Authoring
 
