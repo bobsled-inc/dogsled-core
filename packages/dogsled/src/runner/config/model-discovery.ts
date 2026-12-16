@@ -25,6 +25,7 @@ import {
 } from '@bobsled-inc/project-index';
 
 import type { ResolvedModelPipeline, ValidationIssue } from './loader.js';
+import { isModelSelector, validateModelSelectors } from './model-selectors.js';
 import { openDogsledProject, projectFileIssues, type DogsledProject } from './project-files.js';
 import type { DogsledConfig } from './schema.js';
 
@@ -301,21 +302,6 @@ function collectBareModelRefs(obj: Record<string, unknown>): string[] {
   return bare;
 }
 
-/**
- * Backwards-compatible thin wrapper around `discoverModels` that keeps only
- * the connection slug for callers that don't care about materialization.
- */
-function discoverModelConnections(
-  config: DogsledConfig,
-  project: DogsledProject
-): Map<string, string | undefined> {
-  const out = new Map<string, string | undefined>();
-  for (const [name, meta] of discoverProjectModels(config, project).entries()) {
-    out.set(name, meta.connection);
-  }
-  return out;
-}
-
 function resolveConnection(
   name: string,
   refs: Map<string, string[]>,
@@ -355,14 +341,16 @@ export function validateModelPipelineMembership(
 ): void {
   if (modelPipelines.length === 0) return;
 
-  let modelConnections: Map<string, string | undefined>;
+  let discovered: Map<string, DiscoveredModel>;
   try {
-    modelConnections = discoverModelConnections(config, project);
+    discovered = discoverProjectModels(config, project);
   } catch (error) {
     if (!(error instanceof ProjectIndexError)) throw error;
     errors.push(...projectFileIssues(error, config.models?.project));
     return;
   }
+  const modelConnections = new Map<string, string | undefined>();
+  for (const [name, meta] of discovered) modelConnections.set(name, meta.connection);
   // Look up model ownership case-insensitively — the Model Spec DAG canonicalizes
   // model names to lowercase, so a `dogsled.yml` pipeline may list a model in a
   // different case than the spec's `name:`. Exact-case lookups would wrongly
@@ -384,7 +372,12 @@ export function validateModelPipelineMembership(
       continue;
     }
 
+    if (pipeline.models.some(isModelSelector)) {
+      validateModelSelectors(pipeline, pipeline.models, discovered, errors, warnings);
+    }
+
     for (const modelName of pipeline.models) {
+      if (isModelSelector(modelName)) continue;
       const canonical = modelName.toLowerCase();
       const conn = connectionByCanonical.get(canonical);
       if (conn === undefined && !connectionByCanonical.has(canonical)) {
