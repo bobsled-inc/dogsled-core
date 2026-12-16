@@ -20,6 +20,13 @@ A manifest that doesn't use `pack_size`, `start_after` or resource folders has t
 content as before, apart from `version`, and from `folder` on resources that sit in a
 folder of `resources/<source>/`.
 
+## Upgrade order
+
+Every manifest the new version writes carries `version: 8`, and a reader that only knows
+version 7 rejects it. Upgrade the applications that **read** manifests first, and the
+applications that **generate** them afterwards. Manifests stored under version 7 keep
+parsing.
+
 ## What your application needs to change
 
 - **If you only read manifests with `parsePipelineManifest()` or
@@ -35,7 +42,10 @@ folder of `resources/<source>/`.
   schedule for it.
 
 Dogsled Core records `start_after`; it doesn't start a pipeline when the pipelines it
-follows finish. That is up to the application that runs the manifest.
+follows finish. That is up to the application that runs the manifest. A host that
+compiles a models pipeline together with only some of the extract pipelines it follows
+gets an error, because the manifest would start the models early. Compile all of them,
+or none.
 
 ## Authoring
 

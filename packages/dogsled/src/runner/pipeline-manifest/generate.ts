@@ -565,10 +565,13 @@ export async function generateProjectManifest(
 }
 
 /**
- * A caller that leaves out the extract pipelines (a host that compiles only the models)
- * emits a manifest without them, so `start_after` cannot name them. Drop an upstream that
- * is an extract pipeline of the project and is not in this manifest. A name that is no
- * pipeline stays, so the manifest fails validation instead of hiding the mistake.
+ * A caller that leaves out every extract pipeline (a host that compiles only the models)
+ * emits a manifest without them, so `start_after` cannot name them. Drop the upstreams
+ * that are extract pipelines of the project and are not in this manifest. A name that is
+ * no pipeline stays, so the manifest fails validation instead of hiding the mistake.
+ *
+ * Leaving out only some of the upstreams is refused: the pipeline would start once the
+ * remaining ones finish, without waiting for the others.
  */
 function withEmittedUpstreams(
   input: ModelPipelineTemplateInput,
@@ -576,10 +579,20 @@ function withEmittedUpstreams(
   emittedExtracts: ReadonlySet<string>
 ): ModelPipelineTemplateInput {
   if (input.startAfter === undefined) return input;
+  const omitted: string[] = [];
   const startAfter = input.startAfter.filter((name) => {
     const entry = Object.hasOwn(config.pipelines, name) ? config.pipelines[name] : undefined;
-    return entry === undefined || !isExtractPipelineConfig(entry) || emittedExtracts.has(name);
+    const isOmitted =
+      entry !== undefined && isExtractPipelineConfig(entry) && !emittedExtracts.has(name);
+    if (isOmitted) omitted.push(name);
+    return !isOmitted;
   });
+  if (omitted.length > 0 && startAfter.some((name) => emittedExtracts.has(name))) {
+    throw new CommandError(
+      `Pipeline "${input.pipelineName}" has start_after on ${omitted.map((name) => `"${name}"`).join(', ')}, which this manifest leaves out while it keeps other upstreams. Compile every upstream together, or none of them.`,
+      2
+    );
+  }
   return { ...input, startAfter };
 }
 

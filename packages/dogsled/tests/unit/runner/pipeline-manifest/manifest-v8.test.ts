@@ -6,6 +6,7 @@ import {
   safeParsePipelineManifest,
   type ModelPipelineTemplateInput,
   type PipelineTemplateInput,
+  type ValidatedDogsledPipelineManifestV8,
 } from '../../../../src/manifest.js';
 
 function extractInput(name: string, overrides: Partial<PipelineTemplateInput> = {}) {
@@ -148,6 +149,17 @@ describe('pipeline manifest version 8', () => {
     manifest.pipelines[0]!.resource_metadata['a']!['folder'] = 'orders';
 
     expect(safeParsePipelineManifest(manifest).success).toBe(false);
+  });
+});
+
+describe('the public manifest entry point', () => {
+  it('exports the type of a parsed version 8 manifest', () => {
+    const manifest = parsePipelineManifest(
+      JSON.parse(JSON.stringify(build([extractInput('orders')], [])))
+    );
+    const v8: ValidatedDogsledPipelineManifestV8 | undefined =
+      manifest.version === 8 ? manifest : undefined;
+    expect(v8?.version).toBe(8);
   });
 });
 
