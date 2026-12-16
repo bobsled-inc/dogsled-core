@@ -178,13 +178,18 @@ export class McpExtractorClient implements RuntimeClient {
   }
 
   private async doConnect(signal?: AbortSignal): Promise<void> {
-    const transport = await this.createTransport(signal);
+    // Clear the shared promise however this attempt ends, including a failed
+    // transport setup such as an OAuth2 token request, so the next call or
+    // retry connects again instead of replaying this failure.
     try {
-      await this.client.connect(transport, { signal });
-      this.transport = transport;
-    } catch (error) {
-      await transport.close().catch(() => undefined);
-      throw error;
+      const transport = await this.createTransport(signal);
+      try {
+        await this.client.connect(transport, { signal });
+        this.transport = transport;
+      } catch (error) {
+        await transport.close().catch(() => undefined);
+        throw error;
+      }
     } finally {
       this.connectPromise = null;
     }
