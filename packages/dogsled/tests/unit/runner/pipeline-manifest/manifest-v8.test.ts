@@ -159,12 +159,37 @@ describe('the manifest version a build writes', () => {
     expect(build([extractInput('orders')], [modelInput('revenue')]).version).toBe(7);
   });
 
+  it('keeps a project whose resources sit in subfolders at version 7, without folders', () => {
+    const manifest = build(
+      [extractInput('orders', { resourceMetadata: { a: { folder: 'sales' } } })],
+      []
+    );
+    expect(manifest.version).toBe(7);
+    const [pipeline] = manifest.pipelines;
+    expect(pipeline && 'resource_metadata' in pipeline ? pipeline.resource_metadata : null).toEqual(
+      {
+        a: {},
+      }
+    );
+    expect(() => parsePipelineManifest(JSON.parse(JSON.stringify(manifest)))).not.toThrow();
+  });
+
+  it('writes resource folders once a version 8 field is used', () => {
+    const manifest = build(
+      [extractInput('orders', { packSize: 10, resourceMetadata: { a: { folder: 'sales' } } })],
+      []
+    );
+    const [pipeline] = manifest.pipelines;
+    expect(manifest.version).toBe(8);
+    expect(pipeline && 'resource_metadata' in pipeline ? pipeline.resource_metadata : null).toEqual(
+      {
+        a: { folder: 'sales' },
+      }
+    );
+  });
+
   it.each([
     ['pack_size', () => build([extractInput('orders', { packSize: 10 })], [])],
-    [
-      'resource folder',
-      () => build([extractInput('orders', { resourceMetadata: { a: { folder: 'sales' } } })], []),
-    ],
     [
       'start_after',
       () => build([extractInput('orders')], [modelInput('revenue', { startAfter: ['orders'] })]),

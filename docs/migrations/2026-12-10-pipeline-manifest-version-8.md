@@ -6,23 +6,24 @@ and what, if anything, your application needs to change.
 
 ## What changed
 
-`generateProjectManifest()` writes `version: 8` when a pipeline uses a version 8 field,
-and `version: 7` otherwise. Version 8 is version 7 plus three optional fields. Nothing else in the manifest changes: the command contract, the task
+`generateProjectManifest()` writes `version: 8` when a pipeline sets `pack_size` or
+`start_after`, and `version: 7` otherwise. Version 8 is version 7 plus three optional fields. Nothing else in the manifest changes: the command contract, the task
 graph, the node commands, and the schedule fields are the same.
 
-| Where                                | Field         | Meaning                                                                                                                                                        |
-| ------------------------------------ | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Extract pipeline                     | `pack_size`   | The authored `pack_size`, an integer from 1 to 100. A pipeline that doesn't set it has no field.                                                               |
-| Extract pipeline `resource_metadata` | `folder`      | The folder of the resource file below `resources/<source>/`, separated by `/`. A resource at the top of that folder, or without a project file, has none.      |
-| Models pipeline                      | `start_after` | The names of the pipelines whose completed runs start this one, sorted and without duplicates. The pipeline has `trigger: "manual"` and the `manual` schedule. |
+| Where                                | Field         | Meaning                                                                                                                                                                                         |
+| ------------------------------------ | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Extract pipeline                     | `pack_size`   | The authored `pack_size`, an integer from 1 to 100. A pipeline that doesn't set it has no field.                                                                                                |
+| Extract pipeline `resource_metadata` | `folder`      | The folder of the resource file below `resources/<source>/`, separated by `/`. Written only in a version 8 manifest. A resource at the top of that folder, or without a project file, has none. |
+| Models pipeline                      | `start_after` | The names of the pipelines whose completed runs start this one, sorted and without duplicates. The pipeline has `trigger: "manual"` and the `manual` schedule.                                  |
 
-A manifest that doesn't use `pack_size`, `start_after` or resource folders is
-byte-for-byte the manifest as before, still at version 7.
+A manifest that doesn't use `pack_size` or `start_after` is byte-for-byte the manifest as
+before, still at version 7, even when its resources sit in subfolders. Folders are only
+written into a version 8 manifest, so moving to the new release never changes the version
+of a Project that hasn't opted in.
 
 ## Upgrade order
 
-A Project that uses `pack_size`, `start_after` or resources in subfolders compiles to
-version 8, and a reader that only knows version 7 rejects it. Other Projects keep
+A Project that uses `pack_size` or `start_after` compiles to version 8, and a reader that only knows version 7 rejects it. Other Projects keep
 compiling to version 7. Upgrade the applications that **read** manifests first, and the
 applications that **generate** them afterwards. Manifests stored under version 7 keep
 parsing.
