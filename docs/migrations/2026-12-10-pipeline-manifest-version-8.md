@@ -6,8 +6,8 @@ and what, if anything, your application needs to change.
 
 ## What changed
 
-`generateProjectManifest()` now writes `version: 8`. Version 8 is version 7 plus three
-optional fields. Nothing else in the manifest changes: the command contract, the task
+`generateProjectManifest()` writes `version: 8` when a pipeline uses a version 8 field,
+and `version: 7` otherwise. Version 8 is version 7 plus three optional fields. Nothing else in the manifest changes: the command contract, the task
 graph, the node commands, and the schedule fields are the same.
 
 | Where                                | Field         | Meaning                                                                                                                                                        |
@@ -16,14 +16,14 @@ graph, the node commands, and the schedule fields are the same.
 | Extract pipeline `resource_metadata` | `folder`      | The folder of the resource file below `resources/<source>/`, separated by `/`. A resource at the top of that folder, or without a project file, has none.      |
 | Models pipeline                      | `start_after` | The names of the pipelines whose completed runs start this one, sorted and without duplicates. The pipeline has `trigger: "manual"` and the `manual` schedule. |
 
-A manifest that doesn't use `pack_size`, `start_after` or resource folders has the same
-content as before, apart from `version`, and from `folder` on resources that sit in a
-folder of `resources/<source>/`.
+A manifest that doesn't use `pack_size`, `start_after` or resource folders is
+byte-for-byte the manifest as before, still at version 7.
 
 ## Upgrade order
 
-Every manifest the new version writes carries `version: 8`, and a reader that only knows
-version 7 rejects it. Upgrade the applications that **read** manifests first, and the
+A Project that uses `pack_size`, `start_after` or resources in subfolders compiles to
+version 8, and a reader that only knows version 7 rejects it. Other Projects keep
+compiling to version 7. Upgrade the applications that **read** manifests first, and the
 applications that **generate** them afterwards. Manifests stored under version 7 keep
 parsing.
 
@@ -35,8 +35,8 @@ parsing.
 - **If you check `version` yourself**, accept 7 and 8. `PIPELINE_MANIFEST_COMPAT_VERSIONS`
   lists them, and `ValidatedDogsledPipelineManifestV7` and `ValidatedDogsledPipelineManifestV8`
   are the two shapes.
-- **If you compare a stored manifest with a fresh one**, expect a one-time difference in
-  `version`, and in `folder` for resources that sit in a folder.
+- **If you compare a stored manifest with a fresh one**, expect a difference only for a
+  Project that now uses a version 8 field.
 - **If you ignore the new fields**, you need no other change. A pipeline with `start_after`
   looks like any manual pipeline, so a reader that doesn't know the field creates no
   schedule for it.

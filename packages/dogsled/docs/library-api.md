@@ -74,7 +74,7 @@ const persisted = parsePipelineManifest(JSON.parse(await readManifest()));
 
 `generateProjectManifest` finds `dogsled.yml`, runs the same full cross-validation as the
 CLI, resolves the extract resources, and returns the `dogsled.pipeline.dag` manifest at
-version 8. The manifest uses the `DOGSLED_PIPELINE_*` command contract and keeps the
+the lowest version that can carry it: version 7, or version 8 when a pipeline uses a version 8 field. The manifest uses the `DOGSLED_PIPELINE_*` command contract and keeps the
 `warehouse` IDs of sources and models. An extract pipeline can also carry a managed
 `destination_warehouse` ID, which doesn't change the task commands.
 

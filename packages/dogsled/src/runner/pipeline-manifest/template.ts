@@ -176,6 +176,7 @@ export interface ReverseEtlPipelineTemplateInput {
   trigger: PipelineTrigger;
 }
 
+/** The newest manifest version this package writes and reads. */
 export const PIPELINE_MANIFEST_VERSION = 8 as const;
 
 export const PIPELINE_MANIFEST_COMPAT_VERSIONS = [7, 8] as const;
@@ -183,7 +184,7 @@ export type PipelineManifestVersion = (typeof PIPELINE_MANIFEST_COMPAT_VERSIONS)
 
 export interface DogsledPipelineManifest {
   kind: 'dogsled.pipeline.dag';
-  version: typeof PIPELINE_MANIFEST_VERSION;
+  version: PipelineManifestVersion;
   dogsled_cli_version: string;
   command_contract: PipelineCommandContract;
   pipelines: DogsledPipelineEntry[];
@@ -977,6 +978,22 @@ function buildReverseEtlPipelineManifest(
 }
 
 /**
+ * The lowest version that can carry these pipelines. A manifest that uses no version 8
+ * field stays at version 7, so readers that only know version 7 keep working until a
+ * project uses `pack_size`, resource folders or `start_after`.
+ */
+function manifestVersionFor(pipelines: readonly DogsledPipelineEntry[]): PipelineManifestVersion {
+  for (const pipeline of pipelines) {
+    if ('pack_size' in pipeline || 'start_after' in pipeline) return 8;
+    const metadata = 'resource_metadata' in pipeline ? pipeline.resource_metadata : undefined;
+    if (metadata !== undefined && Object.values(metadata).some((entry) => 'folder' in entry)) {
+      return 8;
+    }
+  }
+  return 7;
+}
+
+/**
  * Build the complete pipeline manifest object. Callers that need the JSON
  * string should use `serializePipelineManifest` (or the convenience
  * `buildPipelineManifest`).
@@ -988,9 +1005,15 @@ export function buildPipelineManifestObject(
   entityGraphPipelines: EntityGraphPipelineTemplateInput[] = [],
   reverseEtlPipelines: ReverseEtlPipelineTemplateInput[] = []
 ): DogsledPipelineManifest {
+  const pipelines = [
+    ...extractPipelines.map(buildExtractPipelineManifest),
+    ...modelPipelines.map(buildModelPipelineManifest),
+    ...entityGraphPipelines.map(buildEntityGraphPipelineManifest),
+    ...reverseEtlPipelines.map(buildReverseEtlPipelineManifest),
+  ];
   return {
     kind: 'dogsled.pipeline.dag',
-    version: PIPELINE_MANIFEST_VERSION,
+    version: manifestVersionFor(pipelines),
     dogsled_cli_version: dogsledVersion,
     command_contract: {
       default_command: 'dogsled',
@@ -1000,12 +1023,7 @@ export function buildPipelineManifestObject(
       default_timeout_seconds: 1800,
       output: 'jsonl',
     },
-    pipelines: [
-      ...extractPipelines.map(buildExtractPipelineManifest),
-      ...modelPipelines.map(buildModelPipelineManifest),
-      ...entityGraphPipelines.map(buildEntityGraphPipelineManifest),
-      ...reverseEtlPipelines.map(buildReverseEtlPipelineManifest),
-    ],
+    pipelines,
   };
 }
 

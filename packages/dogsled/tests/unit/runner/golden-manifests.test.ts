@@ -246,7 +246,7 @@ describe('golden manifests', () => {
         fs.writeFileSync(goldenPath, serialized);
       }
       const golden = fs.readFileSync(goldenPath, 'utf-8');
-      expect(manifest.version).toBe(8);
+      expect(manifest.version).toBe((JSON.parse(golden) as { version: number }).version);
       expect(serialized).toBe(golden);
       expect(createHash('sha256').update(serialized).digest('hex')).toBe(
         createHash('sha256').update(golden).digest('hex')

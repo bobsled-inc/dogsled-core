@@ -112,7 +112,9 @@ describe('pipeline manifest version 8', () => {
     ['pack_size', 101],
     ['pack_size', 1.5],
   ])('rejects %s of %s', (_field, value) => {
-    const manifest = JSON.parse(JSON.stringify(build([extractInput('orders')], []))) as {
+    const manifest = JSON.parse(
+      JSON.stringify(build([extractInput('orders', { packSize: 10 })], []))
+    ) as {
       pipelines: Array<Record<string, unknown>>;
     };
     manifest.pipelines[0]!['pack_size'] = value;
@@ -152,10 +154,30 @@ describe('pipeline manifest version 8', () => {
   });
 });
 
+describe('the manifest version a build writes', () => {
+  it('stays at version 7 until a pipeline uses a version 8 field', () => {
+    expect(build([extractInput('orders')], [modelInput('revenue')]).version).toBe(7);
+  });
+
+  it.each([
+    ['pack_size', () => build([extractInput('orders', { packSize: 10 })], [])],
+    [
+      'resource folder',
+      () => build([extractInput('orders', { resourceMetadata: { a: { folder: 'sales' } } })], []),
+    ],
+    [
+      'start_after',
+      () => build([extractInput('orders')], [modelInput('revenue', { startAfter: ['orders'] })]),
+    ],
+  ])('writes version 8 for %s', (_field, make) => {
+    expect(make().version).toBe(8);
+  });
+});
+
 describe('the public manifest entry point', () => {
   it('exports the type of a parsed version 8 manifest', () => {
     const manifest = parsePipelineManifest(
-      JSON.parse(JSON.stringify(build([extractInput('orders')], [])))
+      JSON.parse(JSON.stringify(build([extractInput('orders', { packSize: 10 })], [])))
     );
     const v8: ValidatedDogsledPipelineManifestV8 | undefined =
       manifest.version === 8 ? manifest : undefined;
