@@ -372,12 +372,15 @@ export function validateModelPipelineMembership(
       continue;
     }
 
+    // A list with a selector resolves as one selection: a name that matches no model is
+    // an error and a model on another connection is clipped with a warning, plain names
+    // included, exactly as the manifest expands it.
     if (pipeline.models.some(isModelSelector)) {
       validateModelSelectors(pipeline, pipeline.models, discovered, errors, warnings);
+      continue;
     }
 
     for (const modelName of pipeline.models) {
-      if (isModelSelector(modelName)) continue;
       const canonical = modelName.toLowerCase();
       const conn = connectionByCanonical.get(canonical);
       if (conn === undefined && !connectionByCanonical.has(canonical)) {

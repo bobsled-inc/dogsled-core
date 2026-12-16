@@ -283,6 +283,32 @@ ${pipelines}`
     expect(names).not.toContain('solo');
   });
 
+  it('clips a plain name on another connection in a mixed list with a warning only', async () => {
+    const root = project(`  p:
+    type: models
+    connection: warehouse
+    schedule: hourly
+    models: ['tag:hourly', other_x]
+`);
+    fs.writeFileSync(
+      path.join(root, 'models/other_x.yml'),
+      `spec_version: '0.2'
+type: model
+name: other_x
+source:
+  ref: elsewhere.raw
+materialization:
+  type: table
+`
+    );
+    const result = await validateProjectPipelines({
+      projectRoot: root,
+      validationCatalog: catalog,
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.warnings.join('\n')).toMatch(/model_selector_clipped.*other_x/);
+  });
+
   it('reports an unknown name, a comma, and an empty selection', async () => {
     const bad = await validate(`  p:
     type: models
