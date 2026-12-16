@@ -382,4 +382,27 @@ describe('a manifest compiled without the extract pipelines', () => {
     const revenue = manifest.pipelines.find((pipeline) => pipeline.name === 'revenue');
     expect(revenue).toMatchObject({ start_after: ['billing', 'orders'] });
   });
+
+  it('refuses a manifest that keeps a models upstream but leaves out an extract upstream', async () => {
+    const summary = `  summary:
+    type: models
+    connection: warehouse
+    models: [daily_revenue]
+    schedule: daily
+`;
+    const root = project(EXTRACTS + summary + models('    start_after: [orders, summary]\n'));
+    const validated = await validateProjectPipelines({
+      projectRoot: root,
+      validationCatalog: catalog,
+    });
+    expect(validated.status).toBe('valid');
+    if (validated.status !== 'valid') return;
+
+    expect(() =>
+      generateManifest(
+        { config: validated.project.config, projectRoot: root },
+        { dogsledVersion: 'test', extractPipelines: [], integrations: catalog }
+      )
+    ).toThrow(/"revenue" has start_after on "orders"/);
+  });
 });
