@@ -291,6 +291,23 @@ It doesn't read document properties, such as the title, alternative text, link
 comments, or images. Dogsled does no OCR, so a scanned PDF with no text layer loads with
 empty text.
 
+The parser API also reports where each page starts and the PDF's bookmarks, in the parsed
+result's `metadata`. The text itself doesn't change.
+
+- `pageOffsets` has one entry for each page. Entry `i` is the index, in UTF-16 units, where page
+  `i + 1` starts in `text`. A page's text runs to the start of the next page, less the blank
+  line between pages. A page with no text starts where the next page starts.
+- `outline` lists the bookmarks that open a page, in document order, each as `title`, `page`
+  (from 1) and `depth` (0 for the top level). It is left out when the PDF has no such
+  bookmarks. Dogsled reads at most 2,000 bookmarks, 8 levels and 500 entries, and skips a
+  bookmark whose destination isn't a page of the file. Titles are trimmed, have no control
+  characters and have at most 200 UTF-16 units. They are untrusted text from the PDF: treat
+  them as data and clean them for your own output.
+
+Both fields are checked again by the parent before it returns them, so a child process or
+worker that sends offsets out of order or past the text, or an outline outside these limits,
+fails the parse like any other malformed result.
+
 Each file must stay within these limits. A file that passes one is stopped, and
 `__parse_errors` records it as `file_too_large` with the limit in the message. The whole
 file is rejected, not cut short, and the run goes on with the next file.

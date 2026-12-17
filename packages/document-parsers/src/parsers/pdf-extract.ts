@@ -6,6 +6,13 @@
  */
 
 import { blockOutsideAccess, outsideAccessBlocked } from './pdf-sandbox-guards.js';
+import {
+  cleanOutlineTitle,
+  MAX_OUTLINE_DEPTH,
+  MAX_OUTLINE_ENTRIES,
+  MAX_OUTLINE_NODES,
+} from './pdf-structure.js';
+import type { PdfOutlineEntry } from './pdf-structure.js';
 import { PageTextBuilder } from './pdf-text-layout.js';
 
 export interface PdfWorkerRequest {
@@ -23,6 +30,10 @@ export type PdfWorkerResponse =
       readonly status: 'parsed';
       readonly text: string;
       readonly pageCount: number;
+      /** Where each page starts in `text` (UTF-16 index), one per page. */
+      readonly pageOffsets: readonly number[];
+      /** Bookmarks that open a page, in document order; empty when there are none. */
+      readonly outline: readonly PdfOutlineEntry[];
       readonly unreadableChars: number;
       readonly missingCMaps: readonly string[];
       readonly guarded: boolean;
@@ -38,6 +49,7 @@ class PdfWorkerLimitError extends Error {
   }
 }
 
+const PAGE_JOINER = '\n\n';
 const ENCRYPT_KEY = Buffer.from('/Encrypt');
 /**
  * Replaces pdf.js's loader for CMaps, standard fonts, ICC profiles and
@@ -120,6 +132,64 @@ function annotationText(annotation: Record<string, unknown>): string[] {
   return [];
 }
 
+interface OutlineNode {
+  readonly title?: unknown;
+  readonly dest?: unknown;
+  readonly items?: unknown;
+}
+
+interface PdfDocumentProxy {
+  readonly numPages: number;
+  getOutline(): Promise<OutlineNode[] | null>;
+  getDestination(id: string): Promise<unknown[] | null>;
+  getPageIndex(ref: never): Promise<number>;
+}
+
+/**
+ * The bookmarks that open a page of this document. Reads only what is in the
+ * file: named destinations come from its own name tree. Visits at most
+ * `MAX_OUTLINE_NODES` nodes down to `MAX_OUTLINE_DEPTH` levels and keeps at
+ * most `MAX_OUTLINE_ENTRIES`; a node whose destination does not resolve is
+ * skipped and its children are still read. A broken outline gives no entries
+ * and never fails the parse.
+ */
+async function readOutline(document: PdfDocumentProxy): Promise<PdfOutlineEntry[]> {
+  const entries: PdfOutlineEntry[] = [];
+  let visited = 0;
+  const resolvePage = async (dest: unknown): Promise<number | undefined> => {
+    try {
+      const target = typeof dest === 'string' ? await document.getDestination(dest) : dest;
+      const ref = Array.isArray(target) ? (target[0] as unknown) : undefined;
+      if (typeof ref !== 'object' || ref === null) return undefined;
+      const index = await document.getPageIndex(ref as never);
+      return Number.isSafeInteger(index) && index >= 0 && index < document.numPages
+        ? index + 1
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const walk = async (nodes: readonly OutlineNode[], depth: number): Promise<void> => {
+    for (const node of nodes) {
+      if (visited >= MAX_OUTLINE_NODES || entries.length >= MAX_OUTLINE_ENTRIES) return;
+      visited += 1;
+      const title = typeof node.title === 'string' ? cleanOutlineTitle(node.title) : '';
+      const page = title && node.dest != null ? await resolvePage(node.dest) : undefined;
+      if (title && page !== undefined) entries.push({ title, page, depth });
+      if (Array.isArray(node.items) && depth + 1 < MAX_OUTLINE_DEPTH) {
+        await walk(node.items as OutlineNode[], depth + 1);
+      }
+    }
+  };
+  try {
+    const outline = await document.getOutline();
+    if (Array.isArray(outline)) await walk(outline, 0);
+  } catch {
+    return [];
+  }
+  return entries;
+}
+
 export async function extract(request: PdfWorkerRequest): Promise<PdfWorkerResponse> {
   if (hasEncryptKey(request.bytes)) return { status: 'error', reason: 'encrypted' };
   blockOutsideAccess();
@@ -176,10 +246,19 @@ export async function extract(request: PdfWorkerRequest): Promise<PdfWorkerRespo
       pages.push(builder.toString());
       page.cleanup();
     }
+    const pageOffsets: number[] = [];
+    let offset = 0;
+    for (const page of pages) {
+      pageOffsets.push(offset);
+      offset += page.length + PAGE_JOINER.length;
+    }
+    const outline = await readOutline(document as unknown as PdfDocumentProxy);
     return {
       status: 'parsed',
-      text: pages.join('\n\n'),
+      text: pages.join(PAGE_JOINER),
       pageCount: document.numPages,
+      pageOffsets,
+      outline,
       unreadableChars,
       missingCMaps: [...missingCMaps].sort(),
       guarded: outsideAccessBlocked(),

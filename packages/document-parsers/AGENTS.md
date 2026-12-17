@@ -40,7 +40,10 @@ used by extractor document resources.
   `_kill`, heap snapshots, `process.binding` and `process.getBuiltinModule`. It covers what
   the permission model leaves open and is the only network barrier on Node 24.
 - The parent caps the response size before buffering, validates its shape and writes
-  every error message. Each limit breach returns `file_too_large`.
+  every error message. That includes `pageOffsets` and `outline` (`pdf-structure.ts`): the
+  parent checks their counts, order, ranges and title length and characters again, whatever
+  the child did. Text goes through `normalizeWithOffsets()`, which moves the offsets with
+  the same steps as `normalizeExtractedText()`. Each limit breach returns `file_too_large`.
 - Changing `unpdf` needs the reviewed entry in the repository's release
   `embedded-notices.json` re-keyed: the bundled file hash, the vendored pdf.js version
   and the embedded licences.

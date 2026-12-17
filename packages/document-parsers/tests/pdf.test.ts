@@ -562,6 +562,8 @@ describe('pdfParser worker isolation', () => {
       status: 'parsed',
       text: 'Text',
       pageCount: 1,
+      pageOffsets: [0],
+      outline: [{ title: 'Intro', page: 1, depth: 0 }],
       unreadableChars: 0,
       missingCMaps: ['UniGB-UCS2-H', '../../etc/passwd'],
       guarded: true,
@@ -807,6 +809,8 @@ describe('pdfParser child process boundaries', () => {
       status: 'parsed',
       text: 'Héllo',
       pageCount: 2,
+      pageOffsets: [0, 2],
+      outline: [{ title: 'Héllo', page: 2, depth: 1 }],
       unreadableChars: 3,
       missingCMaps: ['UniJIS-UCS2-H'],
       guarded: true,
@@ -822,6 +826,7 @@ describe('pdfParser child process boundaries', () => {
       frame.subarray(0, 12),
       Buffer.concat([frame, Buffer.from('x')]),
       Buffer.from([1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 200]),
+      Buffer.from([1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
       (() => {
         const copy = Buffer.from(frame);
         copy[10] = 6;
@@ -845,8 +850,11 @@ describe('pdfParser child process boundaries', () => {
   });
 
   it('keeps the response cap within a 4-byte length for any text limit', () => {
-    expect(maxResponseBytes(8 * 1024 * 1024)).toBe(8 * 1024 * 1024 * 4 + 64 * 1024);
-    expect(maxResponseBytes(2_000_000_000)).toBe(2 ** 31);
+    const outline = 500 * (7 + 600);
+    expect(maxResponseBytes(8 * 1024 * 1024, 10_000)).toBe(
+      8 * 1024 * 1024 * 4 + 10_000 * 4 + outline + 64 * 1024
+    );
+    expect(maxResponseBytes(2_000_000_000, 10_000)).toBe(2 ** 31);
   });
 
   it.skipIf(!permissionModel)(

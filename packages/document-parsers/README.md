@@ -60,3 +60,7 @@ with Node's permission model on, and on macOS the parser reads the child's memor
 `/bin/ps`. Where that isn't possible it uses a worker thread instead. Dependency scanners
 that report child processes or shell access in this package see these calls. For the
 limits and the isolation, see the [files guide](../../docs/guides/extract-from-files.md#pdf-text-and-limits).
+
+A parsed PDF reports `metadata.pageOffsets`, where each page starts in `text`, and
+`metadata.outline`, its bookmarks with a title, a page and a depth. The files guide describes
+both fields and their limits.
