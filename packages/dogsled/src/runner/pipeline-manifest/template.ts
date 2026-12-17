@@ -42,9 +42,10 @@ export interface PipelineResourceMetadata {
   load?: PipelineResourceLoadMetadata;
   /**
    * Folder of the resource file below `resources/<source>/`, `/` separated. Lets
-   * a reader select resources by folder from the manifest alone. Manifest
-   * version 8 and later; absent for a resource at the top of that folder and for
-   * one without a project file there.
+   * a reader select resources by folder from the manifest alone. Written only in
+   * a version 8 manifest, one whose project uses `pack_size` or `start_after`;
+   * absent for a resource at the top of that folder and for one without a
+   * project file there.
    */
   folder?: string;
   /**
@@ -176,6 +177,7 @@ export interface ReverseEtlPipelineTemplateInput {
   trigger: PipelineTrigger;
 }
 
+/** The newest manifest version this package writes and reads. */
 export const PIPELINE_MANIFEST_VERSION = 8 as const;
 
 export const PIPELINE_MANIFEST_COMPAT_VERSIONS = [7, 8] as const;
@@ -183,7 +185,7 @@ export type PipelineManifestVersion = (typeof PIPELINE_MANIFEST_COMPAT_VERSIONS)
 
 export interface DogsledPipelineManifest {
   kind: 'dogsled.pipeline.dag';
-  version: typeof PIPELINE_MANIFEST_VERSION;
+  version: PipelineManifestVersion;
   dogsled_cli_version: string;
   command_contract: PipelineCommandContract;
   pipelines: DogsledPipelineEntry[];
@@ -977,6 +979,34 @@ function buildReverseEtlPipelineManifest(
 }
 
 /**
+ * The lowest version that can carry these pipelines. Only `pack_size` and `start_after`
+ * raise a manifest to version 8, because a project chooses them. Resource folders come
+ * from where files already sit, so they ride along only in a version 8 manifest: an
+ * unchanged project keeps writing version 7 and readers that only know version 7 keep
+ * working.
+ */
+function manifestVersionFor(pipelines: readonly DogsledPipelineEntry[]): PipelineManifestVersion {
+  return pipelines.some((pipeline) => 'pack_size' in pipeline || 'start_after' in pipeline) ? 8 : 7;
+}
+
+function withoutResourceFolders(pipeline: DogsledPipelineEntry): DogsledPipelineEntry {
+  if (!('resource_metadata' in pipeline) || pipeline.resource_metadata === undefined) {
+    return pipeline;
+  }
+  const metadata = pipeline.resource_metadata;
+  if (!Object.values(metadata).some((entry) => 'folder' in entry)) return pipeline;
+  return {
+    ...pipeline,
+    resource_metadata: Object.fromEntries(
+      Object.entries(metadata).map(([name, entry]) => {
+        const { folder: _folder, ...rest } = entry;
+        return [name, rest];
+      })
+    ),
+  };
+}
+
+/**
  * Build the complete pipeline manifest object. Callers that need the JSON
  * string should use `serializePipelineManifest` (or the convenience
  * `buildPipelineManifest`).
@@ -988,9 +1018,17 @@ export function buildPipelineManifestObject(
   entityGraphPipelines: EntityGraphPipelineTemplateInput[] = [],
   reverseEtlPipelines: ReverseEtlPipelineTemplateInput[] = []
 ): DogsledPipelineManifest {
+  const built = [
+    ...extractPipelines.map(buildExtractPipelineManifest),
+    ...modelPipelines.map(buildModelPipelineManifest),
+    ...entityGraphPipelines.map(buildEntityGraphPipelineManifest),
+    ...reverseEtlPipelines.map(buildReverseEtlPipelineManifest),
+  ];
+  const version = manifestVersionFor(built);
+  const pipelines = version === 8 ? built : built.map(withoutResourceFolders);
   return {
     kind: 'dogsled.pipeline.dag',
-    version: PIPELINE_MANIFEST_VERSION,
+    version,
     dogsled_cli_version: dogsledVersion,
     command_contract: {
       default_command: 'dogsled',
@@ -1000,12 +1038,7 @@ export function buildPipelineManifestObject(
       default_timeout_seconds: 1800,
       output: 'jsonl',
     },
-    pipelines: [
-      ...extractPipelines.map(buildExtractPipelineManifest),
-      ...modelPipelines.map(buildModelPipelineManifest),
-      ...entityGraphPipelines.map(buildEntityGraphPipelineManifest),
-      ...reverseEtlPipelines.map(buildReverseEtlPipelineManifest),
-    ],
+    pipelines,
   };
 }
 

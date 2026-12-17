@@ -4,15 +4,15 @@ packages:
 
 catalog:
   '@apidevtools/swagger-parser': 12.1.0
-  '@ai-sdk/amazon-bedrock': 4.0.221
-  '@aws-sdk/credential-providers': 3.1180.0
-  '@aws-sdk/client-s3': 3.1180.0
+  '@ai-sdk/amazon-bedrock': 4.0.222
+  '@aws-sdk/credential-providers': 3.1185.0
+  '@aws-sdk/client-s3': 3.1185.0
   '@clickhouse/client': 1.25.0
   '@google-cloud/bigquery': 8.3.1
   '@polyglot-sql/sdk': 0.1.13
   '@turbopuffer/turbopuffer': 2.14.0
   '@types/pg': 8.23.1
-  ai: 6.0.339
+  ai: 6.0.343
   ajv: 8.20.0
   cron-parser: 5.10.7
   google-auth-library: 9.15.1
@@ -24,9 +24,9 @@ catalog:
   next: 15.5.29
   next-themes: 0.4.6
   openapi-types: 12.1.3
-  playwright: 1.65.1
+  playwright: 1.65.2
   react-test-renderer: ^19.3.1
-  undici: 8.13.1
+  undici: 8.14.1
   unpdf: 2.2.3
   vite-tsconfig-paths: 6.1.1
   vitest: 4.1.12
@@ -60,9 +60,11 @@ overrides:
   proxy-addr: 2.0.8
   # GHSA-rfgv-xxqx-mfg5, GHSA-w293-vg96-wgc3, GHSA-xjj6-f33q-929c, GHSA-2m5v-pch6-74hx,
   # GHSA-4w7w-5xrc-9h26 and GHSA-qrxm-fqhp-jwvm: nested client fixes.
-  undici@7: 7.30.1
+  # GHSA-h5rf-4xrf-76mc and GHSA-w33r-f3gw-3gch: patched HTTP response handling and HTTP/2 replay.
+  undici@7: 7.30.5
   # GHSA-xjj6-f33q-929c, GHSA-2m5v-pch6-74hx and GHSA-qrxm-fqhp-jwvm: AI SDK download client.
-  undici@6: 6.29.1
+  # GHSA-h5rf-4xrf-76mc: patched HTTP response handling.
+  undici@6: 6.29.2
   # GHSA-4qx8-w7c3-pj3p, GHSA-9j65-hcg3-gc64 and GHSA-9qmh-m7c6-f92p: Snowflake TOML parser.
   toml: 5.0.1
   # GHSA-4p3w-j4w9-5jqw: fixed date parsing.
@@ -110,15 +112,15 @@ catalogs:
     yaml: 2.9.1
   aws-sdk:
     '@aws-crypto/sha256-js': 5.2.0
-    '@aws-sdk/credential-providers': 3.1180.0
-    '@smithy/signature-v4': 5.7.5
+    '@aws-sdk/credential-providers': 3.1185.0
+    '@smithy/signature-v4': 5.7.6
   ai-sdk:
-    '@ai-sdk/amazon-bedrock': 4.0.221
+    '@ai-sdk/amazon-bedrock': 4.0.222
     '@ai-sdk/anthropic': 3.0.146
     '@ai-sdk/google': 3.0.152
     '@ai-sdk/openai': 3.0.147
     '@openrouter/ai-sdk-provider': 2.10.0
-    ai: 6.0.339
+    ai: 6.0.343
     # Community fork from a different publisher: ollama-ai-provider-v2.
     # https://github.com/nordwestt/ollama-ai-provider-v2
     ollama-ai-provider: npm:ollama-ai-provider-v2@3.6.0
@@ -129,13 +131,13 @@ catalogs:
   dev-packages:
     '@types/node': 25.9.12
     commander: 14.0.3
-    globals: 17.14.0
+    globals: 17.15.0
     husky: 9.1.7
     lint-staged: 16.4.0
     node-sql-parser: 5.4.0
-    prettier: 3.10.1
+    prettier: 3.10.2
     tsx: 4.23.15
-    turbo: 2.11.13
+    turbo: 2.11.14
     typescript: 6.0.2
     zod: 4.6.7
   duckdb:
@@ -148,7 +150,7 @@ catalogs:
     '@modelcontextprotocol/sdk': 1.32.2
   security:
     '@secretlint/secretlint-rule-preset-recommend': 13.1.0
-    audit-ci: 7.1.0
+    audit-ci: 7.1.1
     secretlint: 13.1.0
   sqlite:
     '@types/better-sqlite3': 7.6.13

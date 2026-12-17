@@ -135,14 +135,14 @@ const historicalV5Manifest = {
 } as const;
 
 describe('persisted pipeline manifest validation', () => {
-  it('round-trips generated v8 JSON into a genuinely validated typed manifest', () => {
+  it('round-trips generated JSON into a genuinely validated typed manifest', () => {
     const generated = generatedManifest('large');
     const persisted: unknown = JSON.parse(JSON.stringify(generated));
 
     const parsed = parsePipelineManifest(persisted);
 
     expect(parsed).toEqual(generated);
-    expect(parsed.version).toBe(8);
+    expect(parsed.version).toBe(7);
     expect(parsed.kind).toBe('dogsled.pipeline.dag');
     expect(parsed.command_contract).toEqual({
       ...currentCommandContract,

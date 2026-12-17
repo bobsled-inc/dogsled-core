@@ -170,6 +170,7 @@ it:
 | Driver                   | Minimum  | Reason                                                                                                                                    |
 | ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `mysql2`                 | 3.22.0   | GHSA-3f6p-5ww8-9rcr authentication downgrade fix                                                                                          |
+| `tedious`                | 20.4.1   | GHSA-2mw9-3rwf-qwcg SQL Server client denial-of-service fix                                                                               |
 | `snowflake-sdk`          | 3.4.0    | Driver credential/logging fixes and TOML 5 minimum                                                                                        |
 | `pg`                     | 8.4.0    | Removes pinned vulnerable semver 4.3.2 (GHSA-c2qf-rxjj-qqgw)                                                                              |
 | `@databricks/sql`        | 2.0.0    | Uses thrift ^0.23.0, fixing GHSA-r67j-r569-jrwp and GHSA-526f-jxpj-jmg2                                                                   |
@@ -180,7 +181,9 @@ Install these versions or later supported versions. When Dogsled's driver versio
 finds a missing, unverifiable, prerelease, or older driver, the command stops before it
 creates a connection. Snowflake extraction uses the Snowflake SQL API and needs no driver.
 Injected test adapters stay credential-free. Databricks 1.x isn't supported: install 2.x
-before you use Databricks. Native addons still need their usual platform installation.
+before you use Databricks. If your SQL Server project uses an earlier `tedious` version,
+upgrade it to 20.4.1 or later before upgrading Dogsled. Native addons still need their
+usual platform installation.
 
 Snowflake 3.4.0 requires `toml ^5.0.0`. This floor fixes the older TOML advisories
 GHSA-82x6-q7mm-w9cf and GHSA-v5mp-jgw5-2x6j. TOML 5.0.1 fixes three newer high
@@ -221,8 +224,11 @@ SDKs.
   FTP path can't receive input through these adapters. Maintainers re-reviewed this entry
   on November 13, 2026. On November 23, 2026, no supported driver had a fix: `get-uri`
   8.0.2 uses a fixed `basic-ftp`, but every Databricks SQL 2.x release requires
-  `proxy-agent` ^6.3.1, whose `get-uri` 6 requires `basic-ftp` ^5. Review by December
-  20, 2026. Databricks SQL 3.0.0 keeps the same proxy path, and its `engines`
+  `proxy-agent` ^6.3.1, whose `get-uri` 6 requires `basic-ftp` ^5. The December 14, 2026
+  review of the published SDK confirmed that Databricks SQL 2.4.0 remains the newest
+  supported release and still uses plain agents by default. The advisory fix requires
+  `basic-ftp` 6.2.1 or later. Review by January 10, 2027. Databricks SQL 3.0.0 keeps the
+  same proxy path, and its `engines`
   field excludes Node.js 24.0 through 24.22.0, which Dogsled supports. The optional peer
   ranges are therefore capped at `>=2.0.0 <3` until maintainers decide to support 3.x.
 - **Snowflake and Tedious > Azure Identity > MSAL Node:** GHSA-xcx6-jx8p-x3h5 is resolved.
@@ -231,10 +237,7 @@ SDKs.
   and the lockfile resolves `@azure/msal-node@7.1.2`. Maintainers removed the MSAL entries
   from `audit-ci.json` and `consumer-exceptions.json`.
 
-The `tedious > sprintf-js` advisory is moderate. Tedious uses literal format strings, so
-remote values can't set precision specifiers. It needs no exception at the high
-threshold. No generic package-name or severity exception exists. New dependency paths and
-expired exceptions block the release.
+New dependency paths and expired exceptions block the release.
 
 ## Daily release health check
 

@@ -6,6 +6,7 @@ import {
   safeParsePipelineManifest,
   type ModelPipelineTemplateInput,
   type PipelineTemplateInput,
+  type ValidatedDogsledPipelineManifestV8,
 } from '../../../../src/manifest.js';
 
 function extractInput(name: string, overrides: Partial<PipelineTemplateInput> = {}) {
@@ -111,7 +112,9 @@ describe('pipeline manifest version 8', () => {
     ['pack_size', 101],
     ['pack_size', 1.5],
   ])('rejects %s of %s', (_field, value) => {
-    const manifest = JSON.parse(JSON.stringify(build([extractInput('orders')], []))) as {
+    const manifest = JSON.parse(
+      JSON.stringify(build([extractInput('orders', { packSize: 10 })], []))
+    ) as {
       pipelines: Array<Record<string, unknown>>;
     };
     manifest.pipelines[0]!['pack_size'] = value;
@@ -148,6 +151,62 @@ describe('pipeline manifest version 8', () => {
     manifest.pipelines[0]!.resource_metadata['a']!['folder'] = 'orders';
 
     expect(safeParsePipelineManifest(manifest).success).toBe(false);
+  });
+});
+
+describe('the manifest version a build writes', () => {
+  it('stays at version 7 until a pipeline uses a version 8 field', () => {
+    expect(build([extractInput('orders')], [modelInput('revenue')]).version).toBe(7);
+  });
+
+  it('keeps a project whose resources sit in subfolders at version 7, without folders', () => {
+    const manifest = build(
+      [extractInput('orders', { resourceMetadata: { a: { folder: 'sales' } } })],
+      []
+    );
+    expect(manifest.version).toBe(7);
+    const [pipeline] = manifest.pipelines;
+    expect(pipeline && 'resource_metadata' in pipeline ? pipeline.resource_metadata : null).toEqual(
+      {
+        a: {},
+      }
+    );
+    expect(() => parsePipelineManifest(JSON.parse(JSON.stringify(manifest)))).not.toThrow();
+  });
+
+  it('writes resource folders once a version 8 field is used', () => {
+    const manifest = build(
+      [extractInput('orders', { packSize: 10, resourceMetadata: { a: { folder: 'sales' } } })],
+      []
+    );
+    const [pipeline] = manifest.pipelines;
+    expect(manifest.version).toBe(8);
+    expect(pipeline && 'resource_metadata' in pipeline ? pipeline.resource_metadata : null).toEqual(
+      {
+        a: { folder: 'sales' },
+      }
+    );
+  });
+
+  it.each([
+    ['pack_size', () => build([extractInput('orders', { packSize: 10 })], [])],
+    [
+      'start_after',
+      () => build([extractInput('orders')], [modelInput('revenue', { startAfter: ['orders'] })]),
+    ],
+  ])('writes version 8 for %s', (_field, make) => {
+    expect(make().version).toBe(8);
+  });
+});
+
+describe('the public manifest entry point', () => {
+  it('exports the type of a parsed version 8 manifest', () => {
+    const manifest = parsePipelineManifest(
+      JSON.parse(JSON.stringify(build([extractInput('orders', { packSize: 10 })], [])))
+    );
+    const v8: ValidatedDogsledPipelineManifestV8 | undefined =
+      manifest.version === 8 ? manifest : undefined;
+    expect(v8?.version).toBe(8);
   });
 });
 

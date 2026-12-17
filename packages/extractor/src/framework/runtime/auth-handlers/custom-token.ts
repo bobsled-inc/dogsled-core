@@ -8,24 +8,19 @@ import {
   readResponseJsonWithLimit,
   resolveAndValidateHost,
   RESPONSE_BODY_LIMITS,
-  safeFetch,
 } from '../../core/index.js';
 import type { ApplyAuthParams, ApplyAuthResult, AuthHandler } from '../http-client.js';
-import {
-  DEFAULT_RETRY_BACKOFF,
-  retryDelayMs,
-  type RetryBackoffPolicy,
-} from '../../../runtime/retry-delay.js';
+import { DEFAULT_RETRY_BACKOFF, type RetryBackoffPolicy } from '../../../runtime/retry-delay.js';
 import { CUSTOM_TOKEN_EXPIRY_BUFFER_MS, type CustomTokenStore } from './custom-token-store.js';
 import { TokenCache } from './token-cache.js';
+import { requestToken } from './token-request.js';
 
 import type { CustomTokenAuth } from '../../core/index.js';
 
 const DEFAULT_TOKEN_RESPONSE_PATH = 'access_token';
 const DEFAULT_TOKEN_TTL_SECONDS = 3600;
 
-/** Timeout for token fetch requests (ms). */
-export const TOKEN_FETCH_TIMEOUT_MS = 30_000;
+export { TOKEN_FETCH_TIMEOUT_MS } from './token-request.js';
 
 const tokenCache = new TokenCache<string>();
 
@@ -53,29 +48,6 @@ function buildCacheKey(auth: CustomTokenAuth): string {
     .digest('hex');
 }
 
-const RETRYABLE_TOKEN_STATUSES: ReadonlySet<number> = new Set([429, 500, 502, 503, 504]);
-
-function tokenStatusError(response: Response): Error {
-  return Object.assign(
-    new Error(`Custom token request failed: ${response.status} ${response.statusText}`),
-    { status: response.status }
-  );
-}
-
-function sleepUntilRetry(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 async function fetchToken(
   auth: CustomTokenAuth,
   signal: AbortSignal | undefined,
@@ -96,7 +68,7 @@ async function fetchToken(
     ...(auth.token_request?.headers ?? {}),
   };
 
-  const requestInit: RequestInit = {
+  const requestInit: Omit<RequestInit, 'signal'> = {
     method,
     headers,
     redirect: 'error',
@@ -107,37 +79,14 @@ async function fetchToken(
     requestInit.body = JSON.stringify(auth.token_request.body);
   }
 
-  const controller = new AbortController();
-  const forwardAbort = () => controller.abort(signal?.reason);
-  signal?.addEventListener('abort', forwardAbort, { once: true });
-  const deadlineAt = Date.now() + TOKEN_FETCH_TIMEOUT_MS;
-  const timeout = setTimeout(
-    () =>
-      controller.abort(
-        new DOMException(
-          `Custom token request timed out after ${TOKEN_FETCH_TIMEOUT_MS}ms`,
-          'TimeoutError'
-        )
-      ),
-    TOKEN_FETCH_TIMEOUT_MS
-  );
-  try {
-    requestInit.signal = controller.signal;
-    for (let attempt = 0; ; attempt++) {
-      beforeRequestAttempt?.();
-      const response = await safeFetch(auth.token_url, requestInit);
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => undefined);
-        const failure = tokenStatusError(response);
-        if (!RETRYABLE_TOKEN_STATUSES.has(response.status) || attempt >= retry.maxRetries) {
-          throw failure;
-        }
-        const waitMs = retryDelayMs(retry, response, attempt);
-        if (Date.now() + waitMs >= deadlineAt) throw failure;
-        await sleepUntilRetry(waitMs, controller.signal);
-        continue;
-      }
-
+  return requestToken({
+    label: 'Custom token',
+    url: auth.token_url,
+    init: requestInit,
+    retry,
+    signal,
+    beforeRequestAttempt,
+    read: async (response) => {
       const payload = await readResponseJsonWithLimit(
         response,
         RESPONSE_BODY_LIMITS.token,
@@ -149,13 +98,9 @@ async function fetchToken(
           `Custom token response missing token at path "${auth.token_response_path ?? DEFAULT_TOKEN_RESPONSE_PATH}"`
         );
       }
-
       return token;
-    }
-  } finally {
-    clearTimeout(timeout);
-    signal?.removeEventListener('abort', forwardAbort);
-  }
+    },
+  });
 }
 
 async function readSharedToken(

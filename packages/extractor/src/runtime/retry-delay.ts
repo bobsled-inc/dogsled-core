@@ -1,5 +1,5 @@
 /**
- * Backoff shared by transport retries and custom-token requests.
+ * Backoff shared by transport retries and token requests.
  */
 
 import type { RetryConfig } from '../framework/core/index.js';

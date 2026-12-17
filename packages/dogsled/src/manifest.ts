@@ -63,6 +63,7 @@ export {
   type SafeParsePipelineManifestResult,
   type ValidatedDogsledPipelineManifest,
   type ValidatedDogsledPipelineManifestV7,
+  type ValidatedDogsledPipelineManifestV8,
 } from './runner/pipeline-manifest/manifest-schema.js';
 
 export {

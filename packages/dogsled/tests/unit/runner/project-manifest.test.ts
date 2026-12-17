@@ -221,7 +221,7 @@ ${via ? `    via: ${via}\n` : ''}    resources: [${resources.join(', ')}]
         projectRoot,
         dogsledVersion: 'test-version',
       });
-      expect(manifest.version).toBe(8);
+      expect(manifest.version).toBe(7);
       expect(manifest.pipelines[0]).toMatchObject({
         kind: 'extract',
         integration: source,
@@ -240,7 +240,7 @@ ${via ? `    via: ${via}\n` : ''}    resources: [${resources.join(', ')}]
     expect(parsePipelineManifest(first)).toEqual(first);
     expect(first).toMatchObject({
       kind: 'dogsled.pipeline.dag',
-      version: 8,
+      version: 7,
       command_contract: {
         command_env: 'DOGSLED_PIPELINE_COMMAND',
         cwd_env: 'DOGSLED_PIPELINE_CWD',
@@ -518,7 +518,7 @@ pipelines:
       ]),
     });
 
-    expect(manifest.version).toBe(8);
+    expect(manifest.version).toBe(7);
     expect(manifest.pipelines[0]).toMatchObject({
       kind: 'models',
       warehouse: 'large',

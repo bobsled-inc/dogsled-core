@@ -262,11 +262,13 @@ in an environment variable, and read it with `${{ env.NAME }}`.
 | `custom-token`                                 | `token_url` (HTTPS), optional `token_request`, `token_response_path`, `token_prefix`, `token_ttl_seconds` |
 | `aws-sigv4`                                    | `region`, `service`, `access_key_id`, `secret_access_key`, optional `session_token`                       |
 
-Dogsled retries a `custom-token` request that gets HTTP 429, 500, 502, 503, or 504 for up
-to 30 seconds, with the transport's `retry` backoff and `Retry-After` handling. A token
-endpoint that answers 400, 401, or 403 fails immediately with an authentication error.
-Any other failed token request keeps its HTTP status, and a 429 or 5xx status stays
-retryable.
+Dogsled retries a `custom-token` or `oauth2` token request that gets HTTP 429, 500, 502,
+503, or 504 for up to 30 seconds, with the transport's `retry` backoff and `Retry-After`
+handling. An `oauth2` refresh with `grant_type: authorization_code` is retried only after
+429 or 503, because the token endpoint may already have replaced the refresh token. A
+token endpoint that answers 400, 401, or 403 fails immediately with an authentication
+error. Any other failed token request keeps its HTTP status, and a 429 or 5xx status
+stays retryable.
 
 ## Timeouts and retries
 
