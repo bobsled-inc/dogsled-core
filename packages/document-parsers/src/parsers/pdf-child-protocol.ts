@@ -109,13 +109,18 @@ function encodeOutline(outline: readonly PdfOutlineEntry[]): Buffer {
  * against the frame before it is used, and the frame must be consumed
  * exactly; anything else is undefined.
  */
-export function decodeResponse(frame: Buffer, maxTextChars: number): PdfWorkerResponse | undefined {
+export function decodeResponse(
+  frame: Buffer,
+  maxTextChars: number,
+  maxPages: number
+): PdfWorkerResponse | undefined {
   if (frame.length === 2 && frame[0] === STATUS_ERROR) {
     const reason = REASONS[(frame[1] ?? 0) - 1];
     return reason ? { status: 'error', reason } : undefined;
   }
   if (frame.length < 21 || frame[0] !== STATUS_PARSED || frame[1] !== 1) return undefined;
   const pageCount = frame.readUInt32BE(2);
+  if (pageCount > maxPages) return undefined;
   const unreadableChars = frame.readUInt32BE(6);
   const count = frame[10]!;
   if (count > MAX_RESPONSE_CMAPS) return undefined;

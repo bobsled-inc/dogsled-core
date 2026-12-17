@@ -13,6 +13,8 @@ import {
   MAX_OUTLINE_ENTRIES,
   normalizeWithOffsets,
 } from '../src/parsers/pdf-structure.js';
+import { readOutline } from '../src/parsers/pdf-extract.js';
+import type { PdfDocumentProxy } from '../src/parsers/pdf-extract.js';
 import { normalizeExtractedText } from '../src/parsers/xml.js';
 import type { ParsedDocument } from '../src/index.js';
 
@@ -248,7 +250,7 @@ describe('pdfParser outline', () => {
     ]);
   });
 
-  it('resolves named destinations and skips destinations that do not resolve', async () => {
+  it('resolves named destinations, skips destinations that do not resolve and leaves no gap in depth', async () => {
     const doc = await parse(
       pagesPdf(body(3), {
         catalog: `${WITH_OUTLINE} /Dests << /Named ${'[' + pageRef(2) + ' /Fit]'} >>`,
@@ -266,7 +268,7 @@ describe('pdfParser outline', () => {
     );
     expect(outlineOf(doc)).toEqual([
       { title: 'By name', page: 2, depth: 0 },
-      { title: 'Child that resolves', page: 3, depth: 1 },
+      { title: 'Child that resolves', page: 3, depth: 0 },
     ]);
   });
 
@@ -320,6 +322,88 @@ describe('pdfParser outline', () => {
     expect('outline' in doc.metadata).toBe(false);
   });
 
+  it('counts depth over kept entries when a deeper parent is skipped', async () => {
+    const doc = await parse(
+      pagesPdf(body(2), {
+        catalog: WITH_OUTLINE,
+        extra: outlineObjects([
+          {
+            title: 'Kept',
+            page: 1,
+            children: [
+              {
+                title: 'Skipped',
+                dest: '[999 0 R /Fit]',
+                children: [{ title: 'Grandchild', page: 2 }],
+              },
+            ],
+          },
+        ]),
+      })
+    );
+    expect(outlineOf(doc)).toEqual([
+      { title: 'Kept', page: 1, depth: 0 },
+      { title: 'Grandchild', page: 2, depth: 1 },
+    ]);
+  });
+
+  describe('time budget', () => {
+    const fake = (overrides: Partial<PdfDocumentProxy>): PdfDocumentProxy => ({
+      numPages: 3,
+      getOutline: async () => [],
+      getDestination: async () => null,
+      getPageIndex: async () => 0,
+      ...overrides,
+    });
+    const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+    it('gives no entries when the outline is not read in time', async () => {
+      const never = fake({ getOutline: () => new Promise(() => undefined) });
+      expect(await readOutline(never, 20)).toEqual([]);
+    });
+
+    it('drops an outline that arrives after the budget and stops resolving pages', async () => {
+      let resolved = 0;
+      const late = fake({
+        getOutline: async () => {
+          await sleep(60);
+          return [
+            { title: 'A', dest: [{}] },
+            { title: 'B', dest: [{}] },
+          ];
+        },
+        getPageIndex: async () => {
+          resolved += 1;
+          return 0;
+        },
+      });
+      expect(await readOutline(late, 20)).toEqual([]);
+      await sleep(100);
+      expect(resolved).toBe(0);
+    });
+
+    it('stops resolving pages once the budget is spent', async () => {
+      let resolved = 0;
+      const slow = fake({
+        getOutline: async () =>
+          Array.from({ length: 50 }, (_, i) => ({ title: `Item ${i}`, dest: [{}] })),
+        getPageIndex: async () => {
+          resolved += 1;
+          await sleep(30);
+          return 0;
+        },
+      });
+      expect(await readOutline(slow, 50)).toEqual([]);
+      await sleep(100);
+      expect(resolved).toBeLessThan(5);
+    });
+
+    it('reads a normal outline within the budget', async () => {
+      const quick = fake({ getOutline: async () => [{ title: 'A', dest: [{}] }] });
+      expect(await readOutline(quick, 1_000)).toEqual([{ title: 'A', page: 1, depth: 0 }]);
+    });
+  });
+
   it('cleans titles the same way for any input', () => {
     expect(cleanOutlineTitle('  A\u0000B\tC D  ')).toBe('AB C D');
     expect(cleanOutlineTitle('\u0085\u007f')).toBe('');
@@ -369,9 +453,9 @@ describe('pdf result frames', () => {
   const limit = 1_000;
 
   it('round-trips a result', () => {
-    expect(decodeResponse(encodeResponse(valid), limit)).toEqual(valid);
+    expect(decodeResponse(encodeResponse(valid), limit, 100)).toEqual(valid);
     const none = { ...valid, outline: [] };
-    expect(decodeResponse(encodeResponse(none), limit)).toEqual(none);
+    expect(decodeResponse(encodeResponse(none), limit, 100)).toEqual(none);
   });
 
   const bad: [string, Partial<{ pageOffsets: number[]; pageCount: number; outline: unknown[] }>][] =
@@ -401,8 +485,8 @@ describe('pdf result frames', () => {
       } catch {
         frame = undefined;
       }
-      if (frame) expect(decodeResponse(frame, limit)).toBeUndefined();
-      expect(validatePdfWorkerMessage(response, limit)).toBeUndefined();
+      if (frame) expect(decodeResponse(frame, limit, 100)).toBeUndefined();
+      expect(validatePdfWorkerMessage(response, limit, 100)).toBeUndefined();
     }
   );
 
@@ -410,24 +494,32 @@ describe('pdf result frames', () => {
     const frame = encodeResponse({ ...valid, outline: [] });
     const many = Buffer.from(frame);
     many.writeUInt16BE(501, many.length - 2);
-    expect(decodeResponse(many, limit)).toBeUndefined();
+    expect(decodeResponse(many, limit, 100)).toBeUndefined();
     const manyEntries = {
       ...valid,
       outline: Array.from({ length: 501 }, () => ({ title: 'A', page: 1, depth: 0 })),
     };
-    expect(validatePdfWorkerMessage(manyEntries, limit)).toBeUndefined();
+    expect(validatePdfWorkerMessage(manyEntries, limit, 100)).toBeUndefined();
     const full = encodeResponse(valid);
-    expect(decodeResponse(full.subarray(0, full.length - 1), limit)).toBeUndefined();
-    expect(decodeResponse(Buffer.concat([full, Buffer.from([0])]), limit)).toBeUndefined();
+    expect(decodeResponse(full.subarray(0, full.length - 1), limit, 100)).toBeUndefined();
+    expect(decodeResponse(Buffer.concat([full, Buffer.from([0])]), limit, 100)).toBeUndefined();
     const lying = Buffer.from(full);
     lying.writeUInt16BE(60_000, full.length - 5);
-    expect(decodeResponse(lying, limit)).toBeUndefined();
+    expect(decodeResponse(lying, limit, 100)).toBeUndefined();
+  });
+
+  it('refuses a page count above the page limit before building any array', () => {
+    const many = { ...valid, pageCount: 3, pageOffsets: [0, 5, 10], outline: [] };
+    expect(decodeResponse(encodeResponse(many), limit, 3)).toEqual(many);
+    expect(decodeResponse(encodeResponse(many), limit, 2)).toBeUndefined();
+    expect(validatePdfWorkerMessage(many, limit, 3)).toBeDefined();
+    expect(validatePdfWorkerMessage(many, limit, 2)).toBeUndefined();
   });
 
   it('refuses an offset count that disagrees with the page count', () => {
     const frame = Buffer.from(encodeResponse({ ...valid, outline: [] }));
     const at = 11 + 4 + Buffer.byteLength(valid.text);
     frame.writeUInt32BE(3, at);
-    expect(decodeResponse(frame, limit)).toBeUndefined();
+    expect(decodeResponse(frame, limit, 100)).toBeUndefined();
   });
 });

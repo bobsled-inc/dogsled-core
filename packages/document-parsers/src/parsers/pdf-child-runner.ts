@@ -281,7 +281,7 @@ export function runPdfChild(
         finish(invalid);
         return;
       }
-      finish(decodeResponse(frame, limits.maxExtractedTextChars) ?? invalid);
+      finish(decodeResponse(frame, limits.maxExtractedTextChars, limits.maxPages) ?? invalid);
     });
     pipe.on('error', () => undefined);
     child.once('error', () =>

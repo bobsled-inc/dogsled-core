@@ -95,7 +95,11 @@ export function runPdfWorker(input: Uint8Array, limits: PdfParserLimits): Promis
         .catch(() => undefined);
     }, MEMORY_CHECK_INTERVAL_MS);
     worker.on('message', (message: unknown) => {
-      const response = validatePdfWorkerMessage(message, limits.maxExtractedTextChars);
+      const response = validatePdfWorkerMessage(
+        message,
+        limits.maxExtractedTextChars,
+        limits.maxPages
+      );
       finish(response ?? { status: 'failed', message: 'The PDF worker sent an invalid result' });
     });
     worker.on('error', (error: Error & { code?: string }) => {

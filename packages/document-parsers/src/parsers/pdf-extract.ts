@@ -138,29 +138,39 @@ interface OutlineNode {
   readonly items?: unknown;
 }
 
-interface PdfDocumentProxy {
+export interface PdfDocumentProxy {
   readonly numPages: number;
   getOutline(): Promise<OutlineNode[] | null>;
   getDestination(id: string): Promise<unknown[] | null>;
   getPageIndex(ref: never): Promise<number>;
 }
 
+/** How long reading the outline may take before it is dropped. */
+export const OUTLINE_BUDGET_MS = 2_000;
+
 /**
  * The bookmarks that open a page of this document. Reads only what is in the
  * file: named destinations come from its own name tree. Visits at most
  * `MAX_OUTLINE_NODES` nodes down to `MAX_OUTLINE_DEPTH` levels and keeps at
  * most `MAX_OUTLINE_ENTRIES`; a node whose destination does not resolve is
- * skipped and its children are still read. A broken outline gives no entries
- * and never fails the parse.
+ * skipped and its children are still read. `depth` counts kept entries only,
+ * so it never skips a level. An outline that throws, or that is not read within
+ * `budgetMs`, gives no entries, and a result that arrives late is dropped.
+ * pdf.js builds the whole tree in one synchronous step that this budget cannot
+ * interrupt; only the process limits bound that step.
  */
-async function readOutline(document: PdfDocumentProxy): Promise<PdfOutlineEntry[]> {
+export async function readOutline(
+  document: PdfDocumentProxy,
+  budgetMs: number = OUTLINE_BUDGET_MS
+): Promise<PdfOutlineEntry[]> {
   const entries: PdfOutlineEntry[] = [];
   let visited = 0;
+  let expired = false;
   const resolvePage = async (dest: unknown): Promise<number | undefined> => {
     try {
       const target = typeof dest === 'string' ? await document.getDestination(dest) : dest;
       const ref = Array.isArray(target) ? (target[0] as unknown) : undefined;
-      if (typeof ref !== 'object' || ref === null) return undefined;
+      if (expired || typeof ref !== 'object' || ref === null) return undefined;
       const index = await document.getPageIndex(ref as never);
       return Number.isSafeInteger(index) && index >= 0 && index < document.numPages
         ? index + 1
@@ -169,25 +179,45 @@ async function readOutline(document: PdfDocumentProxy): Promise<PdfOutlineEntry[
       return undefined;
     }
   };
-  const walk = async (nodes: readonly OutlineNode[], depth: number): Promise<void> => {
+  const walk = async (
+    nodes: readonly OutlineNode[],
+    level: number,
+    depth: number
+  ): Promise<void> => {
     for (const node of nodes) {
-      if (visited >= MAX_OUTLINE_NODES || entries.length >= MAX_OUTLINE_ENTRIES) return;
+      if (expired || visited >= MAX_OUTLINE_NODES || entries.length >= MAX_OUTLINE_ENTRIES) return;
       visited += 1;
       const title = typeof node.title === 'string' ? cleanOutlineTitle(node.title) : '';
       const page = title && node.dest != null ? await resolvePage(node.dest) : undefined;
-      if (title && page !== undefined) entries.push({ title, page, depth });
-      if (Array.isArray(node.items) && depth + 1 < MAX_OUTLINE_DEPTH) {
-        await walk(node.items as OutlineNode[], depth + 1);
+      if (expired) return;
+      const kept = title !== '' && page !== undefined;
+      if (kept) entries.push({ title, page, depth });
+      if (Array.isArray(node.items) && level + 1 < MAX_OUTLINE_DEPTH) {
+        await walk(node.items as OutlineNode[], level + 1, kept ? depth + 1 : depth);
       }
     }
   };
+  const read = async (): Promise<PdfOutlineEntry[]> => {
+    try {
+      const outline = await document.getOutline();
+      if (Array.isArray(outline) && !expired) await walk(outline, 0, 0);
+    } catch {
+      return [];
+    }
+    return entries;
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<PdfOutlineEntry[]>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve([]);
+    }, budgetMs);
+  });
   try {
-    const outline = await document.getOutline();
-    if (Array.isArray(outline)) await walk(outline, 0);
-  } catch {
-    return [];
+    return await Promise.race([read(), timeout]);
+  } finally {
+    clearTimeout(timer);
   }
-  return entries;
 }
 
 export async function extract(request: PdfWorkerRequest): Promise<PdfWorkerResponse> {

@@ -568,22 +568,28 @@ describe('pdfParser worker isolation', () => {
       missingCMaps: ['UniGB-UCS2-H', '../../etc/passwd'],
       guarded: true,
     };
-    expect(validatePdfWorkerMessage(parsed, 100)).toEqual({
+    expect(validatePdfWorkerMessage(parsed, 100, 100)).toEqual({
       ...parsed,
       missingCMaps: ['UniGB-UCS2-H'],
     });
-    expect(validatePdfWorkerMessage({ ...parsed, guarded: false }, 100)).toBeUndefined();
-    expect(validatePdfWorkerMessage({ ...parsed, text: 42 }, 100)).toBeUndefined();
-    expect(validatePdfWorkerMessage({ ...parsed, text: 'x'.repeat(201) }, 100)).toBeUndefined();
-    expect(validatePdfWorkerMessage({ ...parsed, pageCount: -1 }, 100)).toBeUndefined();
-    expect(validatePdfWorkerMessage({ status: 'error', reason: 'pages' }, 100)).toEqual({
+    expect(validatePdfWorkerMessage({ ...parsed, guarded: false }, 100, 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage({ ...parsed, text: 42 }, 100, 100)).toBeUndefined();
+    expect(
+      validatePdfWorkerMessage({ ...parsed, text: 'x'.repeat(201) }, 100, 100)
+    ).toBeUndefined();
+    expect(validatePdfWorkerMessage({ ...parsed, pageCount: -1 }, 100, 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage({ status: 'error', reason: 'pages' }, 100, 100)).toEqual({
       status: 'error',
       reason: 'pages',
     });
     expect(
-      validatePdfWorkerMessage({ status: 'error', errorCode: 'corrupt_input', message: 'x' }, 100)
+      validatePdfWorkerMessage(
+        { status: 'error', errorCode: 'corrupt_input', message: 'x' },
+        100,
+        100
+      )
     ).toBeUndefined();
-    expect(validatePdfWorkerMessage('parsed', 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage('parsed', 100, 100)).toBeUndefined();
   });
 
   it('stops using CPU once a document passes the time limit', async () => {
@@ -816,8 +822,8 @@ describe('pdfParser child process boundaries', () => {
       guarded: true,
     } as const;
     const frame = encodeResponse(parsed);
-    expect(decodeResponse(frame, 100)).toEqual(parsed);
-    expect(decodeResponse(encodeResponse({ status: 'error', reason: 'pages' }), 100)).toEqual({
+    expect(decodeResponse(frame, 100, 100)).toEqual(parsed);
+    expect(decodeResponse(encodeResponse({ status: 'error', reason: 'pages' }), 100, 100)).toEqual({
       status: 'error',
       reason: 'pages',
     });
@@ -845,8 +851,8 @@ describe('pdfParser child process boundaries', () => {
       Buffer.from([2, 9]),
       Buffer.from([3]),
     ];
-    for (const bytes of hostile) expect(decodeResponse(bytes, 100)).toBeUndefined();
-    expect(decodeResponse(frame, 2)).toBeUndefined();
+    for (const bytes of hostile) expect(decodeResponse(bytes, 100, 100)).toBeUndefined();
+    expect(decodeResponse(frame, 2, 100)).toBeUndefined();
   });
 
   it('keeps the response cap within a 4-byte length for any text limit', () => {

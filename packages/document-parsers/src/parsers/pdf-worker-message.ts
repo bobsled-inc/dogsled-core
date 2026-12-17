@@ -10,7 +10,8 @@ const CMAP_NAME = /^[A-Za-z0-9-]{1,64}$/;
  */
 export function validatePdfWorkerMessage(
   message: unknown,
-  maxTextChars: number
+  maxTextChars: number,
+  maxPages: number
 ): PdfWorkerResponse | undefined {
   if (typeof message !== 'object' || message === null) return undefined;
   const value = message as Record<string, unknown>;
@@ -28,6 +29,7 @@ export function validatePdfWorkerMessage(
     typeof pageCount !== 'number' ||
     !Number.isSafeInteger(pageCount) ||
     pageCount < 0 ||
+    pageCount > maxPages ||
     !validPageOffsets(pageOffsets, pageCount, text.length) ||
     !validOutline(outline, pageCount) ||
     typeof unreadableChars !== 'number' ||
