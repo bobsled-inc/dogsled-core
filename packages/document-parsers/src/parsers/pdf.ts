@@ -162,6 +162,17 @@ function toParseResult(
           `PDF text uses fonts with no Unicode map: ${outcome.unreadableChars} characters are unreadable and none are readable`
         );
       }
+      const warnings: string[] = [];
+      if (missingCMaps.length > 0) {
+        warnings.push(
+          `Text in fonts that need the predefined character maps ${missingCMaps.join(', ')} is missing`
+        );
+      }
+      if (outcome.unreadableChars > 0) {
+        warnings.push(
+          `${outcome.unreadableChars} characters in fonts with no Unicode map could not be read and were left out`
+        );
+      }
       return {
         status: 'parsed',
         format: 'pdf',
@@ -172,13 +183,7 @@ function toParseResult(
           pageCount: outcome.pageCount,
           pageOffsets,
           ...(outcome.outline.length > 0 ? { outline: outcome.outline } : {}),
-          ...(missingCMaps.length > 0
-            ? {
-                warnings: [
-                  `Text in fonts that need the predefined character maps ${missingCMaps.join(', ')} is missing`,
-                ],
-              }
-            : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
         },
       };
     }

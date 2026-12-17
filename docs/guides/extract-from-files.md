@@ -346,7 +346,10 @@ Other PDFs go to `__parse_errors` as follows:
   character map is missing from it, for example Japanese or Korean text in some macOS
   PDFs. The message names the map. The document and its chunks are in their tables too.
 
-In a file that also has readable text, Dogsled drops only the unreadable runs of text.
+In a file that also has readable text, Dogsled drops only the unreadable runs of text. The parsed result then has a
+`metadata.warnings` entry with the number of characters left out, for example "29 characters in
+fonts with no Unicode map could not be read and were left out". It sits next to the warning
+about a missing character map when both apply.
 
 Known limit: Chinese, Japanese and Korean text in fonts that need predefined character
 maps is not extracted. Such a file is reported as `partial_text` or `unsupported_format`

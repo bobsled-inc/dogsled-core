@@ -319,6 +319,15 @@ describe('pdfParser text', () => {
     );
 
     expect(flat(await parseText(pdf))).toBe('Annual report 2026');
+    const result = (await pdfParser.parse(pdf, baseOpts)) as ParsedDocument;
+    expect(result.metadata['warnings']).toEqual([
+      '26 characters in fonts with no Unicode map could not be read and were left out',
+    ]);
+  });
+
+  it('gives no warning when every run is readable', async () => {
+    const result = (await pdfParser.parse(plainPages(['One']), baseOpts)) as ParsedDocument;
+    expect('warnings' in result.metadata).toBe(false);
   });
 
   it('reports a PDF with no readable text, only text in fonts without a Unicode map', async () => {
@@ -535,6 +544,26 @@ describe('pdfParser text in predefined CJK character maps', () => {
     expect(result).toMatchObject({ status: 'parsed', text: 'Title' });
     expect(result.metadata['warnings']).toEqual([
       'Text in fonts that need the predefined character maps UniGB-UCS2-H is missing',
+    ]);
+  });
+
+  it('lists both warnings when text is missing for both reasons', async () => {
+    const noMap =
+      '<< /Type /Font /Subtype /Type0 /BaseFont /MNOPQR+Invented /Encoding /Identity-H /DescendantFonts [8 0 R] >>';
+    const body = hex(
+      [...'UNREADABLEBODYTEXTWITHOUTAMAP'].map((char) => char.charCodeAt(0) - 0x40),
+      2
+    );
+    const pdf = onePagePdf(
+      `BT /F1 12 Tf 72 720 Td (Title) Tj ET BT /C1 12 Tf 72 700 Td <4E2D6587> Tj ET BT /F2 10 Tf 72 680 Td ${body} Tj ET`,
+      `${HELVETICA} ${CJK_FONTS} /F2 7 0 R`,
+      { 7: noMap, 8: DESCENDANT_FONT }
+    );
+    const result = (await pdfParser.parse(pdf, baseOpts)) as ParsedDocument;
+    expect(result.text).toBe('Title');
+    expect(result.metadata['warnings']).toEqual([
+      'Text in fonts that need the predefined character maps UniGB-UCS2-H is missing',
+      '26 characters in fonts with no Unicode map could not be read and were left out',
     ]);
   });
 });
