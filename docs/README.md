@@ -137,7 +137,7 @@ written for operators, integrators, and coding agents.
   [MCP document reads](reference/advanced/mcp-read-source.md), and
   [Claude Code routines](reference/advanced/claude-code-routines-entity-graph.md).
 - Staging: [private Blob CSV to Snowflake](reference/advanced/private-blob-snowflake-staging.md).
-- Upgrades: [bundler-safe project validation](migrations/2026-08-28-bundler-safe-project-validation.md).
+- Upgrades: [bundler-safe project validation](migrations/2026-08-28-bundler-safe-project-validation.md), [pipeline manifest version 8](migrations/2026-12-10-pipeline-manifest-version-8.md).
 
 ### Programmatic APIs
 

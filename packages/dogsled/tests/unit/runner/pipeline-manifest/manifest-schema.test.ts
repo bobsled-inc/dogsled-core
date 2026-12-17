@@ -135,7 +135,7 @@ const historicalV5Manifest = {
 } as const;
 
 describe('persisted pipeline manifest validation', () => {
-  it('round-trips generated v7 JSON into a genuinely validated typed manifest', () => {
+  it('round-trips generated JSON into a genuinely validated typed manifest', () => {
     const generated = generatedManifest('large');
     const persisted: unknown = JSON.parse(JSON.stringify(generated));
 
@@ -260,7 +260,7 @@ describe('persisted pipeline manifest validation', () => {
         {
           code: 'unsupported_version',
           path: '$.version',
-          message: 'Unsupported manifest version 99. Compatible versions: 7.',
+          message: 'Unsupported manifest version 99. Compatible versions: 7, 8.',
         },
       ],
     });

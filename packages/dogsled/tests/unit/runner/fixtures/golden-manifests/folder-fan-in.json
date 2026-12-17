@@ -1,0 +1,348 @@
+{
+  "kind": "dogsled.pipeline.dag",
+  "version": 8,
+  "dogsled_cli_version": "golden-version",
+  "command_contract": {
+    "default_command": "dogsled",
+    "command_env": "DOGSLED_PIPELINE_COMMAND",
+    "cwd_env": "DOGSLED_PIPELINE_CWD",
+    "timeout_seconds_env": "DOGSLED_PIPELINE_TIMEOUT_SECONDS",
+    "default_timeout_seconds": 1800,
+    "output": "jsonl"
+  },
+  "pipelines": [
+    {
+      "name": "orders",
+      "kind": "extract",
+      "integration": "acme_files",
+      "graph_id": "track_orders",
+      "schedule": {
+        "expression": "0 * * * *",
+        "cron": "0 * * * *"
+      },
+      "trigger": "schedule",
+      "state": {
+        "resource_runs": "append",
+        "model_runs": "append",
+        "errors": "append"
+      },
+      "resource_metadata": {
+        "orders_invoices": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "orders__"
+              }
+            },
+            "table_prefix": "orders__"
+          },
+          "folder": "orders"
+        },
+        "orders_refunds": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "orders__"
+              }
+            },
+            "table_prefix": "orders__"
+          },
+          "folder": "orders"
+        }
+      },
+      "pack_size": 50,
+      "nodes": [
+        {
+          "id": "extract_0_orders_invoices",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "orders",
+          "integration": "acme_files",
+          "resource": "orders_invoices",
+          "resources": [
+            "orders_invoices"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "orders",
+            "--resource",
+            "orders_invoices",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        },
+        {
+          "id": "extract_1_orders_refunds",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "orders",
+          "integration": "acme_files",
+          "resource": "orders_refunds",
+          "resources": [
+            "orders_refunds"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "orders",
+            "--resource",
+            "orders_refunds",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "__start__",
+          "to": "extract_0_orders_invoices"
+        },
+        {
+          "from": "extract_0_orders_invoices",
+          "to": "__end__"
+        },
+        {
+          "from": "__start__",
+          "to": "extract_1_orders_refunds"
+        },
+        {
+          "from": "extract_1_orders_refunds",
+          "to": "__end__"
+        }
+      ]
+    },
+    {
+      "name": "billing",
+      "kind": "extract",
+      "integration": "acme_files",
+      "graph_id": "track_billing",
+      "schedule": {
+        "expression": "15 * * * *",
+        "cron": "15 * * * *"
+      },
+      "trigger": "schedule",
+      "state": {
+        "resource_runs": "append",
+        "model_runs": "append",
+        "errors": "append"
+      },
+      "resource_metadata": {
+        "billing_plans": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "billing__"
+              }
+            },
+            "table_prefix": "billing__"
+          },
+          "folder": "billing"
+        }
+      },
+      "nodes": [
+        {
+          "id": "extract_0_billing_plans",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "billing",
+          "integration": "acme_files",
+          "resource": "billing_plans",
+          "resources": [
+            "billing_plans"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "billing",
+            "--resource",
+            "billing_plans",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "__start__",
+          "to": "extract_0_billing_plans"
+        },
+        {
+          "from": "extract_0_billing_plans",
+          "to": "__end__"
+        }
+      ]
+    },
+    {
+      "name": "web_events",
+      "kind": "extract",
+      "integration": "acme_files",
+      "graph_id": "track_web_events",
+      "schedule": {
+        "expression": "daily",
+        "cron": "0 6 * * *"
+      },
+      "trigger": "schedule",
+      "state": {
+        "resource_runs": "append",
+        "model_runs": "append",
+        "errors": "append"
+      },
+      "resource_metadata": {
+        "web_events_archive_old_views": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "web_events__"
+              }
+            },
+            "table_prefix": "web_events__"
+          },
+          "folder": "web_events/archive"
+        },
+        "web_events_page_views": {
+          "load": {
+            "destinations": [
+              "warehouse"
+            ],
+            "destination_settings": {
+              "warehouse": {
+                "table_prefix": "web_events__"
+              }
+            },
+            "table_prefix": "web_events__"
+          },
+          "folder": "web_events"
+        }
+      },
+      "nodes": [
+        {
+          "id": "extract_0_web_events_archive_old_views",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "web_events",
+          "integration": "acme_files",
+          "resource": "web_events_archive_old_views",
+          "resources": [
+            "web_events_archive_old_views"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "web_events",
+            "--resource",
+            "web_events_archive_old_views",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        },
+        {
+          "id": "extract_1_web_events_page_views",
+          "kind": "dogsled.runner.run_resource",
+          "pipeline": "web_events",
+          "integration": "acme_files",
+          "resource": "web_events_page_views",
+          "resources": [
+            "web_events_page_views"
+          ],
+          "command": [
+            "runner",
+            "run",
+            "web_events",
+            "--resource",
+            "web_events_page_views",
+            "--json"
+          ],
+          "emits": [
+            "resource_runs"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "__start__",
+          "to": "extract_0_web_events_archive_old_views"
+        },
+        {
+          "from": "extract_0_web_events_archive_old_views",
+          "to": "__end__"
+        },
+        {
+          "from": "__start__",
+          "to": "extract_1_web_events_page_views"
+        },
+        {
+          "from": "extract_1_web_events_page_views",
+          "to": "__end__"
+        }
+      ]
+    },
+    {
+      "name": "revenue",
+      "kind": "models",
+      "graph_id": "track_revenue",
+      "connection": "warehouse",
+      "models": [
+        "daily_revenue"
+      ],
+      "schedule": {
+        "expression": "manual",
+        "cron": "manual"
+      },
+      "trigger": "manual",
+      "start_after": [
+        "billing",
+        "orders",
+        "web_events"
+      ],
+      "state": {
+        "model_runs": "append",
+        "errors": "append"
+      },
+      "nodes": [
+        {
+          "id": "model_daily_revenue",
+          "kind": "dogsled.model.run",
+          "model": "daily_revenue",
+          "command": [
+            "model",
+            "run",
+            "daily_revenue",
+            "--integration",
+            "warehouse",
+            "--json"
+          ],
+          "emits": [
+            "model_runs"
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "from": "__start__",
+          "to": "model_daily_revenue"
+        },
+        {
+          "from": "model_daily_revenue",
+          "to": "__end__"
+        }
+      ]
+    }
+  ]
+}

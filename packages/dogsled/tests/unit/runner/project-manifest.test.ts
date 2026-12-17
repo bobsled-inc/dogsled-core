@@ -230,7 +230,7 @@ ${via ? `    via: ${via}\n` : ''}    resources: [${resources.join(', ')}]
     }
   );
 
-  it('compiles deterministic v6 manifests with complete effective load metadata', async () => {
+  it('compiles deterministic manifests with complete effective load metadata', async () => {
     writeConfig();
 
     const first = await generateProjectManifest({ projectRoot, dogsledVersion: 'test-version' });
@@ -496,7 +496,7 @@ pipelines:
     expect(parsePipelineManifest(manifest)).toEqual(manifest);
   });
 
-  it('preserves model-pipeline warehouse IDs in a disk-less v7 manifest', () => {
+  it('preserves model-pipeline warehouse IDs in a disk-less manifest', () => {
     const config = DogsledConfigSchema.parse({
       pipelines: {
         silver_models: {

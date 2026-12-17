@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { findCycle } from '../config/find-cycle.js';
 import { parseToCron } from '../schedule/parser.js';
 import { PIPELINE_MANIFEST_COMPAT_VERSIONS } from './template.js';
 
@@ -7,6 +8,7 @@ const MAX_STRING_LENGTH = 4_096;
 const MAX_COMMAND_TOKENS = 256;
 const MAX_COLLECTION_ITEMS = 10_000;
 const MAX_GRAPH_EDGES = 50_000;
+const MAX_PACK_SIZE = 100;
 
 const nonEmptyString = z.string().min(1).max(MAX_STRING_LENGTH);
 const commandSchema = z.array(nonEmptyString).min(1).max(MAX_COMMAND_TOKENS);
@@ -244,6 +246,24 @@ const reverseEtlPipelineSchema = z
   })
   .strict();
 
+// Version 8 is version 7 plus three optional fields, so a version 7 manifest stays valid
+// and a version 7 manifest that carries a version 8 field is rejected (the objects are strict).
+const resourceMetadataV8Schema = resourceMetadataSchema.extend({
+  folder: z.string().max(MAX_STRING_LENGTH).optional(),
+});
+const resourceMetadataMapV8Schema = z
+  .record(nonEmptyString, resourceMetadataV8Schema)
+  .refine((metadata) => Object.keys(metadata).length <= MAX_COLLECTION_ITEMS, {
+    message: `Resource metadata cannot exceed ${MAX_COLLECTION_ITEMS} entries.`,
+  });
+const extractPipelineV8Schema = extractPipelineSchema.extend({
+  pack_size: z.number().int().min(1).max(MAX_PACK_SIZE).optional(),
+  resource_metadata: resourceMetadataMapV8Schema.optional(),
+});
+const modelPipelineV8Schema = modelPipelineSchema.extend({
+  start_after: z.array(nonEmptyString).min(1).max(MAX_COLLECTION_ITEMS).optional(),
+});
+
 const manifestV7Schema = z
   .object({
     kind: z.literal('dogsled.pipeline.dag'),
@@ -263,11 +283,35 @@ const manifestV7Schema = z
   })
   .strict();
 
-export const PipelineManifestSchema = manifestV7Schema;
+const manifestV8Schema = z
+  .object({
+    kind: z.literal('dogsled.pipeline.dag'),
+    version: z.literal(8),
+    dogsled_cli_version: nonEmptyString,
+    command_contract: currentCommandContractSchema,
+    pipelines: z
+      .array(
+        z.discriminatedUnion('kind', [
+          extractPipelineV8Schema,
+          modelPipelineV8Schema,
+          entityGraphPipelineSchema,
+          reverseEtlPipelineSchema,
+        ])
+      )
+      .max(MAX_COLLECTION_ITEMS),
+  })
+  .strict();
+
+export const PipelineManifestSchema = z.discriminatedUnion('version', [
+  manifestV7Schema,
+  manifestV8Schema,
+]);
 
 export type ValidatedDogsledPipelineManifest = z.infer<typeof PipelineManifestSchema>;
 
 export type ValidatedDogsledPipelineManifestV7 = z.infer<typeof manifestV7Schema>;
+
+export type ValidatedDogsledPipelineManifestV8 = z.infer<typeof manifestV8Schema>;
 
 export type PipelineManifestValidationIssueCode =
   | 'invalid_manifest'
@@ -283,7 +327,12 @@ export type PipelineManifestValidationIssueCode =
   | 'unreachable_node'
   | 'command_contract_mismatch'
   | 'schedule_contract_mismatch'
-  | 'schedule_trigger_mismatch';
+  | 'schedule_trigger_mismatch'
+  | 'start_after_unknown_pipeline'
+  | 'start_after_self'
+  | 'start_after_unsupported_pipeline'
+  | 'start_after_requires_manual_trigger'
+  | 'start_after_cycle';
 
 export interface PipelineManifestValidationIssue {
   code: PipelineManifestValidationIssueCode;
@@ -545,10 +594,77 @@ function commandIssues(
   return issues;
 }
 
-function semanticIssues(
+/**
+ * `start_after` is part of manifest version 8. Each named pipeline must be an extract or
+ * models pipeline of the same manifest, a pipeline cannot follow itself, the pipelines
+ * cannot follow each other in a cycle, and a pipeline that follows others has no cron of
+ * its own, so its trigger is `manual`.
+ */
+function startAfterIssues(
   manifest: ValidatedDogsledPipelineManifest
 ): PipelineManifestValidationIssue[] {
   const issues: PipelineManifestValidationIssue[] = [];
+  const kinds = new Map<string, string>(manifest.pipelines.map((p) => [p.name, p.kind]));
+  const graph = new Map<string, string[]>();
+  for (let index = 0; index < manifest.pipelines.length; index += 1) {
+    const pipeline = manifest.pipelines[index]!;
+    if (pipeline.kind !== 'models' || !('start_after' in pipeline) || !pipeline.start_after) {
+      continue;
+    }
+    const base = `$.pipelines[${index}].start_after`;
+    if (pipeline.trigger !== 'manual') {
+      issues.push({
+        code: 'start_after_requires_manual_trigger',
+        path: base,
+        message: `Pipeline "${pipeline.name}" has start_after, so its trigger must be "manual".`,
+      });
+    }
+    for (const [position, upstream] of pipeline.start_after.entries()) {
+      const path = `${base}[${position}]`;
+      const kind = kinds.get(upstream);
+      if (upstream === pipeline.name) {
+        issues.push({
+          code: 'start_after_self',
+          path,
+          message: `Pipeline "${pipeline.name}" cannot start after itself.`,
+        });
+      } else if (kind === undefined) {
+        issues.push({
+          code: 'start_after_unknown_pipeline',
+          path,
+          message: `Pipeline "${pipeline.name}" starts after "${upstream}", which is not in the manifest.`,
+        });
+      } else if (kind !== 'extract' && kind !== 'models') {
+        issues.push({
+          code: 'start_after_unsupported_pipeline',
+          path,
+          message: `Pipeline "${pipeline.name}" starts after "${upstream}", a ${kind} pipeline. Only extract and models pipelines can be followed.`,
+        });
+      }
+    }
+    graph.set(
+      pipeline.name,
+      pipeline.start_after.filter(
+        (upstream) => upstream !== pipeline.name && kinds.get(upstream) === 'models'
+      )
+    );
+  }
+  const cycle = findCycle(graph);
+  if (cycle) {
+    const first = manifest.pipelines.findIndex((p) => p.name === cycle[0]);
+    issues.push({
+      code: 'start_after_cycle',
+      path: `$.pipelines[${first}].start_after`,
+      message: `Pipelines start after each other in a cycle: ${cycle.join(' -> ')}.`,
+    });
+  }
+  return issues;
+}
+
+function semanticIssues(
+  manifest: ValidatedDogsledPipelineManifest
+): PipelineManifestValidationIssue[] {
+  const issues: PipelineManifestValidationIssue[] = startAfterIssues(manifest);
   const names = new Set<string>();
   const graphIds = new Set<string>();
   for (let index = 0; index < manifest.pipelines.length; index += 1) {

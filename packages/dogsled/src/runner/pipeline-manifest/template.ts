@@ -41,6 +41,14 @@ export interface PipelineResourceMetadata {
   };
   load?: PipelineResourceLoadMetadata;
   /**
+   * Folder of the resource file below `resources/<source>/`, `/` separated. Lets
+   * a reader select resources by folder from the manifest alone. Written only in
+   * a version 8 manifest, one whose project uses `pack_size` or `start_after`;
+   * absent for a resource at the top of that folder and for one without a
+   * project file there.
+   */
+  folder?: string;
+  /**
    * Name of the resource this one iterates over via `extract.for_each`. The
    * extractor's in-memory for_each cache only sees resources that ran inside
    * the same subprocess, so the manifest builder co-locates each child with
@@ -86,6 +94,8 @@ export interface PipelineTemplateInput {
   description?: string;
   resources: string[];
   resourceMetadata?: Record<string, PipelineResourceMetadata>;
+  /** Authored `pack_size`: the number of resources a reader should group per task. */
+  packSize?: number;
   runModels: boolean;
   schedule: string;
   trigger: PipelineTrigger;
@@ -114,6 +124,8 @@ export interface ModelPipelineTemplateInput {
   /** POSIX cron expression, or `null` for manual-trigger pipelines. */
   cron: string | null;
   trigger: PipelineTrigger;
+  /** Resolved names of the pipelines this one starts after. Sorted and unique. */
+  startAfter?: string[];
   /** True only for `_models_default_<connection>` pipelines emitted by the parser. */
   synthetic: boolean;
 }
@@ -165,14 +177,15 @@ export interface ReverseEtlPipelineTemplateInput {
   trigger: PipelineTrigger;
 }
 
-export const PIPELINE_MANIFEST_VERSION = 7 as const;
+/** The newest manifest version this package writes and reads. */
+export const PIPELINE_MANIFEST_VERSION = 8 as const;
 
-export const PIPELINE_MANIFEST_COMPAT_VERSIONS = [7] as const;
+export const PIPELINE_MANIFEST_COMPAT_VERSIONS = [7, 8] as const;
 export type PipelineManifestVersion = (typeof PIPELINE_MANIFEST_COMPAT_VERSIONS)[number];
 
 export interface DogsledPipelineManifest {
   kind: 'dogsled.pipeline.dag';
-  version: typeof PIPELINE_MANIFEST_VERSION;
+  version: PipelineManifestVersion;
   dogsled_cli_version: string;
   command_contract: PipelineCommandContract;
   pipelines: DogsledPipelineEntry[];
@@ -226,6 +239,11 @@ export interface ExtractPipelineManifest extends PipelineCommonFields {
   };
   /** Complete resolved metadata keyed by every resource executed by the pipeline. */
   resource_metadata?: Record<string, PipelineResourceMetadata>;
+  /**
+   * Authored number of resources a reader should group into one task, 1 to
+   * 100. Absent means the reader decides. Manifest version 8 and later.
+   */
+  pack_size?: number;
   nodes: PipelineManifestNode[];
   edges: PipelineManifestEdge[];
 }
@@ -246,6 +264,13 @@ export interface ModelPipelineManifest extends PipelineCommonFields {
   models: string[];
   /** Present and `true` only for synthetic `_models_default_<connection>` entries. */
   synthetic?: true;
+  /**
+   * Names of the pipelines this one starts after, sorted and unique. A pipeline
+   * with `start_after` has `trigger: 'manual'` and the `manual` schedule
+   * sentinel, so a reader that ignores the field sees an ordinary manual
+   * pipeline. Manifest version 8 and later.
+   */
+  start_after?: string[];
   state: {
     model_runs: 'append';
     errors: 'append';
@@ -613,6 +638,7 @@ function buildExtractPipelineManifest(input: PipelineTemplateInput): ExtractPipe
       errors: 'append',
     },
     ...(input.resourceMetadata ? { resource_metadata: input.resourceMetadata } : {}),
+    ...(input.packSize !== undefined ? { pack_size: input.packSize } : {}),
     nodes,
     edges,
   };
@@ -713,6 +739,9 @@ function buildModelPipelineManifest(input: ModelPipelineTemplateInput): ModelPip
       cron: input.cron ?? MANUAL_SCHEDULE_SENTINEL,
     },
     trigger: input.trigger,
+    ...(input.startAfter !== undefined && input.startAfter.length > 0
+      ? { start_after: input.startAfter }
+      : {}),
     state: {
       model_runs: 'append',
       errors: 'append',
@@ -950,6 +979,34 @@ function buildReverseEtlPipelineManifest(
 }
 
 /**
+ * The lowest version that can carry these pipelines. Only `pack_size` and `start_after`
+ * raise a manifest to version 8, because a project chooses them. Resource folders come
+ * from where files already sit, so they ride along only in a version 8 manifest: an
+ * unchanged project keeps writing version 7 and readers that only know version 7 keep
+ * working.
+ */
+function manifestVersionFor(pipelines: readonly DogsledPipelineEntry[]): PipelineManifestVersion {
+  return pipelines.some((pipeline) => 'pack_size' in pipeline || 'start_after' in pipeline) ? 8 : 7;
+}
+
+function withoutResourceFolders(pipeline: DogsledPipelineEntry): DogsledPipelineEntry {
+  if (!('resource_metadata' in pipeline) || pipeline.resource_metadata === undefined) {
+    return pipeline;
+  }
+  const metadata = pipeline.resource_metadata;
+  if (!Object.values(metadata).some((entry) => 'folder' in entry)) return pipeline;
+  return {
+    ...pipeline,
+    resource_metadata: Object.fromEntries(
+      Object.entries(metadata).map(([name, entry]) => {
+        const { folder: _folder, ...rest } = entry;
+        return [name, rest];
+      })
+    ),
+  };
+}
+
+/**
  * Build the complete pipeline manifest object. Callers that need the JSON
  * string should use `serializePipelineManifest` (or the convenience
  * `buildPipelineManifest`).
@@ -961,9 +1018,17 @@ export function buildPipelineManifestObject(
   entityGraphPipelines: EntityGraphPipelineTemplateInput[] = [],
   reverseEtlPipelines: ReverseEtlPipelineTemplateInput[] = []
 ): DogsledPipelineManifest {
+  const built = [
+    ...extractPipelines.map(buildExtractPipelineManifest),
+    ...modelPipelines.map(buildModelPipelineManifest),
+    ...entityGraphPipelines.map(buildEntityGraphPipelineManifest),
+    ...reverseEtlPipelines.map(buildReverseEtlPipelineManifest),
+  ];
+  const version = manifestVersionFor(built);
+  const pipelines = version === 8 ? built : built.map(withoutResourceFolders);
   return {
     kind: 'dogsled.pipeline.dag',
-    version: PIPELINE_MANIFEST_VERSION,
+    version,
     dogsled_cli_version: dogsledVersion,
     command_contract: {
       default_command: 'dogsled',
@@ -973,12 +1038,7 @@ export function buildPipelineManifestObject(
       default_timeout_seconds: 1800,
       output: 'jsonl',
     },
-    pipelines: [
-      ...extractPipelines.map(buildExtractPipelineManifest),
-      ...modelPipelines.map(buildModelPipelineManifest),
-      ...entityGraphPipelines.map(buildEntityGraphPipelineManifest),
-      ...reverseEtlPipelines.map(buildReverseEtlPipelineManifest),
-    ],
+    pipelines,
   };
 }
 
