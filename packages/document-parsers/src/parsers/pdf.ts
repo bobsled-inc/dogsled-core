@@ -14,7 +14,7 @@ export { validatePdfWorkerMessage } from './pdf-worker-message.js';
 export { pdfParseConcurrency } from './pdf-worker-pool.js';
 export type { PdfOutlineEntry } from './pdf-structure.js';
 
-const PARSER_VERSION = 'pdf:2.0.0';
+const PARSER_VERSION = 'pdf:2.1.0';
 /** Text runs dropped as unreadable before a PDF with no readable text is an error. */
 const MIN_UNREADABLE_CHARS = 20;
 

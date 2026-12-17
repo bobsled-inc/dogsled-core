@@ -143,7 +143,7 @@ function onePagePdf(content: string, fonts: string, extra: Record<number, PdfObj
 
 async function parseText(pdf: Uint8Array): Promise<string> {
   const result = await pdfParser.parse(pdf, baseOpts);
-  expect(result).toMatchObject({ status: 'parsed', parserVersion: 'pdf:2.0.0' });
+  expect(result).toMatchObject({ status: 'parsed', parserVersion: 'pdf:2.1.0' });
   return (result as ParsedDocument).text;
 }
 
@@ -869,7 +869,7 @@ describe('pdfParser child process boundaries', () => {
       })(),
       (() => {
         const copy = Buffer.from(frame);
-        copy.writeUInt32BE(0xffffffff, copy.length - Buffer.byteLength('Héllo') - 4);
+        copy.writeUInt32BE(0xffffffff, 11 + 1 + parsed.missingCMaps[0].length);
         return copy;
       })(),
       (() => {

@@ -24,6 +24,8 @@ export const MAX_OUTLINE_TITLE_CHARS = 200;
 /** Most UTF-8 bytes of one title: three for each of its UTF-16 units. */
 export const MAX_OUTLINE_TITLE_BYTES = MAX_OUTLINE_TITLE_CHARS * 3;
 
+/** A surrogate with no partner: what `toWellFormed()` replaces. */
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
 const SPACE_LIKE = /[\t\n\v\f\r\u2028\u2029]/g;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
@@ -34,7 +36,12 @@ const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
  * 200 UTF-16 units without cutting a surrogate pair. Empty when nothing is left.
  */
 export function cleanOutlineTitle(raw: string): string {
-  let title = raw.replace(SPACE_LIKE, ' ').replace(CONTROLS, '').replace(/ {2,}/g, ' ').trim();
+  let title = raw
+    .replace(LONE_SURROGATE, '\ufffd')
+    .replace(SPACE_LIKE, ' ')
+    .replace(CONTROLS, '')
+    .replace(/ {2,}/g, ' ')
+    .trim();
   if (title.length > MAX_OUTLINE_TITLE_CHARS) {
     let end = MAX_OUTLINE_TITLE_CHARS;
     const last = title.charCodeAt(end - 1);

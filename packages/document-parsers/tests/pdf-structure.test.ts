@@ -404,6 +404,24 @@ describe('pdfParser outline', () => {
     });
   });
 
+  it('replaces an unpaired surrogate in a title, the same in the child frame and the worker', () => {
+    const cleaned = cleanOutlineTitle('A\ud800B\udc00');
+    expect(cleaned).toBe('A\ufffdB\ufffd');
+    expect(cleaned.isWellFormed()).toBe(true);
+    const response = {
+      status: 'parsed',
+      text: 'x',
+      pageCount: 1,
+      pageOffsets: [0],
+      outline: [{ title: cleaned, page: 1, depth: 0 }],
+      unreadableChars: 0,
+      missingCMaps: [],
+      guarded: true,
+    } as const;
+    expect(decodeResponse(encodeResponse(response), 100, 10)).toEqual(response);
+    expect(validatePdfWorkerMessage(response, 100, 10)).toEqual(response);
+  });
+
   it('cleans titles the same way for any input', () => {
     expect(cleanOutlineTitle('  A\u0000B\tC D  ')).toBe('AB C D');
     expect(cleanOutlineTitle('\u0085\u007f')).toBe('');
