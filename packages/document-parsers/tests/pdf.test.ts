@@ -143,7 +143,7 @@ function onePagePdf(content: string, fonts: string, extra: Record<number, PdfObj
 
 async function parseText(pdf: Uint8Array): Promise<string> {
   const result = await pdfParser.parse(pdf, baseOpts);
-  expect(result).toMatchObject({ status: 'parsed', parserVersion: 'pdf:2.0.0' });
+  expect(result).toMatchObject({ status: 'parsed', parserVersion: 'pdf:2.1.0' });
   return (result as ParsedDocument).text;
 }
 
@@ -319,6 +319,15 @@ describe('pdfParser text', () => {
     );
 
     expect(flat(await parseText(pdf))).toBe('Annual report 2026');
+    const result = (await pdfParser.parse(pdf, baseOpts)) as ParsedDocument;
+    expect(result.metadata['warnings']).toEqual([
+      '26 characters in fonts with no Unicode map could not be read and were left out',
+    ]);
+  });
+
+  it('gives no warning when every run is readable', async () => {
+    const result = (await pdfParser.parse(plainPages(['One']), baseOpts)) as ParsedDocument;
+    expect('warnings' in result.metadata).toBe(false);
   });
 
   it('reports a PDF with no readable text, only text in fonts without a Unicode map', async () => {
@@ -537,6 +546,26 @@ describe('pdfParser text in predefined CJK character maps', () => {
       'Text in fonts that need the predefined character maps UniGB-UCS2-H is missing',
     ]);
   });
+
+  it('lists both warnings when text is missing for both reasons', async () => {
+    const noMap =
+      '<< /Type /Font /Subtype /Type0 /BaseFont /MNOPQR+Invented /Encoding /Identity-H /DescendantFonts [8 0 R] >>';
+    const body = hex(
+      [...'UNREADABLEBODYTEXTWITHOUTAMAP'].map((char) => char.charCodeAt(0) - 0x40),
+      2
+    );
+    const pdf = onePagePdf(
+      `BT /F1 12 Tf 72 720 Td (Title) Tj ET BT /C1 12 Tf 72 700 Td <4E2D6587> Tj ET BT /F2 10 Tf 72 680 Td ${body} Tj ET`,
+      `${HELVETICA} ${CJK_FONTS} /F2 7 0 R`,
+      { 7: noMap, 8: DESCENDANT_FONT }
+    );
+    const result = (await pdfParser.parse(pdf, baseOpts)) as ParsedDocument;
+    expect(result.text).toBe('Title');
+    expect(result.metadata['warnings']).toEqual([
+      'Text in fonts that need the predefined character maps UniGB-UCS2-H is missing',
+      '26 characters in fonts with no Unicode map could not be read and were left out',
+    ]);
+  });
 });
 
 describe('pdfParser worker isolation', () => {
@@ -562,26 +591,34 @@ describe('pdfParser worker isolation', () => {
       status: 'parsed',
       text: 'Text',
       pageCount: 1,
+      pageOffsets: [0],
+      outline: [{ title: 'Intro', page: 1, depth: 0 }],
       unreadableChars: 0,
       missingCMaps: ['UniGB-UCS2-H', '../../etc/passwd'],
       guarded: true,
     };
-    expect(validatePdfWorkerMessage(parsed, 100)).toEqual({
+    expect(validatePdfWorkerMessage(parsed, 100, 100)).toEqual({
       ...parsed,
       missingCMaps: ['UniGB-UCS2-H'],
     });
-    expect(validatePdfWorkerMessage({ ...parsed, guarded: false }, 100)).toBeUndefined();
-    expect(validatePdfWorkerMessage({ ...parsed, text: 42 }, 100)).toBeUndefined();
-    expect(validatePdfWorkerMessage({ ...parsed, text: 'x'.repeat(201) }, 100)).toBeUndefined();
-    expect(validatePdfWorkerMessage({ ...parsed, pageCount: -1 }, 100)).toBeUndefined();
-    expect(validatePdfWorkerMessage({ status: 'error', reason: 'pages' }, 100)).toEqual({
+    expect(validatePdfWorkerMessage({ ...parsed, guarded: false }, 100, 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage({ ...parsed, text: 42 }, 100, 100)).toBeUndefined();
+    expect(
+      validatePdfWorkerMessage({ ...parsed, text: 'x'.repeat(201) }, 100, 100)
+    ).toBeUndefined();
+    expect(validatePdfWorkerMessage({ ...parsed, pageCount: -1 }, 100, 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage({ status: 'error', reason: 'pages' }, 100, 100)).toEqual({
       status: 'error',
       reason: 'pages',
     });
     expect(
-      validatePdfWorkerMessage({ status: 'error', errorCode: 'corrupt_input', message: 'x' }, 100)
+      validatePdfWorkerMessage(
+        { status: 'error', errorCode: 'corrupt_input', message: 'x' },
+        100,
+        100
+      )
     ).toBeUndefined();
-    expect(validatePdfWorkerMessage('parsed', 100)).toBeUndefined();
+    expect(validatePdfWorkerMessage('parsed', 100, 100)).toBeUndefined();
   });
 
   it('stops using CPU once a document passes the time limit', async () => {
@@ -807,13 +844,15 @@ describe('pdfParser child process boundaries', () => {
       status: 'parsed',
       text: 'Héllo',
       pageCount: 2,
+      pageOffsets: [0, 2],
+      outline: [{ title: 'Héllo', page: 2, depth: 1 }],
       unreadableChars: 3,
       missingCMaps: ['UniJIS-UCS2-H'],
       guarded: true,
     } as const;
     const frame = encodeResponse(parsed);
-    expect(decodeResponse(frame, 100)).toEqual(parsed);
-    expect(decodeResponse(encodeResponse({ status: 'error', reason: 'pages' }), 100)).toEqual({
+    expect(decodeResponse(frame, 100, 100)).toEqual(parsed);
+    expect(decodeResponse(encodeResponse({ status: 'error', reason: 'pages' }), 100, 100)).toEqual({
       status: 'error',
       reason: 'pages',
     });
@@ -822,6 +861,7 @@ describe('pdfParser child process boundaries', () => {
       frame.subarray(0, 12),
       Buffer.concat([frame, Buffer.from('x')]),
       Buffer.from([1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 200]),
+      Buffer.from([1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
       (() => {
         const copy = Buffer.from(frame);
         copy[10] = 6;
@@ -829,7 +869,7 @@ describe('pdfParser child process boundaries', () => {
       })(),
       (() => {
         const copy = Buffer.from(frame);
-        copy.writeUInt32BE(0xffffffff, copy.length - Buffer.byteLength('Héllo') - 4);
+        copy.writeUInt32BE(0xffffffff, 11 + 1 + parsed.missingCMaps[0].length);
         return copy;
       })(),
       (() => {
@@ -840,13 +880,16 @@ describe('pdfParser child process boundaries', () => {
       Buffer.from([2, 9]),
       Buffer.from([3]),
     ];
-    for (const bytes of hostile) expect(decodeResponse(bytes, 100)).toBeUndefined();
-    expect(decodeResponse(frame, 2)).toBeUndefined();
+    for (const bytes of hostile) expect(decodeResponse(bytes, 100, 100)).toBeUndefined();
+    expect(decodeResponse(frame, 2, 100)).toBeUndefined();
   });
 
   it('keeps the response cap within a 4-byte length for any text limit', () => {
-    expect(maxResponseBytes(8 * 1024 * 1024)).toBe(8 * 1024 * 1024 * 4 + 64 * 1024);
-    expect(maxResponseBytes(2_000_000_000)).toBe(2 ** 31);
+    const outline = 500 * (7 + 600);
+    expect(maxResponseBytes(8 * 1024 * 1024, 10_000)).toBe(
+      8 * 1024 * 1024 * 4 + 10_000 * 4 + outline + 64 * 1024
+    );
+    expect(maxResponseBytes(2_000_000_000, 10_000)).toBe(2 ** 31);
   });
 
   it.skipIf(!permissionModel)(

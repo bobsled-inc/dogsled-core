@@ -213,7 +213,7 @@ export function runPdfChild(
     const memoryLimitBytes = limits.maxMemoryMb * MB;
     const timeoutMs = timeLimitMs(limits, input.byteLength);
     const cpuSeconds = Math.ceil(timeoutMs / 1000) + CPU_MARGIN_SECONDS;
-    const responseCap = maxResponseBytes(limits.maxExtractedTextChars);
+    const responseCap = maxResponseBytes(limits.maxExtractedTextChars, limits.maxPages);
     let child: ChildProcess;
     try {
       child = startChild(heapMb, cpuSeconds);
@@ -281,7 +281,7 @@ export function runPdfChild(
         finish(invalid);
         return;
       }
-      finish(decodeResponse(frame, limits.maxExtractedTextChars) ?? invalid);
+      finish(decodeResponse(frame, limits.maxExtractedTextChars, limits.maxPages) ?? invalid);
     });
     pipe.on('error', () => undefined);
     child.once('error', () =>

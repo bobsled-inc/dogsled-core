@@ -291,6 +291,31 @@ It doesn't read document properties, such as the title, alternative text, link
 comments, or images. Dogsled does no OCR, so a scanned PDF with no text layer loads with
 empty text.
 
+The parser API also reports where each page starts and the PDF's bookmarks, in the parsed
+result's `metadata`. The text itself doesn't change.
+
+- `pageOffsets` has one entry for each page. Entry `i` is the index, in UTF-16 units, where page
+  `i + 1` starts in `text`. A page's text runs to the start of the next page, less the blank
+  line between pages. A page with no text starts where the next page starts.
+- `outline` lists the bookmarks that open a page, in document order, each as `title`, `page`
+  (from 1) and `depth` (0 for the top level). `depth` counts the entries that are kept, so a
+  skipped bookmark leaves no gap. It is left out when the PDF has no such bookmarks. Dogsled
+  reads at most 2,000 bookmarks and 8 levels, keeps at most 500 entries, and skips a bookmark
+  whose destination isn't a page of the file. The outline can be cut silently at 500
+  entries, 2,000 bookmarks or depth 7, with nothing in the result to say so, so a contents
+  list that ends early may still be incomplete. Reading the outline has its own budget of
+  about 2 seconds: when it runs out, the result has no `outline`, and a late result is
+  dropped. The budget cannot interrupt pdf.js while it builds the bookmark tree, which it does
+  in one step, so a file with a very large outline is stopped by the limits above like any
+  other heavy file and can fail the parse. Titles are trimmed, have no C0 or C1 control
+  characters, no DEL and no U+2028 or U+2029, and have at most 200 UTF-16 units. They can
+  still contain bidirectional-control and zero-width characters. They are untrusted text
+  from the PDF: treat them as data and clean them for your own output.
+
+Both fields are checked again by the parent before it returns them, so a child process or
+worker that sends offsets out of order or past the text, a page count above the page limit, or
+an outline outside these limits, fails the parse like any other malformed result.
+
 Each file must stay within these limits. A file that passes one is stopped, and
 `__parse_errors` records it as `file_too_large` with the limit in the message. The whole
 file is rejected, not cut short, and the run goes on with the next file.
@@ -321,7 +346,10 @@ Other PDFs go to `__parse_errors` as follows:
   character map is missing from it, for example Japanese or Korean text in some macOS
   PDFs. The message names the map. The document and its chunks are in their tables too.
 
-In a file that also has readable text, Dogsled drops only the unreadable runs of text.
+In a file that also has readable text, Dogsled drops only the unreadable runs of text. The parsed result then has a
+`metadata.warnings` entry with the number of characters left out, for example "29 characters in
+fonts with no Unicode map could not be read and were left out". It sits next to the warning
+about a missing character map when both apply.
 
 Known limit: Chinese, Japanese and Korean text in fonts that need predefined character
 maps is not extracted. Such a file is reported as `partial_text` or `unsupported_format`

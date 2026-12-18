@@ -22,15 +22,20 @@ export function decodeXmlEntities(input: string): string {
     });
 }
 
+/** The whitespace steps of `normalizeExtractedText`, in order; the final step is a trim. */
+export const NORMALIZE_STEPS: readonly (readonly [RegExp, string])[] = [
+  [/\r\n/g, '\n'],
+  [/\r/g, '\n'],
+  [/[ \t]{2,}/g, ' '],
+  [/[ \t]\n/g, '\n'],
+  [/\n[ \t]+/g, '\n'],
+  [/\n{3,}/g, '\n\n'],
+];
+
 export function normalizeExtractedText(input: string): string {
-  return input
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .replace(/[ \t]{2,}/g, ' ')
-    .replace(/[ \t]\n/g, '\n')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  let text = input;
+  for (const [pattern, replacement] of NORMALIZE_STEPS) text = text.replace(pattern, replacement);
+  return text.trim();
 }
 
 export function extractWordXmlText(xml: string): string {

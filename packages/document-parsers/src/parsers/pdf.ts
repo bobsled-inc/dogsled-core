@@ -4,16 +4,17 @@ import { maxChildInputBytes, pdfChildSupport, runPdfChild } from './pdf-child-ru
 import { MB, PDF_SECURITY_LIMITS } from './pdf-limits.js';
 import type { PdfParserLimits } from './pdf-limits.js';
 import type { PdfRunOutcome } from './pdf-worker-message.js';
+import { normalizeWithOffsets } from './pdf-structure.js';
 import { acquireParseSlot, releaseParseSlot } from './pdf-worker-pool.js';
 import { runPdfWorker } from './pdf-worker-runner.js';
-import { normalizeExtractedText } from './xml.js';
 
 export { MB, PDF_SECURITY_LIMITS, timeLimitMs } from './pdf-limits.js';
 export type { PdfParserLimits } from './pdf-limits.js';
 export { validatePdfWorkerMessage } from './pdf-worker-message.js';
 export { pdfParseConcurrency } from './pdf-worker-pool.js';
+export type { PdfOutlineEntry } from './pdf-structure.js';
 
-const PARSER_VERSION = 'pdf:2.0.0';
+const PARSER_VERSION = 'pdf:2.1.0';
 /** Text runs dropped as unreadable before a PDF with no readable text is an error. */
 const MIN_UNREADABLE_CHARS = 20;
 
@@ -35,6 +36,23 @@ export interface PdfIsolationMode {
   readonly networkIsolated: boolean;
 }
 
+/**
+ * What a parsed PDF adds to `metadata`, next to `byteLength`, `pageCount` and
+ * `warnings`:
+ *
+ * - `pageOffsets: number[]`: one entry per page; entry `i` is the UTF-16 index
+ *   in `text` where page `i + 1` starts. Pages are separated by a blank line,
+ *   so page `i + 1` is `text.slice(pageOffsets[i], pageOffsets[i + 1])` up to
+ *   that separator. A page with no text starts where the next one does.
+ * - `outline: PdfOutlineEntry[]`: the bookmarks that open a page, in document
+ *   order, present only when there are any. At most 500 entries from at most
+ *   2,000 nodes and 8 levels; titles are trimmed, at most 200 UTF-16 units
+ *   and have no control characters. Titles are untrusted PDF content: use
+ *   them as data and clean them for your own output. A bookmark whose
+ *   destination does not resolve to a page is skipped.
+ *
+ * `text` is the same as before these fields existed.
+ */
 export interface PdfParser extends DocumentParser {
   /** The mode this parser uses in this process. Holds no document content. */
   isolation(): Promise<PdfIsolationMode>;
@@ -126,7 +144,10 @@ function toParseResult(
           return pdfError('corrupt_input', 'Input is not a readable PDF');
       }
     case 'parsed': {
-      const text = normalizeExtractedText(outcome.text);
+      const { text, offsets: pageOffsets } = normalizeWithOffsets(
+        outcome.text,
+        outcome.pageOffsets
+      );
       const readable = /\S/.test(text);
       const missingCMaps = outcome.missingCMaps.slice(0, 5);
       if (!readable && missingCMaps.length > 0) {
@@ -141,6 +162,17 @@ function toParseResult(
           `PDF text uses fonts with no Unicode map: ${outcome.unreadableChars} characters are unreadable and none are readable`
         );
       }
+      const warnings: string[] = [];
+      if (missingCMaps.length > 0) {
+        warnings.push(
+          `Text in fonts that need the predefined character maps ${missingCMaps.join(', ')} is missing`
+        );
+      }
+      if (outcome.unreadableChars > 0) {
+        warnings.push(
+          `${outcome.unreadableChars} characters in fonts with no Unicode map could not be read and were left out`
+        );
+      }
       return {
         status: 'parsed',
         format: 'pdf',
@@ -149,13 +181,9 @@ function toParseResult(
         metadata: {
           byteLength,
           pageCount: outcome.pageCount,
-          ...(missingCMaps.length > 0
-            ? {
-                warnings: [
-                  `Text in fonts that need the predefined character maps ${missingCMaps.join(', ')} is missing`,
-                ],
-              }
-            : {}),
+          pageOffsets,
+          ...(outcome.outline.length > 0 ? { outline: outcome.outline } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
         },
       };
     }

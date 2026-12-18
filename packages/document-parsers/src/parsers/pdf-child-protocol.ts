@@ -1,4 +1,11 @@
 import type { PdfWorkerResponse } from './pdf-extract.js';
+import {
+  MAX_OUTLINE_ENTRIES,
+  MAX_OUTLINE_TITLE_BYTES,
+  validOutline,
+  validPageOffsets,
+} from './pdf-structure.js';
+import type { PdfOutlineEntry } from './pdf-structure.js';
 
 /**
  * The framing between the parser and its child process, on a pipe at file
@@ -19,6 +26,8 @@ export const MAX_RESPONSE_CMAPS = 5;
 const MAX_CMAP_NAME_BYTES = 64;
 const CMAP_NAME = /^[A-Za-z0-9-]{1,64}$/;
 const MAX_FRAME_BYTES = 2 ** 31;
+/** An outline entry: page (u32), depth (u8), title length (u16) and the title. */
+const OUTLINE_ENTRY_HEAD_BYTES = 7;
 
 export interface ChildRequestHeader {
   readonly byteLength: number;
@@ -32,11 +41,13 @@ const REASONS = ['encrypted', 'corrupt', 'pages', 'text'] as const;
 
 /**
  * Largest response the parent accepts: the text in UTF-8, at most three bytes
- * for each UTF-16 unit the character limit allows, plus room for the other
- * fields; never more than 2 GiB, so the 4-byte length can always pass it.
+ * for each UTF-16 unit the character limit allows, four bytes for each page
+ * start, a full outline, plus room for the other fields; never more than 2
+ * GiB, so the 4-byte length can always pass it.
  */
-export function maxResponseBytes(maxTextChars: number): number {
-  return Math.min(maxTextChars * 4 + 64 * 1024, MAX_FRAME_BYTES);
+export function maxResponseBytes(maxTextChars: number, maxPages: number): number {
+  const outline = MAX_OUTLINE_ENTRIES * (OUTLINE_ENTRY_HEAD_BYTES + MAX_OUTLINE_TITLE_BYTES);
+  return Math.min(maxTextChars * 4 + maxPages * 4 + outline + 64 * 1024, MAX_FRAME_BYTES);
 }
 
 export function frameLength(length: number): Buffer {
@@ -48,7 +59,10 @@ export function frameLength(length: number): Buffer {
 /**
  * Parsed: status byte, guarded byte, page count (u32), unreadable characters
  * (u32), name count (u8, at most 5), each name as a length byte (1 to 64) and
- * ASCII, then the text as a u32 byte length and UTF-8.
+ * ASCII, then the text as a u32 byte length and UTF-8, the page starts as a
+ * u32 count (equal to the page count) and that many u32 values, and the
+ * outline as a u16 count (at most 500) and, for each entry, the page (u32),
+ * the depth (u8), the title as a u16 byte length and UTF-8.
  * Error: status byte and reason byte.
  */
 export function encodeResponse(response: PdfWorkerResponse): Buffer {
@@ -68,7 +82,25 @@ export function encodeResponse(response: PdfWorkerResponse): Buffer {
   head[10] = names.length;
   const parts: Buffer[] = [head];
   for (const name of names) parts.push(Buffer.from([name.length]), name);
-  parts.push(frameLength(text.length), text);
+  parts.push(frameLength(text.length), text, frameLength(response.pageOffsets.length));
+  const offsets = Buffer.alloc(response.pageOffsets.length * 4);
+  response.pageOffsets.forEach((offset, index) => offsets.writeUInt32BE(offset, index * 4));
+  parts.push(offsets, encodeOutline(response.outline));
+  return Buffer.concat(parts);
+}
+
+function encodeOutline(outline: readonly PdfOutlineEntry[]): Buffer {
+  const kept = outline.slice(0, MAX_OUTLINE_ENTRIES);
+  const parts: Buffer[] = [Buffer.alloc(2)];
+  parts[0]!.writeUInt16BE(kept.length);
+  for (const entry of kept) {
+    const title = Buffer.from(entry.title, 'utf8');
+    const head = Buffer.alloc(OUTLINE_ENTRY_HEAD_BYTES);
+    head.writeUInt32BE(entry.page, 0);
+    head[4] = entry.depth;
+    head.writeUInt16BE(title.length, 5);
+    parts.push(head, title);
+  }
   return Buffer.concat(parts);
 }
 
@@ -77,13 +109,18 @@ export function encodeResponse(response: PdfWorkerResponse): Buffer {
  * against the frame before it is used, and the frame must be consumed
  * exactly; anything else is undefined.
  */
-export function decodeResponse(frame: Buffer, maxTextChars: number): PdfWorkerResponse | undefined {
+export function decodeResponse(
+  frame: Buffer,
+  maxTextChars: number,
+  maxPages: number
+): PdfWorkerResponse | undefined {
   if (frame.length === 2 && frame[0] === STATUS_ERROR) {
     const reason = REASONS[(frame[1] ?? 0) - 1];
     return reason ? { status: 'error', reason } : undefined;
   }
-  if (frame.length < 15 || frame[0] !== STATUS_PARSED || frame[1] !== 1) return undefined;
+  if (frame.length < 21 || frame[0] !== STATUS_PARSED || frame[1] !== 1) return undefined;
   const pageCount = frame.readUInt32BE(2);
+  if (pageCount > maxPages) return undefined;
   const unreadableChars = frame.readUInt32BE(6);
   const count = frame[10]!;
   if (count > MAX_RESPONSE_CMAPS) return undefined;
@@ -102,10 +139,45 @@ export function decodeResponse(frame: Buffer, maxTextChars: number): PdfWorkerRe
   if (at + 4 > frame.length) return undefined;
   const textBytes = frame.readUInt32BE(at);
   at += 4;
-  if (at + textBytes !== frame.length) return undefined;
+  if (at + textBytes > frame.length) return undefined;
   const text = frame.toString('utf8', at, at + textBytes);
   if (text.length > maxTextChars * 2) return undefined;
-  return { status: 'parsed', text, pageCount, unreadableChars, missingCMaps, guarded: true };
+  at += textBytes;
+  if (at + 4 > frame.length) return undefined;
+  const offsetCount = frame.readUInt32BE(at);
+  at += 4;
+  if (offsetCount !== pageCount || at + offsetCount * 4 + 2 > frame.length) return undefined;
+  const pageOffsets: number[] = [];
+  for (let index = 0; index < offsetCount; index += 1) {
+    pageOffsets.push(frame.readUInt32BE(at + index * 4));
+  }
+  if (!validPageOffsets(pageOffsets, pageCount, text.length)) return undefined;
+  at += offsetCount * 4;
+  const outlineCount = frame.readUInt16BE(at);
+  at += 2;
+  if (outlineCount > MAX_OUTLINE_ENTRIES) return undefined;
+  const outline: PdfOutlineEntry[] = [];
+  for (let index = 0; index < outlineCount; index += 1) {
+    if (at + OUTLINE_ENTRY_HEAD_BYTES > frame.length) return undefined;
+    const page = frame.readUInt32BE(at);
+    const depth = frame[at + 4]!;
+    const titleBytes = frame.readUInt16BE(at + 5);
+    at += OUTLINE_ENTRY_HEAD_BYTES;
+    if (titleBytes > MAX_OUTLINE_TITLE_BYTES || at + titleBytes > frame.length) return undefined;
+    outline.push({ title: frame.toString('utf8', at, at + titleBytes), page, depth });
+    at += titleBytes;
+  }
+  if (at !== frame.length || !validOutline(outline, pageCount)) return undefined;
+  return {
+    status: 'parsed',
+    text,
+    pageCount,
+    pageOffsets,
+    outline,
+    unreadableChars,
+    missingCMaps,
+    guarded: true,
+  };
 }
 
 /**
