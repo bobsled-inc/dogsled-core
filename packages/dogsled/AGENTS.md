@@ -1,6 +1,6 @@
 # @bobsled-inc/dogsled — Agent Guide
 
-<!-- last-reviewed: 2026-09-02 -->
+<!-- last-reviewed: 2026-12-18 -->
 
 The unified CLI package. `dogsled` is the only CLI command. It merges ELT tooling with local project commands.
 

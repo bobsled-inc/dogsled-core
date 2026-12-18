@@ -1,6 +1,6 @@
 # @bobsled-inc/skills — Agent Guide
 
-<!-- last-reviewed: 2026-09-02 -->
+<!-- last-reviewed: 2026-12-18 -->
 
 Bundled Dogsled Skill generation plus Project Skill document schemas and bounded loading.
 
