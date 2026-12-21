@@ -72,6 +72,8 @@ import { ignoredEmbeddingWarnings, resolveEmbedStreams } from './embed-streams.j
 import { validateCopyDestinations } from './validate-copy-destinations.js';
 import { validateResourceResolution, validateResourceSourceAlignment } from './resolve-resource.js';
 import { resolveStartAfter, validateStartAfter } from './start-after.js';
+import { resolveModelSelection } from './model-selectors.js';
+import { validateModelPipelineOrdering } from './validate-model-ordering.js';
 import { resolveModelPipelines, type ResolvedModelPipeline } from './model-pipelines.js';
 
 export { resolveModelPipelines, type ResolvedModelPipeline };
@@ -566,14 +568,15 @@ export function expandAuthoredModelPipelines(
     // deterministic across machines — `models` discovery walks the filesystem,
     // and the resulting Map iteration order can flap between dev/CI and make
     // `runner generate --check` falsely report drift on identical configs.
-    // Explicit lists pass through verbatim (authors choose the order).
+    // Explicit lists of plain names pass through verbatim (authors choose the order).
+    // A list with dbt-style selectors resolves to topological order.
     const resolvedModels =
       pipeline.models === '*'
         ? [...models.entries()]
             .filter(([, meta]) => meta.connection === pipeline.connection)
             .map(([name]) => name)
             .sort()
-        : [...pipeline.models];
+        : resolveModelSelection(pipeline.models, pipeline.connection, models).models;
     return {
       name: pipeline.name,
       description: pipeline.description,
@@ -1130,6 +1133,22 @@ export async function validateDogsledConfig(
   // 8a. Validate `start_after`: every name is a pipeline the managed runner runs, none
   //     follows itself, and the models pipelines do not follow each other in a cycle.
   validateStartAfter(config, errors, warnings);
+
+  // 8a-2. Models pipelines that read each other's models must run in `start_after` order.
+  //       An unreadable project or a bad selector is already reported by step 8.
+  if (modelPipelines.length > 1) {
+    try {
+      const models = discoverProjectModels(config, project);
+      validateModelPipelineOrdering(
+        resolveAllModelPipelinesFromModels(config, models),
+        models,
+        errors,
+        warnings
+      );
+    } catch (error) {
+      if (!(error instanceof ProjectIndexError || error instanceof CommandError)) throw error;
+    }
+  }
 
   // 8b. Validate model-pipeline warehouse selectors against their connection's
   //     declared warehouse IDs. A supplied selector cannot be best-effort.

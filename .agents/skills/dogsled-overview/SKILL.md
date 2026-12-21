@@ -173,7 +173,7 @@ linear_sflk:
 
 ### Model pipeline
 
-A pipeline whose job is to **materialize Model Spec models** against a connection — not to extract data. Declared with `type: models`. Fields: `connection` (the warehouse integration to materialize into), `models: '*'` (or a list), and exactly one of `schedule` (required unless `start_after` is set; `manual` for on-demand only) and `start_after` (pipeline names, or `'*'` for every scheduled extract pipeline, so the pipeline starts when they finish and has no cadence of its own). Optional `warehouse` selects a provider-declared warehouse **ID** for the whole pipeline; do not use the provider's underlying warehouse name.
+A pipeline whose job is to **materialize Model Spec models** against a connection — not to extract data. Declared with `type: models`. Fields: `connection` (the warehouse integration to materialize into), `models: '*'` (or a list of model names and dbt-style selectors such as `tag:hourly`, `+name`, `name+`, `+name+`), and exactly one of `schedule` (required unless `start_after` is set; `manual` for on-demand only) and `start_after` (pipeline names, or `'*'` for every scheduled extract pipeline, so the pipeline starts when they finish and has no cadence of its own). Optional `warehouse` selects a provider-declared warehouse **ID** for the whole pipeline; do not use the provider's underlying warehouse name.
 
 ```yaml
 snowflake_silver:
@@ -184,6 +184,7 @@ snowflake_silver:
   warehouse: large # Optional ID from the connection's warehouses map
 ```
 
+- **Ordering:** a model that reads a model run by another models pipeline needs that pipeline in its pipeline's `start_after` (directly or through other pipelines); validation reports `model_ref_pipeline_unordered` otherwise.
 - **When used:** to refresh the materialized tables/views Model Spec models define. Typically scheduled to run _after_ the extract+load pipelines that populate raw tables.
 - **Run with:** the same `dogsled pipeline <name>` surface as extract+load pipelines.
 - **Author with:** `dogsled-add-pipeline`.

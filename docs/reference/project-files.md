@@ -143,6 +143,17 @@ The per-resource overrides are `load_strategy`, `schema_behavior`, `table`,
 
 `type: models` pipelines take `connection`, `models` (a list or `'*'`), exactly one of
 `schedule` and `start_after`, and optionally `description`, `enabled`, and `warehouse`.
+Each `models` entry is a model name or a selector with the same syntax as `dogsled model run`:
+`+name` adds the model's ancestors, `name+` its descendants, `+name+` both, and `tag:value`
+selects every model with that tag. Several entries select the union. A list of plain names
+runs in the order you write it. A list with a selector resolves to the models on the pipeline's
+`connection` and is recorded in the manifest as that list of names, in dependency order. A
+selector that reaches a model on another connection leaves it out and warns. An unknown model
+name is an error, and an unknown tag selects nothing. Commas and exclusions aren't supported.
+When a model reads a model that another `type: models` pipeline runs, the pipeline that runs
+the reader needs the other pipeline among its `start_after` pipelines, directly or through
+other pipelines. Otherwise validation reports `model_ref_pipeline_unordered`, as a warning by
+default and as an error when either pipeline uses `start_after`.
 `start_after` lists the pipelines whose completed runs start this one, or is `'*'` for every
 enabled extract pipeline that has a schedule. A pipeline with `start_after` has no cadence
 of its own: it compiles as a `manual` pipeline, so Dogsled creates no cron for it, and the
