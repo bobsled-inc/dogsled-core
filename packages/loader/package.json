@@ -121,7 +121,7 @@
     "better-sqlite3": "catalog:sqlite",
     "@types/better-sqlite3": "catalog:sqlite",
     "google-auth-library": "catalog:",
-    "snowflake-sdk": "3.4.1",
+    "snowflake-sdk": "3.5.0",
     "@types/node": "catalog:dev-packages",
     "@typescript-eslint/eslint-plugin": "catalog:eslint",
     "@typescript-eslint/parser": "catalog:eslint",
