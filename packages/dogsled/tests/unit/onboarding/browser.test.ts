@@ -41,11 +41,17 @@ function open(snapshot = renderFixture(), clipboard = true, hash = '', narrow = 
   windows.push(dom);
   if (narrow) {
     // jsdom does not evaluate @media and does not focus elements with display: none,
-    // so apply the narrow layout's display rules from layout.css.
+    // so apply the page's own narrow-layout rules without their media query.
+    const narrowRules = Array.from(dom.window.document.styleSheets)
+      .flatMap((sheet) => Array.from(sheet.cssRules))
+      .filter(
+        (rule): rule is CSSMediaRule =>
+          rule instanceof dom.window.CSSMediaRule && rule.media.mediaText === '(max-width: 699px)'
+      )
+      .flatMap((rule) => Array.from(rule.cssRules, (inner) => inner.cssText));
+    expect(narrowRules.length).toBeGreaterThan(0);
     const style = dom.window.document.createElement('style');
-    style.textContent =
-      '.js #chapters-toggle, .js [data-chapters-close] { display: inline-flex; }' +
-      ' .js .journey-rail { display: none; } .js.chapters-open .journey-rail { display: block; }';
+    style.textContent = narrowRules.join('\n');
     dom.window.document.head.append(style);
   }
   expect(errors.map((error) => error.message)).toEqual([]);
