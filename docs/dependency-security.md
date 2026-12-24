@@ -169,7 +169,7 @@ it:
 
 | Driver                   | Minimum  | Reason                                                                                                                                    |
 | ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `mysql2`                 | 3.22.0   | GHSA-3f6p-5ww8-9rcr authentication downgrade fix                                                                                          |
+| `mysql2`                 | 3.25.0   | GHSA-f763-mv98-7rv9 SQL injection fix under `NO_BACKSLASH_ESCAPES`; also covers GHSA-3f6p-5ww8-9rcr (3.22.0)                              |
 | `tedious`                | 20.4.1   | GHSA-2mw9-3rwf-qwcg SQL Server client denial-of-service fix                                                                               |
 | `snowflake-sdk`          | 3.4.0    | Driver credential/logging fixes and TOML 5 minimum                                                                                        |
 | `pg`                     | 8.4.0    | Removes pinned vulnerable semver 4.3.2 (GHSA-c2qf-rxjj-qqgw)                                                                              |

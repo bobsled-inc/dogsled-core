@@ -55,7 +55,7 @@ overrides:
   # Raised to 4.0.64 to include exports required by ai >=6.0.322.
   '@ai-sdk/provider-utils@4': 4.0.64
   # GHSA-3f6p-5ww8-9rcr: keep optional driver tests on fixed code.
-  mysql2: 3.24.4
+  mysql2: 3.25.0
   # GHSA-jqcg-44mw-7w3h: fixed Express proxy address parsing.
   proxy-addr: 2.0.8
   # GHSA-rfgv-xxqx-mfg5, GHSA-w293-vg96-wgc3, GHSA-xjj6-f33q-929c, GHSA-2m5v-pch6-74hx,
