@@ -8,6 +8,7 @@ import {
   type SupportedDialect,
 } from '../../../src/compiler/dialect.js';
 import {
+  ambiguousNamespaceReason,
   formatRelationName,
   knownWrites,
   resolveRelationName,
@@ -295,13 +296,46 @@ describe('resolveRelationName', () => {
     }
   });
 
-  it('bigquery: refuses a dotted dataset it cannot split into project and dataset', () => {
-    expect(() => resolveRelationName('a.b.c', 'Orders', 'bigquery')).toThrow(CommandError);
-    expect(() => resolveRelationName('proj.ds', 'Orders', 'bigquery', 'other')).toThrow(
-      CommandError
-    );
-    expect(() => schemaCreateTarget('proj.ds', 'bigquery', 'other')).toThrow(CommandError);
+  it('bigquery: marks an ambiguous dotted dataset unknown and keeps its SQL', () => {
+    const merge = makeSpec({
+      materialization: 'incremental',
+      materializationConfig: { strategy: 'merge', unique_key: 'id' },
+    });
+    for (const [schema, database] of [
+      ['a.b.c', undefined],
+      ['proj.ds', 'other'],
+    ] as const) {
+      expect(ambiguousNamespaceReason(schema, 'bigquery', database)).toMatch(
+        /^Ambiguous BigQuery namespace/
+      );
+      expect(schemaCreateTarget(schema, 'bigquery', database)).toBeDefined();
+      for (const isFirstRun of [true, false]) {
+        const statements = materializeStatements(
+          SELECT_SQL,
+          merge,
+          schema,
+          'bigquery',
+          { isFirstRun },
+          database
+        );
+        expect(statements.map((statement) => statement.sql)).toEqual(
+          materializeSql(SELECT_SQL, merge, schema, 'bigquery', { isFirstRun }, database)
+        );
+        // The name is written as before: `a.b.c`.`orders`, `other`.`proj.ds`.`orders`.
+        expect(statements[0]!.sql).toContain(
+          `${buildFqNameWithDatabase(schema, 'Orders', 'bigquery', database)} AS`
+        );
+        for (const statement of statements) {
+          expect(statement.writes).toEqual({
+            status: 'unknown',
+            reason: expect.stringMatching(/^Ambiguous BigQuery namespace/),
+          });
+        }
+      }
+    }
+    expect(ambiguousNamespaceReason('proj.ds', 'bigquery')).toBeUndefined();
     // Other dialects quote a dotted name as one identifier.
+    expect(ambiguousNamespaceReason('a.b.c', 'snowflake', 'db')).toBeUndefined();
     expect(resolveRelationName('proj.ds', 'Orders', 'snowflake')).toEqual({
       schema: 'PROJ.DS',
       name: 'ORDERS',

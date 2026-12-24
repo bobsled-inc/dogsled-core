@@ -5,11 +5,13 @@
 
 import { buildFqNameWithDatabase } from '../compiler/dialect.js';
 import {
+  ambiguousNamespaceReason,
   knownWrites,
   objectTypeForMaterialization,
   relationTarget,
   resolveRelationName,
   unknownWrites,
+  withinIdentifierLimits,
   type RelationName,
 } from '../compiler/write-targets.js';
 
@@ -88,6 +90,7 @@ function priorRelation(
   dialect: SupportedDialect,
   database: string | undefined
 ): { relation: RelationName; fqName: string } | undefined {
+  if (ambiguousNamespaceReason(schema, dialect, database) !== undefined) return undefined;
   try {
     return {
       relation: resolveRelationName(schema, modelName, dialect, database),
@@ -96,4 +99,19 @@ function priorRelation(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The writes of a statement in a namespace: unknown when the namespace is an
+ * ambiguous BigQuery path, and unknown when an identifier is long enough for
+ * the dialect to truncate it.
+ */
+export function namespaceWrites(
+  schema: string,
+  dialect: SupportedDialect,
+  database: string | undefined,
+  writes: StatementWrites
+): StatementWrites {
+  const reason = ambiguousNamespaceReason(schema, dialect, database);
+  return reason === undefined ? withinIdentifierLimits(writes, dialect) : unknownWrites(reason);
 }

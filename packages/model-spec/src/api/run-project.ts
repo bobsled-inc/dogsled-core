@@ -60,6 +60,7 @@ import {
 import {
   buildPlanWriteFields,
   configDriftDropWrites,
+  namespaceWrites,
   type PlanWriteFields,
   type PlannedStatement,
   type UnknownModelWrites,
@@ -223,8 +224,7 @@ export interface RunProjectIntegrationResult {
    * The `CREATE SCHEMA IF NOT EXISTS` statements run before `statements`, one
    * per distinct target schema, each with its `writes`. A failure there is a
    * warning, not a model failure. Core sets this and `unknownWrites` on every
-   * integration result it builds; `listPlannedWrites` treats either one
-   * missing as unknown.
+   * result it builds; `listPlannedWrites` treats either one missing as unknown.
    */
   schemaStatements?: SqlStatement[];
   /**
@@ -1020,6 +1020,7 @@ function buildIntegrationPlan(
       ? buildFqNameWithDatabase(effectiveSchema, spec.name, dialect, effectiveDatabase)
       : buildFqName(effectiveSchema, spec.name, dialect);
     const relation = resolveRelationName(effectiveSchema, spec.name, dialect, effectiveDatabase);
+    const inNamespace = namespaceWrites.bind(null, effectiveSchema, dialect, effectiveDatabase);
     const key = stateKey(integration.handle, node.name);
     const previous = state.models[key];
     if (
@@ -1063,8 +1064,8 @@ function buildIntegrationPlan(
           modelName: node.name,
           sql: dropStatementForMaterialization(dropped, fqName),
           deps: node.refs,
-          writes: knownWrites(
-            relationTarget(relation, 'drop', objectTypeForMaterialization(dropped))
+          writes: inNamespace(
+            knownWrites(relationTarget(relation, 'drop', objectTypeForMaterialization(dropped)))
           ),
         });
       } else {
@@ -1083,8 +1084,10 @@ function buildIntegrationPlan(
       }
     } else if (transitionDecision.kind === 'recreate') {
       // planTransition drops the prior object at the current name.
-      const writes = knownWrites(
-        relationTarget(relation, 'drop', objectTypeForMaterialization(previous!.materialization))
+      const writes = inNamespace(
+        knownWrites(
+          relationTarget(relation, 'drop', objectTypeForMaterialization(previous!.materialization))
+        )
       );
       for (const sql of transitionDecision.preDdl) {
         statements.push({ modelName: node.name, sql, deps: node.refs, writes });
@@ -1104,7 +1107,7 @@ function buildIntegrationPlan(
         node.name
       );
       if (driftDecision.kind === 'recreate') {
-        const writes = configDriftDropWrites(previous!, relation, spec.name, dialect);
+        const writes = inNamespace(configDriftDropWrites(previous!, relation, spec.name, dialect));
         for (const sql of driftDecision.preDdl) {
           statements.push({ modelName: node.name, sql, deps: node.refs, writes });
         }

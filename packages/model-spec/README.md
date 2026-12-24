@@ -1039,7 +1039,9 @@ relation `name` as the warehouse reads them, unquoted and in the dialect's case.
 that the SQL leaves out, such as the database of a model without `target_database`, is
 absent, so the connection's default applies. ClickHouse has no schema level, so its
 namespace is reported as `database`. A BigQuery dataset written `project.dataset` is
-reported as database `project` and schema `dataset`.
+reported as database `project` and schema `dataset`. A dataset with more dots, or a
+dotted dataset with a `target_database` as well, runs as before, but its writes are
+unknown: Core cannot say which project and dataset BigQuery reads from it.
 
 A dry run needs no warehouse connection. The following example refuses any write
 outside the `draft_1` schema:

@@ -545,6 +545,42 @@ describe('runProject statement writes', () => {
     expect(namespaces).toEqual(new Set(['other_proj/analytics', 'other_db/marts']));
   });
 
+  it('plans an ambiguous BigQuery namespace as before and marks its writes unknown', async () => {
+    for (const [dataset, override] of [
+      ['other_proj.analytics.extra', ''],
+      ['other_proj.analytics', 'target_database: other_db\n'],
+    ] as const) {
+      const projectDir = await writeProject('bigquery', {
+        m_ambiguous: model('m_ambiguous', '  type: table', override),
+      });
+      await writeFile(
+        path.join(projectDir, 'integrations', 'wh.yml'),
+        `spec_version: '1'\ntype: integration\nname: wh\n${INTEGRATIONS.bigquery.replace(
+          'dataset: analytics',
+          `dataset: ${dataset}`
+        )}`
+      );
+      const result = await runProject(projectDir, {
+        dryRun: true,
+        state: { models: {} },
+        models: ['m_ambiguous'],
+      });
+      expect(result.ok, dataset).toBe(true);
+      const group = integrationResult(result);
+      const prefix = override ? `\`other_db\`.\`${dataset}\`` : `\`${dataset}\``;
+      expect(group.statements).toHaveLength(1);
+      expect(
+        group.statements[0]!.sql.startsWith(`CREATE OR REPLACE TABLE ${prefix}.\`m_ambiguous\` AS`)
+      ).toBe(true);
+      const planned = listPlannedWrites(group);
+      expect(planned.targets).toEqual([]);
+      expect(planned.unknown.map((entry) => entry.reason)).toEqual([
+        expect.stringMatching(/^Ambiguous BigQuery namespace/),
+        expect.stringMatching(/^Ambiguous BigQuery namespace/),
+      ]);
+    }
+  });
+
   it('refuses model text that tries to close the SELECT and add a data-modifying CTE', async () => {
     // PostgreSQL runs a data-modifying CTE only at the top level of a statement
     // such as INSERT INTO t WITH d AS (DELETE ...) SELECT ...; model text would

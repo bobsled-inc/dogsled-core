@@ -109,7 +109,7 @@ ${extra}materialization:
 interface Warehouse {
   /** Called when the runner is opened. */
   onOpen?: () => void;
-  run?: () => Promise<unknown>;
+  run?: (sql: string) => Promise<unknown>;
   dryRunError?: Error;
 }
 
@@ -240,5 +240,33 @@ describe('runProject write fields on every exit path', () => {
     });
     expect(result.cancelled).toBe(true);
     expectWriteFields(result);
+  });
+
+  it('runs a model in an ambiguous BigQuery namespace, with unknown writes', async () => {
+    await fs.writeFile(
+      path.join(projectDir, 'integrations', 'wh.yml'),
+      integration('wh', 'other_proj.analytics.extra'),
+      'utf-8'
+    );
+    const sent: string[] = [];
+    const result = await run({
+      models: ['m_table'],
+      customRunners: runners({
+        run: async (sql: string) => {
+          sent.push(sql);
+          return {};
+        },
+      }),
+    });
+    expect(result.ok).toBe(true);
+    expect(sent).toEqual([
+      'CREATE SCHEMA IF NOT EXISTS `other_proj.analytics.extra`',
+      expect.stringMatching(
+        /^CREATE OR REPLACE TABLE `other_proj\.analytics\.extra`\.`m_table` AS/
+      ),
+    ]);
+    expectWriteFields(result);
+    const group = result.byIntegration.find((entry) => entry.handle === 'wh')!;
+    expect(listPlannedWrites(group).targets).toEqual([]);
   });
 });

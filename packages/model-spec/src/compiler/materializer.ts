@@ -12,6 +12,7 @@ import {
   supportsDialectCapability,
 } from './dialect.js';
 import {
+  ambiguousNamespaceReason,
   hookWritesReason,
   knownWrites,
   relationTarget,
@@ -156,9 +157,11 @@ export function materializeStatements(
       break;
   }
 
-  const bodyReason = selectBodyWritesReason(selectSql, dialect);
-  if (bodyReason !== undefined) {
-    ddl = ddl.map(({ sql }) => ({ sql, writes: unknownWrites(bodyReason) }));
+  const unknownReason =
+    ambiguousNamespaceReason(targetSchema, dialect, targetDatabase) ??
+    selectBodyWritesReason(selectSql, dialect);
+  if (unknownReason !== undefined) {
+    ddl = ddl.map(({ sql }) => ({ sql, writes: unknownWrites(unknownReason) }));
   }
 
   ddl = ddl.map(({ sql, writes }) => ({ sql, writes: withinIdentifierLimits(writes, dialect) }));

@@ -7,8 +7,6 @@
  * checks these targets and refuses any statement whose writes are `unknown`.
  */
 
-import { CommandError } from '@bobsled-inc/protocol';
-
 import {
   caseName,
   getCanonicalDialect,
@@ -105,7 +103,8 @@ export function unknownWrites(reason: string): StatementWrites {
  * BigQuery reads a dotted backtick identifier as a path, so a dataset written
  * `proj.ds` names dataset `ds` in project `proj`: it is reported as database
  * `proj`, schema `ds`. A dotted BigQuery dataset that does not split into one
- * project and one dataset, or that comes with a separate database, is refused.
+ * project and one dataset, or that comes with a separate database, is left as
+ * written; {@link ambiguousNamespaceReason} says why its writes are unknown.
  */
 export function resolveRelationName(
   schema: string,
@@ -114,6 +113,25 @@ export function resolveRelationName(
   database?: string
 ): RelationName {
   return { ...resolveNamespace(schema, dialect, database), name: caseName(name, dialect) };
+}
+
+/**
+ * Why writes to this namespace are unknown, or undefined when Core knows the
+ * namespace. BigQuery reads `a.b.c` as three path parts and `db`.`proj.ds` as
+ * four, so Core cannot say which project and dataset such a name writes. The
+ * SQL is left as it is; only the writes are unknown.
+ */
+export function ambiguousNamespaceReason(
+  schema: string,
+  dialect: SupportedDialect,
+  database?: string
+): string | undefined {
+  if (getCanonicalDialect(dialect) !== 'bigquery' || !schema.includes('.')) return undefined;
+  const parts = schema.split('.');
+  if (!database && parts.length === 2 && parts.every((part) => part !== '')) return undefined;
+  return `Ambiguous BigQuery namespace: dataset "${schema}"${
+    database ? ` with database "${database}"` : ''
+  } does not name one project and one dataset, so Core does not know what the SQL writes.`;
 }
 
 /**
@@ -130,16 +148,13 @@ function resolveNamespace(
   switch (resolveDialectProfile(dialect).fqnStyle) {
     case 'database_schema_table': {
       const folded = caseName(schema, dialect);
-      if (getCanonicalDialect(dialect) === 'bigquery' && folded.includes('.')) {
-        const parts = folded.split('.');
-        if (database || parts.length !== 2 || parts.some((part) => part === '')) {
-          throw new CommandError(
-            `BigQuery dataset "${schema}" must be "dataset" or "project.dataset"` +
-              (database ? ' when no target_database is set.' : '.'),
-            2
-          );
-        }
-        return { database: parts[0]!, schema: parts[1]! };
+      if (
+        getCanonicalDialect(dialect) === 'bigquery' &&
+        folded.includes('.') &&
+        ambiguousNamespaceReason(schema, dialect, database) === undefined
+      ) {
+        const [project, dataset] = folded.split('.');
+        return { database: project!, schema: dataset! };
       }
       return database
         ? { database: caseName(database, dialect), schema: folded }
