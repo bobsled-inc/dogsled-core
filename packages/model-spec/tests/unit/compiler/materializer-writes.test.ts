@@ -9,8 +9,10 @@ import {
 } from '../../../src/compiler/dialect.js';
 import {
   formatRelationName,
+  knownWrites,
   resolveRelationName,
   schemaCreateTarget,
+  withinIdentifierLimits,
 } from '../../../src/compiler/write-targets.js';
 import { CommandError } from '../../../src/errors.js';
 import { declaredWrites, relationParts, writesInSql } from '../../support/sql-write-oracle.js';
@@ -354,5 +356,60 @@ describe('selectBodyWritesReason', () => {
     for (const statement of materializeStatements(select, makeSpec(), 'draft', 'postgres')) {
       expect(statement.writes.status).toBe('known');
     }
+  });
+});
+
+describe('withinIdentifierLimits', () => {
+  const unknown = { status: 'unknown', reason: expect.stringContaining('truncates') };
+
+  it('marks a PostgreSQL statement unknown when a name passes 63 bytes', () => {
+    const [view] = materializeStatements(
+      SELECT_SQL,
+      makeSpec({ name: 'a'.repeat(64) }),
+      'draft',
+      'postgres'
+    );
+    expect(view!.writes).toEqual(unknown);
+    const [fits] = materializeStatements(
+      SELECT_SQL,
+      makeSpec({ name: 'a'.repeat(63) }),
+      'draft',
+      'postgres'
+    );
+    expect(fits!.writes.status).toBe('known');
+    // Snowflake refuses rather than truncates, so its names are reported as written.
+    const [snowflake] = materializeStatements(
+      SELECT_SQL,
+      makeSpec({ name: 'a'.repeat(64) }),
+      'draft',
+      'snowflake'
+    );
+    expect(snowflake!.writes.status).toBe('known');
+  });
+
+  it('checks the PostgreSQL swap names, which add 13 bytes to the model name', () => {
+    const statements = materializeStatements(
+      SELECT_SQL,
+      makeSpec({ name: 'a'.repeat(51), materialization: 'table' }),
+      'draft',
+      'postgres'
+    );
+    expect(statements.map((statement) => statement.writes)).toEqual(statements.map(() => unknown));
+    const fits = materializeStatements(
+      SELECT_SQL,
+      makeSpec({ name: 'a'.repeat(50), materialization: 'table' }),
+      'draft',
+      'postgres'
+    );
+    expect(fits.every((statement) => statement.writes.status === 'known')).toBe(true);
+  });
+
+  it('counts bytes, not characters, and checks schemas and Redshift', () => {
+    const schema = (name: string) =>
+      knownWrites({ kind: 'schema', action: 'create', schema: name });
+    expect(withinIdentifierLimits(schema('\u00e9'.repeat(32)), 'pgvector')).toEqual(unknown);
+    expect(withinIdentifierLimits(schema('\u00e9'.repeat(31)), 'postgres').status).toBe('known');
+    expect(withinIdentifierLimits(schema('a'.repeat(127)), 'redshift').status).toBe('known');
+    expect(withinIdentifierLimits(schema('a'.repeat(128)), 'redshift')).toEqual(unknown);
   });
 });

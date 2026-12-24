@@ -1069,7 +1069,9 @@ also dropped and are not listed. The PostgreSQL `table` swap drops its
 Some writes are unknown: `pre_hook` and `post_hook` statements, which are free SQL; a
 config-drift `DROP` of a name in the supplied run state that doesn't match that state's
 target schema and database; every statement around a model `SELECT` that contains
-`INSERT`, `UPDATE`, `DELETE` or `MERGE` SQL; and models that write outside the plan,
+`INSERT`, `UPDATE`, `DELETE` or `MERGE` SQL; a PostgreSQL or Redshift statement that
+names an identifier longer than 63 or 127 bytes, which those warehouses truncate (a
+`table` model swap adds 13 bytes to the model name); and models that write outside the plan,
 such as published and agentic models (`unknownWrites`). The check fails closed: a
 statement without `writes`, or a result without `schemaStatements` or `unknownWrites`,
 is unknown too.

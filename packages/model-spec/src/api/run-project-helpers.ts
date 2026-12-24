@@ -14,7 +14,11 @@ import {
   type SupportedDialect,
 } from '../compiler/index.js';
 import { createSchemaIfNotExistsStatement } from '../compiler/dialect.js';
-import { knownWrites, schemaCreateTarget } from '../compiler/write-targets.js';
+import {
+  knownWrites,
+  schemaCreateTarget,
+  withinIdentifierLimits,
+} from '../compiler/write-targets.js';
 
 import type { IntegrationCompileContext } from './integration-context.js';
 import type { SelectStateColumn } from '../compiler/state.js';
@@ -179,7 +183,10 @@ export function planTargetSchemaStatements(
     statements.push({
       modelName: model.node.name,
       sql: createSchemaIfNotExistsStatement(targetSchema, dialect, targetDatabase),
-      writes: knownWrites(schemaCreateTarget(targetSchema, dialect, targetDatabase)),
+      writes: withinIdentifierLimits(
+        knownWrites(schemaCreateTarget(targetSchema, dialect, targetDatabase)),
+        dialect
+      ),
     });
   }
   return statements;

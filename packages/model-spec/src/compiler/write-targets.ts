@@ -226,6 +226,41 @@ export function selectBodyWritesReason(
   return undefined;
 }
 
+/**
+ * Identifier length limits of dialects that truncate a longer identifier
+ * instead of refusing it: PostgreSQL (`NAMEDATALEN` 64, so 63 bytes) and
+ * Redshift (127 bytes).
+ */
+const TRUNCATING_IDENTIFIER_BYTES: Partial<Record<SupportedDialect, number>> = {
+  postgres: 63,
+  pgvector: 63,
+  redshift: 127,
+};
+
+/**
+ * `writes`, or unknown writes when a target names an identifier the dialect
+ * would truncate: the warehouse then writes a relation under a shorter name
+ * than the target reports, and two long names can become the same relation.
+ */
+export function withinIdentifierLimits(
+  writes: StatementWrites,
+  dialect: SupportedDialect
+): StatementWrites {
+  const limit = TRUNCATING_IDENTIFIER_BYTES[dialect];
+  if (limit === undefined || writes.status !== 'known') return writes;
+  const encoder = new TextEncoder();
+  const tooLong = writes.targets.some((target) =>
+    [target.database, target.kind === 'database' ? undefined : target.schema]
+      .concat(target.kind === 'relation' ? [target.name] : [])
+      .some((part) => part !== undefined && encoder.encode(part).length > limit)
+  );
+  return tooLong
+    ? unknownWrites(
+        `A target identifier is longer than ${limit} bytes, which ${dialect} truncates; Core does not report the truncated name.`
+      )
+    : writes;
+}
+
 /** Reason recorded on hook statements. */
 export function hookWritesReason(kind: 'pre_hook' | 'post_hook'): string {
   return `${kind} is free SQL; Core does not know what it writes.`;

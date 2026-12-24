@@ -18,6 +18,7 @@ import {
   resolveRelationName,
   selectBodyWritesReason,
   unknownWrites,
+  withinIdentifierLimits,
   type RelationName,
   type StatementWithWrites,
 } from './write-targets.js';
@@ -159,6 +160,8 @@ export function materializeStatements(
   if (bodyReason !== undefined) {
     ddl = ddl.map(({ sql }) => ({ sql, writes: unknownWrites(bodyReason) }));
   }
+
+  ddl = ddl.map(({ sql, writes }) => ({ sql, writes: withinIdentifierLimits(writes, dialect) }));
 
   return [...preHooks, ...ddl, ...postHooks];
 }

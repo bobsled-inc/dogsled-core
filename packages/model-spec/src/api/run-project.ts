@@ -55,6 +55,7 @@ import {
   objectTypeForMaterialization,
   relationTarget,
   resolveRelationName,
+  withinIdentifierLimits,
 } from '../compiler/write-targets.js';
 import {
   buildPlanWriteFields,
@@ -1179,7 +1180,10 @@ function buildIntegrationPlan(
 
   return {
     ictx,
-    statements,
+    statements: statements.map((s) => ({
+      ...s,
+      writes: withinIdentifierLimits(s.writes, dialect),
+    })),
     schemaStatements: planTargetSchemaStatements(materializedModels, dialect),
     materializedModels,
     publishedModels,
