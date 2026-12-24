@@ -220,10 +220,20 @@ export async function runAgenticProject(
         targetSchema: context.targetSchema,
         targetDatabase: context.targetDatabase,
         statements: [],
+        schemaStatements: [],
+        unknownWrites: [],
         models: [],
         executionResults: [],
       };
       result.byIntegration.push(group);
+    }
+    // Listed before the skip checks, so a skipped agentic model stays in the plan.
+    if (node.parsedSpec.model_kind === 'agentic') {
+      group.unknownWrites!.push({
+        modelName: node.name,
+        reason:
+          'Agentic model: the agentic runtime writes its output and checkpoint state; Core does not list those writes.',
+      });
     }
     if (options.signal?.aborted || result.cancelled) {
       result.cancelled = true;
@@ -266,6 +276,12 @@ export async function runAgenticProject(
       result.warnings.push(...child.warnings);
       for (const item of child.byIntegration) {
         group.statements.push(...item.statements);
+        for (const statement of item.schemaStatements ?? []) {
+          if (!group.schemaStatements!.some((existing) => existing.sql === statement.sql)) {
+            group.schemaStatements!.push(statement);
+          }
+        }
+        group.unknownWrites!.push(...(item.unknownWrites ?? []));
         group.models.push(...item.models);
         group.executionResults!.push(...(item.executionResults ?? []));
         if (item.error) group.error = item.error;

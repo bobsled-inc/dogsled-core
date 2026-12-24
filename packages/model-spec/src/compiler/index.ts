@@ -13,6 +13,7 @@ export { generateExpectationSql } from './expect/codegen.js';
 export {
   dropStatementForMaterialization,
   materializeSql,
+  materializeStatements,
   generateUnprocessedRowsSql,
   generateProcessedKeyReplacementSql,
   generateStageReplacementDml,
@@ -23,6 +24,19 @@ export type { ProcessedKeySqlOptions } from './materializer.js';
 export { planConfigDrift } from './materializer-config-drift.js';
 export type { CurrentRunConfigSnapshot } from './materializer-config-drift.js';
 export { executeSqlStatements } from './executor.js';
+export { formatRelationName, resolveRelationName } from './write-targets.js';
+export type {
+  DatabaseWriteTarget,
+  NamespaceWriteAction,
+  RelationName,
+  RelationObjectType,
+  RelationWriteAction,
+  RelationWriteTarget,
+  SchemaWriteTarget,
+  StatementWithWrites,
+  StatementWrites,
+  WriteTarget,
+} from './write-targets.js';
 
 // --- Model selection (dbt-style selector grammar) ---
 // Re-exported from the root barrel for convenience; the canonical subpath is

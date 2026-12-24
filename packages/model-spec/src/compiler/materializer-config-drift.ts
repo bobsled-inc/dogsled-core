@@ -12,6 +12,7 @@
  * `Decision` type and the `dropStatementForMaterialization` helper.
  */
 import { dropStatementForMaterialization, type Decision } from './materializer.js';
+import { sqlCommentText } from './sql-comment.js';
 
 import type { ModelRunState } from './state.js';
 
@@ -78,7 +79,7 @@ export function planConfigDrift(
   return {
     kind: 'recreate',
     preDdl: [
-      `-- model \`${modelName}\` config drift: ${changes.join(', ')}; rebuilding destination.\n${dropDdl}`,
+      `-- model \`${sqlCommentText(modelName)}\` config drift: ${changes.join(', ')}; rebuilding destination.\n${dropDdl}`,
     ],
     // Surface the diff as structured data so the caller can fire it on
     // `opts.onWarn` and push it onto `RunProjectResult.warnings` without
@@ -99,20 +100,27 @@ export function planConfigDrift(
  * to be undefined." The latter is indistinguishable from the former in the
  * persisted JSON, and forcing a recreate on upgrade is the higher-blast-
  * radius wrong answer.
+ *
+ * Every value goes through `sqlCommentText`: prior values come from the
+ * caller's run state, and these strings become the `-- ... config drift:`
+ * comment in front of the DROP. A line break in a value would end the comment
+ * and run the rest as SQL.
  */
 function collectConfigChanges(prior: ModelRunState, current: CurrentRunConfigSnapshot): string[] {
   const changes: string[] = [];
 
   if (prior.strategy !== undefined && current.strategy !== undefined) {
     if (prior.strategy !== current.strategy) {
-      changes.push(`strategy ${prior.strategy} -> ${current.strategy}`);
+      changes.push(
+        `strategy ${sqlCommentText(prior.strategy)} -> ${sqlCommentText(current.strategy)}`
+      );
     }
   }
 
   if (prior.uniqueKey !== undefined && current.uniqueKey !== undefined) {
     if (!arraysEqual(prior.uniqueKey, current.uniqueKey)) {
-      const before = prior.uniqueKey.join(',');
-      const after = current.uniqueKey.join(',');
+      const before = sqlCommentText(prior.uniqueKey.join(','));
+      const after = sqlCommentText(current.uniqueKey.join(','));
       changes.push(`unique_key [${before}] -> [${after}]`);
     }
   }
@@ -137,13 +145,17 @@ function collectConfigChanges(prior: ModelRunState, current: CurrentRunConfigSna
 
   if (prior.onSchemaChange !== undefined && current.onSchemaChange !== undefined) {
     if (prior.onSchemaChange !== current.onSchemaChange) {
-      changes.push(`on_schema_change ${prior.onSchemaChange} -> ${current.onSchemaChange}`);
+      changes.push(
+        `on_schema_change ${sqlCommentText(prior.onSchemaChange)} -> ${sqlCommentText(current.onSchemaChange)}`
+      );
     }
   }
 
   if (prior.targetSchema !== undefined) {
     if (prior.targetSchema !== current.targetSchema) {
-      changes.push(`target_schema ${prior.targetSchema} -> ${current.targetSchema}`);
+      changes.push(
+        `target_schema ${sqlCommentText(prior.targetSchema)} -> ${sqlCommentText(current.targetSchema)}`
+      );
     }
   }
 
@@ -155,7 +167,7 @@ function collectConfigChanges(prior: ModelRunState, current: CurrentRunConfigSna
   // explicit target_database silently orphans the old destination.
   if (prior.targetSchema !== undefined && prior.targetDatabase !== current.targetDatabase) {
     changes.push(
-      `target_database ${prior.targetDatabase ?? '(unset)'} -> ${current.targetDatabase ?? '(unset)'}`
+      `target_database ${sqlCommentText(prior.targetDatabase ?? '(unset)')} -> ${sqlCommentText(current.targetDatabase ?? '(unset)')}`
     );
   }
 

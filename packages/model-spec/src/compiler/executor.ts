@@ -9,6 +9,8 @@ import { isCancellationError, type SqlExecOptions } from '@bobsled-inc/connectio
 
 import { redactMatchKeySecret } from './expr/functions-cleaning.js';
 
+import type { StatementWrites } from './write-targets.js';
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -20,6 +22,13 @@ export interface SqlStatement {
   deps?: string[];
   /** Error message fragments that should be treated as benign/idempotent for this statement. */
   ignoreErrorPatterns?: string[];
+  /**
+   * What the statement writes, as Core resolved it. Set on every statement
+   * `runProject` plans. A statement without `writes`, or with
+   * `status: 'unknown'`, may write anywhere: a caller that must keep writes
+   * inside a namespace has to refuse it. Execution ignores this field.
+   */
+  writes?: StatementWrites;
 }
 
 export interface ModelExecutionResult {

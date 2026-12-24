@@ -57,6 +57,7 @@ import {
 import type { SupportedDialect } from './dialect.js';
 import type { DedupeSpec } from './schemas.js';
 import { getSourceEntry } from './parser.js';
+import { sqlCommentText } from './sql-comment.js';
 import type {
   ResolvedFlattenJson,
   ResolvedTransformSpec,
@@ -744,15 +745,15 @@ export function generateSql(
 
 export function buildMetadataHeader(spec: ResolvedTransformSpec): string {
   const lines: string[] = [];
-  lines.push(`-- Model: ${spec.name}`);
+  lines.push(`-- Model: ${sqlCommentText(spec.name)}`);
 
   if (spec.description) {
-    lines.push(`-- Description: ${spec.description.replace(/[\r\n]+/g, ' ')}`);
+    lines.push(`-- Description: ${sqlCommentText(spec.description)}`);
   }
 
   if (spec.grain) {
     const grain = Array.isArray(spec.grain) ? spec.grain.join(', ') : spec.grain;
-    lines.push(`-- Grain: ${grain}`);
+    lines.push(`-- Grain: ${sqlCommentText(grain)}`);
   }
 
   // Trust tier
@@ -765,7 +766,7 @@ export function buildMetadataHeader(spec: ResolvedTransformSpec): string {
     if (join.ref) refs.push(join.ref);
   }
   if (refs.length > 0) {
-    lines.push(`-- Refs: ${refs.join(', ')}`);
+    lines.push(`-- Refs: ${sqlCommentText(refs.join(', '))}`);
   }
 
   lines.push('');
