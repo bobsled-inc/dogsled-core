@@ -346,12 +346,17 @@ function generatePostgresTableSwapDdl(
   const quotedOld = quoteIdentifier(oldName, dialect);
   // The swap tables live next to the model's relation, in the same schema.
   const newTable = relationTarget({ ...target.relation, name: newName }, 'drop', 'table');
-  const oldTable = relationTarget({ ...target.relation, name: oldName }, 'drop', 'table');
+  const oldTable = relationTarget({ ...target.relation, name: oldName }, 'create', 'table');
   const model = relationTarget(target.relation, 'alter', 'table');
+  // CASCADE also drops whatever depends on the old table, such as a view or
+  // a foreign key in another schema. Core cannot list those objects.
+  const cascadeDrop = unknownWrites(
+    `DROP TABLE ... CASCADE drops ${oldFqName} and every object that depends on it, such as views and foreign keys in other schemas; Core does not know those objects.`
+  );
 
   return [
     { sql: `DROP TABLE IF EXISTS ${newFqName};`, writes: knownWrites(newTable) },
-    { sql: `DROP TABLE IF EXISTS ${oldFqName} CASCADE;`, writes: knownWrites(oldTable) },
+    { sql: `DROP TABLE IF EXISTS ${oldFqName} CASCADE;`, writes: cascadeDrop },
     {
       sql: `CREATE TABLE ${newFqName} AS (\n${selectSql}\n);`,
       writes: knownWrites({ ...newTable, action: 'create' }),
@@ -359,13 +364,13 @@ function generatePostgresTableSwapDdl(
     // A rename lists the renamed relation as `alter` and its new name as `create`.
     {
       sql: `ALTER TABLE IF EXISTS ${fqName} RENAME TO ${quotedOld};`,
-      writes: knownWrites(model, { ...oldTable, action: 'create' }),
+      writes: knownWrites(model, oldTable),
     },
     {
       sql: `ALTER TABLE ${newFqName} RENAME TO ${quotedOriginal};`,
       writes: knownWrites({ ...newTable, action: 'alter' }, { ...model, action: 'create' }),
     },
-    { sql: `DROP TABLE IF EXISTS ${oldFqName} CASCADE;`, writes: knownWrites(oldTable) },
+    { sql: `DROP TABLE IF EXISTS ${oldFqName} CASCADE;`, writes: cascadeDrop },
   ];
 }
 

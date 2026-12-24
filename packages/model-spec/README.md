@@ -1051,14 +1051,18 @@ for (const integration of plan.byIntegration) {
   const { targets, unknown } = listPlannedWrites(integration);
   if (unknown.length > 0) throw new Error(unknown.map((entry) => entry.reason).join('\n'));
   for (const { target, modelName } of targets) {
-    if (target.schema !== 'draft_1') throw new Error(`${modelName} writes outside draft_1`);
+    if (target.kind === 'database' || target.schema !== 'draft_1') {
+      throw new Error(`${modelName} writes outside draft_1`);
+    }
   }
 }
 ```
 
 `listPlannedWrites` also lists the `CREATE SCHEMA IF NOT EXISTS` statements that a run
 sends before the plan (`schemaStatements`). Some writes are unknown: `pre_hook` and
-`post_hook` statements, which are free SQL; a config-drift `DROP` of a name in the
+`post_hook` statements, which are free SQL; the two `DROP TABLE ... CASCADE` statements
+of a PostgreSQL `table` model, which also drop objects that depend on the table, in any
+schema; a config-drift `DROP` of a name in the
 supplied run state that doesn't match that state's target schema and database; and
 models that write outside the plan, such as published and agentic models
 (`unknownWrites`). A statement without `writes` is unknown too.

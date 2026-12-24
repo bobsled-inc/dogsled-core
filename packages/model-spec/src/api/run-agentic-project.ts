@@ -227,6 +227,14 @@ export async function runAgenticProject(
       };
       result.byIntegration.push(group);
     }
+    // Listed before the skip checks, so a skipped agentic model stays in the plan.
+    if (node.parsedSpec.model_kind === 'agentic') {
+      group.unknownWrites!.push({
+        modelName: node.name,
+        reason:
+          'Agentic model: the agentic runtime writes its output and checkpoint state; Core does not list those writes.',
+      });
+    }
     if (options.signal?.aborted || result.cancelled) {
       result.cancelled = true;
       result.ok = false;
@@ -284,11 +292,6 @@ export async function runAgenticProject(
     group.models.push({
       name: node.name,
       materializationType: durable ? 'agentic_table' : 'agentic_probe',
-    });
-    group.unknownWrites!.push({
-      modelName: node.name,
-      reason:
-        'Agentic model: the agentic runtime writes its output and checkpoint state; Core does not list those writes.',
     });
     if (options.dryRun) continue;
     let ownedPublisher: Awaited<ReturnType<typeof createSqlAgenticPublisher>> | undefined;

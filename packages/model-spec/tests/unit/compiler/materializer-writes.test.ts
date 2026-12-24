@@ -65,6 +65,24 @@ const CASES: Array<{ label: string; spec: ResolvedTransformSpec; isFirstRun: boo
   },
 ];
 
+/** Combinations the materializer refuses; every other one must generate SQL. */
+const UNSUPPORTED = new Set([
+  ...[
+    'bigquery',
+    'postgres',
+    'databricks',
+    'mysql',
+    'duckdb',
+    'clickhouse',
+    'pgvector',
+    'redshift',
+  ].map((dialect) => `${dialect} dynamic_table`),
+  'mysql materialized_view',
+  'duckdb materialized_view',
+  'clickhouse materialized_view',
+  'clickhouse snapshot first run',
+]);
+
 const TARGETS: Array<{ schema: string; database?: string }> = [
   { schema: 'Draft_1' },
   { schema: 'Draft_1', database: 'Draft_Db' },
@@ -77,9 +95,8 @@ describe('materializeStatements', () => {
         for (const target of TARGETS) {
           const where = target.database ? ' with a database' : '';
           it(`${label}${where}: declares exactly the writes its SQL makes`, () => {
-            let statements;
-            try {
-              statements = materializeStatements(
+            const generate = () =>
+              materializeStatements(
                 SELECT_SQL,
                 spec,
                 target.schema,
@@ -87,17 +104,23 @@ describe('materializeStatements', () => {
                 { isFirstRun },
                 target.database
               );
-            } catch (error) {
-              // Unsupported on this dialect: the materializer refuses it.
-              expect(error).toBeInstanceOf(CommandError);
+            if (UNSUPPORTED.has(`${dialect} ${label}`)) {
+              expect(generate).toThrow(CommandError);
               return;
             }
+            const statements = generate();
             expect(statements.length).toBeGreaterThan(0);
             const relation = formatRelationName(
               resolveRelationName(target.schema, spec.name, dialect, target.database),
               dialect
             );
             for (const statement of statements) {
+              if (statement.writes.status === 'unknown') {
+                // Only the PostgreSQL swap's CASCADE drops are unknown here.
+                expect(statement.sql).toMatch(/^DROP TABLE IF EXISTS .* CASCADE;$/);
+                expect(statement.writes.reason).toContain('CASCADE');
+                continue;
+              }
               expect(declaredWrites(statement.writes, dialect)).toEqual(writesInSql(statement.sql));
               for (const write of writesInSql(statement.sql)) {
                 // Every write stays next to the model's relation.
@@ -142,27 +165,34 @@ describe('materializeStatements', () => {
     expect(statements.slice(1, -1).every((s) => s.writes.status === 'known')).toBe(true);
   });
 
-  it('lists the Postgres swap tables in the model schema', () => {
+  it('lists the Postgres swap tables in the model schema and marks CASCADE drops unknown', () => {
     const statements = materializeStatements(
       SELECT_SQL,
       makeSpec({ materialization: 'table' }),
       'draft',
       'postgres'
     );
-    const names = statements.flatMap((statement) =>
-      statement.writes.status === 'known'
-        ? statement.writes.targets.map((target) => `${target.action} ${JSON.stringify(target)}`)
-        : []
-    );
-    expect(names).toEqual([
-      'drop {"kind":"relation","action":"drop","objectType":"table","schema":"draft","name":"orders__dogsled_new"}',
-      'drop {"kind":"relation","action":"drop","objectType":"table","schema":"draft","name":"orders__dogsled_old"}',
-      'create {"kind":"relation","action":"create","objectType":"table","schema":"draft","name":"orders__dogsled_new"}',
-      'alter {"kind":"relation","action":"alter","objectType":"table","schema":"draft","name":"orders"}',
-      'create {"kind":"relation","action":"create","objectType":"table","schema":"draft","name":"orders__dogsled_old"}',
-      'alter {"kind":"relation","action":"alter","objectType":"table","schema":"draft","name":"orders__dogsled_new"}',
-      'create {"kind":"relation","action":"create","objectType":"table","schema":"draft","name":"orders"}',
-      'drop {"kind":"relation","action":"drop","objectType":"table","schema":"draft","name":"orders__dogsled_old"}',
+    const relation = (action: string, name: string) => ({
+      kind: 'relation',
+      action,
+      objectType: 'table',
+      schema: 'draft',
+      name,
+    });
+    const cascade = { status: 'unknown', reason: expect.stringContaining('"orders__dogsled_old"') };
+    expect(statements.map((statement) => statement.writes)).toEqual([
+      { status: 'known', targets: [relation('drop', 'orders__dogsled_new')] },
+      cascade,
+      { status: 'known', targets: [relation('create', 'orders__dogsled_new')] },
+      {
+        status: 'known',
+        targets: [relation('alter', 'orders'), relation('create', 'orders__dogsled_old')],
+      },
+      {
+        status: 'known',
+        targets: [relation('alter', 'orders__dogsled_new'), relation('create', 'orders')],
+      },
+      cascade,
     ]);
   });
 });
