@@ -138,7 +138,14 @@ export {
   type RunProjectOptions,
   type RunProjectResult,
   type RunProjectIntegrationResult,
+  type UnknownModelWrites,
 } from './run-project.js';
+export {
+  listPlannedWrites,
+  type PlannedWrite,
+  type PlannedWrites,
+  type UnknownPlannedWrite,
+} from './planned-writes.js';
 export {
   validateProject,
   type ValidateProjectOptions,

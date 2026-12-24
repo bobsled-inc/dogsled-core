@@ -1,0 +1,512 @@
+/**
+ * `runProject` plans carry each statement's write targets. For every dialect
+ * with an integration type and every materialization it supports, the
+ * declared targets must match what the SQL writes, and every statement must
+ * declare them. Dry runs only: no runner is opened.
+ */
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { listPlannedWrites, runProject } from '../../../src/api/index.js';
+import { declaredWrites, writesInSql } from '../../support/sql-write-oracle.js';
+
+import type { RunProjectIntegrationResult } from '../../../src/api/index.js';
+import type { SupportedDialect } from '../../../src/compiler/dialect.js';
+import type { RunState } from '../../../src/compiler/state.js';
+import type { WriteTarget } from '../../../src/compiler/write-targets.js';
+
+let tmpDir = '';
+
+beforeEach(async () => {
+  tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'statement-writes-'));
+});
+
+afterEach(async () => {
+  await fs.rm(tmpDir, { recursive: true, force: true });
+});
+
+async function writeFile(filePath: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, content, 'utf-8');
+}
+
+type Dialect = 'snowflake' | 'bigquery' | 'postgres' | 'databricks' | 'duckdb' | 'clickhouse';
+
+const INTEGRATIONS: Record<Dialect, string> = {
+  snowflake: `source_type: snowflake
+connection:
+  account_identifier: demo
+  warehouse: DEMO_WH
+  role: DEMO_ROLE
+  database: LIVE_DB
+  schema: ANALYTICS
+auth:
+  type: pat
+  token: tok-placeholder
+`,
+  bigquery: `source_type: bigquery
+connection:
+  project_id: live-project
+  dataset: analytics
+auth:
+  type: adc
+`,
+  postgres: `source_type: postgres
+connection:
+  host: db.example.com
+  database: live
+  schema: analytics
+auth:
+  type: password
+  user: svc
+  password: pw-placeholder
+`,
+  databricks: `source_type: databricks
+connection:
+  workspace_url: https://dbc-example.cloud.databricks.com
+  http_path: /sql/1.0/warehouses/abc123
+  catalog: live
+  schema: analytics
+auth:
+  type: pat
+  token: dapi-placeholder
+`,
+  duckdb: `source_type: duckdb
+connection:
+  schema: analytics
+auth:
+  type: memory
+`,
+  clickhouse: `source_type: clickhouse
+connection:
+  host: ch.example.com
+  database: analytics
+auth:
+  type: password
+  user: svc
+`,
+};
+
+/** Materializations each dialect supports, beyond view/table/incremental. */
+const EXTRA_MATERIALIZATIONS: Record<Dialect, string[]> = {
+  snowflake: ['snapshot', 'materialized_view', 'dynamic_table'],
+  bigquery: ['snapshot', 'materialized_view'],
+  postgres: ['snapshot', 'materialized_view'],
+  databricks: ['snapshot', 'materialized_view'],
+  duckdb: ['snapshot'],
+  clickhouse: [],
+};
+
+const SUPPORTS_TARGET_DATABASE: Record<Dialect, boolean> = {
+  snowflake: true,
+  bigquery: true,
+  postgres: false,
+  databricks: true,
+  duckdb: true,
+  clickhouse: true,
+};
+
+function model(name: string, materialization: string, extra = ''): string {
+  return `spec_version: '0.2'
+name: ${name}
+type: model
+description: ${name}.
+grain: order_id
+source:
+  ref: wh.raw_orders
+columns:
+  - { name: order_id, expr: wh.raw_orders.order_id, type: integer, primary_key: true }
+  - { name: amount, expr: wh.raw_orders.amount, type: number }
+${extra}materialization:
+${materialization}
+`;
+}
+
+/** Model files for every materialization the dialect supports. */
+function models(dialect: Dialect): Record<string, string> {
+  const files: Record<string, string> = {
+    m_view: model('m_view', '  type: view'),
+    m_table: model('m_table', '  type: table'),
+    m_merge: model(
+      'm_merge',
+      `  type: incremental
+  strategy: merge
+  unique_key: order_id
+  incremental_filter: 'order_id > (SELECT MAX(order_id) FROM self)'`
+    ),
+    m_append: model(
+      'm_append',
+      `  type: incremental
+  strategy: append
+  incremental_filter: 'order_id > (SELECT MAX(order_id) FROM self)'`
+    ),
+    m_delete_insert: model(
+      'm_delete_insert',
+      '  type: incremental\n  strategy: delete_insert\n  unique_key: order_id'
+    ),
+    m_override: model(
+      'm_override',
+      '  type: table',
+      `target_schema: marts\n${SUPPORTS_TARGET_DATABASE[dialect] ? 'target_database: other_db\n' : ''}`
+    ),
+  };
+  for (const extra of EXTRA_MATERIALIZATIONS[dialect]) {
+    files[`m_${extra}`] = model(
+      `m_${extra}`,
+      extra === 'snapshot'
+        ? '  type: snapshot\n  unique_key: order_id'
+        : extra === 'dynamic_table'
+          ? '  type: dynamic_table\n  target_lag: 1 hour'
+          : `  type: ${extra}`
+    );
+  }
+  return files;
+}
+
+async function writeProject(dialect: Dialect, extraModels: Record<string, string> = {}) {
+  const projectDir = await fs.mkdtemp(path.join(tmpDir, `${dialect}-`));
+  await writeFile(
+    path.join(projectDir, 'integrations', 'wh.yml'),
+    `spec_version: '1'\ntype: integration\nname: wh\n${INTEGRATIONS[dialect]}`
+  );
+  await writeFile(
+    path.join(projectDir, 'sources', 'raw_orders.yml'),
+    `spec_version: '0.2'
+name: raw_orders
+type: source
+source_type: warehouse_table
+connection: wh
+table: raw.orders
+schema:
+  columns:
+    - { name: order_id, type: integer, primary_key: true }
+    - { name: amount, type: number }
+`
+  );
+  for (const [name, content] of Object.entries({ ...models(dialect), ...extraModels })) {
+    await writeFile(path.join(projectDir, 'models', `${name}.yml`), content);
+  }
+  return projectDir;
+}
+
+/** State that makes every model a later (non-first) run with no drift. */
+function laterRunState(dialect: Dialect): RunState {
+  const state: RunState = { models: {} };
+  for (const [name, content] of Object.entries(models(dialect))) {
+    const materialization = /\n {2}type: (\w+)/.exec(content)![1]!;
+    state.models[`wh.${name}`] = {
+      lastRunAt: '2026-01-01T00:00:00.000Z',
+      materialization,
+      specChecksum: 'prior',
+    };
+  }
+  return state;
+}
+
+function integrationResult(result: { byIntegration: RunProjectIntegrationResult[] }) {
+  expect(result.byIntegration).toHaveLength(1);
+  return result.byIntegration[0]!;
+}
+
+/** Every statement declares writes, and known writes match the SQL. */
+function expectWritesMatchSql(group: RunProjectIntegrationResult, dialect: SupportedDialect): void {
+  const statements = [...(group.schemaStatements ?? []), ...group.statements];
+  expect(statements.length).toBeGreaterThan(0);
+  for (const statement of statements) {
+    expect(statement.writes, statement.sql).toBeDefined();
+    if (statement.writes!.status === 'unknown') continue;
+    expect(declaredWrites(statement.writes!, dialect), statement.sql).toEqual(
+      writesInSql(statement.sql)
+    );
+  }
+}
+
+function relationsOf(group: RunProjectIntegrationResult, modelName: string): WriteTarget[] {
+  return group.statements
+    .filter((statement) => statement.modelName === modelName)
+    .flatMap((statement) => (statement.writes?.status === 'known' ? statement.writes.targets : []));
+}
+
+const DIALECTS: Dialect[] = [
+  'snowflake',
+  'bigquery',
+  'postgres',
+  'databricks',
+  'duckdb',
+  'clickhouse',
+];
+
+describe('runProject statement writes', () => {
+  for (const dialect of DIALECTS) {
+    describe(dialect, () => {
+      it('first run: every statement declares the writes its SQL makes', async () => {
+        const projectDir = await writeProject(dialect);
+        const result = await runProject(projectDir, { dryRun: true, state: { models: {} } });
+        expect(result.ok).toBe(true);
+        const group = integrationResult(result);
+        expectWritesMatchSql(group, dialect);
+        expect(group.unknownWrites).toEqual([]);
+        expect(listPlannedWrites(group).unknown).toEqual([]);
+      });
+
+      it('later run: incremental and snapshot statements declare their writes', async () => {
+        const projectDir = await writeProject(dialect);
+        const result = await runProject(projectDir, {
+          dryRun: true,
+          state: laterRunState(dialect),
+        });
+        expect(result.ok).toBe(true);
+        const group = integrationResult(result);
+        expectWritesMatchSql(group, dialect);
+        const actions = new Set(
+          listPlannedWrites(group).targets.map(({ target }) => target.action)
+        );
+        expect(actions).toEqual(
+          new Set([
+            'create',
+            'replace',
+            'insert',
+            'delete',
+            'merge',
+            ...(dialect === 'postgres' ? ['drop', 'alter'] : []),
+          ])
+        );
+      });
+
+      it('names the model target_schema and target_database override', async () => {
+        const projectDir = await writeProject(dialect);
+        const result = await runProject(projectDir, {
+          dryRun: true,
+          state: { models: {} },
+          models: ['m_override'],
+        });
+        const group = integrationResult(result);
+        const namespaces = relationsOf(group, 'm_override').map((target) =>
+          target.kind === 'relation' ? [target.database, target.schema] : []
+        );
+        const fold = (value: string) => (dialect === 'snowflake' ? value.toUpperCase() : value);
+        const expected =
+          dialect === 'clickhouse'
+            ? [['other_db', undefined]]
+            : [[SUPPORTS_TARGET_DATABASE[dialect] ? fold('other_db') : undefined, fold('marts')]];
+        expect(new Set(namespaces.map((n) => JSON.stringify(n)))).toEqual(
+          new Set(expected.map((n) => JSON.stringify(n)))
+        );
+        expect(group.schemaStatements?.map((statement) => statement.writes)).toEqual([
+          {
+            status: 'known',
+            targets: [
+              dialect === 'clickhouse'
+                ? { kind: 'database', action: 'create', database: 'other_db' }
+                : {
+                    kind: 'schema',
+                    action: 'create',
+                    ...(SUPPORTS_TARGET_DATABASE[dialect] ? { database: fold('other_db') } : {}),
+                    schema: fold('marts'),
+                  },
+            ],
+          },
+        ]);
+      });
+    });
+  }
+
+  it('declares the default namespace as Core resolved it per dialect', async () => {
+    const expected: Record<Dialect, Partial<WriteTarget>> = {
+      snowflake: { database: 'LIVE_DB', schema: 'ANALYTICS', name: 'M_TABLE' },
+      // BigQuery's project_id and Databricks' catalog are connection defaults:
+      // the SQL leaves them out unless a model sets target_database.
+      bigquery: { schema: 'analytics', name: 'm_table' },
+      postgres: { schema: 'analytics', name: 'm_table' },
+      databricks: { schema: 'analytics', name: 'm_table' },
+      duckdb: { schema: 'analytics', name: 'm_table' },
+      clickhouse: { database: 'analytics', name: 'm_table' },
+    };
+    for (const dialect of DIALECTS) {
+      const projectDir = await writeProject(dialect);
+      const result = await runProject(projectDir, {
+        dryRun: true,
+        state: { models: {} },
+        models: ['m_table'],
+      });
+      const targets = relationsOf(integrationResult(result), 'm_table').filter(
+        (target) => target.kind === 'relation' && !target.name.includes('__dogsled_')
+      );
+      expect(targets.length, dialect).toBeGreaterThan(0);
+      for (const target of targets) {
+        const {
+          kind: _kind,
+          action: _action,
+          objectType: _type,
+          ...parts
+        } = target as Extract<WriteTarget, { kind: 'relation' }>;
+        expect(parts, dialect).toEqual(expected[dialect]);
+      }
+    }
+  });
+
+  it('marks pre_hook and post_hook statements as unknown', async () => {
+    const projectDir = await writeProject('snowflake', {
+      m_hooked: model(
+        'm_hooked',
+        '  type: table',
+        "pre_hook:\n  - CALL audit('{schema}.{name}')\npost_hook:\n  - CALL audit('{name}')\n"
+      ),
+    });
+    const result = await runProject(projectDir, {
+      dryRun: true,
+      state: { models: {} },
+      models: ['m_hooked'],
+    });
+    const group = integrationResult(result);
+    expect(group.statements.map((statement) => statement.writes?.status)).toEqual([
+      'unknown',
+      'known',
+      'unknown',
+    ]);
+    expect(listPlannedWrites(group).unknown).toEqual([
+      expect.objectContaining({
+        modelName: 'm_hooked',
+        reason: expect.stringContaining('pre_hook'),
+      }),
+      expect.objectContaining({
+        modelName: 'm_hooked',
+        reason: expect.stringContaining('post_hook'),
+      }),
+    ]);
+  });
+
+  it('declares the DROP of a materialization transition and a full refresh', async () => {
+    const projectDir = await writeProject('postgres');
+    const prior = (materialization: string): RunState => ({
+      models: {
+        'wh.m_view': {
+          lastRunAt: '2026-01-01T00:00:00.000Z',
+          materialization,
+          specChecksum: 'prior',
+        },
+      },
+    });
+    // view -> table is recreated in place.
+    const transition = await runProject(projectDir, {
+      dryRun: true,
+      state: prior('table'),
+      models: ['m_view'],
+    });
+    const transitionGroup = integrationResult(transition);
+    expectWritesMatchSql(transitionGroup, 'postgres');
+    expect(relationsOf(transitionGroup, 'm_view')[0]).toEqual({
+      kind: 'relation',
+      action: 'drop',
+      objectType: 'table',
+      schema: 'analytics',
+      name: 'm_view',
+    });
+    // snapshot -> view needs --full-refresh, which drops the snapshot table.
+    const fullRefresh = await runProject(projectDir, {
+      dryRun: true,
+      state: prior('snapshot'),
+      models: ['m_view'],
+      fullRefresh: true,
+    });
+    const fullRefreshGroup = integrationResult(fullRefresh);
+    expectWritesMatchSql(fullRefreshGroup, 'postgres');
+    expect(relationsOf(fullRefreshGroup, 'm_view')[0]).toEqual({
+      kind: 'relation',
+      action: 'drop',
+      objectType: 'table',
+      schema: 'analytics',
+      name: 'm_view',
+    });
+  });
+
+  describe('config drift', () => {
+    const drifted = (priorFqName: string | undefined): RunState => ({
+      models: {
+        'wh.m_merge': {
+          lastRunAt: '2026-01-01T00:00:00.000Z',
+          materialization: 'incremental',
+          specChecksum: 'prior',
+          strategy: 'append',
+          targetSchema: 'live',
+          ...(priorFqName === undefined ? {} : { priorFqName }),
+        },
+      },
+    });
+
+    it('declares the DROP at the prior name when the state names it consistently', async () => {
+      const projectDir = await writeProject('postgres');
+      const result = await runProject(projectDir, {
+        dryRun: true,
+        state: drifted('"live"."m_merge"'),
+        models: ['m_merge'],
+      });
+      const group = integrationResult(result);
+      expectWritesMatchSql(group, 'postgres');
+      expect(relationsOf(group, 'm_merge')[0]).toEqual({
+        kind: 'relation',
+        action: 'drop',
+        objectType: 'table',
+        schema: 'live',
+        name: 'm_merge',
+      });
+    });
+
+    it('marks the DROP unknown when the state names another relation', async () => {
+      const projectDir = await writeProject('postgres');
+      const result = await runProject(projectDir, {
+        dryRun: true,
+        state: drifted('"elsewhere"."customers"'),
+        models: ['m_merge'],
+      });
+      const group = integrationResult(result);
+      const drop = group.statements[0]!;
+      expect(drop.sql).toContain('DROP TABLE IF EXISTS "elsewhere"."customers"');
+      expect(drop.writes).toEqual({
+        status: 'unknown',
+        reason: expect.stringContaining('priorFqName'),
+      });
+      expect(listPlannedWrites(group).unknown.map((entry) => entry.sql)).toEqual([drop.sql]);
+    });
+  });
+
+  it('lists published models as unknown writes', async () => {
+    const projectDir = await writeProject('duckdb', {
+      m_published: model('m_published', '  type: table', 'publish: mart\n'),
+    });
+    await writeFile(
+      path.join(projectDir, 'integrations', 'mart.yml'),
+      `spec_version: '1'\ntype: integration\nname: mart\nsource_type: duckdb\nconnection:\n  schema: main\nauth:\n  type: memory\n`
+    );
+    const result = await runProject(projectDir, {
+      dryRun: true,
+      state: { models: {} },
+      models: ['m_published'],
+    });
+    const unknown = result.byIntegration.flatMap((group) => listPlannedWrites(group).unknown);
+    expect(unknown).toEqual([
+      { modelName: 'm_published', reason: expect.stringContaining('"mart"') },
+    ]);
+  });
+});
+
+describe('listPlannedWrites', () => {
+  it('treats a statement without writes as unknown', () => {
+    const planned = listPlannedWrites({
+      statements: [{ modelName: 'custom', sql: 'CALL refresh()' }],
+    });
+    expect(planned).toEqual({
+      targets: [],
+      unknown: [
+        {
+          modelName: 'custom',
+          sql: 'CALL refresh()',
+          reason: 'The statement does not declare its writes.',
+        },
+      ],
+    });
+  });
+});

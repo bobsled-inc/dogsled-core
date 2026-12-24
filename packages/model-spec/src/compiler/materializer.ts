@@ -11,6 +11,15 @@ import {
   quoteLiteral,
   supportsDialectCapability,
 } from './dialect.js';
+import {
+  hookWritesReason,
+  knownWrites,
+  relationTarget,
+  resolveRelationName,
+  unknownWrites,
+  type RelationName,
+  type StatementWithWrites,
+} from './write-targets.js';
 import { CommandError } from '../errors.js';
 
 export {
@@ -58,33 +67,67 @@ export function materializeSql(
   options?: MaterializeSqlOptions,
   targetDatabase?: string
 ): string[] {
+  return materializeStatements(selectSql, spec, targetSchema, dialect, options, targetDatabase).map(
+    (statement) => statement.sql
+  );
+}
+
+/**
+ * Same statements as {@link materializeSql}, each with the relations it
+ * writes. Hooks are free SQL, so their writes are `unknown`.
+ */
+export function materializeStatements(
+  selectSql: string,
+  spec: ResolvedTransformSpec,
+  targetSchema: string,
+  dialect: SupportedDialect,
+  options?: MaterializeSqlOptions,
+  targetDatabase?: string
+): StatementWithWrites[] {
   const fqName = targetDatabase
     ? buildFqNameWithDatabase(targetSchema, spec.name, dialect, targetDatabase)
     : buildFqName(targetSchema, spec.name, dialect);
+  const target: Target = {
+    fqName,
+    relation: resolveRelationName(targetSchema, spec.name, dialect, targetDatabase),
+  };
   const isFirstRun = options?.isFirstRun ?? false;
 
   validateMaterializationSupport(spec, dialect);
 
   // Expand hooks
   const hookContext = { schema: targetSchema, name: spec.name };
-  const preHooks = (spec.preHook ?? []).map((h) => expandHookTemplate(h, hookContext));
-  const postHooks = (spec.postHook ?? []).map((h) => expandHookTemplate(h, hookContext));
+  const preHooks = (spec.preHook ?? []).map((h) => ({
+    sql: expandHookTemplate(h, hookContext),
+    writes: unknownWrites(hookWritesReason('pre_hook')),
+  }));
+  const postHooks = (spec.postHook ?? []).map((h) => ({
+    sql: expandHookTemplate(h, hookContext),
+    writes: unknownWrites(hookWritesReason('post_hook')),
+  }));
 
-  let ddl: string[];
+  let ddl: StatementWithWrites[];
 
   switch (spec.materialization) {
     case 'view':
-      ddl = [`CREATE OR REPLACE VIEW ${fqName}${copyGrantsClause(dialect)} AS (\n${selectSql}\n);`];
+      ddl = [
+        write(
+          `CREATE OR REPLACE VIEW ${fqName}${copyGrantsClause(dialect)} AS (\n${selectSql}\n);`,
+          target,
+          'replace',
+          'view'
+        ),
+      ];
       break;
 
     case 'table':
-      ddl = generateTableDdl(fqName, spec.name, selectSql, dialect);
+      ddl = generateTableDdl(target, spec.name, selectSql, dialect);
       break;
 
     case 'incremental':
       ddl = isFirstRun
-        ? generateTableDdl(fqName, spec.name, selectSql, dialect)
-        : generateIncrementalDdl(fqName, selectSql, spec, dialect);
+        ? generateTableDdl(target, spec.name, selectSql, dialect)
+        : generateIncrementalDdl(target, selectSql, spec, dialect);
       break;
 
     case 'ephemeral':
@@ -92,7 +135,7 @@ export function materializeSql(
 
     case 'dynamic_table':
       ddl = generateDynamicTableDdl(
-        fqName,
+        target,
         selectSql,
         spec,
         dialect,
@@ -101,17 +144,37 @@ export function materializeSql(
       break;
 
     case 'materialized_view':
-      ddl = generateMaterializedViewDdl(fqName, selectSql, spec, dialect);
+      ddl = generateMaterializedViewDdl(target, selectSql, spec, dialect);
       break;
 
     case 'snapshot':
       ddl = isFirstRun
-        ? generateSnapshotFirstRunDdl(fqName, selectSql, spec, dialect)
-        : generateSnapshotMergeDdl(fqName, selectSql, spec, dialect);
+        ? generateSnapshotFirstRunDdl(target, selectSql, spec, dialect)
+        : generateSnapshotMergeDdl(target, selectSql, spec, dialect);
       break;
   }
 
   return [...preHooks, ...ddl, ...postHooks];
+}
+
+/** A model's own relation: its quoted SQL name and its resolved parts. */
+interface Target {
+  fqName: string;
+  relation: RelationName;
+}
+
+function write(
+  sql: string,
+  target: Target,
+  action: Parameters<typeof relationTarget>[1],
+  objectType: Parameters<typeof relationTarget>[2] = 'table'
+): StatementWithWrites {
+  return { sql, writes: knownWrites(relationTarget(target.relation, action, objectType)) };
+}
+
+/** A statement that writes nothing, such as `BEGIN;`. */
+function noWrite(sql: string): StatementWithWrites {
+  return { sql, writes: knownWrites() };
 }
 
 export function planTransition(
@@ -209,23 +272,31 @@ function isViewTableTransition(
 }
 
 function generateTableDdl(
-  fqName: string,
+  target: Target,
   modelName: string,
   selectSql: string,
   dialect: SupportedDialect
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   switch (getCanonicalDialect(dialect)) {
     case 'snowflake':
     case 'bigquery':
     case 'databricks':
     case 'duckdb':
       return [
-        `CREATE OR REPLACE TABLE ${fqName}${copyGrantsClause(dialect)} AS (\n${selectSql}\n);`,
+        write(
+          `CREATE OR REPLACE TABLE ${fqName}${copyGrantsClause(dialect)} AS (\n${selectSql}\n);`,
+          target,
+          'replace'
+        ),
       ];
     case 'postgres':
-      return generatePostgresTableSwapDdl(fqName, modelName, selectSql, dialect);
+      return generatePostgresTableSwapDdl(target, modelName, selectSql, dialect);
     case 'mysql':
-      return [`DROP TABLE IF EXISTS ${fqName};`, `CREATE TABLE ${fqName} AS (\n${selectSql}\n);`];
+      return [
+        write(`DROP TABLE IF EXISTS ${fqName};`, target, 'drop'),
+        write(`CREATE TABLE ${fqName} AS (\n${selectSql}\n);`, target, 'create'),
+      ];
     case 'clickhouse':
       // ClickHouse has no default table engine, and MergeTree requires a
       // sorting key, so both are stated explicitly. `tuple()` is the
@@ -234,7 +305,11 @@ function generateTableDdl(
       // performance and merge behaviour. The SELECT is not parenthesised
       // because ClickHouse expects `AS SELECT ...` directly.
       return [
-        `CREATE OR REPLACE TABLE ${fqName} ENGINE = MergeTree() ORDER BY tuple() AS\n${selectSql};`,
+        write(
+          `CREATE OR REPLACE TABLE ${fqName} ENGINE = MergeTree() ORDER BY tuple() AS\n${selectSql};`,
+          target,
+          'replace'
+        ),
       ];
   }
 }
@@ -256,11 +331,12 @@ function generateTableDdl(
  * re-created downstream against the new table with fresh data.
  */
 function generatePostgresTableSwapDdl(
-  fqName: string,
+  target: Target,
   modelName: string,
   selectSql: string,
   dialect: SupportedDialect
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   const baseName = caseName(modelName, dialect);
   const newName = `${baseName}__dogsled_new`;
   const oldName = `${baseName}__dogsled_old`;
@@ -268,14 +344,28 @@ function generatePostgresTableSwapDdl(
   const oldFqName = withSwappedTableName(fqName, oldName, dialect);
   const quotedOriginal = quoteIdentifier(baseName, dialect);
   const quotedOld = quoteIdentifier(oldName, dialect);
+  // The swap tables live next to the model's relation, in the same schema.
+  const newTable = relationTarget({ ...target.relation, name: newName }, 'drop', 'table');
+  const oldTable = relationTarget({ ...target.relation, name: oldName }, 'drop', 'table');
+  const model = relationTarget(target.relation, 'alter', 'table');
 
   return [
-    `DROP TABLE IF EXISTS ${newFqName};`,
-    `DROP TABLE IF EXISTS ${oldFqName} CASCADE;`,
-    `CREATE TABLE ${newFqName} AS (\n${selectSql}\n);`,
-    `ALTER TABLE IF EXISTS ${fqName} RENAME TO ${quotedOld};`,
-    `ALTER TABLE ${newFqName} RENAME TO ${quotedOriginal};`,
-    `DROP TABLE IF EXISTS ${oldFqName} CASCADE;`,
+    { sql: `DROP TABLE IF EXISTS ${newFqName};`, writes: knownWrites(newTable) },
+    { sql: `DROP TABLE IF EXISTS ${oldFqName} CASCADE;`, writes: knownWrites(oldTable) },
+    {
+      sql: `CREATE TABLE ${newFqName} AS (\n${selectSql}\n);`,
+      writes: knownWrites({ ...newTable, action: 'create' }),
+    },
+    // A rename lists the renamed relation as `alter` and its new name as `create`.
+    {
+      sql: `ALTER TABLE IF EXISTS ${fqName} RENAME TO ${quotedOld};`,
+      writes: knownWrites(model, { ...oldTable, action: 'create' }),
+    },
+    {
+      sql: `ALTER TABLE ${newFqName} RENAME TO ${quotedOriginal};`,
+      writes: knownWrites({ ...newTable, action: 'alter' }, { ...model, action: 'create' }),
+    },
+    { sql: `DROP TABLE IF EXISTS ${oldFqName} CASCADE;`, writes: knownWrites(oldTable) },
   ];
 }
 
@@ -295,12 +385,13 @@ function withSwappedTableName(
 }
 
 function generateDynamicTableDdl(
-  fqName: string,
+  target: Target,
   selectSql: string,
   spec: ResolvedTransformSpec,
   dialect: SupportedDialect,
   defaultWarehouse: string | undefined
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   switch (getCanonicalDialect(dialect)) {
     case 'snowflake': {
       const targetLagSql = renderSnowflakeTargetLag(spec.materializationConfig?.target_lag);
@@ -316,7 +407,12 @@ function generateDynamicTableDdl(
       }
       const warehouse = caseName(warehouseName, dialect);
       return [
-        `CREATE OR REPLACE DYNAMIC TABLE ${fqName}\n  TARGET_LAG = ${targetLagSql}\n  WAREHOUSE = ${warehouse}${copyGrantsClause(dialect)}\nAS (\n${selectSql}\n);`,
+        write(
+          `CREATE OR REPLACE DYNAMIC TABLE ${fqName}\n  TARGET_LAG = ${targetLagSql}\n  WAREHOUSE = ${warehouse}${copyGrantsClause(dialect)}\nAS (\n${selectSql}\n);`,
+          target,
+          'replace',
+          'dynamic_table'
+        ),
       ];
     }
     case 'bigquery':
@@ -347,16 +443,22 @@ function renderSnowflakeTargetLag(value: string | undefined): string {
 }
 
 function generateMaterializedViewDdl(
-  fqName: string,
+  target: Target,
   selectSql: string,
   spec: ResolvedTransformSpec,
   dialect: SupportedDialect
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   switch (getCanonicalDialect(dialect)) {
     case 'postgres':
       return [
-        `DROP MATERIALIZED VIEW IF EXISTS ${fqName};`,
-        `CREATE MATERIALIZED VIEW ${fqName} AS (\n${selectSql}\n);`,
+        write(`DROP MATERIALIZED VIEW IF EXISTS ${fqName};`, target, 'drop', 'materialized_view'),
+        write(
+          `CREATE MATERIALIZED VIEW ${fqName} AS (\n${selectSql}\n);`,
+          target,
+          'create',
+          'materialized_view'
+        ),
       ];
     case 'mysql':
     case 'duckdb':
@@ -365,32 +467,42 @@ function generateMaterializedViewDdl(
     case 'snowflake':
     case 'databricks':
       return [
-        `CREATE OR REPLACE MATERIALIZED VIEW ${fqName}${copyGrantsClause(dialect)} AS (\n${selectSql}\n);`,
+        write(
+          `CREATE OR REPLACE MATERIALIZED VIEW ${fqName}${copyGrantsClause(dialect)} AS (\n${selectSql}\n);`,
+          target,
+          'replace',
+          'materialized_view'
+        ),
       ];
     case 'bigquery':
       return [
-        `CREATE OR REPLACE MATERIALIZED VIEW ${fqName}${bigQueryMvOptions(spec)} AS (\n${selectSql}\n);`,
+        write(
+          `CREATE OR REPLACE MATERIALIZED VIEW ${fqName}${bigQueryMvOptions(spec)} AS (\n${selectSql}\n);`,
+          target,
+          'replace',
+          'materialized_view'
+        ),
       ];
   }
 }
 
 function generateIncrementalDdl(
-  fqName: string,
+  target: Target,
   selectSql: string,
   spec: ResolvedTransformSpec,
   dialect: SupportedDialect
-): string[] {
+): StatementWithWrites[] {
   const strategy = spec.materializationConfig?.strategy ?? 'merge';
 
   switch (strategy) {
     case 'append':
-      return [`INSERT INTO ${fqName}\n${selectSql};`];
+      return [write(`INSERT INTO ${target.fqName}\n${selectSql};`, target, 'insert')];
 
     case 'delete_insert':
-      return generateDeleteInsertDdl(fqName, selectSql, spec, dialect);
+      return generateDeleteInsertDdl(target, selectSql, spec, dialect);
 
     case 'merge':
-      return generateMergeDdl(fqName, selectSql, spec, dialect);
+      return generateMergeDdl(target, selectSql, spec, dialect);
   }
 }
 
@@ -554,11 +666,12 @@ function formatColumnShape(column: SelectStateColumn): string {
 }
 
 function generateDeleteInsertDdl(
-  fqName: string,
+  target: Target,
   selectSql: string,
   spec: ResolvedTransformSpec,
   dialect: SupportedDialect
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   const keys = normalizeUniqueKey(spec.materializationConfig?.unique_key);
   if (keys.length === 0) {
     throw new Error(`unique_key is required for delete_insert strategy on model "${spec.name}"`);
@@ -581,18 +694,33 @@ function generateDeleteInsertDdl(
       'EXCEPTION WHEN OTHER THEN ROLLBACK; RAISE;',
       'END;',
     ].join('\n');
-    return [`EXECUTE IMMEDIATE ${quoteLiteral(script, dialect)};`];
+    return [
+      {
+        sql: `EXECUTE IMMEDIATE ${quoteLiteral(script, dialect)};`,
+        writes: knownWrites(
+          relationTarget(target.relation, 'delete', 'table'),
+          relationTarget(target.relation, 'insert', 'table')
+        ),
+      },
+    ];
   }
 
-  return [canonical === 'mysql' ? 'START TRANSACTION;' : 'BEGIN;', ...statements, 'COMMIT;'];
+  const [deleteSql, insertSql] = statements as [string, string];
+  return [
+    noWrite(canonical === 'mysql' ? 'START TRANSACTION;' : 'BEGIN;'),
+    write(deleteSql, target, 'delete'),
+    write(insertSql, target, 'insert'),
+    noWrite('COMMIT;'),
+  ];
 }
 
 function generateMergeDdl(
-  fqName: string,
+  target: Target,
   selectSql: string,
   spec: ResolvedTransformSpec,
   dialect: SupportedDialect
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   const keys = normalizeUniqueKey(spec.materializationConfig?.unique_key);
   if (keys.length === 0) {
     throw new Error(`unique_key is required for merge strategy on model "${spec.name}"`);
@@ -609,7 +737,15 @@ function generateMergeDdl(
     // MySQL doesn't have MERGE -- use INSERT ON DUPLICATE KEY UPDATE
     const updateCols = nonKeyColumns.map((c) => `${c} = VALUES(${c})`).join(', ');
 
-    return [`INSERT INTO ${fqName}\n${selectSql}\nON DUPLICATE KEY UPDATE ${updateCols};`];
+    return [
+      {
+        sql: `INSERT INTO ${fqName}\n${selectSql}\nON DUPLICATE KEY UPDATE ${updateCols};`,
+        writes: knownWrites(
+          relationTarget(target.relation, 'insert', 'table'),
+          relationTarget(target.relation, 'update', 'table')
+        ),
+      },
+    ];
   }
 
   // Standard MERGE for all other dialects.
@@ -632,16 +768,20 @@ function generateMergeDdl(
   const insertVals = casedColumns.map((c) => `__source.${c}`).join(', ');
 
   return [
-    [
-      `MERGE INTO ${fqName} AS target`,
-      `USING (\n${selectSql}\n) AS __source`,
-      `  ON ${onClause}`,
-      `WHEN MATCHED THEN`,
-      `  UPDATE SET ${updateCols}`,
-      `WHEN NOT MATCHED THEN`,
-      `  INSERT (${insertCols})`,
-      `  VALUES (${insertVals});`,
-    ].join('\n'),
+    write(
+      [
+        `MERGE INTO ${fqName} AS target`,
+        `USING (\n${selectSql}\n) AS __source`,
+        `  ON ${onClause}`,
+        `WHEN MATCHED THEN`,
+        `  UPDATE SET ${updateCols}`,
+        `WHEN NOT MATCHED THEN`,
+        `  INSERT (${insertCols})`,
+        `  VALUES (${insertVals});`,
+      ].join('\n'),
+      target,
+      'merge'
+    ),
   ];
 }
 
@@ -690,11 +830,12 @@ function nullTimestampCast(dialect: SupportedDialect): string {
 }
 
 function generateSnapshotFirstRunDdl(
-  fqName: string,
+  target: Target,
   selectSql: string,
   spec: ResolvedTransformSpec,
   dialect: SupportedDialect
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   const { validFrom, validTo } = getSnapshotColumnNames(spec, dialect);
   const isCurrent = caseName('is_current', dialect);
   const nullTs = nullTimestampCast(dialect);
@@ -716,11 +857,18 @@ function generateSnapshotFirstRunDdl(
     case 'databricks':
     case 'duckdb':
       return [
-        `CREATE OR REPLACE TABLE ${fqName}${copyGrantsClause(dialect)} AS (\n${wrappedSql}\n);`,
+        write(
+          `CREATE OR REPLACE TABLE ${fqName}${copyGrantsClause(dialect)} AS (\n${wrappedSql}\n);`,
+          target,
+          'replace'
+        ),
       ];
     case 'postgres':
     case 'mysql':
-      return [`DROP TABLE IF EXISTS ${fqName};`, `CREATE TABLE ${fqName} AS (\n${wrappedSql}\n);`];
+      return [
+        write(`DROP TABLE IF EXISTS ${fqName};`, target, 'drop'),
+        write(`CREATE TABLE ${fqName} AS (\n${wrappedSql}\n);`, target, 'create'),
+      ];
     case 'clickhouse':
       // The first run is expressible, but every later run has to close out the
       // superseded row, which needs the MERGE that ClickHouse does not have.
@@ -764,11 +912,12 @@ function fqNamePrefix(alias: string, col: string): string {
 }
 
 function generateSnapshotMergeDdl(
-  fqName: string,
+  target: Target,
   selectSql: string,
   spec: ResolvedTransformSpec,
   dialect: SupportedDialect
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   const keys = normalizeUniqueKey(spec.materializationConfig?.unique_key);
   if (keys.length === 0) {
     throw new Error(`unique_key is required for snapshot materialization on model "${spec.name}"`);
@@ -782,7 +931,7 @@ function generateSnapshotMergeDdl(
 
   if (getCanonicalDialect(dialect) === 'mysql') {
     return generateSnapshotMysqlDdl(
-      fqName,
+      target,
       selectSql,
       casedKeys,
       trackedCols,
@@ -842,11 +991,11 @@ function generateSnapshotMergeDdl(
     `);`,
   ].join('\n');
 
-  return [mergeSql, insertSql];
+  return [write(mergeSql, target, 'merge'), write(insertSql, target, 'insert')];
 }
 
 function generateSnapshotMysqlDdl(
-  fqName: string,
+  target: Target,
   selectSql: string,
   casedKeys: string[],
   trackedCols: string[],
@@ -854,7 +1003,8 @@ function generateSnapshotMysqlDdl(
   validTo: string,
   isCurrent: string,
   nullTs: string
-): string[] {
+): StatementWithWrites[] {
+  const { fqName } = target;
   const joinCondition = casedKeys.map((k) => `t.${k} = __source.${k}`).join(' AND ');
 
   const changeDetection = trackedCols
@@ -896,5 +1046,5 @@ function generateSnapshotMysqlDdl(
     `);`,
   ].join('\n');
 
-  return [updateSql, insertSql];
+  return [write(updateSql, target, 'update'), write(insertSql, target, 'insert')];
 }

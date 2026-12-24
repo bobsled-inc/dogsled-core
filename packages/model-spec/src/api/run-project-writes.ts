@@ -1,0 +1,82 @@
+/**
+ * Write-target helpers for `runProject` plans: the result fields that list
+ * writes outside `statements`, and the writes of a config-drift DROP.
+ */
+
+import {
+  formatRelationName,
+  knownWrites,
+  objectTypeForMaterialization,
+  relationTarget,
+  resolveRelationName,
+  unknownWrites,
+  type RelationName,
+} from '../compiler/write-targets.js';
+
+import type {
+  ModelRunState,
+  SqlStatement,
+  StatementWrites,
+  SupportedDialect,
+} from '../compiler/index.js';
+import type { PlannedPublishedModel } from './run-project-helpers.js';
+
+/** A planned statement. `writes` is required so no plan step can omit it. */
+export type PlannedStatement = SqlStatement & { writes: StatementWrites };
+
+/** A model whose writes Core does not list. */
+export interface UnknownModelWrites {
+  modelName: string;
+  reason: string;
+}
+
+export interface PlanWriteFields {
+  schemaStatements: SqlStatement[];
+  unknownWrites: UnknownModelWrites[];
+}
+
+/** The write fields every integration result built from a plan carries. */
+export function buildPlanWriteFields(
+  schemaStatements: PlannedStatement[],
+  publishedModels: PlannedPublishedModel[]
+): PlanWriteFields {
+  return {
+    schemaStatements,
+    unknownWrites: publishedModels.map((model) => ({
+      modelName: model.node.name,
+      reason: `Published to integration "${model.targetHandle}" by the host publisher, which stages inputs and writes the target; Core does not list those writes.`,
+    })),
+  };
+}
+
+/**
+ * A config-drift recreate drops the relation named in the prior run state.
+ * Core knows that name only when the state's `priorFqName` is exactly the name
+ * it would build from the state's own target schema and database; any other
+ * value came from outside this run, so its writes are unknown.
+ */
+export function configDriftDropWrites(
+  previous: ModelRunState,
+  current: RelationName,
+  modelName: string,
+  dialect: SupportedDialect
+): StatementWrites {
+  const objectType = objectTypeForMaterialization(previous.materialization);
+  if (previous.priorFqName === undefined) {
+    return knownWrites(relationTarget(current, 'drop', objectType));
+  }
+  if (previous.targetSchema !== undefined) {
+    const prior = resolveRelationName(
+      previous.targetSchema,
+      modelName,
+      dialect,
+      previous.targetDatabase
+    );
+    if (formatRelationName(prior, dialect) === previous.priorFqName) {
+      return knownWrites(relationTarget(prior, 'drop', objectType));
+    }
+  }
+  return unknownWrites(
+    "Drops the relation named by priorFqName in the supplied run state, which does not match the state's target schema and database."
+  );
+}

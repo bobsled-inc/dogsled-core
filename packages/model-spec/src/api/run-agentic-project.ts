@@ -220,6 +220,8 @@ export async function runAgenticProject(
         targetSchema: context.targetSchema,
         targetDatabase: context.targetDatabase,
         statements: [],
+        schemaStatements: [],
+        unknownWrites: [],
         models: [],
         executionResults: [],
       };
@@ -266,6 +268,12 @@ export async function runAgenticProject(
       result.warnings.push(...child.warnings);
       for (const item of child.byIntegration) {
         group.statements.push(...item.statements);
+        for (const statement of item.schemaStatements ?? []) {
+          if (!group.schemaStatements!.some((existing) => existing.sql === statement.sql)) {
+            group.schemaStatements!.push(statement);
+          }
+        }
+        group.unknownWrites!.push(...(item.unknownWrites ?? []));
         group.models.push(...item.models);
         group.executionResults!.push(...(item.executionResults ?? []));
         if (item.error) group.error = item.error;
@@ -276,6 +284,11 @@ export async function runAgenticProject(
     group.models.push({
       name: node.name,
       materializationType: durable ? 'agentic_table' : 'agentic_probe',
+    });
+    group.unknownWrites!.push({
+      modelName: node.name,
+      reason:
+        'Agentic model: the agentic runtime writes its output and checkpoint state; Core does not list those writes.',
     });
     if (options.dryRun) continue;
     let ownedPublisher: Awaited<ReturnType<typeof createSqlAgenticPublisher>> | undefined;

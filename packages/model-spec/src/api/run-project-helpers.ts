@@ -9,9 +9,12 @@ import {
   type ModelRunState,
   type RunState,
   type SqlRunner,
+  type SqlStatement,
+  type StatementWrites,
   type SupportedDialect,
 } from '../compiler/index.js';
 import { createSchemaIfNotExistsStatement } from '../compiler/dialect.js';
+import { knownWrites, schemaCreateTarget } from '../compiler/write-targets.js';
 
 import type { IntegrationCompileContext } from './integration-context.js';
 import type { SelectStateColumn } from '../compiler/state.js';
@@ -157,6 +160,31 @@ interface SchemaBootstrapCallbacks {
   onWarn?: (msg: string) => void;
 }
 
+/**
+ * The `CREATE SCHEMA IF NOT EXISTS` statements {@link ensureTargetSchemasExist}
+ * runs, one per distinct target namespace, in model order. Each names the
+ * first model that needs it.
+ */
+export function planTargetSchemaStatements(
+  materializedModels: PlannedMaterializedModel[],
+  dialect: SupportedDialect
+): Array<SqlStatement & { writes: StatementWrites }> {
+  const seen = new Set<string>();
+  const statements: Array<SqlStatement & { writes: StatementWrites }> = [];
+  for (const model of materializedModels) {
+    const { targetSchema, targetDatabase } = model.configSnapshot;
+    const dedupeKey = `${targetDatabase ?? ''} ${targetSchema}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    statements.push({
+      modelName: model.node.name,
+      sql: createSchemaIfNotExistsStatement(targetSchema, dialect, targetDatabase),
+      writes: knownWrites(schemaCreateTarget(targetSchema, dialect, targetDatabase)),
+    });
+  }
+  return statements;
+}
+
 export async function ensureTargetSchemasExist(
   materializedModels: PlannedMaterializedModel[],
   dialect: SupportedDialect,
@@ -165,14 +193,8 @@ export async function ensureTargetSchemasExist(
   warnings?: string[],
   signal?: AbortSignal
 ): Promise<void> {
-  const seen = new Set<string>();
-  for (const model of materializedModels) {
+  for (const { sql } of planTargetSchemaStatements(materializedModels, dialect)) {
     throwIfCancelled(signal);
-    const { targetSchema, targetDatabase } = model.configSnapshot;
-    const dedupeKey = `${targetDatabase ?? ''} ${targetSchema}`;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-    const sql = createSchemaIfNotExistsStatement(targetSchema, dialect, targetDatabase);
     callbacks.onInfo?.(`Ensuring schema exists: ${sql}`);
     try {
       if (signal) await run(sql, { signal });

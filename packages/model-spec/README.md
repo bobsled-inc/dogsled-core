@@ -1028,6 +1028,41 @@ A source whose table a model in the same run builds is ordered after that model 
 when the model already runs first. Otherwise, Dogsled warns; reference the model with
 `ref: MODEL` instead of the source, so that the DAG orders them.
 
+#### Check what a run writes
+
+`runProject` from `@bobsled-inc/model-spec/project` returns each planned statement
+with `writes`: the relations, schemas and databases it creates, replaces, inserts
+into, merges into, updates, deletes from, alters or drops. Dogsled builds every name it
+writes, so the targets come from the compiler, not from parsing SQL. Each target names
+the `database` (BigQuery project, Databricks catalog), `schema` (BigQuery dataset) and
+relation `name` as they appear in the SQL, unquoted and in the dialect's case. A part
+that the SQL leaves out, such as the database of a model without `target_database`, is
+absent, so the connection's default applies. ClickHouse has no schema level, so its
+namespace is reported as `database`.
+
+A dry run needs no warehouse connection. The following example refuses any write
+outside the `draft_1` schema:
+
+```ts
+import { listPlannedWrites, runProject } from '@bobsled-inc/model-spec/project';
+
+const plan = await runProject('.', { dryRun: true, state: { models: {} } });
+for (const integration of plan.byIntegration) {
+  const { targets, unknown } = listPlannedWrites(integration);
+  if (unknown.length > 0) throw new Error(unknown.map((entry) => entry.reason).join('\n'));
+  for (const { target, modelName } of targets) {
+    if (target.schema !== 'draft_1') throw new Error(`${modelName} writes outside draft_1`);
+  }
+}
+```
+
+`listPlannedWrites` also lists the `CREATE SCHEMA IF NOT EXISTS` statements that a run
+sends before the plan (`schemaStatements`). Some writes are unknown: `pre_hook` and
+`post_hook` statements, which are free SQL; a config-drift `DROP` of a name in the
+supplied run state that doesn't match that state's target schema and database; and
+models that write outside the plan, such as published and agentic models
+(`unknownWrites`). A statement without `writes` is unknown too.
+
 ### Validate
 
 `dogsled model validate` checks model specs and the references of metrics,

@@ -35,7 +35,7 @@ import {
   getExecutionEngine,
   isFirstRun,
   loadState,
-  materializeSql,
+  materializeStatements,
   materializeMatchKeySecretPlaceholders,
   planConfigDrift,
   planSchemaChange,
@@ -50,6 +50,19 @@ import {
   type SupportedDialect,
 } from '../compiler/index.js';
 import { buildFqName, buildFqNameWithDatabase } from '../compiler/dialect.js';
+import {
+  knownWrites,
+  objectTypeForMaterialization,
+  relationTarget,
+  resolveRelationName,
+} from '../compiler/write-targets.js';
+import {
+  buildPlanWriteFields,
+  configDriftDropWrites,
+  type PlanWriteFields,
+  type PlannedStatement,
+  type UnknownModelWrites,
+} from './run-project-writes.js';
 import { buildSecretResolver } from '../integrations.js';
 import { CommandError } from '../errors.js';
 
@@ -63,6 +76,7 @@ import {
   emitDriftWarning,
   ensureTargetSchemasExist,
   findBlockedDependency,
+  planTargetSchemaStatements,
   toCurrentRunSnapshot,
   toModelMetadata,
   type PlannedMaterializedModel,
@@ -70,6 +84,7 @@ import {
 } from './run-project-helpers.js';
 
 export type { PlannedPublishedModel } from './run-project-helpers.js';
+export type { UnknownModelWrites } from './run-project-writes.js';
 
 export interface RunProjectOptions {
   /** Explicit non-durable host capability for the bounded fake executor proof. */
@@ -198,8 +213,24 @@ export interface RunProjectIntegrationResult {
   dialect: SupportedDialect;
   targetSchema: string;
   targetDatabase?: string;
-  /** The compile+materialize plan, in execution order. */
+  /**
+   * The compile+materialize plan, in execution order. Each statement carries
+   * `writes`: the relations it creates, replaces, changes or drops.
+   */
   statements: SqlStatement[];
+  /**
+   * The `CREATE SCHEMA IF NOT EXISTS` statements run before `statements`, one
+   * per distinct target schema, each with its `writes`. A failure there is a
+   * warning, not a model failure.
+   */
+  schemaStatements?: SqlStatement[];
+  /**
+   * Models that write outside `statements`, in ways Core does not list:
+   * published models (written by the host's publisher) and agentic models
+   * (written by the agentic runtime and its checkpoint store). A caller that
+   * must know every write has to refuse the run when this is not empty.
+   */
+  unknownWrites?: UnknownModelWrites[];
   /**
    * Execution results. Present when `dryRun` is false and the runner resolved;
    * omitted when the plan is a dry run or runner resolution failed.
@@ -272,7 +303,8 @@ export interface CrossWarehousePublishResult {
 
 interface IntegrationPlan {
   ictx: IntegrationCompileContext;
-  statements: SqlStatement[];
+  statements: PlannedStatement[];
+  schemaStatements: PlannedStatement[];
   materializedModels: PlannedMaterializedModel[];
   publishedModels: PlannedPublishedModel[];
   /**
@@ -387,6 +419,7 @@ export async function runProject(
           targetSchema: p.ictx.targetSchema,
           targetDatabase: p.ictx.targetDatabase,
           statements: p.statements,
+          ...planWriteFields(p),
           models: toModelMetadata(handle, plannedModels, state),
         };
         if (p.planFailures.length > 0) {
@@ -449,6 +482,7 @@ export async function runProject(
         targetSchema: ictx.targetSchema,
         targetDatabase: ictx.targetDatabase,
         statements: [],
+        ...planWriteFields(plan),
         models: [],
       };
       if (planFailures.length > 0) {
@@ -485,6 +519,7 @@ export async function runProject(
             targetSchema: ictx.targetSchema,
             targetDatabase: ictx.targetDatabase,
             statements,
+            ...planWriteFields(plan),
             models: toModelMetadata(handle, plannedModels, state),
             executionResults: executionResults.length > 0 ? executionResults : undefined,
             error: `runner dispatch failed: ${message}`,
@@ -525,6 +560,7 @@ export async function runProject(
               targetSchema: ictx.targetSchema,
               targetDatabase: ictx.targetDatabase,
               statements,
+              ...planWriteFields(plan),
               models: toModelMetadata(handle, plannedModels, state),
               executionResults,
               error: `${preflightFailures.length} model(s) failed BigQuery preflight.`,
@@ -733,6 +769,7 @@ export async function runProject(
         targetSchema: ictx.targetSchema,
         targetDatabase: ictx.targetDatabase,
         statements,
+        ...planWriteFields(plan),
         executionResults,
         models: toModelMetadata(handle, plannedModels, state),
         error: totalFailed > 0 ? `${totalFailed} model(s) failed.` : undefined,
@@ -745,8 +782,8 @@ export async function runProject(
       // "collapse cancellation into an ordinary failure" trap.
       if (isCancellationError(err, signal)) {
         cancelled = true;
-        byIntegration.push(
-          buildCancelledIntegrationResult({
+        byIntegration.push({
+          ...buildCancelledIntegrationResult({
             handle,
             dialect: ictx.dialect,
             targetSchema: ictx.targetSchema,
@@ -756,8 +793,9 @@ export async function runProject(
             executionResults,
             state,
             completedStateKeys,
-          })
-        );
+          }),
+          ...planWriteFields(plan),
+        });
         break;
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -767,6 +805,7 @@ export async function runProject(
         targetSchema: ictx.targetSchema,
         targetDatabase: ictx.targetDatabase,
         statements,
+        ...planWriteFields(plan),
         models: toModelMetadata(handle, plannedModels, state),
         executionResults: executionResults.length > 0 ? executionResults : undefined,
         error: message,
@@ -779,8 +818,8 @@ export async function runProject(
     for (const plan of plans) {
       if (accounted.has(plan.ictx.integration.handle)) continue;
       const plannedModels = [...plan.materializedModels, ...plan.publishedModels];
-      byIntegration.push(
-        buildCancelledIntegrationResult({
+      byIntegration.push({
+        ...buildCancelledIntegrationResult({
           handle: plan.ictx.integration.handle,
           dialect: plan.ictx.dialect,
           targetSchema: plan.ictx.targetSchema,
@@ -790,8 +829,9 @@ export async function runProject(
           executionResults: [...plan.planFailures],
           state,
           completedStateKeys,
-        })
-      );
+        }),
+        ...planWriteFields(plan),
+      });
     }
   }
 
@@ -842,7 +882,7 @@ function buildIntegrationPlan(
     entryRegistry,
     integration,
   } = ictx;
-  const statements: SqlStatement[] = [];
+  const statements: PlannedStatement[] = [];
   const materializedModels: IntegrationPlan['materializedModels'] = [];
   const publishedModels: IntegrationPlan['publishedModels'] = [];
   const planFailures: ModelExecutionResult[] = [];
@@ -976,6 +1016,7 @@ function buildIntegrationPlan(
     const fqName = effectiveDatabase
       ? buildFqNameWithDatabase(effectiveSchema, spec.name, dialect, effectiveDatabase)
       : buildFqName(effectiveSchema, spec.name, dialect);
+    const relation = resolveRelationName(effectiveSchema, spec.name, dialect, effectiveDatabase);
     const key = stateKey(integration.handle, node.name);
     const previous = state.models[key];
     if (
@@ -1014,13 +1055,14 @@ function buildIntegrationPlan(
         // incompatible prior object and recreate instead of hard-failing —
         // failing here would be a dead end, since the fail message's own
         // remediation is `--full-refresh`.
+        const dropped = previous?.materialization ?? node.materialization;
         statements.push({
           modelName: node.name,
-          sql: dropStatementForMaterialization(
-            previous?.materialization ?? node.materialization,
-            fqName
-          ),
+          sql: dropStatementForMaterialization(dropped, fqName),
           deps: node.refs,
+          writes: knownWrites(
+            relationTarget(relation, 'drop', objectTypeForMaterialization(dropped))
+          ),
         });
       } else {
         // Surface the DROP-statement-bearing message as a per-model failure so
@@ -1037,8 +1079,12 @@ function buildIntegrationPlan(
         continue;
       }
     } else if (transitionDecision.kind === 'recreate') {
+      // planTransition drops the prior object at the current name.
+      const writes = knownWrites(
+        relationTarget(relation, 'drop', objectTypeForMaterialization(previous!.materialization))
+      );
       for (const sql of transitionDecision.preDdl) {
-        statements.push({ modelName: node.name, sql, deps: node.refs });
+        statements.push({ modelName: node.name, sql, deps: node.refs, writes });
       }
       firstRun = true;
     } else if (!firstRun) {
@@ -1055,8 +1101,9 @@ function buildIntegrationPlan(
         node.name
       );
       if (driftDecision.kind === 'recreate') {
+        const writes = configDriftDropWrites(previous!, relation, spec.name, dialect);
         for (const sql of driftDecision.preDdl) {
-          statements.push({ modelName: node.name, sql, deps: node.refs });
+          statements.push({ modelName: node.name, sql, deps: node.refs, writes });
         }
         emitDriftWarning(integration.handle, node.name, driftDecision.changes, warnings, onWarn);
         firstRun = true;
@@ -1114,7 +1161,7 @@ function buildIntegrationPlan(
       configSnapshot,
     });
 
-    const ddlStatements = materializeSql(
+    const ddlStatements = materializeStatements(
       selectSql,
       spec,
       effectiveSchema,
@@ -1123,10 +1170,21 @@ function buildIntegrationPlan(
       effectiveDatabase
     );
 
-    for (const sql of ddlStatements) {
-      statements.push({ modelName: node.name, sql, deps: node.refs });
+    for (const { sql, writes } of ddlStatements) {
+      statements.push({ modelName: node.name, sql, deps: node.refs, writes });
     }
   }
 
-  return { ictx, statements, materializedModels, publishedModels, planFailures };
+  return {
+    ictx,
+    statements,
+    schemaStatements: planTargetSchemaStatements(materializedModels, dialect),
+    materializedModels,
+    publishedModels,
+    planFailures,
+  };
+}
+
+function planWriteFields(plan: IntegrationPlan): PlanWriteFields {
+  return buildPlanWriteFields(plan.schemaStatements, plan.publishedModels);
 }

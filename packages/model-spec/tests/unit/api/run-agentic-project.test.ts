@@ -325,6 +325,10 @@ describe('mixed agentic dispatch probe', () => {
     });
     expect(result.ok).toBe(true);
     expect(result.state.models['lake.pair_assessments']).toBeUndefined();
+    // The agentic runtime's writes are not in the plan, so they are listed as unknown.
+    expect(result.byIntegration.flatMap((group) => group.unknownWrites ?? [])).toEqual([
+      { modelName: 'pair_assessments', reason: expect.stringContaining('Agentic model') },
+    ]);
     expect(factory).not.toHaveBeenCalled();
     expect(secretResolver.resolve).not.toHaveBeenCalled();
   });
