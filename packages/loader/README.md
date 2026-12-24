@@ -645,7 +645,7 @@ pnpm --filter @bobsled-inc/loader test
 
 ## Optional driver versions
 
-Install `mysql2` 3.22.0 or later for MySQL and `snowflake-sdk` 3.4.0 or later for
+Install `mysql2` 3.25.0 or later for MySQL and `snowflake-sdk` 3.4.0 or later for
 Snowflake. Dogsled checks the installed driver version before it loads either SDK,
 including for connectivity checks. An unsupported version fails before Dogsled opens
 a connection; upgrade the driver in the project that runs Dogsled.

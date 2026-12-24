@@ -169,7 +169,7 @@ it:
 
 | Driver                   | Minimum  | Reason                                                                                                                                    |
 | ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `mysql2`                 | 3.22.0   | GHSA-3f6p-5ww8-9rcr authentication downgrade fix                                                                                          |
+| `mysql2`                 | 3.25.0   | GHSA-f763-mv98-7rv9 SQL injection fix under `NO_BACKSLASH_ESCAPES`; also covers GHSA-3f6p-5ww8-9rcr (3.22.0)                              |
 | `tedious`                | 20.4.1   | GHSA-2mw9-3rwf-qwcg SQL Server client denial-of-service fix                                                                               |
 | `snowflake-sdk`          | 3.4.0    | Driver credential/logging fixes and TOML 5 minimum                                                                                        |
 | `pg`                     | 8.4.0    | Removes pinned vulnerable semver 4.3.2 (GHSA-c2qf-rxjj-qqgw)                                                                              |
@@ -193,7 +193,7 @@ Snowflake's range.
 The exact versions of other dependencies are in `pnpm-workspace.yaml`. The catalog pins
 undici for Dogsled's own HTTP clients, Zod for every package and the npm bundle, and the
 Model Context Protocol (MCP) SDK for the extractor and the published package. The `undici@7`, `undici@6`, `toml`,
-`dompurify`, and `body-parser` overrides cover the Turbopuffer, AI SDK, Snowflake, Mermaid,
+`dompurify`, `es-toolkit`, and `body-parser` overrides cover the Turbopuffer, AI SDK, Snowflake, Mermaid,
 and MCP SDK copies in the workspace. The `axios` and `follow-redirects` overrides pin the
 copies that Snowflake and other packages use. Overrides don't reach the clean consumer
 trees, which resolve current versions within each package's range.

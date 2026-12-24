@@ -82,7 +82,7 @@ supports:
 | `snowflake-sdk`            | Snowflake loading and models                                                           | `>=3.4.0`                        |
 | `@google-cloud/bigquery`   | BigQuery extraction, loading, and models                                               | `>=8.1.1`                        |
 | `@databricks/sql`          | Databricks loading and models                                                          | `>=2.0.0 <3`                     |
-| `mysql2`                   | MySQL extraction and loading                                                           | `>=3.22.0`                       |
+| `mysql2`                   | MySQL extraction and loading                                                           | `>=3.25.0`                       |
 | `@clickhouse/client`       | ClickHouse extraction, loading, and models                                             | `>=1.0.0`                        |
 | `tedious`                  | SQL Server loading and connection checks                                               | `>=20.4.1`                       |
 | `better-sqlite3`           | SQLite loading                                                                         | `>=12.0.0`                       |

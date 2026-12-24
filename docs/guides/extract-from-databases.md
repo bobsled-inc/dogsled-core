@@ -22,14 +22,14 @@ or globally if you installed Dogsled globally:
 
 | Database   | Driver package           | Minimum version |
 | ---------- | ------------------------ | --------------- |
-| MySQL      | `mysql2`                 | 3.22.0          |
+| MySQL      | `mysql2`                 | 3.25.0          |
 | ClickHouse | `@clickhouse/client`     | 1.0.0           |
 | BigQuery   | `@google-cloud/bigquery` | 8.1.1           |
 
 For example, to install the MySQL driver, run the following command:
 
 ```bash
-npm install 'mysql2@>=3.22.0'
+npm install 'mysql2@>=3.25.0'
 ```
 
 For more information about driver versions, see

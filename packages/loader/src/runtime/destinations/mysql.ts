@@ -132,7 +132,7 @@ export class MySqlDestination implements DatabaseDestination {
       return this.pool;
     }
 
-    assertDriverVersion('mysql2', '3.22.0', createRequire(import.meta.url), 'mysql2/promise');
+    assertDriverVersion('mysql2', '3.25.0', createRequire(import.meta.url), 'mysql2/promise');
     try {
       const mysql = await import('mysql2/promise');
       const pool = mysql.createPool({

@@ -18,7 +18,7 @@ catalog:
   google-auth-library: 9.15.1
   highlight.js: 11.12.0
   js-tiktoken: 1.0.21
-  jsdom: 26.1.0
+  jsdom: 30.1.3
   json-canonicalize: 2.0.0
   mermaid: 11.17.2
   next: 15.5.29
@@ -46,7 +46,8 @@ overrides:
   qs: 6.16.1
   fast-uri: 3.1.9
   fast-xml-builder: 1.3.2
-  axios: 1.20.0
+  # GHSA-6746-99mh-37fc: fixed in axios 1.21.0 (Snowflake driver dependency).
+  axios: 1.21.0
   # GHSA-g7r4-m6w7-qqqr: Windows development-server path containment.
   esbuild: 0.28.2
   # GHSA-238p-pmpm-9mq7: prototype-pollution rendering gadget.
@@ -54,8 +55,8 @@ overrides:
   # GHSA-866g-f22w-33x8: bound provider response consumption.
   # Raised to 4.0.64 to include exports required by ai >=6.0.322.
   '@ai-sdk/provider-utils@4': 4.0.64
-  # GHSA-3f6p-5ww8-9rcr: keep optional driver tests on fixed code.
-  mysql2: 3.24.4
+  # GHSA-3f6p-5ww8-9rcr and GHSA-f763-mv98-7rv9: keep optional driver tests on fixed code.
+  mysql2: 3.25.0
   # GHSA-jqcg-44mw-7w3h: fixed Express proxy address parsing.
   proxy-addr: 2.0.8
   # GHSA-rfgv-xxqx-mfg5, GHSA-w293-vg96-wgc3, GHSA-xjj6-f33q-929c, GHSA-2m5v-pch6-74hx,
@@ -97,6 +98,8 @@ overrides:
   # GHSA-ghv9-86vm-4v8m and GHSA-w3gc-668g-rf8f.
   # 7.1.2 also restores PATH-resolved Windows batch files.
   cross-spawn: 7.1.2
+  # GHSA-mc5p-3gj7-h877: mermaid 11 allows the fixed es-toolkit but has no release that requires it.
+  es-toolkit: 1.53.1
 
 allowBuilds:
   # Native addons that require build/postinstall hooks; keep in sync with

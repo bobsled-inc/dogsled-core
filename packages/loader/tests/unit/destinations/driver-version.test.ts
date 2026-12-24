@@ -28,7 +28,7 @@ function oldDriver(name: string, version: string) {
 }
 describe('default destination driver loaders', () => {
   it('refuses a preinstalled vulnerable MySQL driver before importing or connecting', async () => {
-    oldDriver('mysql2', '3.21.0');
+    oldDriver('mysql2', '3.24.6');
     const { MySqlDestination } = await import('../../../src/runtime/destinations/mysql.js');
     const destination = new MySqlDestination({
       host: 'warehouse.example.com',
@@ -36,7 +36,7 @@ describe('default destination driver loaders', () => {
       user: 'test',
     });
     await expect(destination.initialize()).rejects.toMatchObject({
-      message: 'mysql2 >= 3.22.0 required; installed 3.21.0. Upgrade the driver before use.',
+      message: 'mysql2 >= 3.25.0 required; installed 3.24.6. Upgrade the driver before use.',
     });
   });
   it('refuses a preinstalled Snowflake driver below the security floor', async () => {
