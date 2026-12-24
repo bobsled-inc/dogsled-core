@@ -218,8 +218,8 @@ function expectWritesMatchSql(group: RunProjectIntegrationResult, dialect: Suppo
   for (const statement of statements) {
     expect(statement.writes, statement.sql).toBeDefined();
     if (statement.writes!.status === 'unknown') continue;
-    expect(declaredWrites(statement.writes!, dialect), statement.sql).toEqual(
-      writesInSql(statement.sql)
+    expect(declaredWrites(statement.writes!), statement.sql).toEqual(
+      writesInSql(statement.sql, dialect)
     );
   }
 }
@@ -250,11 +250,14 @@ describe('runProject statement writes', () => {
         expectWritesMatchSql(group, dialect);
         expect(group.unknownWrites).toEqual([]);
         expect(listPlannedWrites(group).unknown).toEqual([]);
-        // Only the PostgreSQL table swap drops with CASCADE.
-        const cascades = listPlannedWrites(group).targets.filter(
-          ({ target }) => target.kind === 'relation' && target.cascade
-        );
+        // Only the PostgreSQL table swap drops with CASCADE, and those drops
+        // are listed apart from the other targets.
+        const planned = listPlannedWrites(group);
+        const cascades = planned.cascadeDrops;
         expect(cascades.length > 0).toBe(dialect === 'postgres');
+        expect(
+          planned.targets.some(({ target }) => target.kind === 'relation' && target.cascade)
+        ).toBe(false);
         for (const { target, sql } of cascades) {
           expect(sql).toMatch(/^DROP TABLE IF EXISTS .* CASCADE;$/);
           expect(target).toMatchObject({
@@ -483,6 +486,98 @@ describe('runProject statement writes', () => {
       });
       expect(listPlannedWrites(group).unknown.map((entry) => entry.sql)).toEqual([drop.sql]);
     });
+
+    it('keeps hostile run-state values inside the drift comment', async () => {
+      const projectDir = await writeProject('postgres');
+      const hostile = 'append\nDROP TABLE live.orders; --\r\u2028*/ /*';
+      const state = drifted('"live"."m_merge"');
+      state.models['wh.m_merge']!.strategy = hostile;
+      state.models['wh.m_merge']!.onSchemaChange = `ignore\nDELETE FROM live.orders;`;
+      state.models['wh.m_merge']!.uniqueKey = ['order_id\nTRUNCATE live.orders;'];
+      state.models['wh.m_merge']!.targetDatabase = 'db\nDROP SCHEMA live;';
+      const result = await runProject(projectDir, {
+        dryRun: true,
+        state,
+        models: ['m_merge'],
+      });
+      const group = integrationResult(result);
+      const drop = group.statements[0]!;
+      const lines = drop.sql.split('\n');
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toMatch(/^-- model `m_merge` config drift: strategy append DROP TABLE/);
+      expect(lines[0]).not.toMatch(/\/\*|\*\/|[\r\u2028]/);
+      expect(lines[1]).toBe('DROP TABLE IF EXISTS "live"."m_merge";');
+      expect(drop.writes).toEqual({
+        status: 'known',
+        targets: [
+          {
+            kind: 'relation',
+            action: 'drop',
+            objectType: 'table',
+            schema: 'live',
+            name: 'm_merge',
+          },
+        ],
+      });
+      expectWritesMatchSql(group, 'postgres');
+    });
+  });
+
+  it('reports a BigQuery project.dataset target as database and schema', async () => {
+    const projectDir = await writeProject('bigquery');
+    await writeFile(
+      path.join(projectDir, 'integrations', 'wh.yml'),
+      `spec_version: '1'\ntype: integration\nname: wh\n${INTEGRATIONS.bigquery.replace(
+        'dataset: analytics',
+        'dataset: other_proj.analytics'
+      )}`
+    );
+    const result = await runProject(projectDir, { dryRun: true, state: { models: {} } });
+    const group = integrationResult(result);
+    expectWritesMatchSql(group, 'bigquery');
+    const planned = listPlannedWrites(group);
+    expect(planned.unknown).toEqual([]);
+    const namespaces = new Set(
+      planned.targets.map(({ target }) =>
+        target.kind === 'database' ? target.database : `${target.database}/${target.schema}`
+      )
+    );
+    expect(namespaces).toEqual(new Set(['other_proj/analytics', 'other_db/marts']));
+  });
+
+  it('refuses model text that tries to close the SELECT and add a data-modifying CTE', async () => {
+    // PostgreSQL runs a data-modifying CTE only at the top level of a statement
+    // such as INSERT INTO t WITH d AS (DELETE ...) SELECT ...; model text would
+    // have to close Core's parentheses to get there.
+    const breakout = '1=1) z), d AS (DELETE FROM live.victim RETURNING *), e AS (SELECT 1';
+    const hostile = {
+      where: model('m_hostile', '  type: table', `where: "${breakout}"\n`),
+      having: model('m_hostile', '  type: table', `group_by: [order_id]\nhaving: "${breakout}"\n`),
+      column: model('m_hostile', '  type: table').replace(
+        'expr: wh.raw_orders.amount',
+        `expr: "raw_sql(${breakout})"`
+      ),
+      incremental_filter: model(
+        'm_hostile',
+        `  type: incremental\n  strategy: append\n  incremental_filter: "order_id > ${breakout}"`
+      ),
+    };
+    for (const [field, content] of Object.entries(hostile)) {
+      const projectDir = await writeProject('postgres', { m_hostile: content });
+      const state: RunState = {
+        models: {
+          'wh.m_hostile': {
+            lastRunAt: '2026-01-01T00:00:00.000Z',
+            materialization: field === 'incremental_filter' ? 'incremental' : 'table',
+            specChecksum: 'prior',
+          },
+        },
+      };
+      await expect(
+        runProject(projectDir, { dryRun: true, state, models: ['m_hostile'] }),
+        field
+      ).rejects.toThrow(/SQL transpilation failed/);
+    }
   });
 
   it('lists published models as unknown writes', async () => {
@@ -509,9 +604,12 @@ describe('listPlannedWrites', () => {
   it('treats a statement without writes as unknown', () => {
     const planned = listPlannedWrites({
       statements: [{ modelName: 'custom', sql: 'CALL refresh()' }],
+      schemaStatements: [],
+      unknownWrites: [],
     });
     expect(planned).toEqual({
       targets: [],
+      cascadeDrops: [],
       unknown: [
         {
           modelName: 'custom',
@@ -520,5 +618,12 @@ describe('listPlannedWrites', () => {
         },
       ],
     });
+  });
+
+  it('treats a result without schemaStatements or unknownWrites as unknown', () => {
+    expect(listPlannedWrites({ statements: [] }).unknown).toEqual([
+      { reason: expect.stringContaining('no schemaStatements') },
+      { reason: expect.stringContaining('no unknownWrites') },
+    ]);
   });
 });

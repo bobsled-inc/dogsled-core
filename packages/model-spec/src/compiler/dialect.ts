@@ -682,7 +682,7 @@ export function createSchemaIfNotExistsStatement(
     case 'database_table':
       // MySQL: the Model Spec "schema" maps to a database; `database` wins when set,
       // mirroring buildFqNameWithDatabase's `database.table` routing.
-      return `CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(database ?? schema, dialect)}`;
+      return `CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(database || schema, dialect)}`;
     case 'schema_table':
       // Postgres-family targets ignore database (single-DB connection).
       return `CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(schema, dialect)}`;

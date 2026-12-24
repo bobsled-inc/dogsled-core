@@ -142,6 +142,7 @@ export {
 } from './run-project.js';
 export {
   listPlannedWrites,
+  type PlannedCascadeDrop,
   type PlannedWrite,
   type PlannedWrites,
   type UnknownPlannedWrite,

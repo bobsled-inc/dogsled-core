@@ -3,8 +3,8 @@
  * writes outside `statements`, and the writes of a config-drift DROP.
  */
 
+import { buildFqNameWithDatabase } from '../compiler/dialect.js';
 import {
-  formatRelationName,
   knownWrites,
   objectTypeForMaterialization,
   relationTarget,
@@ -66,17 +66,34 @@ export function configDriftDropWrites(
     return knownWrites(relationTarget(current, 'drop', objectType));
   }
   if (previous.targetSchema !== undefined) {
-    const prior = resolveRelationName(
-      previous.targetSchema,
-      modelName,
-      dialect,
-      previous.targetDatabase
-    );
-    if (formatRelationName(prior, dialect) === previous.priorFqName) {
-      return knownWrites(relationTarget(prior, 'drop', objectType));
+    const prior = priorRelation(previous.targetSchema, modelName, dialect, previous.targetDatabase);
+    if (prior?.fqName === previous.priorFqName) {
+      return knownWrites(relationTarget(prior.relation, 'drop', objectType));
     }
   }
   return unknownWrites(
     "Drops the relation named by priorFqName in the supplied run state, which does not match the state's target schema and database."
   );
+}
+
+/**
+ * The relation the prior state's target schema and database name, and its SQL
+ * as `runProject` renders it. Undefined when the state's values are not valid
+ * identifiers for the dialect: the drop is then unknown rather than a planning
+ * error.
+ */
+function priorRelation(
+  schema: string,
+  modelName: string,
+  dialect: SupportedDialect,
+  database: string | undefined
+): { relation: RelationName; fqName: string } | undefined {
+  try {
+    return {
+      relation: resolveRelationName(schema, modelName, dialect, database),
+      fqName: buildFqNameWithDatabase(schema, modelName, dialect, database),
+    };
+  } catch {
+    return undefined;
+  }
 }

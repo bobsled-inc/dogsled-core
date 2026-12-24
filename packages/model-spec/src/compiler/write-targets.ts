@@ -7,12 +7,16 @@
  * checks these targets and refuses any statement whose writes are `unknown`.
  */
 
+import { CommandError } from '@bobsled-inc/protocol';
+
 import {
   caseName,
+  getCanonicalDialect,
   quoteIdentifier,
   resolveDialectProfile,
   type SupportedDialect,
 } from './dialect.js';
+import { expressionSyntaxVariants } from './sql-expression-syntax.js';
 
 /** What a statement does to a relation. */
 export type RelationWriteAction =
@@ -95,7 +99,13 @@ export function unknownWrites(reason: string): StatementWrites {
 
 /**
  * Resolve the parts of a relation name the way {@link buildFqNameWithDatabase}
- * renders them. `formatRelationName` turns the result back into the same SQL.
+ * renders them. `formatRelationName` turns the result back into SQL the
+ * warehouse reads the same way.
+ *
+ * BigQuery reads a dotted backtick identifier as a path, so a dataset written
+ * `proj.ds` names dataset `ds` in project `proj`: it is reported as database
+ * `proj`, schema `ds`. A dotted BigQuery dataset that does not split into one
+ * project and one dataset, or that comes with a separate database, is refused.
  */
 export function resolveRelationName(
   schema: string,
@@ -103,23 +113,43 @@ export function resolveRelationName(
   dialect: SupportedDialect,
   database?: string
 ): RelationName {
-  const relation = caseName(name, dialect);
+  return { ...resolveNamespace(schema, dialect, database), name: caseName(name, dialect) };
+}
+
+/**
+ * The namespace part of a relation name. `database_table` dialects
+ * (ClickHouse, MySQL) have one namespace, a database: without a database the
+ * schema value fills that position. An empty database counts as absent, as in
+ * `buildFqNameWithDatabase`.
+ */
+function resolveNamespace(
+  schema: string,
+  dialect: SupportedDialect,
+  database?: string
+): { database?: string; schema?: string } {
   switch (resolveDialectProfile(dialect).fqnStyle) {
-    case 'database_schema_table':
+    case 'database_schema_table': {
+      const folded = caseName(schema, dialect);
+      if (getCanonicalDialect(dialect) === 'bigquery' && folded.includes('.')) {
+        const parts = folded.split('.');
+        if (database || parts.length !== 2 || parts.some((part) => part === '')) {
+          throw new CommandError(
+            `BigQuery dataset "${schema}" must be "dataset" or "project.dataset"` +
+              (database ? ' when no target_database is set.' : '.'),
+            2
+          );
+        }
+        return { database: parts[0]!, schema: parts[1]! };
+      }
       return database
-        ? {
-            database: caseName(database, dialect),
-            schema: caseName(schema, dialect),
-            name: relation,
-          }
-        : { schema: caseName(schema, dialect), name: relation };
+        ? { database: caseName(database, dialect), schema: folded }
+        : { schema: folded };
+    }
     case 'database_table':
-      // ClickHouse and MySQL: the single namespace is a database. Without an
-      // explicit database the schema value fills that position.
-      return { database: caseName(database || schema, dialect), name: relation };
+      return { database: caseName(database || schema, dialect) };
     case 'schema_table':
       // Postgres-family targets ignore the database (single-database connection).
-      return { schema: caseName(schema, dialect), name: relation };
+      return { schema: caseName(schema, dialect) };
   }
 }
 
@@ -146,25 +176,11 @@ export function schemaCreateTarget(
   dialect: SupportedDialect,
   database?: string
 ): SchemaWriteTarget | DatabaseWriteTarget {
-  switch (resolveDialectProfile(dialect).fqnStyle) {
-    case 'database_schema_table':
-      return database
-        ? {
-            kind: 'schema',
-            action: 'create',
-            database: caseName(database, dialect),
-            schema: caseName(schema, dialect),
-          }
-        : { kind: 'schema', action: 'create', schema: caseName(schema, dialect) };
-    case 'database_table':
-      return {
-        kind: 'database',
-        action: 'create',
-        database: caseName(database ?? schema, dialect),
-      };
-    case 'schema_table':
-      return { kind: 'schema', action: 'create', schema: caseName(schema, dialect) };
+  const namespace = resolveNamespace(schema, dialect, database);
+  if (namespace.schema === undefined) {
+    return { kind: 'database', action: 'create', database: namespace.database! };
   }
+  return { kind: 'schema', action: 'create', ...namespace, schema: namespace.schema };
 }
 
 /** The object type `dropStatementForMaterialization` drops. */
@@ -179,6 +195,35 @@ export function objectTypeForMaterialization(materialization: string): RelationO
     default:
       return 'table';
   }
+}
+
+/**
+ * Data-modifying statements a SELECT could carry inside a CTE or subquery.
+ * PostgreSQL runs `WITH d AS (DELETE ... RETURNING *) SELECT ...` when the
+ * WITH is at the top level of an `INSERT INTO t WITH ... SELECT ...`.
+ */
+const DATA_MODIFYING_SQL =
+  /\b(?:INSERT\s+INTO|DELETE\s+FROM|MERGE\s+INTO|UPDATE\b[\s\S]*?\bSET)\b/i;
+
+/**
+ * Why the statements that embed a model's SELECT have unknown writes, or
+ * undefined when the SELECT carries no data-modifying statement. Core builds
+ * the SELECT from parsed model expressions, which cannot form a top-level
+ * CTE, so this is a second, fail-closed check: quoted values and comments are
+ * masked per dialect, and SQL that cannot be scanned counts as unknown.
+ */
+export function selectBodyWritesReason(
+  selectSql: string,
+  dialect: SupportedDialect
+): string | undefined {
+  const variants = expressionSyntaxVariants(selectSql, dialect);
+  if (variants.length === 0) {
+    return "Core could not scan the model's SELECT for data-modifying SQL.";
+  }
+  if (variants.some((syntax) => DATA_MODIFYING_SQL.test(syntax))) {
+    return "The model's SELECT contains INSERT, UPDATE, DELETE or MERGE SQL; Core does not list what it writes.";
+  }
+  return undefined;
 }
 
 /** Reason recorded on hook statements. */

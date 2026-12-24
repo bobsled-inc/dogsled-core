@@ -4,23 +4,30 @@
  * It knows Core's own statement shapes only, and throws on anything else, so
  * a new statement shape fails the tests until the oracle and its declared
  * writes are both taught about it.
+ *
+ * Names are compared part by part as the warehouse reads them: quotes removed,
+ * escapes undone, and BigQuery's dotted backtick paths split. Declared targets
+ * are compared by their literal values, never re-rendered, so a missing case
+ * fold or a wrong split shows up as a mismatch.
  */
 
-import { formatRelationName } from '../../src/compiler/write-targets.js';
-import { quoteIdentifier, type SupportedDialect } from '../../src/compiler/dialect.js';
+import { getCanonicalDialect, type SupportedDialect } from '../../src/compiler/dialect.js';
 import { executeImmediateScript } from './snowflake-script.js';
 
 import type { StatementWrites, WriteTarget } from '../../src/compiler/write-targets.js';
 
-/** One write, with the target's name as quoted SQL. */
+/** One write, with the target's name as the identifiers the warehouse reads. */
 export interface SqlWrite {
   action: string;
   /** `table`, `view`, ... for relations; `namespace` for schemas and databases. */
   objectType: string;
-  name: string;
+  parts: string[];
   /** A `DROP ... CASCADE`. */
   cascade?: true;
 }
+
+/** A write with the target's name still as quoted SQL. */
+type QuotedWrite = Omit<SqlWrite, 'parts'> & { name: string };
 
 const IDENT = String.raw`(?:"(?:[^"]|"")*"|\x60(?:[^\x60]|\x60\x60)*\x60)`;
 const FQ = String.raw`${IDENT}(?:\.${IDENT})*`;
@@ -33,7 +40,7 @@ const OBJECT_TYPES: Record<string, string> = {
 };
 const OBJECT = '(TABLE|VIEW|MATERIALIZED VIEW|DYNAMIC TABLE)';
 
-type Rule = [RegExp, (match: RegExpExecArray, sql: string) => SqlWrite[]];
+type Rule = [RegExp, (match: RegExpExecArray, sql: string) => QuotedWrite[]];
 
 const RULES: Rule[] = [
   [
@@ -98,7 +105,14 @@ const SNOWFLAKE_SCRIPT =
   /^BEGIN\nBEGIN TRANSACTION;\n([\s\S]*)\nCOMMIT;\nEXCEPTION WHEN OTHER THEN ROLLBACK; RAISE;\nEND;$/;
 
 /** The writes in one statement Core generated. Throws on an unknown shape. */
-export function writesInSql(sql: string): SqlWrite[] {
+export function writesInSql(sql: string, dialect: SupportedDialect): SqlWrite[] {
+  return quotedWritesInSql(sql).map(({ name, ...write }) => ({
+    ...write,
+    parts: relationParts(name, dialect),
+  }));
+}
+
+function quotedWritesInSql(sql: string): QuotedWrite[] {
   // A config-drift DROP carries a leading diagnostic comment.
   const statement = sql.replace(/^(?:--[^\n]*\n)+/, '');
   if (statement.startsWith("EXECUTE IMMEDIATE '")) {
@@ -107,7 +121,7 @@ export function writesInSql(sql: string): SqlWrite[] {
     if (!body) throw new Error(`Unknown Snowflake script shape:\n${script}`);
     return body[1]!
       .split(/^(?=DELETE FROM |INSERT INTO )/m)
-      .flatMap((part) => writesInSql(part.trimEnd()));
+      .flatMap((part) => quotedWritesInSql(part.trimEnd()));
   }
   for (const [pattern, toWrites] of RULES) {
     const match = pattern.exec(statement);
@@ -116,36 +130,51 @@ export function writesInSql(sql: string): SqlWrite[] {
   throw new Error(`Unknown statement shape:\n${sql}`);
 }
 
-/** Declared writes in the oracle's shape. */
-export function declaredWrites(writes: StatementWrites, dialect: SupportedDialect): SqlWrite[] {
+/** Declared writes in the oracle's shape, from their literal values. */
+export function declaredWrites(writes: StatementWrites): SqlWrite[] {
   if (writes.status !== 'known') throw new Error(`Writes are unknown: ${writes.reason}`);
-  return writes.targets.map((target) => toSqlWrite(target, dialect));
+  return writes.targets.map(toSqlWrite);
 }
 
-function toSqlWrite(target: WriteTarget, dialect: SupportedDialect): SqlWrite {
+function toSqlWrite(target: WriteTarget): SqlWrite {
+  const defined = (values: Array<string | undefined>): string[] =>
+    values.filter((part): part is string => part !== undefined);
   switch (target.kind) {
     case 'relation':
       return {
         action: target.action,
         objectType: target.objectType,
-        name: formatRelationName(target, dialect),
+        parts: defined([target.database, target.schema, target.name]),
         ...(target.cascade ? { cascade: true as const } : {}),
       };
     case 'schema':
       return {
         action: target.action,
         objectType: 'namespace',
-        name: [target.database, target.schema]
-          .filter((part): part is string => part !== undefined)
-          .map((part) => quoteIdentifier(part, dialect))
-          .join('.'),
+        parts: defined([target.database, target.schema]),
       };
     case 'database':
-      return {
-        action: target.action,
-        objectType: 'namespace',
-        name: quoteIdentifier(target.database, dialect),
-      };
+      return { action: target.action, objectType: 'namespace', parts: [target.database] };
+  }
+}
+
+/**
+ * The identifiers a quoted SQL name such as `"DB"."S"."T"` names, unquoted and
+ * unescaped. BigQuery reads a dotted backtick identifier as a path, so its
+ * parts are split on dots.
+ */
+export function relationParts(name: string, dialect: SupportedDialect): string[] {
+  const parts: string[] = [];
+  const ident = new RegExp(`(${IDENT})(\\.|$)`, 'y');
+  for (;;) {
+    const match = ident.exec(name);
+    if (!match) throw new Error(`Not a quoted SQL name: ${name}`);
+    const quoted = match[1]!;
+    const quote = quoted[0]!;
+    const unquoted = quoted.slice(1, -1).replaceAll(quote + quote, quote);
+    const splitPath = getCanonicalDialect(dialect) === 'bigquery' && quote === '`';
+    parts.push(...(splitPath ? unquoted.split('.') : [unquoted]));
+    if (match[2] === '') return parts;
   }
 }
 

@@ -1035,10 +1035,11 @@ with `writes`: the relations, schemas and databases it creates, replaces, insert
 into, merges into, updates, deletes from, alters or drops. Dogsled builds every name it
 writes, so the targets come from the compiler, not from parsing SQL. Each target names
 the `database` (BigQuery project, Databricks catalog), `schema` (BigQuery dataset) and
-relation `name` as they appear in the SQL, unquoted and in the dialect's case. A part
+relation `name` as the warehouse reads them, unquoted and in the dialect's case. A part
 that the SQL leaves out, such as the database of a model without `target_database`, is
 absent, so the connection's default applies. ClickHouse has no schema level, so its
-namespace is reported as `database`.
+namespace is reported as `database`. A BigQuery dataset written `project.dataset` is
+reported as database `project` and schema `dataset`.
 
 A dry run needs no warehouse connection. The following example refuses any write
 outside the `draft_1` schema:
@@ -1048,8 +1049,9 @@ import { listPlannedWrites, runProject } from '@bobsled-inc/model-spec/project';
 
 const plan = await runProject('.', { dryRun: true, state: { models: {} } });
 for (const integration of plan.byIntegration) {
-  const { targets, unknown } = listPlannedWrites(integration);
+  const { targets, cascadeDrops, unknown } = listPlannedWrites(integration);
   if (unknown.length > 0) throw new Error(unknown.map((entry) => entry.reason).join('\n'));
+  if (cascadeDrops.length > 0) throw new Error('The plan drops relations with CASCADE');
   for (const { target, modelName } of targets) {
     if (target.kind === 'database' || target.schema !== 'draft_1') {
       throw new Error(`${modelName} writes outside draft_1`);
@@ -1059,14 +1061,24 @@ for (const integration of plan.byIntegration) {
 ```
 
 `listPlannedWrites` also lists the `CREATE SCHEMA IF NOT EXISTS` statements that a run
-sends before the plan (`schemaStatements`). A `drop` target with `cascade: true` is a
-`DROP ... CASCADE`: dependents of that relation, in any schema, are also dropped and
-are not listed. The PostgreSQL `table` swap drops its `<model>__dogsled_old` table this
-way. Some writes are unknown: `pre_hook` and `post_hook` statements, which are free SQL;
-a config-drift `DROP` of a name in the
-supplied run state that doesn't match that state's target schema and database; and
-models that write outside the plan, such as published and agentic models
-(`unknownWrites`). A statement without `writes` is unknown too.
+sends before the plan (`schemaStatements`). It lists each `DROP ... CASCADE` in
+`cascadeDrops` rather than `targets`: dependents of that relation, in any schema, are
+also dropped and are not listed. The PostgreSQL `table` swap drops its
+`<model>__dogsled_old` table this way.
+
+Some writes are unknown: `pre_hook` and `post_hook` statements, which are free SQL; a
+config-drift `DROP` of a name in the supplied run state that doesn't match that state's
+target schema and database; every statement around a model `SELECT` that contains
+`INSERT`, `UPDATE`, `DELETE` or `MERGE` SQL; and models that write outside the plan,
+such as published and agentic models (`unknownWrites`). The check fails closed: a
+statement without `writes`, or a result without `schemaStatements` or `unknownWrites`,
+is unknown too.
+
+The targets describe the DDL and DML that Dogsled generates around each model's
+`SELECT`. They do not cover side effects of functions the model SQL calls, such as
+PostgreSQL volatile functions, `nextval` or `dblink`, or external and remote functions
+in other warehouses. Keep the warehouse login's grants to the schemas a run may write:
+they are the backstop for what the targets cannot see.
 
 ### Validate
 

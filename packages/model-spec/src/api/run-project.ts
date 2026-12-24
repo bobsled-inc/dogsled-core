@@ -221,7 +221,9 @@ export interface RunProjectIntegrationResult {
   /**
    * The `CREATE SCHEMA IF NOT EXISTS` statements run before `statements`, one
    * per distinct target schema, each with its `writes`. A failure there is a
-   * warning, not a model failure.
+   * warning, not a model failure. Core sets this and `unknownWrites` on every
+   * integration result it builds; `listPlannedWrites` treats either one
+   * missing as unknown.
    */
   schemaStatements?: SqlStatement[];
   /**

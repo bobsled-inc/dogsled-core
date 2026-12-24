@@ -3,12 +3,17 @@ import { describe, expect, it } from 'vitest';
 import { materializeSql, materializeStatements } from '../../../src/compiler/materializer.js';
 import {
   buildFqNameWithDatabase,
+  createSchemaIfNotExistsStatement,
   SUPPORTED_DIALECTS,
   type SupportedDialect,
 } from '../../../src/compiler/dialect.js';
-import { formatRelationName, resolveRelationName } from '../../../src/compiler/write-targets.js';
+import {
+  formatRelationName,
+  resolveRelationName,
+  schemaCreateTarget,
+} from '../../../src/compiler/write-targets.js';
 import { CommandError } from '../../../src/errors.js';
-import { declaredWrites, writesInSql } from '../../support/sql-write-oracle.js';
+import { declaredWrites, relationParts, writesInSql } from '../../support/sql-write-oracle.js';
 
 import type { ResolvedTransformSpec } from '../../../src/compiler/parser.js';
 
@@ -110,18 +115,15 @@ describe('materializeStatements', () => {
             }
             const statements = generate();
             expect(statements.length).toBeGreaterThan(0);
-            const relation = formatRelationName(
-              resolveRelationName(target.schema, spec.name, dialect, target.database),
+            const namespace = relationParts(
+              buildFqNameWithDatabase(target.schema, spec.name, dialect, target.database),
               dialect
-            );
+            ).slice(0, -1);
             for (const statement of statements) {
-              expect(declaredWrites(statement.writes, dialect)).toEqual(writesInSql(statement.sql));
-              for (const write of writesInSql(statement.sql)) {
-                // Every write stays next to the model's relation.
-                expect(write.name.slice(0, write.name.lastIndexOf('.'))).toBe(
-                  relation.slice(0, relation.lastIndexOf('.'))
-                );
-              }
+              const written = writesInSql(statement.sql, dialect);
+              expect(declaredWrites(statement.writes)).toEqual(written);
+              // Every write stays next to the model's relation.
+              for (const write of written) expect(write.parts.slice(0, -1)).toEqual(namespace);
             }
             expect(statements.map((statement) => statement.sql)).toEqual(
               materializeSql(
@@ -195,19 +197,26 @@ describe('materializeStatements', () => {
 });
 
 describe('resolveRelationName', () => {
-  const expected: Record<string, Array<Record<string, string>>> = {
+  // Mixed-case input; the literal parts each dialect's SQL names.
+  const postgres = [
+    { schema: 'draft_1', name: 'orders' },
+    { schema: 'draft_1', name: 'orders' },
+  ];
+  const lower = [
+    { schema: 'draft_1', name: 'orders' },
+    { database: 'draft_db', schema: 'draft_1', name: 'orders' },
+  ];
+  const expected: Record<SupportedDialect, Array<Record<string, string>>> = {
     snowflake: [
       { schema: 'DRAFT_1', name: 'ORDERS' },
       { database: 'DRAFT_DB', schema: 'DRAFT_1', name: 'ORDERS' },
     ],
-    bigquery: [
-      { schema: 'draft_1', name: 'orders' },
-      { database: 'draft_db', schema: 'draft_1', name: 'orders' },
-    ],
-    postgres: [
-      { schema: 'draft_1', name: 'orders' },
-      { schema: 'draft_1', name: 'orders' },
-    ],
+    bigquery: lower,
+    databricks: lower,
+    duckdb: lower,
+    postgres,
+    pgvector: postgres,
+    redshift: postgres,
     clickhouse: [
       { database: 'Draft_1', name: 'Orders' },
       { database: 'Draft_Db', name: 'Orders' },
@@ -218,21 +227,132 @@ describe('resolveRelationName', () => {
     ],
   };
 
-  for (const [dialect, [schemaOnly, withDatabase]] of Object.entries(expected)) {
-    it(`${dialect}: resolves the parts the SQL names`, () => {
-      const d = dialect as SupportedDialect;
-      expect(resolveRelationName('Draft_1', 'Orders', d)).toEqual(schemaOnly);
-      expect(resolveRelationName('Draft_1', 'Orders', d, 'Draft_Db')).toEqual(withDatabase);
-    });
-  }
-
   for (const dialect of SUPPORTED_DIALECTS) {
-    it(`${dialect}: renders back to the SQL name Core builds`, () => {
+    it(`${dialect}: resolves the literal parts the SQL names`, () => {
+      const [schemaOnly, withDatabase] = expected[dialect];
+      expect(resolveRelationName('Draft_1', 'Orders', dialect)).toEqual(schemaOnly);
+      expect(resolveRelationName('Draft_1', 'Orders', dialect, 'Draft_Db')).toEqual(withDatabase);
+      for (const [database, parts] of [
+        [undefined, schemaOnly],
+        ['Draft_Db', withDatabase],
+      ] as const) {
+        const [statement] = materializeStatements(
+          SELECT_SQL,
+          makeSpec(),
+          'Draft_1',
+          dialect,
+          {},
+          database
+        );
+        expect(writesInSql(statement!.sql, dialect)[0]!.parts).toEqual(Object.values(parts!));
+        expect(declaredWrites(statement!.writes)[0]!.parts).toEqual(Object.values(parts!));
+      }
+    });
+
+    it(`${dialect}: renders back to SQL naming the same parts`, () => {
       for (const database of [undefined, 'Draft_Db']) {
-        expect(
-          formatRelationName(resolveRelationName('Draft_1', 'Orders', dialect, database), dialect)
-        ).toBe(buildFqNameWithDatabase('Draft_1', 'Orders', dialect, database));
+        const relation = resolveRelationName('Draft_1', 'Orders', dialect, database);
+        expect(relationParts(formatRelationName(relation, dialect), dialect)).toEqual(
+          relationParts(buildFqNameWithDatabase('Draft_1', 'Orders', dialect, database), dialect)
+        );
       }
     });
   }
+
+  it('bigquery: reads a dotted dataset as project and dataset', () => {
+    expect(resolveRelationName('Other_Proj.Ds', 'Orders', 'bigquery')).toEqual({
+      database: 'other_proj',
+      schema: 'ds',
+      name: 'orders',
+    });
+    expect(schemaCreateTarget('Other_Proj.Ds', 'bigquery')).toEqual({
+      kind: 'schema',
+      action: 'create',
+      database: 'other_proj',
+      schema: 'ds',
+    });
+    expect(
+      writesInSql(createSchemaIfNotExistsStatement('Other_Proj.Ds', 'bigquery'), 'bigquery')
+    ).toEqual([{ action: 'create', objectType: 'namespace', parts: ['other_proj', 'ds'] }]);
+    for (const isFirstRun of [true, false]) {
+      const statements = materializeStatements(
+        SELECT_SQL,
+        makeSpec({
+          materialization: 'incremental',
+          materializationConfig: { strategy: 'merge', unique_key: 'id' },
+        }),
+        'Other_Proj.Ds',
+        'bigquery',
+        { isFirstRun }
+      );
+      for (const statement of statements) {
+        const written = writesInSql(statement.sql, 'bigquery');
+        expect(declaredWrites(statement.writes)).toEqual(written);
+        for (const write of written) expect(write.parts).toEqual(['other_proj', 'ds', 'orders']);
+      }
+    }
+  });
+
+  it('bigquery: refuses a dotted dataset it cannot split into project and dataset', () => {
+    expect(() => resolveRelationName('a.b.c', 'Orders', 'bigquery')).toThrow(CommandError);
+    expect(() => resolveRelationName('proj.ds', 'Orders', 'bigquery', 'other')).toThrow(
+      CommandError
+    );
+    expect(() => schemaCreateTarget('proj.ds', 'bigquery', 'other')).toThrow(CommandError);
+    // Other dialects quote a dotted name as one identifier.
+    expect(resolveRelationName('proj.ds', 'Orders', 'snowflake')).toEqual({
+      schema: 'PROJ.DS',
+      name: 'ORDERS',
+    });
+  });
+
+  it('treats an empty database as absent in names and schema statements alike', () => {
+    for (const dialect of ['clickhouse', 'mysql'] as const) {
+      expect(resolveRelationName('analytics', 't', dialect, '')).toEqual({
+        database: 'analytics',
+        name: 't',
+      });
+      expect(schemaCreateTarget('analytics', dialect, '')).toEqual({
+        kind: 'database',
+        action: 'create',
+        database: 'analytics',
+      });
+      expect(createSchemaIfNotExistsStatement('analytics', dialect, '')).toBe(
+        'CREATE SCHEMA IF NOT EXISTS `analytics`'
+      );
+    }
+  });
+});
+
+describe('selectBodyWritesReason', () => {
+  it('marks every statement unknown when the SELECT carries a data-modifying CTE', () => {
+    const hostile =
+      'WITH d AS (DELETE FROM live.victim WHERE id = 1 RETURNING *)\nSELECT id AS id, 0 AS name FROM d';
+    for (const strategy of ['append', 'delete_insert', 'merge'] as const) {
+      const statements = materializeStatements(
+        hostile,
+        makeSpec({
+          materialization: 'incremental',
+          materializationConfig: { strategy, unique_key: 'id' },
+        }),
+        'draft',
+        'postgres'
+      );
+      expect(statements.length).toBeGreaterThan(0);
+      for (const statement of statements) {
+        expect(statement.writes).toEqual({
+          status: 'unknown',
+          reason: expect.stringContaining('INSERT, UPDATE, DELETE or MERGE'),
+        });
+      }
+    }
+  });
+
+  it('ignores the keywords inside quoted values and comments', () => {
+    const select =
+      'SELECT \'DELETE FROM live.victim\' AS note, "insert into" AS id /* UPDATE t SET x = 1 */\nFROM raw.users';
+    for (const statement of materializeStatements(select, makeSpec(), 'draft', 'postgres')) {
+      expect(statement.writes.status).toBe('known');
+    }
+  });
 });

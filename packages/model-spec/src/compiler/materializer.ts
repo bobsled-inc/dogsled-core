@@ -16,6 +16,7 @@ import {
   knownWrites,
   relationTarget,
   resolveRelationName,
+  selectBodyWritesReason,
   unknownWrites,
   type RelationName,
   type StatementWithWrites,
@@ -152,6 +153,11 @@ export function materializeStatements(
         ? generateSnapshotFirstRunDdl(target, selectSql, spec, dialect)
         : generateSnapshotMergeDdl(target, selectSql, spec, dialect);
       break;
+  }
+
+  const bodyReason = selectBodyWritesReason(selectSql, dialect);
+  if (bodyReason !== undefined) {
+    ddl = ddl.map(({ sql }) => ({ sql, writes: unknownWrites(bodyReason) }));
   }
 
   return [...preHooks, ...ddl, ...postHooks];
