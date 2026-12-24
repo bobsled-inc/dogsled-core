@@ -9,6 +9,8 @@
  * when the package is not installed.
  */
 
+import { createRequire } from 'node:module';
+import { assertDriverVersion } from '@bobsled-inc/connections';
 import type {
   ColumnDiscovery,
   ExecuteOptions,
@@ -145,6 +147,8 @@ export class MysqlWarehouseClient implements WarehouseClient {
         'mysql2 package is not installed. Add mysql2 to dependencies: pnpm add mysql2'
       );
     }
+    // Versions below 3.25.0 are affected by GHSA-f763-mv98-7rv9.
+    assertDriverVersion('mysql2', '3.25.0', createRequire(import.meta.url), 'mysql2/promise');
 
     const poolConfig: Record<string, unknown> = {
       host: this.config.host,
