@@ -46,6 +46,11 @@ export interface RelationWriteTarget extends RelationName {
   kind: 'relation';
   action: RelationWriteAction;
   objectType: RelationObjectType;
+  /**
+   * Set on a `drop` that uses `CASCADE`: dependents of this relation, in any
+   * schema, are also dropped and are not listed.
+   */
+  cascade?: true;
 }
 
 export interface SchemaWriteTarget {

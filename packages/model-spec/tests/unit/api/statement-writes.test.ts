@@ -249,10 +249,18 @@ describe('runProject statement writes', () => {
         const group = integrationResult(result);
         expectWritesMatchSql(group, dialect);
         expect(group.unknownWrites).toEqual([]);
-        // Only a PostgreSQL table swap's CASCADE drops are unknown.
-        for (const entry of listPlannedWrites(group).unknown) {
-          expect(dialect).toBe('postgres');
-          expect(entry.sql).toMatch(/ CASCADE;$/);
+        expect(listPlannedWrites(group).unknown).toEqual([]);
+        // Only the PostgreSQL table swap drops with CASCADE.
+        const cascades = listPlannedWrites(group).targets.filter(
+          ({ target }) => target.kind === 'relation' && target.cascade
+        );
+        expect(cascades.length > 0).toBe(dialect === 'postgres');
+        for (const { target, sql } of cascades) {
+          expect(sql).toMatch(/^DROP TABLE IF EXISTS .* CASCADE;$/);
+          expect(target).toMatchObject({
+            action: 'drop',
+            name: expect.stringMatching(/__dogsled_old$/),
+          });
         }
       });
 
@@ -473,12 +481,7 @@ describe('runProject statement writes', () => {
         status: 'unknown',
         reason: expect.stringContaining('priorFqName'),
       });
-      // The rebuild after the DROP is a table swap, whose CASCADE drops are unknown too.
-      expect(
-        listPlannedWrites(group)
-          .unknown.map((entry) => entry.sql)
-          .filter((sql) => !sql?.endsWith(' CASCADE;'))
-      ).toEqual([drop.sql]);
+      expect(listPlannedWrites(group).unknown.map((entry) => entry.sql)).toEqual([drop.sql]);
     });
   });
 

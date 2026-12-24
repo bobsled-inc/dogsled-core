@@ -18,6 +18,8 @@ export interface SqlWrite {
   /** `table`, `view`, ... for relations; `namespace` for schemas and databases. */
   objectType: string;
   name: string;
+  /** A `DROP ... CASCADE`. */
+  cascade?: true;
 }
 
 const IDENT = String.raw`(?:"(?:[^"]|"")*"|\x60(?:[^\x60]|\x60\x60)*\x60)`;
@@ -43,8 +45,15 @@ const RULES: Rule[] = [
     (m) => [{ action: 'create', objectType: OBJECT_TYPES[m[1]!]!, name: m[2]! }],
   ],
   [
-    new RegExp(`^DROP ${OBJECT} IF EXISTS (${FQ})`),
-    (m) => [{ action: 'drop', objectType: OBJECT_TYPES[m[1]!]!, name: m[2]! }],
+    new RegExp(`^DROP ${OBJECT} IF EXISTS (${FQ})( CASCADE)?;$`),
+    (m) => [
+      {
+        action: 'drop',
+        objectType: OBJECT_TYPES[m[1]!]!,
+        name: m[2]!,
+        ...(m[3] ? { cascade: true as const } : {}),
+      },
+    ],
   ],
   [
     new RegExp(`^ALTER TABLE (?:IF EXISTS )?(${FQ}) RENAME TO (${IDENT});$`),
@@ -120,6 +129,7 @@ function toSqlWrite(target: WriteTarget, dialect: SupportedDialect): SqlWrite {
         action: target.action,
         objectType: target.objectType,
         name: formatRelationName(target, dialect),
+        ...(target.cascade ? { cascade: true as const } : {}),
       };
     case 'schema':
       return {

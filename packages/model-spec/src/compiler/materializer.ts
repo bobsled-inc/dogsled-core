@@ -349,10 +349,9 @@ function generatePostgresTableSwapDdl(
   const oldTable = relationTarget({ ...target.relation, name: oldName }, 'create', 'table');
   const model = relationTarget(target.relation, 'alter', 'table');
   // CASCADE also drops whatever depends on the old table, such as a view or
-  // a foreign key in another schema. Core cannot list those objects.
-  const cascadeDrop = unknownWrites(
-    `DROP TABLE ... CASCADE drops ${oldFqName} and every object that depends on it, such as views and foreign keys in other schemas; Core does not know those objects.`
-  );
+  // a foreign key in another schema. Core cannot list those, so the target
+  // says so with `cascade: true`.
+  const cascadeDrop = knownWrites({ ...oldTable, action: 'drop', cascade: true });
 
   return [
     { sql: `DROP TABLE IF EXISTS ${newFqName};`, writes: knownWrites(newTable) },

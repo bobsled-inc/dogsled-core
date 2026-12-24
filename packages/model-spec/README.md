@@ -1059,10 +1059,11 @@ for (const integration of plan.byIntegration) {
 ```
 
 `listPlannedWrites` also lists the `CREATE SCHEMA IF NOT EXISTS` statements that a run
-sends before the plan (`schemaStatements`). Some writes are unknown: `pre_hook` and
-`post_hook` statements, which are free SQL; the two `DROP TABLE ... CASCADE` statements
-of a PostgreSQL `table` model, which also drop objects that depend on the table, in any
-schema; a config-drift `DROP` of a name in the
+sends before the plan (`schemaStatements`). A `drop` target with `cascade: true` is a
+`DROP ... CASCADE`: dependents of that relation, in any schema, are also dropped and
+are not listed. The PostgreSQL `table` swap drops its `<model>__dogsled_old` table this
+way. Some writes are unknown: `pre_hook` and `post_hook` statements, which are free SQL;
+a config-drift `DROP` of a name in the
 supplied run state that doesn't match that state's target schema and database; and
 models that write outside the plan, such as published and agentic models
 (`unknownWrites`). A statement without `writes` is unknown too.

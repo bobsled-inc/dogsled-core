@@ -115,12 +115,6 @@ describe('materializeStatements', () => {
               dialect
             );
             for (const statement of statements) {
-              if (statement.writes.status === 'unknown') {
-                // Only the PostgreSQL swap's CASCADE drops are unknown here.
-                expect(statement.sql).toMatch(/^DROP TABLE IF EXISTS .* CASCADE;$/);
-                expect(statement.writes.reason).toContain('CASCADE');
-                continue;
-              }
               expect(declaredWrites(statement.writes, dialect)).toEqual(writesInSql(statement.sql));
               for (const write of writesInSql(statement.sql)) {
                 // Every write stays next to the model's relation.
@@ -165,7 +159,7 @@ describe('materializeStatements', () => {
     expect(statements.slice(1, -1).every((s) => s.writes.status === 'known')).toBe(true);
   });
 
-  it('lists the Postgres swap tables in the model schema and marks CASCADE drops unknown', () => {
+  it('lists the Postgres swap tables in the model schema and marks CASCADE drops', () => {
     const statements = materializeStatements(
       SELECT_SQL,
       makeSpec({ materialization: 'table' }),
@@ -179,7 +173,10 @@ describe('materializeStatements', () => {
       schema: 'draft',
       name,
     });
-    const cascade = { status: 'unknown', reason: expect.stringContaining('"orders__dogsled_old"') };
+    const cascade = {
+      status: 'known',
+      targets: [{ ...relation('drop', 'orders__dogsled_old'), cascade: true }],
+    };
     expect(statements.map((statement) => statement.writes)).toEqual([
       { status: 'known', targets: [relation('drop', 'orders__dogsled_new')] },
       cascade,
