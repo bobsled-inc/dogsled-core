@@ -39,6 +39,15 @@ function open(snapshot = renderFixture(), clipboard = true, hash = '', narrow = 
     },
   });
   windows.push(dom);
+  if (narrow) {
+    // jsdom does not evaluate @media and does not focus elements with display: none,
+    // so apply the narrow layout's display rules from layout.css.
+    const style = dom.window.document.createElement('style');
+    style.textContent =
+      '.js #chapters-toggle, .js [data-chapters-close] { display: inline-flex; }' +
+      ' .js .journey-rail { display: none; } .js.chapters-open .journey-rail { display: block; }';
+    dom.window.document.head.append(style);
+  }
   expect(errors.map((error) => error.message)).toEqual([]);
   const document = dom.window.document;
   const click = (selector: string) => {

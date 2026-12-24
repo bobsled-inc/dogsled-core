@@ -193,7 +193,7 @@ Snowflake's range.
 The exact versions of other dependencies are in `pnpm-workspace.yaml`. The catalog pins
 undici for Dogsled's own HTTP clients, Zod for every package and the npm bundle, and the
 Model Context Protocol (MCP) SDK for the extractor and the published package. The `undici@7`, `undici@6`, `toml`,
-`dompurify`, and `body-parser` overrides cover the Turbopuffer, AI SDK, Snowflake, Mermaid,
+`dompurify`, `es-toolkit`, and `body-parser` overrides cover the Turbopuffer, AI SDK, Snowflake, Mermaid,
 and MCP SDK copies in the workspace. The `axios` and `follow-redirects` overrides pin the
 copies that Snowflake and other packages use. Overrides don't reach the clean consumer
 trees, which resolve current versions within each package's range.
